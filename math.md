@@ -113,9 +113,26 @@
 | §3.14 ZHierarchy 门控保持谱夹层下界充要条件：$0<\delta\le a$ 时 $\delta<pa\iff\delta/a<p$ | `TemporalHierarchy.lean` : `gate_preserves_lower_bound` | ✅ 已证 |
 | §2.2.4(d) 冻结初始化锚点：EMA 唯一不动点=目标值（目标塌缩⟹教师必跟塌缩）；μ=1 时锚点静止不漂移 | `JEPAAntiCollapse.lean` : `ema_fixedPoint_unique` / `frozen_anchor_stationary` / `ema_iterate_closedForm` | ✅ 已证 |
 | §2.2.4(b) 分布正则：VICReg hinge 在 σ≥1 饱和为 0；高斯 $(σ²-1)²$ 零集（σ≥0）={σ=1}、严格更强、连续（不引入量化） | `JEPAAntiCollapse.lean` : `gaussPenalty_eq_zero_iff` / `gauss_strictly_stronger` / `varPenalty_saturated` / `gaussPenalty_continuous` | ✅ 已证 |
+| §2.2.8 冗余链 1（同空间）：gauss=0 ⟹ var=0，但 var=0 ⇏ gauss=0（witness σ=2：var=0、gauss≠0）⟹ 对齐空间 `align_gauss` 已隐含 `align_var` 的零集约束，最优处 `align_var` 冗余 | `AntiCollapseRedundancy.lean` : `gaussLoss_zero_implies_varianceLoss_zero` / `var_not_imply_gauss_witness` | ✅ 已证 |
+| §2.2.4(b)(b′)(c) 等价：gauss=0 ∧ cov=0 ⟺ C=I（各向同性协方差），且 ⟹ var=0；「对角全 1 + 非对角全 0」精确刻画各向同性 | `AntiCollapseRedundancy.lean` : `gauss_cov_zero_iff_isotropic` / `isotropic_implies_all_zero` / `isotropic_implies_var_zero` | ✅ 已证 |
+| §2.2.8 不可过度简化（防误删）：gauss ⇏ cov（witness C=[[1,1],[1,1]]）、cov ⇏ gauss/var（witness 常数塌缩 C=0）⟹ gauss 管对角、cov 管非对角，互补不可互替 | `AntiCollapseRedundancy.lean` : `gauss_not_imply_cov_witness` / `cov_not_imply_gauss_witness` | ✅ 已证 |
+| §2.2.8/§2.2.9 score_anchor 主正则：$\mathcal N(0,I)$ 协方差为 I ⟹ 同空间 var/gauss/cov 全归零；score_anchor 收敛后蕴含全部二阶正则，var/cov/gauss 为其二阶近似与 S1 门控关闭时的早期兜底 | `AntiCollapseRedundancy.lean` : `score_anchor_target_subsumes_second_order` | ✅ 已证 |
 | §2.2.1 块掩码：块内部位置无抄捷径；孤立掩码有抄捷径（逐位置 Bernoulli 正概率产生） | `JEPAAntiCollapse.lean` : `block_interior_no_shortcut` / `singleton_has_shortcut` | ✅ 已证 |
 | §3.4 DINO centering：居中平移等变（保留相对差异）、把常数塌缩方向精确映到 0 | `JEPAAntiCollapse.lean` : `centered_preserves_differences` / `centered_constant_is_zero` | ✅ 已证 |
 | §3.4 DINOv3 Gram-anchoring：塌缩学生 Gram=全 1（秩 1）；非塌缩 teacher 差异>0，损失>0 推开塌缩 | `JEPAAntiCollapse.lean` : `collapsed_gram_is_ones` / `gram_anchor_excludes_collapse` | ✅ 已证 |
+| §2.2.9 EBReg 速度-分数对偶：OT 直线路径下 (1-t)·s = t·u - z_t（两边 = -z₀）；u=(z_t+(1-t)s)/t、s=(t·u-z_t)/(1-t)（Flow 速度场 ⟺ score 场仿射等价） | `EBReg.lean` : `velocity_score_duality` / `velocity_from_score` / `score_from_velocity` | ✅ 已证 |
+| §2.2.9 EBReg 高斯 score 锚：N(0,I) 的 score = -z，锚损失 (s+z)² 在高斯 score 处=0、塌缩 score（s=0）在非原点处>0 | `EBReg.lean` : `gauss_score_anchor_zero` / `collapse_score_anchor_pos_of_ne_zero` | ✅ 已证 |
+| §2.2.9 EBReg/IConE 均匀性塌缩惩罚：塌缩⟹两两距离=0；存在不同样本⟹两两距离平方和>0（多样性构造排除塌缩） | `EBReg.lean` : `constant_implies_zero_dist` / `distinct_pair_implies_pos_dist` | ✅ 已证 |
+| §2.2.9 IConE anchor 表塌缩排除：表塌缩⟹多样性距离=0；存在不同实例⟹>0；instance 表参数 n·d 严格大于无参数均匀性 | `IConE.lean` : `collapsed_implies_zero_diversity` / `distinct_anchor_implies_pos_diversity` / `anchor_table_params_gt_uniformity` | ✅ 已证 |
+| §2.2.9 全协方差升级：Bures-Wasserstein 协方差匹配 d_B(Σ,I)²=Σ(√λ_i-1)² 正定度量、等号⟺Σ=I、塌缩(λ_i=0)惩罚≥1（有界梯度）；log-det 惩罚全1时=0、下界 d-tr(λ)（λ→0 无界防低秩） | `CovarianceReg.lean` : `bures_penalty_nonneg` / `bures_penalty_zero_iff_identity` / `bures_penalty_collapse` / `logdet_penalty_identity` / `logdet_penalty_ge_trace_gap` | ✅ 已证 |
+| §2.2.9 Wang-Isola 均匀性框架：均匀性损失 L_unif=log(Σexp(-t‖z_i-z_j‖²)/n²) 塌缩时=0（最大值）、非塌缩时<0（严格分离）；对齐损失塌缩时=0（对齐单独无法检测塌缩，均匀性不可省） | `Uniformity.lean` : `unifLoss_constant_zero` / `unifLoss_nonconstant_neg` / `align_loss_collapse_zero` | ✅ 已证 |
+| §3.15 定理 A：无限 $Z$ 上有限像算子必非单射（Kind 1 瓶颈 = 量化，命题 1 的算子内推广） | `DiscreteOperator.lean` : `finite_image_noninjective_of_infinite` | ✅ 已证 |
+| §3.15 定理 B：有限模式开关复合封闭 + 含恒等 ⇒ 构成 $\Omega$ 子幺半群（式 30） | `DiscreteOperator.lean` : `comp_apply` / `comp_finite` / `idOp_finite` | ✅ 已证 |
+| §3.15 定理 C：分支单射 ⇒ 模式开关胞内不碰撞（无量化瓶颈） | `DiscreteOperator.lean` : `injective_on_cells` | ✅ 已证 |
+| §3.15 定理 D：有限个连续映射的软加权和仍连续（Kind 3 留在连续 / 收缩体制） | `DiscreteOperator.lean` : `soft_mixture_continuous` | ✅ 已证 |
+| §3.15 定理 E：Lipschitz（含收缩）必连续 ⇒ 硬开关不连续 ⇒ 非 Lipschitz ⇒ 非全局收缩 | `DiscreteOperator.lean` : `lipschitz_implies_continuous` / `discontinuous_not_lipschitz` | ✅ 已证 |
+| §3.15 见证：`hardSwitch` 像无限（非瓶颈）但在 0 处不连续（Kind 2 活例子） | `DiscreteOperator.lean` : `hardSwitch_not_finite_image` / `hardSwitch_not_continuous` | ✅ 已证 |
+| §3.15 胞内 Banach 不动点（胞不变 + 各分支收缩 ⇒ 胞内唯一不动点） | — | ⚠️ prose 声明，未 Lean 形式化（边界诚实标注） |
 
 **成熟要点（直接引用，不重证）**：
 
@@ -457,9 +474,9 @@ $$\mathcal{L}_{\text{cls-readout}} = \|r(\texttt{img\_cls}) - \mathrm{pool}(Z_{f
 
 阶段一总目标（[losses.py](file:///home/simon-ma/JEPA/training/losses.py) 的 `forward_losses`，图文双模态各取一组）：
 
-$$\mathcal{L}_1 = \mathcal{L}_{\text{JEPA}} + \mathcal{L}_{\text{recon}} + 0.5\,\mathcal{L}_{\text{cross}} + 0.1\,\mathcal{L}_{\text{align}} + 0.1\,\mathcal{L}_{\text{var}} + 0.1\,\mathcal{L}_{\text{cov}} + 0.3\,\mathcal{L}_{\text{align-var}} + 0.3\,\mathcal{L}_{\text{align-cov}} + 0.3\,\mathcal{L}_{\text{align-gauss}} + 0.1\,\mathcal{L}_{\text{gram-anchor}} + 0.3\,\mathcal{L}_{\text{cls-readout}},$$
+$$\mathcal{L}_1 = \mathcal{L}_{\text{JEPA}} + \mathcal{L}_{\text{recon}} + 0.5\,\mathcal{L}_{\text{cross}} + 0.1\,\mathcal{L}_{\text{align}} + 0.1\,\mathcal{L}_{\text{var}} + 0.1\,\mathcal{L}_{\text{cov}} + 0.0\,\mathcal{L}_{\text{align-var}} + 0.3\,\mathcal{L}_{\text{align-cov}} + 0.3\,\mathcal{L}_{\text{align-gauss}} + 0.1\,\mathcal{L}_{\text{gram-anchor}} + 0.3\,\mathcal{L}_{\text{cls-readout}},$$
 
-其中图像/文本各自有 JEPA 余弦损失与自重建（图像 MSE、文本交叉熵）；$\mathcal{L}_{\text{cross}}$ 是跨模态硬对齐双向重建（文本 token 重建图像、图像 token 重建文本，穿过同一 $Z$）；$\mathcal{L}_{\text{align}}$ 是图像/文本 `[CLS]` 的软对齐（§3.4，默认 dinov3 = DINO centering + 锐化）；$\mathcal{L}_{\text{var}}$、$\mathcal{L}_{\text{cov}}$ 是 token 序列 $Z$ 的方差/协方差正则（见 (b)(c)，后者为本次补足）；$\mathcal{L}_{\text{align-var}}$、$\mathcal{L}_{\text{align-cov}}$、$\mathcal{L}_{\text{align-gauss}}$ 是对齐投影空间的方差/协方差/高斯分布正则（见 (b)(b′)(c)，(b′) 替换 relu 单边下界）；$\mathcal{L}_{\text{gram-anchor}}$ 是 DINOv3 Gram-anchoring（锚定 dense 特征 Gram 到冻结锚点 f₀）；$\mathcal{L}_{\text{cls-readout}}$ 是 CLS 读出头锚定（见 (d)，锚定到冻结锚点 f₀）。权重对应 [config.py](file:///home/simon-ma/JEPA/model/config.py) 的 `cross_weight=0.5`、`align_weight=0.1`、`var_weight=0.1`、`cov_weight=0.1`、`align_var_weight=0.3`、`align_cov_weight=0.3`、`align_gauss_weight=0.3`、`gram_anchor_weight=0.1`、`cls_readout_weight=0.3`（`align_var/align_cov` 因实测 CLS 投影方差偏弱、由 0.1 提至 0.3）。注意：这里**没有**量化器项——量化只发生在 token 读出层（§4.2(f)），$Z$ 全程连续（§2.6）。
+其中图像/文本各自有 JEPA 余弦损失与自重建（图像 MSE、文本交叉熵）；$\mathcal{L}_{\text{cross}}$ 是跨模态硬对齐双向重建（文本 token 重建图像、图像 token 重建文本，穿过同一 $Z$）；$\mathcal{L}_{\text{align}}$ 是图像/文本 `[CLS]` 的软对齐（§3.4，默认 dinov3 = DINO centering + 锐化）；$\mathcal{L}_{\text{var}}$、$\mathcal{L}_{\text{cov}}$ 是 token 序列 $Z$ 的方差/协方差正则（见 (b)(c)，后者为本次补足）；$\mathcal{L}_{\text{align-var}}$、$\mathcal{L}_{\text{align-cov}}$、$\mathcal{L}_{\text{align-gauss}}$ 是对齐投影空间的方差/协方差/高斯分布正则（见 (b)(b′)(c)，(b′) 替换 relu 单边下界）；$\mathcal{L}_{\text{gram-anchor}}$ 是 DINOv3 Gram-anchoring（锚定 dense 特征 Gram 到冻结锚点 f₀）；$\mathcal{L}_{\text{cls-readout}}$ 是 CLS 读出头锚定（见 (d)，锚定到冻结锚点 f₀）。权重对应 [config.py](file:///home/simon-ma/JEPA/model/config.py) 的 `cross_weight=0.5`、`align_weight=0.1`、`var_weight=0.1`、`cov_weight=0.1`、`align_var_weight=0.0`（默认关闭：被 `align_gauss` 蕴含，见 §2.2.8 冗余性分析；若深度塌缩恢复慢可调回 0.1–0.3）、`align_cov_weight=0.3`、`align_gauss_weight=0.3`、`gram_anchor_weight=0.1`、`cls_readout_weight=0.3`（`align_cov` 因实测 CLS 投影方差偏弱、由 0.1 提至 0.3；`align_var` 已被 `align_gauss` 蕴含而默认置零）。注意：这里**没有**量化器项——量化只发生在 token 读出层（§4.2(f)），$Z$ 全程连续（§2.6）。
 
 #### 2.2.5 编码器主干的候选选型（测试不理想时的备选路径）
 
@@ -619,6 +636,129 @@ class LLaDATokenizer:
 3. **BYOL 对齐头的 collapse-free 化（本次已做）。** 原 `BYOLHead` 用 LayerNorm 替代原文 BatchNorm（小 batch 更稳），却失去了 BN 的隐式反塌缩，靠 `align_var/align_cov/cls_readout` 补。现已**默认切 dinov3**（`DINOHead`：教师 EMA + centering + 锐化，centering 天然抑制教师输出塌缩，Lean: `centered_constant_is_zero`），并叠加 Gram-anchoring（锚定 dense 特征 Gram 到冻结 f₀）与高斯分布正则（(b′)，替换 relu 单边下界）。
 
 **监控判据（早发现塌缩）。** 训练中应持续观测以下诊断量（[losses.py](file:///home/simon-ma/JEPA/training/losses.py) 的 `stats` 已输出部分）：`z_std_img/txt`（每维跨样本标准差，趋 0 = 维度塌缩）、`cross_cos_sim`（配对余弦趋 1 且方差趋 0 = 全体表征坍为一点）、`align_var/align_cov`（对齐空间健康度）、`keep_ratio_img/txt`（ρ 是否空转）、以及 [train.py](file:///home/simon-ma/JEPA/training/train.py) 的 `grad_norm`（某分支梯度为 0 是塌缩前兆）。**〔设计断言〕** 塌缩的「预警阈值」（如 `z_std < 10^{-2}` 持续 $w$ 步）尚未形式化，依赖实测。
+
+##### 防塌缩机制的冗余性分析（Lean 已验证，可据此简化）
+
+对同一表征空间上同时启用的若干**二阶**防塌缩正则——方差 $\mathcal L_{\mathrm{var}}$（§2.2.4(b)）、高斯 $\mathcal L_{\mathrm{gauss}}$（§2.2.4(b′)）、协方差 $\mathcal L_{\mathrm{cov}}$（§2.2.4(c)）——以及分布目标 `score_anchor`（§2.2.9），存在可证的**蕴含（冗余）关系**。形式化见 [`lean-math/LeanMath/AntiCollapseRedundancy.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapseRedundancy.lean)（有限 batch、纯 $\mathbb R$ 代数，不依赖测度论，与 `EBReg.lean` 风格一致；`lake build` 通过、无 `sorry`/`axiom`，见 §1.0 对照表）。设居中 batch 的协方差矩阵为 $C\in\mathbb R^{d\times d}$，第 $j$ 维边际方差 $v_j=C_{jj}=\sigma_j^2\ge 0$。
+
+**链 1 —— gauss 严格强于 var（同一空间）。** 单维零集：
+
+$$\{\mathcal L_{\mathrm{var}}=0\}=\{\forall j,\,\sigma_j\ge 1\}\quad(\mathrm{relu}(1-\sigma)\text{ hinge}),\qquad
+\{\mathcal L_{\mathrm{gauss}}=0\}=\{\forall j,\,\sigma_j=1\}\quad((\sigma^2-1)^2).$$
+
+故 $\{\mathcal L_{\mathrm{gauss}}=0\}\subsetneq\{\mathcal L_{\mathrm{var}}=0\}$：**gauss = 0 ⟹ var = 0**，但反之不成立（witness $\sigma=2$：var=0、gauss=$(4-1)^2=9\neq0$，`var_not_imply_gauss_witness`）。⟹ **对齐投影空间 $g_\theta(\texttt{CLS})$ 上 `align_gauss`（默认 0.3）已隐含 `align_var` 的零集约束**，在最优处 `align_var` 冗余，可置零（仅保留 gauss 作对角约束 + cov 作非对角约束）。
+
+**链 2 —— 各向同性协方差 $C=I$ 统一三者。**
+
+$$C=I \iff \bigl(\mathcal L_{\mathrm{gauss}}=0\;\wedge\;\mathcal L_{\mathrm{cov}}=0\bigr) \implies \mathcal L_{\mathrm{var}}=0.$$
+
+即「对角全 1（gauss）∧ 非对角全 0（cov）」**精确刻画**各向同性协方差（`gauss_cov_zero_iff_isotropic`）。而 EBReg `score_anchor` 的目标分布是 $\mathcal N(0,I)$，其协方差恰为 $I$；故当 score_anchor 在某空间收敛到 $\mathcal N(0,I)$ 时，该空间上 **var / gauss / cov 同时归零**（`score_anchor_target_subsumes_second_order`）。⟹ **`score_anchor` 是「主」正则**：收敛后在同一空间上蕴含全部二阶正则；`var`/`cov`/`gauss` 是它的二阶近似与**早期兜底**——score_anchor 在 S1 阶段门控为 0（`curriculum_s1_end` 前不启用，避免零初始化 score 头把 $Z$ 拉向 0 加剧塌缩，见 [losses.py](file:///home/simon-ma/JEPA/training/losses.py) 的 `score_anchor_gate`），S1 期间靠二阶正则守住表征健康度。
+
+**不可过度简化（证伪反向蕴含，防误删）。** gauss（管对角）与 cov（管非对角）**互补、不可互替**：
+
+- gauss ⇏ cov：witness $C=\bigl[\begin{smallmatrix}1&1\\1&1\end{smallmatrix}\bigr]$（对角全 1 ⇒ gauss=0，但非对角=1 ⇒ cov=1≠0，`gauss_not_imply_cov_witness`）；
+- cov ⇏ gauss / var：常数塌缩 batch 的 $C=0$（cov=0，但 $v_j=0$ ⇒ var=gauss=1≠0，`cov_not_imply_gauss_witness`）。
+
+故**唯一安全删减是被 gauss 蕴含的 `align_var`（对齐空间）**；`align_cov` 必须保留，`align_gauss` 必须保留；token 序列 $Z$ 上的 `var`/`cov` 也必须保留——那里没有对齐空间的 `align_unif`/`cls_readout` 等非二阶逃逸项，且 score_anchor S1 关闭，二阶正则是唯一的早期兜底，加之小 batch（$B\le 3$）下二阶统计估计噪声大，不能再减。
+
+> **梯度动力学 caveat：零集冗余 ≠ 优化冗余。** 上述蕴含是**零集**（$\{\cdot=0\}$）层面的结论，描述全局最优处的关系。但 gauss $(\sigma^2-1)^2$ 在 $\sigma\approx0$ 处梯度 $\approx 0$（平坦），而 var `relu(1-σ)` 在 $\sigma<1$ 处梯度恒为 $-1$（强逃逸信号）——故若对齐空间发生**深度塌缩**（所有维度 $\sigma\to0$），仅靠 gauss 拉回较慢。当前由 `align_unif`（均匀性损失，`uniformity_weight=0.1`，两两距离推开常数塌缩）、`cls_readout`（锚定冻结 f₀，`cls_readout_weight=0.3`）与 dinov3 centering 提供**非二阶**的塌缩逃逸梯度，因此置零 `align_var` 在现行多防线体系下安全。若实测出现对齐空间深度塌缩且恢复缓慢，把 `align_var_weight` 调回正值（0.1–0.3）即可作梯度兜底；这不会改变上述零集结论，只是在优化动力学上多一条逃逸通道。
+
+#### 2.2.9 文献对比：JEPA 家族防塌缩机制与可吸收改进（2026-11 调研）
+
+> 本节对照 2022–2026 年 JEPA 家族与相关自监督方法的防塌缩机制，逐项标注本架构（§2.2.4 / §3.4 / §3.7.3）**已覆盖**与**缺口**，并给出可吸收的改进建议。每条建议都先对照本框架契约：是否保持 $Z$ 全程连续（§2.6，不引入语义量化瓶颈）、是否加强而非削弱反塌缩、对应哪条既有公式/命题。**结论先行**：本架构已吸收经典配方的绝大部分（EMA/stop-grad、I-JEPA 块掩码、VICReg 方差+协方差、高斯正则、DINO centering、DINOv3 Gram-anchoring、冻结锚点、跨模态掩码、PSCO 算子五道防线、PAC 课程），最大的前沿缺口是**只用到二阶统计（方差+协方差），未做全分布匹配**，以及**对"该保留什么信息"无显式约束（静态塌缩风险）**。
+
+##### (A) JEPA 家族与相关方法的防塌缩机制对照
+
+| 方法 | 防塌缩核心 | 空间 | 本架构对应 | 状态 |
+|---|---|---|---|---|
+| JEPA 概念（LeCun 2022, OpenReview BZ5a1r-kVsf） | 非对称 x-/y-encoder 避免塌缩；预测在连续 latent | latent | §2.2 双编码器结构 | ✅ 已覆盖 |
+| I-JEPA（2301.08243, ICCV 2023） | EMA target + stop-grad + 单测 predictor + 多块语义 mask（防抄捷径）；L2 | latent | §2.2.3 式(31) EMA；§2.2.1 块掩码（Lean `block_interior_no_shortcut`） | ✅ 已覆盖 |
+| V-JEPA（2404.08471） | 同 I-JEPA，损失改 L1；可学习 mask token | latent | 同 I-JEPA（本架构用 cosine） | ✅ 已覆盖 |
+| V-JEPA 2（2506.09985） | 固定 EMA 系数（不再 ramp）+ 3D-RoPE；EMA target + L1 | latent | 本架构 EMA 固定 μ=0.99（同向）；RoPE 待接入 | ✅ 主体覆盖 |
+| MC-JEPA（2307.12698） | content/motion 解耦，防共享 encoder 互相污染 | latent | 本架构图文共享主干 + 薄接口（§2.8） | ✅ 同构覆盖 |
+| H-JEPA（2610.06805） | 每层独立 latent 空间，端到端 | 多层 latent | 本架构单 Z（§3.7.3 算子在 Z 内迭代，非多层） | ⚠️ 方向不同，不强求 |
+| C-JEPA（NeurIPS 2024） | I-JEPA + **显式 VICReg 方差/协方差**防整体塌缩 | latent | §2.2.4(b)(c) token Z + 对齐空间双施加 | ✅ 已覆盖（且更强） |
+| Human-JEPA（2608.21160） | dense target 锚定**冻结初始化**防 silent collapse；forecasting mask | latent | §2.2.4(d) 冻结锚点 f₀（Lean `frozen_anchor_stationary`） | ✅ 已覆盖（同源） |
+| SALT / Rethinking JEPA（2509.24317） | 先像素重建训 teacher → **完全冻结**，学生 JEPA 预测其 latent | latent | 本架构冻结 f₀ 是初始化副本（更省算力，等价锚定） | ✅ 已覆盖 |
+| LeJEPA / SIGReg（2511.08544） | **全分布匹配**：SIGReg 把 latent 推向各向同性高斯（特征函数/Epps-Pulley 随机投影检验），单超参、无 EMA/stop-grad | latent | 本架构只有二阶（方差+协方差+(σ²−1)²） | ❌ **缺口** |
+| LeWorldModel（2603.19312） | 预测损失 + SIGReg（λ=0.1, M=1024 投影）；端到端无启发式 | latent | 同上 | ❌ **缺口** |
+| UniJEPA（2608.07409, ICML 2026） | 球形高斯 χ² 正则（随机投影正态性检验），可证防塌缩、无 EMA | latent | 本架构 (b′) 只约束方差=1（二阶对角），非全分布 | ❌ **部分缺口** |
+| λ-JEPA / SACReg（2609.35288） | **全协方差 log-det 正则**下放到 backbone：½[‖μ‖²+tr(Σ)−log det(Σ+εI)−d]；证明 projector 高秩 ≠ backbone 高秩 | latent(backbone) | 本架构 var/cov 已下放到 backbone Z，但形式弱于 log-det | ❌ **缺口**（形式升级） |
+| VISReg（2606.02572） | 方差（尺度）+ **Sliced-Wasserstein sketching**（形状）替代协方差；少投影比 SIGReg 稳 | latent | 本架构协方差仅二阶；SWD 形状未做 | ❌ **缺口** |
+| KerJEPA（2512.19605） | 证 SIGReg ≡ 切片 MMD（高斯核+高斯先验），推广到核差异族 | latent | 可作为 SIGReg 的实现/理论背书 | ❌ 理论参考 |
+| DINO（2104.14294） | centering + sharpening + EMA | assignment | §3.4 DINOHead（Lean `centered_constant_is_zero`） | ✅ 已覆盖 |
+| DINOv2（2304.07193） | + iBOT mask 预测 + **KoLeo 正则** | assignment+latent | 缺 KoLeo | ❌ **缺口**（易补） |
+| DINOv3（2508.10104） | + **Gram-anchoring** + Sinkhorn-Knopp centering + KoLeo(0.1)；仅 >ViT-L 长训开 Gram | assignment+latent | §3.4 Gram-anchoring ✅；centering 用 softmax（非 Sinkhorn）；缺 KoLeo | ⚠️ 部分覆盖 |
+| SwAV（2006.09882） | Sinkhorn-Knopp 均匀聚类分配（最优传输，防模态塌缩） | code | 未用 | ❌ 可选（centering 升级） |
+| VICReg（2105.04906） | 方差 hinge + 协方差去相关 + 不变量 | latent | §2.2.4(b)(c) | ✅ 已覆盖 |
+| Barlow Twins（2103.03230） | 互相关矩阵→单位阵（去相关） | latent | 未用（协方差已覆盖同等能力） | ⚠️ 等价能力已有 |
+| WMSE（2007.06346） | 批白化 + 正样本 MSE | latent | 未用白化 | ❌ 可选 |
+| BYOL（2006.07733）/ SimSiam（2011.10566） | EMA + stop-grad + 单测 predictor | latent | §2.2.3 | ✅ 已覆盖 |
+| EBReg（2611.11379, LeCun 组 2026-11） | 潜空间 **score 场**做平滑边际熵最大化（去噪 score matching）；score 与本架构 OT 直线 Flow 速度场**仿射对偶**：`(1-t)·s = t·u - z_t`（Lean `velocity_score_duality`） | latent(score) | §4 Flow 速度场复用为 score 场（零/双头） | ❌ 缺口（对偶已证，落地待做） |
+| IConE（2603.15263, 2026-03） | 可学习 instance anchor 表 + 超球面多样性，防塌缩与 batch 解耦（可到 batch=1） | 全局 anchor 表 | 本架构退化为**无参数均匀性** + 复用冻结 f₀（Lean `anchor_table_params_gt_uniformity`） | ❌ 缺口（退化方案，避免 O(N×d) 显存） |
+
+##### (B) 缺口分析与可吸收改进（按优先级 + 契约兼容性）
+
+**改进 1（最高优先级）：把反塌缩正则从「二阶统计」升级为「全分布匹配」，下放到 backbone Z。**
+
+- **现状**：本架构对 backbone 输出 token 序列 $Z$ 施加方差 (b) 与协方差 (c)（二阶：每维方差、维度间协方差），对对齐投影空间 $g_\theta(\text{CLS})$ 再叠加高斯 $(\sigma_j^2-1)^2$（(b′)，仍只约束每维边际方差=1，是二阶对角）。这些**都不约束分布的高阶形状**（偏度、峰度、跨维联合分布）。
+- **前沿结论**：
+  - LeJEPA/SIGReg（2511.08544）证明**各向同性高斯 $\mathcal N(0,I)$ 是最小化下游预测风险的最优 embedding 分布**；SIGReg 沿 $M$ 个随机 1D 方向做特征函数（Epps-Pulley）正态性检验，聚合迫使整体分布匹配高斯，**构造上排除塌缩**（常数/低秩在任意随机方向投影都偏离 $\mathcal N(0,1)$）。KerJEPA（2512.19605）证其 ≡ 切片 MMD。
+  - VISReg（2606.02572）解耦「尺度 vs 形状」：保留方差项管尺度，用 **Sliced-Wasserstein sketching** 管全分布形状；在**少投影/单卡/小 batch** 下比 SIGReg 稳定得多（VISReg 报告单卡 K=128→1024 仅差 2.44%，SIGReg 差 13.88%）。
+  - SACReg / λ-JEPA（2609.35288）用**全协方差 log-det** $\tfrac12[\|\mu\|^2+\mathrm{tr}(\Sigma)-\log\det(\Sigma+\varepsilon I)-d]$，严格强于 VICReg 的分离方差+协方差；并证明 **projector 高秩 ≠ backbone 高秩**（给反例），故正则必须下放到 backbone。
+- **与本架构契约的兼容性**：
+  - **$Z$ 全程连续（§2.6）**：SIGReg/VISReg/SACReg 都是 $Z$ 的连续函数（随机投影、特征函数、协方差、log-det 均连续可微），**不引入量化或离散瓶颈** ✅。
+  - **反塌缩**：严格加强（全分布匹配 ⇒ 满秩 + 全空间利用，排除常数/低秩/模态塌缩）✅。
+  - **对应既有公式**：替换/增强 §2.2.4(b)(b′)(c)（式 36/37）。本架构 var/cov **已下放到 backbone Z**（`var_weight`/`cov_weight` 作用于 `img_tokens`），已满足 λ-JEPA "正则下放 backbone" 的要求，只需把形式从二阶升级为全分布。
+- **落地建议（分两档，与 AGENTS.md 三档规模规则一致）**：
+  - **小规模冒烟（CPU）/ 单卡**：优先 **VISReg** 或 **SACReg**——少投影稳定、纯线性代数、CPU 可跑。在 `losses.py` 加 `sacreg_loss(Z)`（view-averaged backbone Z 的 log-det），用 `sacreg_weight` 控制；保留现有方差项作尺度兜底。冒烟验证：$\mathrm{RankMe}(Z)$ 上升、$z_{\text{std}}$ 守住。
+  - **中大规模（GPU）**：可叠加 **SIGReg**（$M=1024$ 投影/步，GPU 并行友好），与 VISReg/SACReg 二选一避免重复约束。单卡少投影时 VISReg 更稳。
+  - 三者都是 **config 开关**（`distribution_reg: none | sacreg | visreg | sigreg`），默认 `none` 保持冒烟现有行为不变，中型档开启。
+- **Lean 形式化建议**：可在 `lean-math/` 新增，证 (i) SIGReg 零集 = 各向同性高斯 ⇒ 排除常数/低秩（推广 `JEPAAntiCollapse.DistributionReg` 的一维结论到多维联合）；(ii) SACReg 零集 $\Leftrightarrow$ $\Sigma=I,\mu=0$（推广 `covariance_loss` 的去相关到全协方差）。
+
+**改进 2（高优先级，与本架构规划目标强相关）：防止「静态塌缩」——显式保留任务/控制相关信息。**
+
+- **问题**：本架构的全局统计正则（var/cov/gauss/gram）只约束**分布形状**，不指定**保留哪些信息**。2026 前沿已报告此为真实失效模式：
+  - **静态塌缩（static collapse）**："Motion-Guided Contrastive Regularization for Latent World Models"（2611.06901）指出 SIGReg/LeWorldModel 等全局统计正则下，**静态背景支配表征，控制相关的状态变化被抑制**（OGBench-Cube-RB 上 LeWM 的 t-SNE 紧聚）。
+  - 本架构是**世界模型 + 规划**（§4 Flow 生成、§5 自反馈修正），"该保留什么"对规划质量至关重要，因此静态塌缩风险与本架构**高度相关**。
+- **与本架构契约的兼容性**：静态塌缩修复（动作/任务引导的对比正则）是连续损失、不量化 $Z$ ✅；它**补充**而非替代统计正则（统计正则保满秩，对比项保语义）✅。
+- **对应既有公式**：应落在 §5（自反馈修正，当前未实现）与 §4 Flow 的条件流（§4.1.8 已有 text→image / image→text 条件流雏形）。形式：对同一输入的"控制相关变化"（如不同动作/不同未来、或图文对中改变语义的那部分）施加对比/保持损失，显式抬升其在 $Z$ 中的可分辨性。
+- **落地建议**：这是**设计断言级**改进（需先确定"控制相关变化"的获取方式：视频用不同动作/帧差，图文用同一图像的不同文本描述或掩码语义分量），优先在 §5 自反馈实现时一并设计，不急于在当前表征阶段强塞。先在 `evaluation/` 加**静态塌缩诊断**：观测 $Z$ 对控制变量的互信息代理（如不同动作/帧的 $Z$ 距离分布），确认是否已发生。
+
+**改进 3（中优先级，低成本）：补 KoLeo 正则 + RankMe 诊断。**
+
+- **KoLeo**（DINOv2/v3 标准组件，权重 0.1）：$\mathcal L_{\text{KoLeo}} = -\frac1n\sum_i \log\min_{j\ne i}\|x_i-x_j\|_2$，作用于 ℓ₂ 归一化的 CLS 投影、per-GPU 计算；最大化 batch 内最近邻距离 → 鼓励特征均匀铺开 → **防模态塌缩**。
+  - 兼容性：连续、无量化 ✅；对应 §2.2.4 表征层。代码 ~10 行，加 `koleo_weight`（默认 0 关闭，中型档开 0.1）。
+  - 注意：Curia-2（2604.01987）报告 KoLeo 对结构高度均匀的数据（如某些医学影像）反而有害，故设为可关；通用多模态数据上是稳健低风险增益。
+- **RankMe 诊断**（λ-JEPA 2609.35288 引用，Garrido 2023）：$\mathrm{RankMe}=\exp(-\sum_k p_k\log p_k)$，$p_k=\sigma_k/\sum\sigma$ 为 $Z$ 协方差特征值的归一化分布。它比 $z\_std$ 更灵敏地反映有效秩（与下游性能相关）。加进 [losses.py](file:///home/simon-ma/JEPA/training/losses.py) 的 `stats`（不反传），作为塌缩预警主指标：RankMe 持续下降 = 维度/低秩塌缩前兆。
+
+**改进 4（中优先级）：DINO centering 升级为 Sinkhorn-Knopp；EMA 动量 ramp。**
+
+- **Sinkhorn centering**：DINOv3（2508.10104）把教师 centering 从 softmax 换成 **Sinkhorn-Knopp（SwAV 式）**，强制原型均匀利用 → 防模态塌缩。本架构 [alignment.py](file:///home/simon-ma/JEPA/model/alignment.py) 的 `DINOHead` 目前用 EMA 均值 softmax centering，可升级。中等改动（替换 centering 算子），config 开关 `dino_centering: softmax | sinkhorn`。
+- **EMA 动量 ramp**：I-JEPA 把 μ 从 0.996 余弦升到 0.9999（早期快速追随避免冷启动、后期冻结稳定目标）；V-JEPA 2 则固定。本架构固定 μ=0.99。可加可选 ramp（`ema_schedule: fixed | cosine`），低风险。注意 Drive-vs-Decay（2610.02344）理论：μ 与 mask ratio、predictor 规模共同决定稳定比 $\mu_{\text{stab}}=\gamma/\sigma$，需联合标定（见改进 5）。
+
+**改进 5（低优先级，诊断/调参）：Drive-vs-Decay 稳定性理论 + 高 mask 比塌缩监控。**
+
+- Drive-vs-Decay（2610.02344）在 trivial 不动点附近线性化 JEPA 梯度流，给出每模态稳定比 $\mu_i=\gamma_i/\sigma_i$（数据侧 × predictor 侧）；$\mu>1$ 逃出塌缩，超临界模态数 = 可涌现表征的秩预算。mask ratio 升高、predictor 过强都会压低 $\gamma$ 使 $\mu\to0$（落回塌缩吸引域）。
+- **本架构风险点**：`cross_mask_ratio_end=0.8`（交叉掩码终点掩码比 0.8）偏高。EEG JEPA（2609.33487）报告**高 mask 比 + 同时刻所有通道被掩**会引发 "bias-inflation collapse"（塌缩为位置查找表）。本架构交叉掩码是**跨模态**（掩图像时文本上下文存活，反之亦然），context 信息量有保障，风险降低；但单模态 JEPA 的 `mask_ratio=0.5` 若上探需谨慎。
+- **落地**：在 `stats` 持续记录 `z_std` / RankMe 与 mask ratio 的联动；若 scale 实验中 mask 比上调，按 Drive-vs-Decay 校准 predictor 规模与 μ，保持 $\mu_{\text{stab}}>1$。属调参/监控，非新增损失。
+
+**改进 6（低优先级，可选）：V-JEPA 2.1 式深度自监督。**
+
+- V-JEPA 2.1（2603.14482）在 backbone **多个中间层**同时施加预测目标（deep self-supervision）+ 让 visible 与 masked token 都贡献训练信号，显著提升 dense 特征。本架构 JEPA 预测只在最终层 $Z$ 上做。可把预测目标分层施加（需 predictor 适配多层），中等改动，maps to §2.2.5（主干）。规模化阶段再考虑。
+
+##### (C) 与本架构契约的总览核对
+
+| 改进 | $Z$ 连续（§2.6） | 不引入语义量化瓶颈 | 加强反塌缩 | 对应既有公式/命题 | 优先级 |
+|---|---|---|---|---|---|
+| 1. 全分布匹配（SACReg/VISReg/SIGReg）下放 backbone | ✅ 连续可微 | ✅ | ✅ 严格加强 | 升级 §2.2.4(b)(b′)(c) 式(36)(37) | 最高 |
+| 2. 静态塌缩修复（任务引导对比） | ✅ | ✅ | ✅ 补"保什么" | 新增于 §5 / §4.1.8 | 高（设计断言） |
+| 3. KoLeo + RankMe 诊断 | ✅ | ✅ | ✅ 防模态塌缩 | §2.2.4 表征层 | 中（低成本） |
+| 4. Sinkhorn centering + EMA ramp | ✅ | ✅ | ✅ | §3.4 DINOHead / §2.2.3 式(31) | 中 |
+| 5. Drive-vs-Decay 调参 + 高 mask 监控 | — | — | ✅ 防塌缩 | 诊断，无新损失 | 低 |
+| 6. 深度自监督（V-JEPA 2.1） | ✅ | ✅ | ✅ | §2.2.5 主干 | 低 |
+
+> 所有建议均**不修改模型的核心数学结构**（$Z$ 连续性、反塌缩契约、算子谱夹层 §3.7.3、有损性命题 1/2 均不变），只在训练目标侧叠加/升级正则或诊断，符合 AGENTS.md「改动须对照 math.md」与「新增组件须 config 驱动、三档可伸缩」的规则。改进 1/3/4 为可直接落地的 config 开关；改进 2 需先在 §5 落地自反馈时设计；改进 5/6 为监控与规模化阶段事项。
 
 ### 2.3 纤维几何与数据处理不等式（验证有损性）
 
@@ -2222,6 +2362,95 @@ ZHierarchy 与 math.md 现行各契约逐条核对：
 **一个范围假设（非定理，诚实标注）**：
 
 - **对角线假设**：$G=\operatorname{diag}(p)$ 的「逐维」只在 $M$ 可对角化时良定义。核心框架的 PSCO（§3.7.3）对抽象 $V$ 成立（不要求对角化）；ZHierarchy 引入「可对角化」这一更强假设，是唯一超出核心框架的前提，需在实现时先谱分解或子空间投影（§3.13.5 已注）。
+
+---
+
+## 3.15 离散算子：Z 空间的算子支持离散变换吗
+
+**问题。** §2.6 与 AGENTS 硬约束规定 $Z$ 是**连续**空间，且「有损只在 token 层，$Z$ 内不引入语义量化瓶颈」。但世界中的抽象概念（范畴、规则、模式切换、离散决策）未必都是连续算子变换——有时需要「离散算子」。本节回答：在本框架下，$Z$ 上的算子族是否允许离散变换？结论是：**允许，但「离散」只能落在算子的控制 / 选择结构上，不能落在 $Z$ 的值空间上**。形式化见 [lean-math/LeanMath/DiscreteOperator.lean](file:///home/simon-ma/JEPA/lean-math/LeanMath/DiscreteOperator.lean)（`lake build` 通过，无 `sorry`/`axiom`）。
+
+### 3.15.1 先消歧：「离散算子」是三种不同的东西
+
+「离散算子」一词掩盖了三个数学对象，它们与框架两条硬约束（$Z$ 连续、不引入语义量化瓶颈）的兼容性完全不同：
+
+| 种类 | 数学形式 | 像空间 | 是否瓶颈 | 是否连续 | 框架兼容性 |
+|---|---|---|---|---|---|
+| Kind 1：瓶颈离散 | $f:Z\to Z$，$\operatorname{im}f$ 有限（量化到有限码本） | 有限集 | **是** | 否（无限 $Z$ 上必非单射） | **禁止** |
+| Kind 2：结构离散 / 模式开关 | $\psi(z)=\psi_{c(z)}(z)$，$c:Z\to\iota$（$\iota$ 有限）选分支 | 连续（各分支 $Z\to Z$） | 否（胞内单射） | 否（决策边界跳变） | **允许** |
+| Kind 3：软离散松弛 | $z\mapsto\sum_{i\in s} w_i(z)\,\psi_i(z)$，$w_i\ge0,\ \sum w_i=1$ | 连续 | 否 | **是**（有限和保连续） | **允许**（可训练 / 收缩体制） |
+
+### 3.15.2 Kind 1 = 量化，被硬约束精确禁止
+
+把 $Z$ 打到有限码本的算子正是「$Z$ 内的语义量化瓶颈」。这是 [Lossy.lean](file:///home/simon-ma/JEPA/lean-math/LeanMath/Lossy.lean) 鸽笼（命题 1）在「算子作用于 $Z$ 自身」上的推广：
+
+> **定理 A**（`DiscreteOperator.lean` : `finite_image_noninjective_of_infinite`）：若 $Z$ 无限，$f:Z\to Z$ 的像有限（`IsFiniteImage f`，即量化），则 $f$ 必非单射：
+> $$\exists z_1\neq z_2,\quad f(z_1)=f(z_2),$$
+> 丢失 $H(Z\mid f(Z))$——这正是 AGENTS 禁止的对象。无论写成 `argmax`、VQ 还是最近邻投影，**有限像的算子就是量化算子**。
+
+注意 Kind 1 的「离散」是**值空间**离散（像坍到有限点集）——这是被禁的。下面两种的「离散」是**控制结构**离散（选哪个分支 / 哪条路径），值空间仍是连续的 $Z$。
+
+### 3.15.3 Kind 2 = 模式开关：离散在控制，连续在值
+
+定义**模式开关算子**：选择子 $c:Z\to\iota$ 决定走哪个连续分支 $\psi_i:Z\to Z$，
+
+$$\psi(z)=\psi_{c(z)}(z). \tag{32}$$
+
+$\iota$ 有限时即「有限离散模式」。它在决策边界 $\{z:c(z)\text{ 跳变}\}$ 处不连续，但满足三条关键性质，因此与框架契约兼容：
+
+**(1) 不量化 $Z$（无瓶颈）。** 每个分支 $\psi_i:Z\to Z$ 单射时，同一选模式胞内不碰撞：
+
+> **定理 C**（`DiscreteOperator.lean` : `injective_on_cells`）：若各分支单射，则
+> $$c(z_1)=c(z_2)\ \wedge\ \psi(z_1)=\psi(z_2)\ \Longrightarrow\ z_1=z_2.$$
+> 对比定理 A：瓶颈算子在全 $Z$ 上任意碰撞；开关算子只在不同胞之间可能碰撞（那是「不同模式被映射到同一状态」，是语义合并而非信息丢失），**胞内保持可逆** ⇒ 不引入量化瓶颈。
+
+**(2) 构成 $\Omega$ 的子幺半群（复合封闭）。** 两个开关的复合仍是开关，索引取乘积类型 $\iota_1\times\iota_2$（胞被细分）：
+
+> **定理 B**（`DiscreteOperator.lean` : `comp_apply` / `comp_finite` / `idOp_finite`）：有限模式开关在复合下封闭、含恒等元——它们构成 §3.9 式 (30) 算子幺半群 $\Omega$ 的一个**子幺半群**，与 `Semigroup.lean`（算子半群）、`Affine.lean`（PSCO 仿射幺半群）的封闭性结论一致。
+
+**(3) 具体见证：`hardSwitch`。** 构造一个最简单的 Kind 2 算子（`hardSwitch : ℝ → ℝ`，$x\mapsto x+1$ 若 $x\ge0$ 否则 $x-1$），Lean 证明：
+- 像为 $(-\infty,-1)\cup[1,\infty)$，**无限** ⇒ `¬ IsFiniteImage hardSwitch`（**不是** Kind 1 瓶颈）；
+- 在 $0$ 处**不连续**（取负序列 $-1/(n+2)\to0^-$，像趋于 $-1\neq1=hardSwitch(0)$）。
+
+它证明：**离散算子不必量化 $Z$**——不连续可以，只要像不坍到有限集。
+
+### 3.15.4 Kind 3 = 软离散松弛：安全上匝道
+
+把硬选择替换为软权重 $w_i(z)\ge0,\ \sum_i w_i(z)=1$（softmax / sigmoid 路由）：
+
+$$z\ \longmapsto\ \sum_{i\in s} w_i(z)\cdot\psi_i(z). \tag{33}$$
+
+> **定理 D**（`DiscreteOperator.lean` : `soft_mixture_continuous`）：有限个连续映射的加权和仍连续。故 Kind 3 是**连续算子**，可微、可训练；若各分支收缩，混合仍在收缩体制内（`Contractive.lean` : `contraction_comp` 的逐点推广），温度 $T\to0$ 时逐点恢复定理 C 的硬开关。
+
+这是工程上的「安全上匝道」：先在连续 / 可收缩体制内训练（满足 §3.7.1 $\rho<1$、不动点收敛），推理时再硬化为 Kind 2。
+
+### 3.15.5 边界（诚实）：硬开关破坏全局收缩
+
+Kind 2 的硬开关不连续 ⇒ 不可能是 Lipschitz ⇒ 不可能是全局收缩映射 ⇒ **Banach 全局不动点定理不直接适用**：
+
+> **定理 E**（`DiscreteOperator.lean` : `lipschitz_implies_continuous` / `discontinuous_not_lipschitz`）：Lipschitz（含收缩 $K<1$）映射必连续；其逆否——`hardSwitch` 不连续 ⇒ 对任意常数 $K$ 都不是 `LipschitzWith K` ⇒ 不是收缩映射。
+
+因此 §3.7.1 / §3.10 依赖的「全局收缩 ⇒ 唯一全局不动点」对硬开关不成立。但在**胞不变性**（迭代不跨出当前胞）+ 各分支各自收缩的条件下，每个收缩分支在其胞内仍有唯一不动点（**胞内 Banach**，本文以 prose 声明，未在 Lean 中形式化胞内版本）。这与 §3.9 的算子谱系相容：硬开关扩展了 $\Omega$（$L_3$ 一般算子 $\Psi(\cdot,\omega)$ 的模式选择结构），但不进入 $L_2$ 收缩子族的全局收敛保证；Kind 3 软松弛则留在 $L_2$ 收缩体制内。
+
+### 3.15.6 契约核对（对照 AGENTS 规则与 math.md 既有前提）
+
+逐条核对本框架硬约束：
+
+1. **$Z$ 保持连续、不引入语义量化瓶颈**（§2.6 / AGENTS）：Kind 1 因有限像而违反（定理 A），被禁；Kind 2 / Kind 3 的值空间始终是连续 $Z$，像不坍到有限集（定理 C 胞内单射、`hardSwitch` 像无限），**不违反**。「离散」只在 $c:Z\to\iota$ 的选择结构里。
+2. **有损只在 token 层**：token 离散损失 $g:Z\to\mathcal V^L$（命题 1）作用在**输出 token 层**；本节讨论的是 $Z$ 内部算子 $Z\to Z$。Kind 2/3 不触碰 token 层契约，Kind 1 则是把 token 层的有损性错误地搬回 $Z$ 内部——这正是它被禁的原因。
+3. **反塌缩**（§2.9/§2.10/§3.10）：分支单射 ⇒ 胞内不碰撞（定理 C）；模式分离保证不同 $c$ 选择的状态演化不被强行等同。软松弛（Kind 3）是逐点凸组合，不会把分布压到单点。**不违反**。
+4. **算子幺半群 $\Omega$ 复合封闭**（§3.9 式 30）：开关复合仍是开关（定理 B），构成子幺半群；软混合是有限和，与连续仿射族相容。**不违反**。
+5. **收缩 / 不动点收敛**（§3.7.1 $\rho<1$，§3.10）：Kind 3 保持连续 ⇒ 可保持收缩；Kind 2 硬开关破坏全局 Lipschitz（定理 E），只在胞内成立收缩不动点。这是**已知边界**，非契约破坏——§3.9 的 $L_2$ 收缩子族本就只覆盖连续收缩算子，硬开关属于 $L_3$ 一般算子的扩展。
+
+### 3.15.7 结论
+
+$Z$ 空间的算子**支持离散变换**，前提是把「离散」理解为**算子的控制 / 路由结构**（选哪个连续分支、走哪条路径），而非**$Z$ 值空间的量化**：
+
+- 量化 $Z$ 到有限码本（Kind 1）= 在 $Z$ 内引入语义量化瓶颈，被硬约束精确禁止（定理 A，命题 1 的算子内推广）；
+- 模式开关（Kind 2）：不连续、但像连续、胞内单射、复合成子幺半群（定理 B/C），是合法扩展；
+- 软松弛（Kind 3）：有限加权和保连续（定理 D），可训练、保持收缩，是工程安全上匝道；
+- 硬开关破坏全局收缩（定理 E），只在胞内继承 Banach 不动点——这是诚实边界。
+
+这与 §3.9 算子谱系一致：$\Omega$ 本就定义为 $Z\to Z$ 的自映射幺半群，模式开关是其（可能不连续的）子族，软松弛落在收缩子族内。离散 token 损失仍只发生在 token 层（命题 1），不回溯进 $Z$。
 
 ---
 

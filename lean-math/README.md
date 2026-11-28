@@ -1,6 +1,6 @@
 # Lean 形式化：math.md 信息论论证的推导与检查
 
-本目录用 Lean 4 + mathlib 形式化了 [math.md](../math.md) 中 §2.6、§2.9–§2.10、§3.2–§3.4、
+本目录用 Lean 4 + mathlib 形式化了 [math.md](../math.md) 中 §2.2.4–§2.2.9（防塌缩，含冗余性分析）、§2.6、§2.9–§2.10、§3.2–§3.4、
 §3.7、§3.9–§3.10、§4.1.7 的核心命题（信息论、率失真、算子不动点与替代结构），
 并据此检查文档中的数值与表述。所有定理均通过 `lake build` 编译验证（无 `sorry`/`axiom`）。
 
@@ -22,6 +22,8 @@
 | `LeanMath/LoopedZReasoner.lean` | §3.10 Looped Z-Reasoner 替代结构：把 Z 内 N 步算子复合折叠为单一权重共享算子迭代到不动点；形式化表达力三层包含、参数计数、反算子塌缩、Neumann 级数极限、收缩约束代价、串行深度 big-O、DEQ 极限 |
 | `LeanMath/RhoCompress.lean` | §2.6 token 层 ρ 残差压缩与自适应码率控制：ρ 的几何（非负/零⇔重建/正交能量分解）、keep 与码率 R 关于 z/ρ 的单调性、率失真约束 min{D:R≤R*} 的拉格朗日 KKT 充分性、对偶超梯度方向、投影更新 λ←max(0,λ+η(R−R*)) 的不动点 ⟹ 互补松弛 |
 | `LeanMath/Curriculum.lean` | §3.4.2 平稳性门控的多阶段课程：仿射回归最优解追踪目标（引理 1）、目标漂移 ⟹ 最优解非 Cauchy 不收敛（定理 1）、实例化到 Ψ 改端 / Flow / ρ 记忆、阶段适定性链 S1→S2→S3→S4（定理 5） |
+| `LeanMath/AntiCollapseRedundancy.lean` | §2.2.4/§2.2.8 防塌缩机制**冗余性分析**：gauss=0 ⟹ var=0（严格，witness 证伪反向）、gauss=0 ∧ cov=0 ⟺ C=I、score_anchor 收敛 ⟹ 同空间 var/gauss/cov 全归零；给出唯一安全删减（`align_var` 默认置零） |
+| `LeanMath/DiscreteOperator.lean` | §3.15 离散算子：$Z$ 空间算子是否支持离散变换——消歧三种「离散」（瓶颈 / 模式开关 / 软松弛）；形式化 Kind 1 有限像必非单射（量化=瓶颈，命题 1 算子内推广）、Kind 2 开关复合成 $\Omega$ 子幺半群且胞内单射（无瓶颈）、Kind 3 有限软混合保连续、Lipschitz⇒连续的逆否给硬开关非收缩边界 |
 
 ## 形式化结果 ↔ math.md 命题对照
 
@@ -289,6 +291,36 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | 定理 5：阶段偏序 S1→S2→S3→S4，上游非平稳 ⟹ 下游目标最优解非 Cauchy | `stage_chain_well_posedness` / `four_stage_chain_nonstationary_breaks_downstream` | §3.4.2 定理 5 |
 
 关键：定理 1 给出「对着持续漂移的回归目标训练，参数没有稳定不动点」的统一判据；$\Psi$/Flow/$\rho$ 三实例化把它落到当前架构的具体损失上；定理 5 把单实例化串成阶段链，证明阶段排序 S1→S2→S3→S4 不是经验拍脑袋，而是优化适定性的必要顺序。仍未形式化的部分（$\varepsilon$ 阈值与滑窗、梯度方差收敛速率、平稳性代理的统计估计误差、阶段比例最优值、损失权重门控与跳前向的梯度等价性、共享主干下 lr 比例）见「问题 14」。
+
+### 13. 防塌缩机制的冗余性分析（§2.2.4 / §2.2.8）
+
+`LeanMath/AntiCollapseRedundancy.lean`（命名空间 `AntiCollapseRedundancy`）形式化验证当前实装的若干**二阶**防塌缩损失（方差 `varianceLoss`、高斯 `gaussLoss`、协方差 `covarianceLoss`）之间的**蕴含（冗余）关系**，回答「某个机制是否可由另一个推导/隐含，从而可以简略」。在有限 batch、纯 $\mathbb R$ 代数下证明（不依赖测度论，与 `EBReg.lean` 风格一致；`lake build` 通过、无 `sorry`/`axiom`）：
+
+| 断言 | 定理 | math.md |
+|------|------|---------|
+| 链 1：gauss=0 ⟹ var=0（同空间，聚合损失版）；gauss 严格强于 var | `gaussLoss_zero_implies_varianceLoss_zero` | §2.2.8 冗余性分析 |
+| 单维零集：var=0 ⟺ σ≥1；gauss=0 ⟺ σ=1（σ≥0） | `varPenalty_sqrt_zero_iff` / `gaussPenalty_sqrt_zero_iff` | §2.2.4(b)(b′) |
+| 等价：gauss=0 ∧ cov=0 ⟺ C=I（各向同性协方差），且 ⟹ var=0 | `gauss_cov_zero_iff_isotropic` / `isotropic_implies_all_zero` / `isotropic_implies_var_zero` | §2.2.4(b)(b′)(c) |
+| 链 2：score_anchor 目标 $\mathcal N(0,I)$ 协方差为 I ⟹ 同空间 var/gauss/cov 全归零（score_anchor 收敛后蕴含全部二阶正则） | `score_anchor_target_subsumes_second_order` | §2.2.8 / §2.2.9 |
+| 不可过度简化：var ⇏ gauss（witness σ=2：var=0、gauss≠0） | `var_not_imply_gauss_witness` | §2.2.8 |
+| 不可过度简化：gauss ⇏ cov（witness C=[[1,1],[1,1]]）；cov ⇏ gauss/var（witness 常数塌缩 C=0） | `gauss_not_imply_cov_witness` / `cov_not_imply_gauss_witness` | §2.2.8 |
+
+关键：两条蕴含链给出**唯一安全删减**——对齐投影空间上的 `align_var`（被 `align_gauss` 在零集层面严格蕴含），已在 `config.py` 默认置零；gauss（管对角）与 cov（管非对角）互补、不可互替；token 序列 $Z$ 上的 `var`/`cov` 作为 `score_anchor`（S1 门控关闭时）的早期兜底必须保留。详见 math.md §2.2.8「防塌缩机制的冗余性分析」。注意：**零集冗余 ≠ 优化冗余**——gauss 在 $\sigma\approx0$ 处梯度平坦，深度塌缩的恢复依赖 `align_unif` / `cls_readout` / dinov3 centering 等非二阶逃逸项（见该节 caveat）。
+
+### 14. 离散算子：Z 空间的算子是否支持离散变换（§3.15）
+
+`LeanMath/DiscreteOperator.lean`（命名空间 `DiscreteOperator`，`import Mathlib`）形式化回答「连续 $Z$ 上的算子是否允许离散变换」。核心是先**消歧**：「离散算子」掩盖三种对象，只有量化 $Z$ **值空间**的那一种被框架硬约束禁止；离散落在控制 / 路由结构上则完全兼容。`lake build` 通过、无 `sorry`/`axiom`：
+
+| 断言 | 定理 | math.md |
+|------|------|---------|
+| 定理 A：无限 $Z$ 上有限像算子必非单射（Kind 1 瓶颈 = 量化，命题 1 的算子内推广） | `finite_image_noninjective_of_infinite` | §3.15.2 |
+| 定理 B：有限模式开关复合封闭 + 含恒等 ⇒ 构成 $\Omega$ 子幺半群 | `comp_apply` / `comp_finite` / `idOp_finite` | §3.15.3 |
+| 定理 C：分支单射 ⇒ 开关胞内不碰撞（不引入量化瓶颈） | `injective_on_cells` | §3.15.3 |
+| 定理 D：有限个连续映射的软加权和仍连续（Kind 3 留在连续 / 收缩体制） | `soft_mixture_continuous` | §3.15.4 |
+| 定理 E：Lipschitz（含收缩）必连续 ⇒ 硬开关不连续 ⇒ 非 Lipschitz ⇒ 非全局收缩 | `lipschitz_implies_continuous` / `discontinuous_not_lipschitz` | §3.15.5 |
+| 见证：`hardSwitch` 像无限（非瓶颈）但在 0 处不连续（Kind 2 活例子） | `hardSwitch_not_finite_image` / `hardSwitch_not_continuous` | §3.15.3 |
+
+关键结论（见 math.md §3.15）：$Z$ 空间算子**支持**离散变换，前提是「离散」落在算子的控制 / 选择结构（选哪个连续分支）而非 $Z$ 值空间。量化 $Z$ 到有限码本（Kind 1）正是被 AGENTS「$Z$ 不引入语义量化瓶颈」禁止的对象（定理 A，命题 1 的算子内推广）；模式开关（Kind 2）不连续但像连续、胞内单射、复合成子幺半群（定理 B/C）；软松弛（Kind 3）保连续、可训练、保持收缩（定理 D）。硬开关破坏全局 Lipschitz ⇒ 全局 Banach 不动点不直接适用（定理 E），只在胞内成立收缩不动点（prose 声明，未形式化，见问题 15）。
 
 ## 数值校验结果
 
@@ -568,11 +600,18 @@ $H(T)=I(T;Y)+H(T\mid Y)$——指向以下效率方向：
 
 形式化与未形式化的边界在 math.md §3.4.2 与 §1.0 对照表中如实标注（定理 1–5 与三实例化是已证结论；阈值 / 比例 / 方差 / 等价性均标为〔设计断言〕），不把设计断言伪装成定理。
 
+### 问题 15（§3.15 离散算子：算子族此前隐含「全连续」；胞内 Banach 为 prose 声明，未形式化）
+
+`DiscreteOperator.lean` 把「离散算子」消歧为三种并机械化了核心分界（定理 A–E），但暴露 / 保留两处文档与形式化边界：
+
+1. **此前算子族隐含「全连续」**：§3.9 把 $\Omega$ 定义为 $Z\to Z$ 的自映射幺半群（式 30，本身允许不连续映射），但 §3.7.1 / §3.10 围绕「收缩 $\rho<1$ ⇒ 全局 Banach 不动点」的论述实际只覆盖**连续**算子（`LipschitzWith.continuous` 的前提）。Kind 2 模式开关在决策边界不连续 ⇒ 不是 Lipschitz ⇒ 不进入该收敛保证（定理 E 的逆否）。math.md §3.15.5 已把这点作为**已知边界**显式标注：硬开关属于 $\Omega$ 的 $L_3$ 扩展，不享有 $L_2$ 收缩子族的全局不动点；胞内收缩 + 胞不变时才存在胞内不动点。
+2. **胞内 Banach 未形式化**：「胞不变 + 各分支各自收缩 ⇒ 每个收缩分支在其胞内有唯一不动点」只在 math.md §3.15.5 以 prose 声明，`DiscreteOperator.lean` 未给出胞内版本的 Lean 证明（需定义「胞」与「胞不变迭代」，机械化成本高于收益，暂作为设计 / 分析断言）。§1.0 对照表中该行如实标为 `⚠️ prose 声明，未 Lean 形式化`。
+
 ## 复现
 
 ```bash
 cd lean-math && lake build
 ```
 
-（Lean 4.36.0 + mathlib，见 `lean-toolchain`。全部 13 个模块——含纯 Lean 的
+（Lean 4.36.0 + mathlib，见 `lean-toolchain`。全部模块——含纯 Lean 的
 `FixedPoint` / `Semigroup`——均由 `lake build` 一次编译验证，无 `sorry`/`axiom`。）
