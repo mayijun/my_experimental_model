@@ -32,6 +32,7 @@
 | `LeanMath/Uniformity.lean` | §2.2.9 Wang–Isola 均匀性：均匀性损失塌缩时 $=0$（最大值）、非塌缩时 $<0$；对齐损失塌缩时 $=0$（对齐单独无法检测塌缩，均匀性不可省） |
 | `LeanMath/SpectralAntiCollapse.lean` | §2.2.10 **一般反塌缩机制（谱势族）**：把现行全部二阶 / 谱反塌缩正则统一为特例——谱势 $\rho$（非负 / 唯一零点在 $1$ / $\rho(0)>0$ / 连续）⇒ 一般损失 $L_\rho=\sum_i\rho(\lambda_i)$ 非负、$L_\rho=0\Leftrightarrow$ 谱全 $1$（各向同性满秩）、塌缩 $\Rightarrow L_\rho\ge\rho(0)>0$；Bures $(\sqrt s-1)^2$ 与谱高斯 $(s-1)^2$ 是实例还原；主桥接：可对角化协方差 $\Rightarrow L_\rho=0\Leftrightarrow C=I\Leftrightarrow$ gauss$=0\land$cov$=0\Rightarrow$ var$=0$（统一并严格加强二阶族） |
 | `LeanMath/GeneralizedSpectralAntiCollapse.lean` | §2.2.11 **反塌缩分类、可替代性边界与更一般机制（广义谱势族 GSP）**：沿「作用对象 / 统计阶数 / 目标集 / 所防塌缩类型」四轴分类；谱势族可替代 var/gauss/cov/Bures/log-det（零集等价或蕴含）、不能替代全分布匹配 / 算子谱夹层 / 锚点 / 结构（有限 batch witness）；GSP $(\varphi,\mathrm{healthy})$ 把谱势族（点目标 $\{1\}$）与算子夹层（区间目标 $[\delta,1-\gamma]$）统一为特例，两实例零集互不蕴含 ⇒ GSP 为真推广；连续 $\varphi$ 保 $Z$ 连续、GPU 仅一次 eigvalsh |
+| `LeanMath/KernelFullDistribution.lean` | §2.2.12 **从二阶谱到全分布（核技巧 / 核均值嵌入 / MMD）**：线性核 Gram 谱 = 协方差谱（Sylvester）⇒ 协方差 / 谱势族 / GSP 只到二阶；换非线性特征核（Gaussian RBF 为特征核 ⇒ 均值嵌入单射 ⇒ 匹配核均值 = 匹配全分布，Bochner + Fourier 唯一性为 prose）；MMD² 为核 Gram 上纯二次型，GPU 友善（一次 matmul + 逐元素 exp，无需 SVD）、连续核保 $Z$ 连续。Lean 核心：线性核 MMD 只看均值；存在均值与方差都相同（=0/1）但 Gaussian 核 MMD²>0 的 witness——核机制严格强于二阶，闭式经 Bernoulli 有理界归约到 `norm_num` |
 | `LeanMath/TemporalHierarchy.lean` | §3.11–§3.14 时间分层与隐式时间轴：慢 / 快谱分离单调性、跨步幂加法性、跨步保收缩、不动点跨步不变性、序列输入注入递推闭式（$Z$ 隐式时间轴）、慢特征保护 / 快特征自反馈、ZHierarchy 逐维软门控（GPU 并行 + 保收缩 + 保谱夹层） |
 
 ## 形式化结果 ↔ math.md 命题对照
@@ -455,6 +456,23 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | **不可替代 witness**：$C=I$ 但 4 阶矩残差 $>0$，故谱势族（及任何单矩阵谱机制）不能替代全分布 / 高阶矩匹配 | `spectral_family_cannot_substitute_higher_moment` / `witness_isotropic` / `witness_kurtosis_pos` | §2.2.11.2 |
 
 关键：反塌缩机制沿**作用对象 / 统计阶数 / 健康目标集 / 所防塌缩类型**四轴分类；谱势族只占「对象 = 表征协方差谱、目标 = 点 $\{1\}$」一格，可替代 var/gauss/cov/Bures/log-det（零集等价或蕴含），不能替代全分布匹配 / 算子谱夹层 / 锚点 / 结构。GSP 同时推广**对象轴**（任意对称 PSD 健康矩阵 $M$）与**目标轴**（任意健康集 $S$），把谱势族（点目标）与算子夹层（区间目标）统一为特例，且两实例零集互不蕴含 ⇒ GSP 是不可塌缩回谱势族的真推广。GPU 落地与谱势族完全一致：每 batch 一次 `eigvalsh` / Newton–Schulz（$O(d^3)$），连续 $\varphi$ 保持 $Z$ 连续性契约；GSP 之外的全分布 / 锚点 / 结构机制需各自框架（诚实边界见 §2.2.11.4）。
+
+### 24. 从二阶谱到全分布：核技巧、核均值嵌入与 MMD（§2.2.12）
+
+`LeanMath/KernelFullDistribution.lean`（命名空间 `KernelFullDistribution`，`import Mathlib`）回答「为什么协方差只到二阶？能否推导到全分布？」——**可以**：把协方差背后的**线性特征图**换成**非线性特征核**，用 **MMD** 作可计算证人，全程 GPU 友善（`lake build` 通过、无 `sorry` / 无新增公理）：
+
+| 断言 | 定理 | math.md |
+|------|------|---------|
+| **线性核** MMD² 只依赖均值：$=(\mu_X-\mu_Y)^2$（线性特征只到一阶，解释为何协方差停在二阶） | `mmd2_lin_eq_mean_dist_sq` | §2.2.12.1 / §2.2.12.4 |
+| $\mathrm{MMD}^2(X,X)=0$（恒等） | `mmd2_self_zero` | §2.2.12.3 |
+| witness $X=\{-1,1\}$ 均值 $0$、方差 $1$ | `witnessX_mean_zero` / `witnessX_variance_one` | §2.2.12.4 |
+| witness $Y=\{-2,1,1,0,0,0\}$ 均值 $0$、方差 $1$ | `witnessY_mean_zero` / `witnessY_variance_one` | §2.2.12.4 |
+| $X$ 与 $Y$ **二阶统计完全一致**（均值 $=0$、方差 $=1$，故任何二阶 / 谱势族 / GSP 损失相同） | `witness_equal_second_order` | §2.2.12.4 |
+| witness 的 Gaussian 核 MMD² 闭式 $=\tfrac59+\tfrac13 e^{-2}-\tfrac56 e^{-1/2}-\tfrac1{18}e^{-9/2}$ | `witness_mmd2_closed_form` | §2.2.12.4 |
+| **主结论**：二阶相同但 Gaussian 核 $\mathrm{MMD}^2>0$ ⇒ 核机制严格强于二阶统计（可推导到全分布的可检验证据） | `equal_second_order_but_gaussian_mmd2_pos` | §2.2.12.4 |
+| 证明工具：Bernoulli 有理界（把 `Real.exp` 比较化为有理比较，交给 `norm_num`） | `exp_ge_bernoulli` / `exp_le_bernoulli` / `pow_mono` | §2.2.12.4（证明技巧） |
+
+关键：**协方差只到二阶，因为它是线性特征图 $\phi(x)=x$ 的 Gram**——由 Sylvester 恒等式（`Matrix.charpoly_mul_comm'`），线性核 Gram 的谱 = 协方差的谱，故谱势族 / GSP 作用在线性核上 = 作用在协方差上 = 二阶约束。把线性核换成**非线性特征核**（Gaussian RBF 为特征核 ⇒ 核均值嵌入 $\mu_{\mathbb P}=\mathbb E[\phi(X)]$ 单射 ⇒ 匹配核均值 = 匹配全分布），就迈出了从二阶到全分布的一步；可计算证人是 $\mathrm{MMD}^2=\|\mu_{\mathbb P}-\mu_{\mathbb Q}\|_{\mathcal H}^2$，在经验分布上退化为核 Gram 上的纯二次型。Lean 证明的核心是**区分方向**（二阶不可区分的两 batch 被 Gaussian 核 MMD 区分）；**完备方向**（特征核 ⇒ 均值嵌入单射 ⇒ 全分布）依赖 Bochner 定理与 Fourier 唯一性，以 prose 记录（§2.2.12.5，与本 README「问题 4」同口径，不夸大为 Lean 已证）。与 GSP 的关系：GSP 是「单矩阵谱 → 固定目标集」，线性核谱 = 协方差谱故 GSP 在线性核上 = 二阶；Gaussian 核 MMD 是**向外的下一步**（轴 A3），与 GSP 互补而非包含。GPU 友善性：Gram = 一次 matmul + 逐元素 exp，MMD 为独立张量收缩，batch 全并行、无需 SVD，连续核保持 $Z$ 连续性契约、不引入量化瓶颈；切换核 / 目标只是 config，三档（tiny / small / large）共用同一实现。
 
 ## 数值校验结果
 

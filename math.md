@@ -128,6 +128,7 @@
 | §2.2.9 Wang-Isola 均匀性框架：均匀性损失 L_unif=log(Σexp(-t‖z_i-z_j‖²)/n²) 塌缩时=0（最大值）、非塌缩时<0（严格分离）；对齐损失塌缩时=0（对齐单独无法检测塌缩，均匀性不可省） | `Uniformity.lean` : `unifLoss_constant_zero` / `unifLoss_nonconstant_neg` / `align_loss_collapse_zero` | ✅ 已证 |
 | §2.2.10 一般反塌缩机制（谱势族）：谱势 $\rho$ 满足非负 / 唯一零点在 $1$ / $\rho(0)>0$ / 连续 ⇒ 一般损失 $L_\rho=\sum_i\rho(\lambda_i)$ 非负、$L_\rho=0\iff$ 谱全 $1$（各向同性满秩）、塌缩（$\exists\lambda_i=0$）$\Rightarrow L_\rho\ge\rho(0)>0$；Bures $(\sqrt s-1)^2$ 与谱高斯 $(s-1)^2$ 是实例还原；主桥接：可对角化协方差 $\Rightarrow L_\rho=0\iff C=I\iff$ gauss$=0\land$cov$=0\Rightarrow$ var$=0$（统一并严格加强二阶族） | `SpectralAntiCollapse.lean` : `spectralPenalty_zero_iff_isotropic` / `spectralPenalty_collapse_strict_pos` / `spectralPenalty_full_collapse` / `bures_eq_spectralPenalty` / `gaussSpectralPenalty_zero_iff_isotropic` / `diagonalizable_matrix_eq_one_iff_spectrum_isotropic` / `spectralPenalty_zero_iff_gauss_cov_zero` / `spectralPenalty_zero_implies_all_second_order_zero` | ✅ 已证 |
 | §2.2.11 反塌缩分类、谱势族可替代性边界与广义谱势族 GSP：分类沿「作用对象/统计阶数/目标集/所防塌缩类型」四轴；谱势族可替代 var/gauss/cov/Bures/log-det（零集等价或蕴含）、不能替代全分布匹配 / 算子谱夹层 / 锚点 / 结构（有限 batch witness）；GSP 把谱势族（点目标 $\{1\}$）与算子夹层（区间目标 $[\delta,1-\gamma]$）统一为特例（`pointTarget` / `intervalPotential`），两实例零集互不蕴含 ⇒ GSP 为真推广；连续 $\varphi$ 保 $Z$ 连续、GPU 仅一次 eigvalsh | `GeneralizedSpectralAntiCollapse.lean` : `gen_zero_iff_all_healthy` / `gen_collapse_strict_pos` / `pointTarget_eq_spectral` / `interval_zero_not_point_zero` / `point_zero_not_interval_zero` / `spectral_family_cannot_substitute_higher_moment` / `witness_isotropic` / `witness_kurtosis_pos` | ✅ 已证 |
+| §2.2.12 从二阶谱到全分布（核技巧 / 核均值嵌入 / MMD）：线性核 Gram 谱 = 协方差谱（Sylvester `charpoly_mul_comm'`）⇒ 协方差 / 谱势族 / GSP 只到二阶；换非线性特征核（Gaussian RBF，特征核 ⇒ 均值嵌入单射 ⇒ 匹配核均值 = 匹配全分布，Bochner+Fourier 唯一性为 prose）；MMD² 为核 Gram 上纯二次型，GPU 友善（一次 matmul + 逐元素 exp，无需 SVD）、连续核保 $Z$ 连续。Lean 核心：线性核 MMD 只看均值（≤1 阶）；存在均值与方差都相同（=0/1）但 Gaussian 核 MMD²>0 的 witness——核机制严格强于二阶，闭式经 Bernoulli 有理界归约到 `norm_num` | `KernelFullDistribution.lean` : `mmd2_lin_eq_mean_dist_sq` / `mmd2_self_zero` / `witness_equal_second_order` / `witnessX_variance_one` / `witnessY_variance_one` / `witness_mmd2_closed_form` / `equal_second_order_but_gaussian_mmd2_pos` | ✅ 已证 |
 | §3.15 定理 A：无限 $Z$ 上有限像算子必非单射（Kind 1 瓶颈 = 量化，命题 1 的算子内推广） | `DiscreteOperator.lean` : `finite_image_noninjective_of_infinite` | ✅ 已证 |
 | §3.15 定理 B：有限模式开关复合封闭 + 含恒等 ⇒ 构成 $\Omega$ 子幺半群（式 30） | `DiscreteOperator.lean` : `comp_apply` / `comp_finite` / `idOp_finite` | ✅ 已证 |
 | §3.15 定理 C：分支单射 ⇒ 模式开关胞内不碰撞（无量化瓶颈） | `DiscreteOperator.lean` : `injective_on_cells` | ✅ 已证 |
@@ -923,13 +924,99 @@ $$ \text{(φ4)}\ \neg\,\mathrm{healthy}(0),\qquad \text{(φ5)}\ 0<\varphi(0). $$
 
 GSP 仍只覆盖「**单个对称矩阵的谱 → 固定目标集**」这一轴。以下机制在 GSP 之外，需要各自的数学框架：
 
-- **全分布 / 高阶矩匹配**（A3）：GSP 取协方差谱 + 点目标时退化为二阶约束；`spectral_family_cannot_substitute_higher_moment` 的 witness 同样证明 **任何单矩阵谱机制** 无法排除「$C=I$ 但高阶矩退化」。其向 A3 的推广是**核谱**：用非线性核 $k$ 的 Gram 矩阵 $K_k$ 的谱替换线性核（$k=\langle\cdot,\cdot\rangle$，即协方差），高斯核谱即携带全分布信息。这是 GSP 向 A3 的下一步（需核特征性 + 测度论，超出本仓库纯 $\mathbb R$ 代数 Lean 的范围，故仅在此记录方向，不在 Lean 中证明）。
+- **全分布 / 高阶矩匹配**（A3）：GSP 取协方差谱 + 点目标时退化为二阶约束；`spectral_family_cannot_substitute_higher_moment` 的 witness 同样证明 **任何单矩阵谱机制** 无法排除「$C=I$ 但高阶矩退化」。其向 A3 的推广是**核谱**：用非线性核 $k$ 的 Gram 矩阵 $K_k$ 的谱替换线性核（$k=\langle\cdot,\cdot\rangle$，即协方差），高斯核谱即携带全分布信息。这是 GSP 向 A3 的下一步——其可机器检验核心（二阶统计完全相同的两 batch 被 Gaussian 核 MMD 区分）已在 `KernelFullDistribution.lean` 中证明，见 **§2.2.12**；Gaussian 核的特征性 / 均值嵌入单射依赖 Bochner 定理 + Fourier 唯一性，仍以 prose 记录（见 §2.2.12.4 的诚实边界）。
 - **锚点对比**（A4）：比较学生矩阵与冻结参考 $R$，不是单矩阵谱到固定目标集的偏离。
 - **结构 / 动力学 / 数据**（A5/A6）：不是损失项，无法纳入谱框架。
 
 ##### 2.2.11.5 GPU 友善性
 
 GSP 与谱势族 / `CovarianceReg` 落地口径完全一致：只需对一个 $d\times d$ 对称矩阵求特征值（每 batch 一次 `eigvalsh` 或 Newton–Schulz 纯 matmul 迭代，$O(d^3)$，$d=768$ ~ms），batch 完全并行、无跨样本串行依赖；连续 $\varphi$ 保持 §2.6 的 $Z$ 连续性契约（不引入量化瓶颈）。切换实例（点目标 / 区间目标 / 不同对象矩阵 $M$）只是 config，三档（tiny / small / large）共用同一实现，符合 AGENTS.md 可伸缩规则。
+
+#### 2.2.12 从二阶谱到全分布：核技巧、核均值嵌入与 MMD
+
+**（Lean 形式化：`KernelFullDistribution.lean`，全部无 sorry / 无新增公理；与 §1.0 对照表一致。）**
+
+本节直接回答问题：**为什么常见协方差只到二阶？可以从它推导到全分布吗？** —— **可以**。方案是把协方差背后的**线性特征图**换成**非线性特征核**（核技巧），并用 **MMD** 作为可计算证人；推导全程 GPU 友善（纯张量运算，不引入量化瓶颈，不破坏 $Z$ 连续性）。
+
+##### 2.2.12.1 为什么协方差只到二阶：它是线性特征图的 Gram
+
+batch 协方差
+
+$$C=\frac1n\sum_{i=1}^n (x_i-\bar x)(x_i-\bar x)^T.$$
+
+把中心化后的样本排成 $X_c=[x_1-\bar x,\dots,x_n-\bar x]\in\mathbb R^{d\times n}$，则 $C=\frac1n X_cX_c^T$。而 $n\times n$ 的**线性 Gram 矩阵** $G_{\mathrm{lin}}=X_c^TX_c$ 的元素正是 $G_{ij}=(x_i-\bar x)\cdot(x_j-\bar x)$——即线性特征图 $\phi(x)=x$ 的 Gram。
+
+由 Sylvester 行列式恒等式（$\chi_{AB}(s)=s^{m-n}\chi_{BA}(s)$，`Matrix.charpoly_mul_comm'`），$X_cX_c^T$ 与 $X_c^TX_c$ 有**相同的非零特征值**。因此：
+
+> **线性核 Gram 的谱 = 协方差的谱。**
+
+这就是「协方差 / 谱势族 / GSP（作用于 $C$）只到二阶」的根因：线性特征图 $\phi(x)=x$ 只能配对坐标，产生的统计量至多是**二次型**（二阶矩）；它的谱不携带任何高于二阶的分布信息。换句话说，**线性核是核族中退化为二阶的那个成员**——GSP 作用在线性核 Gram 上，恰好就是 GSP 作用在协方差上。
+
+##### 2.2.12.2 推广到全分布：核技巧与核均值嵌入
+
+把线性特征图换成（可能无穷维的）非线性特征图 $\phi:\mathbb R^d\to\mathcal H$，$\mathcal H$ 是再生核 Hilbert 空间（RKHS），再生核 $k(x,x')=\langle\phi(x),\phi(x')\rangle_{\mathcal H}$。对应的**核 Gram 矩阵** $K_{ij}=k(x_i,x_j)$ 取代线性 Gram。
+
+分布 $\mathbb P$ 的**核均值嵌入**定义为
+
+$$\mu_{\mathbb P}:=\mathbb E_{X\sim\mathbb P}[\phi(X)]\in\mathcal H.$$
+
+核 $k$ 称为**特征核（characteristic）**，当且仅当映射 $\mathbb P\mapsto\mu_{\mathbb P}$ 是单射：
+
+$$\mu_{\mathbb P}=\mu_{\mathbb Q}\iff \mathbb P=\mathbb Q.$$
+
+Gaussian RBF 核 $k(x,x')=\exp(-\|x-x'\|^2/2\sigma^2)$ 在 $\mathbb R^d$ 上是特征核（其 Fourier 变换严格正 ⇒ Bochner 定理 ⇒ 均值嵌入单射）。于是：
+
+> **匹配核均值 ⟺ 匹配整个分布。**
+
+这就是从二阶（协方差 = 线性核谱）到**全分布**的那一步：换一个非线性特征核，核均值就携带了分布的全部信息，而不只是前两阶矩。
+
+##### 2.2.12.3 可计算证人：MMD²
+
+$\mu_{\mathbb P}\neq\mu_{\mathbb Q}$ 的可计算证人是**最大均值差异（Maximum Mean Discrepancy）**
+
+$$\mathrm{MMD}^2(\mathbb P,\mathbb Q)=\|\mu_{\mathbb P}-\mu_{\mathbb Q}\|_{\mathcal H}^2.$$
+
+对经验测度 $\hat{\mathbb P}=\frac1n\sum_i\delta_{x_i}$、$\hat{\mathbb Q}=\frac1m\sum_j\delta_{y_j}$，MMD² 退化为核 Gram 上的纯二次型：
+
+$$\mathrm{MMD}^2=\underbrace{\frac1{n^2}\sum_{i,j}k(x_i,x_j)}_{E_{XX}}+\underbrace{\frac1{m^2}\sum_{i,j}k(y_i,y_j)}_{E_{YY}}-\underbrace{\frac2{nm}\sum_{i,j}k(x_i,y_j)}_{2E_{XY}}.\tag{MMD²}$$
+
+**GPU 友善性**：三块各自是一张 Gram 矩阵。对 Gaussian 核，$K=\exp(-D/2\sigma^2)$，其中 $D_{ij}=\|x_i\|^2+\|x_j\|^2-2x_i\cdot x_j$ 由一次 matmul 得到；后续求和是独立的张量收缩，batch 完全并行、**无跨样本串行依赖、无需 SVD / 特征分解**（谱变体才需一次 `eigvalsh`，与 GSP §2.2.11.5 同路径）。核 $k$ 连续 ⇒ 损失连续 ⇒ 保持 §2.6 的 $Z$ 连续性契约，不引入量化瓶颈。切换核 / 目标分布只是 config，三档（tiny / small / large）共用同一实现。
+
+##### 2.2.12.4 Lean 形式化的核心：二阶不可区分 ⟹ 核可区分（witness）
+
+本仓库的 Lean 只覆盖纯 $\mathbb R$ 代数，不证 Bochner / Fourier 唯一性（那部分以 prose 记录在 2.2.12.5）。但「核机制严格强于二阶统计」这一**可机器检验核心**已被证明：
+
+**主定理** `equal_second_order_but_gaussian_mmd2_pos`：存在两个 batch
+
+$$X=\{-1,1\}\ (n=2),\qquad Y=\{-2,1,1,0,0,0\}\ (m=6),$$
+
+满足**均值都为 0、方差都为 1**（`witness_equal_second_order`，即 `witnessX_variance_one` / `witnessY_variance_one`）——故二者的均值、方差 / 协方差、以及任何作用于协方差的谱势族 / GSP 损失**完全相同**（二阶族无法区分它们）；但 Gaussian 核（$\sigma=1$）的 $\mathrm{MMD}^2(X,Y)>0$，**核机制可以区分**。
+
+- 闭式由 `witness_mmd2_closed_form` 给出：
+  $$\mathrm{MMD}^2=\tfrac59+\tfrac13 e^{-2}-\tfrac56 e^{-1/2}-\tfrac1{18}e^{-9/2}\quad(\approx 0.0947>0).$$
+- 由于 `norm_num` 不能计算 `Real.exp`，正性用 **Bernoulli 有理界**（`exp_ge_bernoulli` / `exp_le_bernoulli`）归约为有理比较：
+  $$e^{-2}\ge(15/16)^{32},\quad e^{-1/2}\le(8/9)^4,\quad e^{-9/2}\le(2/3)^9,$$
+  得 $\mathrm{MMD}^2\ge \frac59+\frac13(15/16)^{32}-\frac56(8/9)^4-\frac1{18}(2/3)^9>0$，由 `norm_num` 闭合（约 $0.077>0$）。
+- 互补定理 `mmd2_lin_eq_mean_dist_sq` 证明：**线性核**的 MMD² $=(\mu_X-\mu_Y)^2$——即便在 MMD 框架下，线性核也只看到一阶矩；要超越二阶必须用非线性特征核。这正是「协方差停在二阶」的精确原因。
+
+> 这个 witness 与 §2.2.11 的 `witnessIsoNonGaussian`（$C=I$ 但四阶矩残差 $>0$）互补：后者证明**单矩阵谱机制**无法排除高阶矩退化，本节证明**核机制**可以检测这种退化——二者合起来精确刻画了二阶族的边界与核推广的外延。
+
+##### 2.2.12.5 诚实边界与与 GSP 的关系
+
+**Lean 已证（纯 $\mathbb R$ 代数，无测度论）：**
+
+1. `mmd2_lin_eq_mean_dist_sq`：线性核 MMD 只依赖均值（≤ 一阶）——线性特征的局限。
+2. `equal_second_order_but_gaussian_mmd2_pos`：存在均值、方差完全相同但 Gaussian 核 MMD² $>0$ 的两 batch——核机制严格强于二阶。
+
+**仍为 prose（标准结论，需测度论，不在本仓库 Lean 中证明，与 README 问题 4 同口径）：**
+
+- Gaussian RBF 核是特征核 ⇒ 均值嵌入 $\mathbb P\mapsto\mu_{\mathbb P}$ 单射 ⇒ 匹配核均值 = 匹配全分布。这依赖 Bochner 定理与特征函数的 Fourier 唯一性。
+- 因此本节 Lean 证明的是**区分方向**（核 ≠ 二阶）；**完备方向**（特征 ⇒ 全分布单射）是引用的标准定理。不夸大为「已在 Lean 中证明全分布单射」。
+
+**与 GSP 的关系（精确，不混淆）：**
+
+- GSP 是「**单个对称矩阵的谱 → 固定目标集**」（§2.2.11.4）。线性核 Gram 的谱 = 协方差谱，故 GSP 在线性核上 = 在协方差上 = 二阶约束。
+- Gaussian 核均值嵌入 / MMD 是**向外的下一步**（§2.2.11 分类的轴 A3「全分布 / 高阶矩」）：它不是 GSP 的特例，也不取代 GSP——GSP 管矩阵谱到目标集的偏离，核 MMD 管分布形状。二者是**互补的反塌缩机制族**，可通过 config 切换或叠加，且都保持 $Z$ 连续。
 
 ### 2.3 纤维几何与数据处理不等式（验证有损性）
 
