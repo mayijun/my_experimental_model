@@ -51,9 +51,14 @@ class MJEPAConfig:
     align_weight: float = 0.1   # InfoNCE 软对齐权重。
     var_weight: float = 0.1     # VICReg 方差正则（防塌缩，作用在 token 序列上）。
     cov_weight: float = 0.1     # VICReg 协方差正则（作用在 token 序列 Z 上，防维度冗余/低秩塌缩；§2.2.4(c) 补足：原协方差只作用在对齐投影空间）。
-    align_var_weight: float = 0.3  # VICReg 方差正则（作用在对齐投影空间 g_θ(CLS)，防 CLS 投影塌缩；§2.2.4(b) 式 36 的补足）。实测 CLS 投影方差偏弱，0.1→0.3。
+    align_var_weight: float = 0.0  # 对齐投影空间方差正则（§2.2.4(b)）。Lean 已证 gauss=0 ⟹ var=0（AntiCollapseRedundancy.gaussLoss_zero_implies_varianceLoss_zero）：align_gauss 零集 {σ=1} 严格强于 align_var 零集 {σ≥1}，故最优处冗余，默认置零；仅保留 align_gauss（对角）+ align_cov（非对角）。若实测对齐空间深度塌缩恢复慢（gauss 在 σ≈0 处梯度平坦），可调回 0.1–0.3 作梯度兜底（见 math.md §2.2.8 冗余性分析）。
     align_cov_weight: float = 0.3  # VICReg 协方差正则（惩罚对齐投影维度间协方差，防维度冗余塌缩）。
     cls_readout_weight: float = 0.3  # CLS 读出头锚定（§3.7.3 防线 2）：CLS 预测池化目标 token，给 CLS 非退化锚点。
+    # Wang-Isola 均匀性损失（§2.2.9 EBReg/IConE 退化方案）：作用于 [CLS] 对齐嵌入，
+    # log Σ_{i≠j} exp(-t·‖z_i-z_j‖²) 最小化 = 超球面铺开，构造排除塌缩（无参数、O(B²)）。
+    # Lean: EBReg.distinct_pair_implies_pos_dist（非塌缩严格 > 塌缩的 0）。
+    uniformity_weight: float = 0.1    # 均匀性损失权重（0=关闭）
+    uniformity_temp: float = 2.0      # 均匀性温度 t（越大越强调远距离排斥）
 
     # —— 冻结初始化锚点（Human-JEPA / SALT，§2.2.4(d) + DINOv3 Gram teacher）——
     # f₀ = 在线编码器的冻结副本，永不 EMA 更新；cls_readout 与 Gram-anchoring 都锚到它，
@@ -126,6 +131,16 @@ class MJEPAConfig:
     flow_cond_weight: float = 0.1    # 条件流损失权重
     flow_adaln: bool = False         # 速度场主干：True=DiT AdaLN-Zero 条件（规模化档），False=加法注入（冒烟档）
     grad_checkpoint: bool = False    # 梯度检查点（显存优化）：重计算各层激活，省激活显存（规模档开）
+
+    # —— EBReg 反塌缩 score 场（§2.2.9 速度-分数对偶）：复用 Flow 速度场主干 + score 头 ——
+    # Lean `velocity_score_duality` 证明 OT 直线路径下速度 u 与 score s 仿射等价，可共享主干只换一个头。
+    # score 头由 DSM（去噪 score matching）训练、entropy_max 把 encoder 推向最大熵目标 N(0,I)。
+    score_enabled: bool = True         # 启用 score 头（VelocityField 共享主干双头）
+    score_dsm_weight: float = 0.1      # DSM score 训练权重（训 score 头拟合 Z 的 score）
+    score_anchor_weight: float = 0.1   # score 锚权重（encoder 反塌缩：‖z+s_ψ(z)‖² 最小化 = 推向 N(0,I)）
+    score_sigma_min: float = 0.01      # DSM 噪声尺度下界
+    score_sigma_max: float = 1.0       # DSM 噪声尺度上界
+    score_anchor_sigma: float = 0.1    # score 锚的平滑评估尺度
 
     # —— 平稳性门控的多阶段课程（§3.4.2：上游 ε-平稳是下游适定的必要条件）——
     # 阶段偏序 S1 写/建 Z → S2 压/ρ → S3 推理/Ψ 改端 → S4 生成/Flow，

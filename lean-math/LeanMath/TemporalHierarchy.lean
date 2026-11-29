@@ -302,6 +302,7 @@ GPU 友善与契约相容的数学根基（本节全部机械化）：
   - soft_gate_preserves_contraction：0≤a<1、0≤p≤1 ⟹ p·a∈[0,1)（全 Z 分层仍收缩 ρ<1）。
   - gate_preserves_upper_bound / gate_preserves_lower_bound：谱夹层相容性（见 §SpectralSandwich）。
   - diagGate_zero_dim / diagGate_mono：门控逐维放过 / 连续调节（推广 feedback_spares_slow）。
+-/
 
 namespace ZHierarchy
 
@@ -339,9 +340,12 @@ theorem diagGate_pointwise (p : ι → K) (z w : ι → K) (i : ι)
     结合律（comp_assoc）、不新增扫描趟次——门控在 GPU 上零额外开销。 -/
 theorem diagGate_comp (p q : ι → K) :
     (diagGate p).comp (diagGate q) = diagGate (fun i => p i * q i) := by
-  ext z
-  ext i
-  simp [LinearMap.comp_apply, mul_assoc]
+  apply LinearMap.ext
+  intro z
+  rw [LinearMap.comp_apply]
+  apply funext
+  intro i
+  simp [mul_assoc]
 
 /-- 门控逐维放过（推广 §7 feedback_spares_slow 到软门控）：
     p i = 0 ⟹ (diag(p) z) i = 0——维度 i 被完全保护、反馈零扰动。 -/

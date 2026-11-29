@@ -5,7 +5,12 @@ from contextlib import nullcontext
 import torch
 import torch.nn.functional as F
 
-from model.flow import conditional_flow_loss, flow_loss
+from model.flow import (
+    conditional_flow_loss,
+    denoising_score_loss,
+    flow_loss,
+    score_anchor_loss,
+)
 
 
 def mask_patches(batch, n_patches, ratio, device):
@@ -75,6 +80,25 @@ def gauss_penalty(z):
     """
     std = z.reshape(-1, z.size(-1)).std(dim=0, unbiased=False)
     return ((std ** 2 - 1.0) ** 2).mean()
+
+
+def uniformity_loss(z, t=2.0):
+    """Wang-Isola 均匀性损失（§2.2.9 EBReg/IConE 退化方案）：log Σ_{i≠j} exp(-t·‖z_i-z_j‖²)。
+
+    z 已 ℓ₂ 归一化（作用于 [CLS] 对齐嵌入）。最小化它 = 最大化特征在超球面上的铺开度，
+    构造上排除塌缩：塌缩（全同）时 ‖z_i-z_j‖=0 → 损失=log(1)=0（最大值）；存在不同样本时
+    对应 exp 项 <1 → 均值 <1 → log<0（严格更小）。Lean: EBReg.distinct_pair_implies_pos_dist。
+    无参数、O(B²) batch 内两两排斥（Z @ Zᵀ 一次 matmul 矩阵化）；B<2 时退化为 0。
+    """
+    n = z.size(0)
+    if n < 2:
+        return torch.zeros((), device=z.device)
+    z = F.normalize(z, dim=-1)
+    sq = z @ z.t()  # [B,B] 余弦相似度
+    dist_sq = 2.0 - 2.0 * sq  # ‖z_i-z_j‖² = 2(1-cos)，对角线=0
+    mask = ~torch.eye(n, dtype=torch.bool, device=z.device)
+    off_diag = dist_sq.masked_select(mask)  # [B*(B-1)]
+    return torch.log(torch.exp(-t * off_diag).mean().clamp_min(1e-8))
 
 
 def gram_anchor_loss(z_student, z_teacher, max_tokens=0):
@@ -207,7 +231,8 @@ def curriculum_gates(step, total_steps, cfg):
       - anchor/new：PAC p_anchor 缩放锚/新模态损失权重（损失权重门控近似单模态投喂，见 README 问题 14）。
     """
     if not cfg.curriculum_enabled:
-        return dict(flow=1.0, psi_read=1.0, psi_reg=1.0, psi_change=1.0, rate=1.0, anchor=1.0, new=1.0)
+        return dict(flow=1.0, psi_read=1.0, psi_reg=1.0, psi_change=1.0, rate=1.0,
+                    anchor=1.0, new=1.0, score_anchor=1.0)
     if step is None or total_steps is None:
         t = 1.0  # 评估/缺步数：按已收敛处理，不门控
     else:
@@ -218,6 +243,9 @@ def curriculum_gates(step, total_steps, cfg):
     psi_reg = cfg.curriculum_psi_reg_scale if before_s3 else 1.0
     psi_change = 0.0 if before_s3 else cfg.curriculum_psi_change_scale
     rate_gate = 0.0 if t < cfg.curriculum_rho_start else 1.0
+    # score_anchor（EBReg encoder 反塌缩）依赖 DSM score 头预热 + Z 建立：score 头零初始化时
+    # s=0，‖z+s‖² 会把 z 拉向 0（加剧塌缩），故 S1 阶段（先写/建 Z）门控为 0，S2 起启用。
+    score_anchor_gate = 0.0 if t < cfg.curriculum_s1_end else 1.0
     if cfg.pac_enabled:
         if step is None or total_steps is None:
             p = cfg.pac_anchor_pinf
@@ -228,7 +256,7 @@ def curriculum_gates(step, total_steps, cfg):
     else:
         anchor_gate = new_gate = 1.0
     return dict(flow=flow_gate, psi_read=psi_read, psi_reg=psi_reg, psi_change=psi_change,
-                rate=rate_gate, anchor=anchor_gate, new=new_gate)
+                rate=rate_gate, anchor=anchor_gate, new=new_gate, score_anchor=score_anchor_gate)
 
 
 def psi_losses(model, img_z, txt_z, img_ctx, txt_ctx, img_tgt, txt_tgt):
@@ -376,12 +404,16 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     align_var = torch.zeros((), device=device)
     align_cov = torch.zeros((), device=device)
     align_gauss = torch.zeros((), device=device)
+    align_unif = torch.zeros((), device=device)
     if model.align is not None or cfg.alignment_method == "infonce":
         align_rep_i = model.embed(img_cls)
         align_rep_t = model.embed(txt_cls)
         align_var = 0.5 * (variance_loss(align_rep_i) + variance_loss(align_rep_t))
         align_cov = 0.5 * (covariance_loss(align_rep_i) + covariance_loss(align_rep_t))
         align_gauss = 0.5 * (gauss_penalty(align_rep_i) + gauss_penalty(align_rep_t))
+        # Wang-Isola 均匀性（§2.2.9）：超球面铺开排斥，补方差/协方差之外的「样本级」防塌缩。
+        align_unif = 0.5 * (uniformity_loss(align_rep_i, cfg.uniformity_temp)
+                            + uniformity_loss(align_rep_t, cfg.uniformity_temp))
     # —— CLS 读出头锚定（§3.7.3 防线 2）：CLS 预测冻结锚点 f₀ 的池化 token（不漂移），防 CLS 退化塌缩 ——
     cls_readout_i = F.mse_loss(model.cls_readout(img_cls), pool_img_anchor)
     cls_readout_t = F.mse_loss(model.cls_readout(txt_cls), pool_txt_anchor)
@@ -448,6 +480,19 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             flow_cond_i = conditional_flow_loss(model.velocity, txt_tgt, img_tgt)
             flow_cond_t = conditional_flow_loss(model.velocity, img_tgt, txt_tgt)
 
+    # —— EBReg 反塌缩 score 场（§2.2.9 速度-分数对偶）：复用 Flow 速度场主干 + score 头 ——
+    # DSM 训 score 头拟合 Z 的 score（z detach，只训 score 网络）；entropy_max 把 encoder 的 Z
+    # 推向最大熵目标 N(0,I)（s detach，只训 encoder）。主预训阶段启用（表征层反塌缩，与
+    # VICReg/Gram-anchoring 同层）；Flow 生成仍在 S4 冻结 E 单独训速度头（共享主干不冲突）。
+    score_dsm_i = score_dsm_t = torch.zeros((), device=device)
+    score_anchor_i = score_anchor_t = torch.zeros((), device=device)
+    if (cfg.score_enabled and model.velocity is not None and model.velocity.score_enabled
+            and (cfg.score_dsm_weight > 0 or cfg.score_anchor_weight > 0)):
+        score_dsm_i = denoising_score_loss(model.velocity, img_tokens, cfg.score_sigma_min, cfg.score_sigma_max)
+        score_dsm_t = denoising_score_loss(model.velocity, txt_tokens, cfg.score_sigma_min, cfg.score_sigma_max)
+        score_anchor_i = score_anchor_loss(img_tokens, model.velocity.score, cfg.score_anchor_sigma)
+        score_anchor_t = score_anchor_loss(txt_tokens, model.velocity.score, cfg.score_anchor_sigma)
+
     # —— 组装总损失：PAC 模态门控（mscale）× 课程阶段门控（gates）——
     total = (
         cfg.jepa_weight * mscale(jepa_i, jepa_t)
@@ -459,6 +504,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + cfg.align_var_weight * align_var
         + cfg.align_cov_weight * align_cov
         + cfg.align_gauss_weight * align_gauss
+        + cfg.uniformity_weight * align_unif
         + cfg.gram_anchor_weight * mscale(gram_i, gram_t)
         + cfg.cls_readout_weight * mscale(cls_readout_i, cls_readout_t)
         + cfg.rho_rate_weight * rate * gates["rate"]
@@ -473,13 +519,15 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + cfg.psi_gen_weight * mscale(psi_gen_i, psi_gen_t) * gates["psi_change"]
         + cfg.flow_weight * mscale(flow_i, flow_t)
         + cfg.flow_cond_weight * mscale(flow_cond_i, flow_cond_t)
+        + cfg.score_dsm_weight * mscale(score_dsm_i, score_dsm_t)
+        + cfg.score_anchor_weight * mscale(score_anchor_i, score_anchor_t) * gates["score_anchor"]
     )
     parts = {
         "jepa": jepa_i + jepa_t, "recon_img": recon_img_self, "recon_txt": recon_txt_self,
         "cross_img": recon_img_cross, "cross_txt": recon_txt_cross,
         "align": align, "var": var_i + var_t, "cov": cov_i + cov_t, "rate": rate,
         "align_var": align_var, "align_cov": align_cov,
-        "align_gauss": align_gauss,
+        "align_gauss": align_gauss, "align_unif": align_unif,
         "gram_anchor": gram_i + gram_t,
         "cls_readout": cls_readout_i + cls_readout_t,
         "cross_pred": cross_pred_i + cross_pred_t,
@@ -494,6 +542,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "psi_gen": (psi_gen_i + psi_gen_t) * gates["psi_change"],
         "flow": (flow_i + flow_t) * gates["flow"],
         "flow_cond": (flow_cond_i + flow_cond_t) * gates["flow"],
+        "score_dsm": score_dsm_i + score_dsm_t,
+        "score_anchor": (score_anchor_i + score_anchor_t) * gates["score_anchor"],
     }
 
     # —— 诊断统计（不参与反传，仅 TensorBoard 观测；验证 math.md 核心命题是否成立）——

@@ -682,6 +682,23 @@ def run_train(args, manifest_path, ckpt, logdir):
             argv += ["--rho-rate-weight", str(args.rho_rate_weight)]
         if args.rho_eps_keep_modal is not None:
             argv += ["--rho-eps-keep-modal", str(args.rho_eps_keep_modal)]
+    # —— EBReg 反塌缩（§2.2.9）：均匀性 + score 头，未显式指定时不传 → config 默认接管（单一事实源）——
+    if args.uniformity_weight is not None:
+        argv += ["--uniformity-weight", str(args.uniformity_weight)]
+    if args.uniformity_temp is not None:
+        argv += ["--uniformity-temp", str(args.uniformity_temp)]
+    if args.score is not None:
+        argv += ["--score", "1" if args.score else "0"]
+    if args.score_dsm_weight is not None:
+        argv += ["--score-dsm-weight", str(args.score_dsm_weight)]
+    if args.score_anchor_weight is not None:
+        argv += ["--score-anchor-weight", str(args.score_anchor_weight)]
+    if args.score_sigma_min is not None:
+        argv += ["--score-sigma-min", str(args.score_sigma_min)]
+    if args.score_sigma_max is not None:
+        argv += ["--score-sigma-max", str(args.score_sigma_max)]
+    if args.score_anchor_sigma is not None:
+        argv += ["--score-anchor-sigma", str(args.score_anchor_sigma)]
     if args.resume:
         argv += ["--resume", str(args.resume)]
     if args.save_every:
@@ -787,6 +804,23 @@ def parse_args():
     p.add_argument("--rho-b-max", type=float, default=4.0, help="b_t clamp 上界")
     p.add_argument("--rho-rate-weight", type=float, default=None,
                    help="码率正则权重 λ（R+λD，不指定则用 config 默认 0.1）")
+    # —— EBReg 反塌缩（§2.2.9）：均匀性损失 + score 头，默认 config 已启用，此处可选覆盖 ——
+    p.add_argument("--uniformity-weight", type=float, default=None,
+                   help="Wang-Isola 均匀性损失权重（不指定则用 config 默认 0.1）")
+    p.add_argument("--uniformity-temp", type=float, default=None,
+                   help="均匀性温度 t（不指定则用 config 默认 2.0）")
+    p.add_argument("--score", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                   help="EBReg 反塌缩 score 头（默认开启；传 0 关闭）")
+    p.add_argument("--score-dsm-weight", type=float, default=None,
+                   help="DSM score 训练权重（不指定则用 config 默认 0.1）")
+    p.add_argument("--score-anchor-weight", type=float, default=None,
+                   help="score 锚权重 ‖z+s‖²（不指定则用 config 默认 0.1）")
+    p.add_argument("--score-sigma-min", type=float, default=None,
+                   help="DSM 噪声尺度下界（不指定则用 config 默认 0.01）")
+    p.add_argument("--score-sigma-max", type=float, default=None,
+                   help="DSM 噪声尺度上界（不指定则用 config 默认 1.0）")
+    p.add_argument("--score-anchor-sigma", type=float, default=None,
+                   help="score 锚平滑评估尺度（不指定则用 config 默认 0.1）")
     return p.parse_args()
 
 

@@ -88,11 +88,13 @@ class VelocityField(nn.Module):
       - use_adaln=True：DiT 的 AdaLN-Zero 条件（规模化档，逐 block 调制）。
     """
 
-    def __init__(self, dim, depth, heads, mlp_ratio=4.0, use_adaln=False, grad_checkpoint=False):
+    def __init__(self, dim, depth, heads, mlp_ratio=4.0, use_adaln=False, grad_checkpoint=False,
+                 score_enabled=False):
         super().__init__()
         self.dim = dim
         self.use_adaln = use_adaln
         self.grad_checkpoint = grad_checkpoint
+        self.score_enabled = score_enabled
         self.time_embed = nn.Sequential(
             SinusoidalTimeEmbedding(dim),
             nn.Linear(dim, dim),
@@ -103,9 +105,16 @@ class VelocityField(nn.Module):
         block = DiTBlock if use_adaln else TransformerBlock
         self.blocks = nn.ModuleList([block(dim, heads, mlp_ratio) for _ in range(depth)])
         self.norm = nn.LayerNorm(dim)
-        self.head = nn.Linear(dim, dim)
+        self.head = nn.Linear(dim, dim)  # 速度头（§4.1 Flow 生成）
+        if score_enabled:
+            # EBReg 反塌缩 score 头（§2.2.9 速度-分数对偶：与速度头共享主干）。
+            # 零初始化使初始 score=0，entropy_max_loss 初始无偏置、DSM 从零学起。
+            self.score_head = nn.Linear(dim, dim)
+            nn.init.zeros_(self.score_head.weight)
+            nn.init.zeros_(self.score_head.bias)
 
-    def forward(self, z_t, t, c=None):
+    def _trunk(self, z_t, t, c=None):
+        """共享主干：z_t + 时间/噪声尺度 t → 归一化隐表示（速度头与 score 头共用）。"""
         t_emb = self.time_embed(t)  # [B, dim]
         if c is not None:
             # 条件 c [B,L,d] → 全局池化 → [B,d]，注入时间嵌入（最小条件注入，§4.1.8）
@@ -114,11 +123,25 @@ class VelocityField(nn.Module):
             h = z_t
             for blk in self.blocks:
                 h = _ckpt(blk, h, t_emb, enabled=self.grad_checkpoint, training=self.training)  # AdaLN-Zero 条件 [B, d]
-            return self.head(self.norm(h))
+            return self.norm(h)
         h = z_t + t_emb.unsqueeze(1)  # 加法注入 [B, 1, d]
         for blk in self.blocks:
             h = _ckpt(blk, h, enabled=self.grad_checkpoint, training=self.training)
-        return self.head(self.norm(h))
+        return self.norm(h)
+
+    def forward(self, z_t, t, c=None):
+        return self.head(self._trunk(z_t, t, c))
+
+    def score(self, z_tilde, sigma, c=None):
+        """EBReg 反塌缩 score 场（§2.2.9）：s_ψ(z̃, σ)，与速度头共享主干。
+
+        数学根基（Lean `velocity_score_duality`）：OT 直线路径下速度 u 与 score s 满足
+        (1-t)·s = t·u - z_t，故 score 与速度是同一向量场的仿射变换，可共享主干只换一个头。
+        sigma 为噪声尺度（作时间条件）；z_tilde = z + σ·ε 为加噪潜变量。
+        """
+        if not self.score_enabled:
+            raise RuntimeError("score 头未启用（构造 VelocityField 时需 score_enabled=True）")
+        return self.score_head(self._trunk(z_tilde, sigma, c))
 
 
 def flow_loss(velocity, z_1):
@@ -153,6 +176,40 @@ def conditional_flow_loss(velocity, c, z_1):
     v_pred = velocity(z_t, t, c=c)
     target = z_1 - z_0
     return (v_pred - target).pow(2).mean()
+
+
+def denoising_score_loss(velocity, z, sigma_min=0.01, sigma_max=1.0):
+    """EBReg 去噪 score matching（§2.2.9）：训练 score 头 s_ψ 拟合当前潜分布 Z 的 score。
+
+    z̃ = z + σ·ε, ε~N(0,I)，回归 s_ψ(z̃,σ) → -ε/σ（去噪方向），λ(σ)=σ² 加权
+    （DSM 标准权重，σ 小时 target=-ε/σ 发散，乘 σ² 后等价于噪声预测 ‖σ·s+ε‖² 数值稳定）。
+    z 用 detach：score 网络只学 score 场，encoder 的更新由 score_anchor_loss 单独驱动。
+    """
+    b, _, _ = z.shape
+    device = z.device
+    sigma = torch.rand(b, device=device) * (sigma_max - sigma_min) + sigma_min
+    eps = torch.randn_like(z)
+    z_tilde = z.detach() + sigma.view(b, 1, 1) * eps
+    s_pred = velocity.score(z_tilde, sigma)
+    target = -eps / sigma.view(b, 1, 1)
+    weight = (sigma ** 2).view(b, 1, 1)
+    return ((s_pred - target).pow(2) * weight).mean()
+
+
+def score_anchor_loss(z, score_fn, sigma=0.1):
+    """EBReg 熵最大化（§2.2.9）：‖z + s_ψ(z)‖²（s detach），把 encoder 的 z 推向最大熵目标 N(0,I)。
+
+    核心：N(0,I) 的 score 是 s=-z（Lean `gauss_score_anchor_zero`），故 ‖z+s‖² 的固定点是
+    s=-z 即 N(0,I)（最大熵 + 单位方差），且天然有界不膨胀：
+      - 塌缩 δ_c：score 指向聚集中心 c，-s 把 z 从 c 推开（熵增，Lean `collapse_score_anchor_pos_of_ne_zero`）；
+      - 膨胀 N(0,cI)（c>1）：s=-z/c，z+s=z(1-1/c)≠0，梯度把 z 拉回单位方差；
+      - N(0,I)：s=-z，z+s=0，固定点（无偏置、无膨胀）。
+    比 sᵀz 形式（无约束熵增、会方差发散）更稳。s_ψ 用 stop-gradient（由 denoising_score_loss
+    训练），此处只驱动 encoder 沿 -s 铺开。
+    """
+    with torch.no_grad():
+        s = score_fn(z, sigma)
+    return (z + s).pow(2).mean()
 
 
 def projection_components(readout_weight, eps=1e-6):

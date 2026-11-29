@@ -157,7 +157,8 @@ class MultimodalJEPA(nn.Module):
         # —— Flow Matching 速度场（§4.1）：潜空间 v_ψ，欧氏 OT 直线基线 ——
         self.velocity = (
             VelocityField(cfg.dim, cfg.flow_depth, cfg.flow_heads, cfg.mlp_ratio,
-                          use_adaln=cfg.flow_adaln, grad_checkpoint=cfg.grad_checkpoint)
+                          use_adaln=cfg.flow_adaln, grad_checkpoint=cfg.grad_checkpoint,
+                          score_enabled=cfg.score_enabled)
             if cfg.flow_enabled else None
         )
 

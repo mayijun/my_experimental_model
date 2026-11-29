@@ -536,6 +536,8 @@ def main():
                         help="图像 block masking（I-JEPA 多块连续掩码；默认开启，传 0 退回逐位置 Bernoulli）")
     parser.add_argument("--block-mask-num", type=int, default=None)          # I-JEPA 式多块掩码的块数
     parser.add_argument("--align-gauss-weight", type=float, default=None)    # 对齐空间高斯 χ² 分布正则 (σ²-1)²
+    parser.add_argument("--uniformity-weight", type=float, default=None)    # Wang-Isola 均匀性损失（§2.2.9 无参数超球面排斥，防 CLS 投影塌缩）
+    parser.add_argument("--uniformity-temp", type=float, default=None)      # 均匀性温度 t（越大越强调远距离排斥）
     parser.add_argument("--gram-anchor-weight", type=float, default=None)    # DINOv3 Gram-anchoring 权重
     parser.add_argument("--gram-max-tokens", type=int, default=None)         # Gram 采样上限（0=不采样；默认 4096 覆盖最大 N）
     # PSCO 状态依赖收缩算子（§3.7.3）
@@ -561,6 +563,14 @@ def main():
     parser.add_argument("--flow-cond", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     parser.add_argument("--flow-cond-weight", type=float, default=None)
     parser.add_argument("--flow-adaln", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
+    # EBReg 反塌缩 score 场（§2.2.9 速度-分数对偶：复用 Flow 速度场主干 + score 头）
+    parser.add_argument("--score", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="EBReg 反塌缩 score 头（共享 Flow 速度场主干；默认开启，传 0 关闭）")
+    parser.add_argument("--score-dsm-weight", type=float, default=None)      # DSM score 训练权重（训 score 头拟合 Z 的 score）
+    parser.add_argument("--score-anchor-weight", type=float, default=None)   # score 锚权重（‖z+s‖² 推向 N(0,I)）
+    parser.add_argument("--score-sigma-min", type=float, default=None)       # DSM 噪声尺度下界
+    parser.add_argument("--score-sigma-max", type=float, default=None)       # DSM 噪声尺度上界
+    parser.add_argument("--score-anchor-sigma", type=float, default=None)    # score 锚平滑评估尺度
     parser.add_argument("--share-trunk", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     parser.add_argument("--embed-factor", type=int, default=None)  # 文本词嵌入低秩分解维 F（0=关闭）
     parser.add_argument("--grad-checkpoint", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)  # 梯度检查点（省激活显存）
@@ -652,6 +662,8 @@ def main():
         block_mask=args.block_mask,
         block_mask_num=args.block_mask_num,
         align_gauss_weight=args.align_gauss_weight,
+        uniformity_weight=args.uniformity_weight,
+        uniformity_temp=args.uniformity_temp,
         gram_anchor_weight=args.gram_anchor_weight,
         gram_max_tokens=args.gram_max_tokens,
         cross_mask=args.cross_mask,
@@ -682,6 +694,12 @@ def main():
         flow_cond_enabled=args.flow_cond,
         flow_cond_weight=args.flow_cond_weight,
         flow_adaln=args.flow_adaln,
+        score_enabled=args.score,
+        score_dsm_weight=args.score_dsm_weight,
+        score_anchor_weight=args.score_anchor_weight,
+        score_sigma_min=args.score_sigma_min,
+        score_sigma_max=args.score_sigma_max,
+        score_anchor_sigma=args.score_anchor_sigma,
         share_trunk=args.share_trunk,
         embed_factor=args.embed_factor,
         grad_checkpoint=args.grad_checkpoint,
