@@ -15,6 +15,7 @@ import LeanMath.Curriculum
 import LeanMath.AntiCollapse
 import LeanMath.JEPAAntiCollapse
 import LeanMath.AntiCollapseRedundancy
+import LeanMath.InitCollapse
 import LeanMath.EBReg
 import LeanMath.IConE
 import LeanMath.CovarianceReg

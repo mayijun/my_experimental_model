@@ -25,6 +25,19 @@ def _ckpt(fn, *args, enabled, training):
     return fn(*args)
 
 
+def _rescale_residual(linear, scale):
+    """B″-2（math.md §2.2.8.1）：残差分支输出投影初始化缩放到 std=scale 且 bias 置零。
+
+    抑制根因②（深层残差范数爆炸，InitCollapse.residual_norm_growth →
+    bounded_diff_large_norm_collapse）：每块残差扰动 Δ_l 的输出范数随缩放下降，
+    逐层累加的 ‖h^(L)‖ 不再线性膨胀；bias 置零同步消除残差分支的输入无关共模偏移。
+    去 CLS 后 readout 自始输入依赖，缩放不会把读出冻死在输入无关初值（math.md §2.2.8.1）。
+    """
+    nn.init.normal_(linear.weight, mean=0.0, std=scale)
+    if linear.bias is not None:
+        nn.init.zeros_(linear.bias)
+
+
 class SelfAttention(nn.Module):
     """多头自注意力（§2.2.5 成熟模块）：QKV 一次投影 + F.scaled_dot_product_attention。
 
@@ -56,13 +69,16 @@ class SelfAttention(nn.Module):
 class TransformerBlock(nn.Module):
     """Pre-LN 自注意力块：残差 + 多头注意力 + 残差 + MLP。"""
 
-    def __init__(self, dim, heads, mlp_ratio=4.0):
+    def __init__(self, dim, heads, mlp_ratio=4.0, residual_scale=1.0):
         super().__init__()
         self.norm1 = nn.LayerNorm(dim)
         self.attn = SelfAttention(dim, heads)
         self.norm2 = nn.LayerNorm(dim)
         hidden = int(dim * mlp_ratio)
         self.mlp = nn.Sequential(nn.Linear(dim, hidden), nn.GELU(), nn.Linear(hidden, dim))
+        # B″-2：两个残差分支（attn.out 与 MLP 末层）输出投影都做增益缩放。
+        _rescale_residual(self.attn.out, residual_scale)
+        _rescale_residual(self.mlp[-1], residual_scale)
 
     def forward(self, x):
         x = x + self.attn(self.norm1(x))
@@ -73,10 +89,10 @@ class TransformerBlock(nn.Module):
 class TransformerEncoder(nn.Module):
     """堆叠若干 TransformerBlock，末尾 LayerNorm。"""
 
-    def __init__(self, dim, heads, depth, mlp_ratio=4.0, grad_checkpoint=False):
+    def __init__(self, dim, heads, depth, mlp_ratio=4.0, grad_checkpoint=False, residual_scale=1.0):
         super().__init__()
         self.blocks = nn.ModuleList(
-            [TransformerBlock(dim, heads, mlp_ratio) for _ in range(depth)]
+            [TransformerBlock(dim, heads, mlp_ratio, residual_scale) for _ in range(depth)]
         )
         self.norm = nn.LayerNorm(dim)
         self.grad_checkpoint = grad_checkpoint
@@ -95,7 +111,7 @@ class SSMBlock(nn.Module):
     这是 Mamba/S4 对角状态空间（ZOH 离散化）的简化实现，满足「Z 全程连续、不量化」。
     """
 
-    def __init__(self, dim, mlp_ratio=4.0, delta=0.05, gamma=0.10):
+    def __init__(self, dim, mlp_ratio=4.0, delta=0.05, gamma=0.10, residual_scale=1.0):
         super().__init__()
         self.delta = delta
         self.gamma = gamma
@@ -104,6 +120,8 @@ class SSMBlock(nn.Module):
         self.norm2 = nn.LayerNorm(dim)
         hidden = int(dim * mlp_ratio)
         self.mlp = nn.Sequential(nn.Linear(dim, hidden), nn.GELU(), nn.Linear(hidden, dim))
+        # B″-2：SSM 扫描分支的增益已由谱夹层 a∈(δ,1-γ) 控制（§3.7.3），只缩放 MLP 残差分支。
+        _rescale_residual(self.mlp[-1], residual_scale)
 
     def forward(self, x):
         x = x + self._scan(self.norm1(x))
@@ -124,9 +142,9 @@ class SSMBlock(nn.Module):
 class MambaEncoder(nn.Module):
     """全 SSM 主干：堆叠若干 SSMBlock。"""
 
-    def __init__(self, dim, depth, mlp_ratio=4.0, grad_checkpoint=False):
+    def __init__(self, dim, depth, mlp_ratio=4.0, grad_checkpoint=False, residual_scale=1.0):
         super().__init__()
-        self.blocks = nn.ModuleList([SSMBlock(dim, mlp_ratio) for _ in range(depth)])
+        self.blocks = nn.ModuleList([SSMBlock(dim, mlp_ratio, residual_scale=residual_scale) for _ in range(depth)])
         self.norm = nn.LayerNorm(dim)
         self.grad_checkpoint = grad_checkpoint
 
@@ -142,11 +160,12 @@ class HybridEncoder(nn.Module):
     前段注意力抓局部/位置敏感模式，后段 SSM 做长程压缩，兼顾表达力与线性复杂度。
     """
 
-    def __init__(self, dim, heads, depth, mlp_ratio=4.0, attn_layers=2, grad_checkpoint=False):
+    def __init__(self, dim, heads, depth, mlp_ratio=4.0, attn_layers=2, grad_checkpoint=False,
+                 residual_scale=1.0):
         super().__init__()
         attn_layers = max(0, min(attn_layers, depth))
-        blocks = [TransformerBlock(dim, heads, mlp_ratio) for _ in range(attn_layers)]
-        blocks += [SSMBlock(dim, mlp_ratio) for _ in range(attn_layers, depth)]
+        blocks = [TransformerBlock(dim, heads, mlp_ratio, residual_scale) for _ in range(attn_layers)]
+        blocks += [SSMBlock(dim, mlp_ratio, residual_scale=residual_scale) for _ in range(attn_layers, depth)]
         self.blocks = nn.ModuleList(blocks)
         self.norm = nn.LayerNorm(dim)
         self.grad_checkpoint = grad_checkpoint
@@ -159,11 +178,14 @@ class HybridEncoder(nn.Module):
 
 def build_backbone(backbone, dim, heads, depth, mlp_ratio=4.0, attn_layers=2, grad_checkpoint=False):
     """按 §2.2.5 的主干选型返回序列编码器（transformer / mamba / hybrid）。"""
+    # B″-2（math.md §2.2.8.1）：残差增益缩放 σ=0.02/√(2L)，由 depth 自动算出——
+    # tiny(L=2)/small/3b(L=32) 同构生效，越深缩放越强，不引入仅 GPU 可用组件（三档规则）。
+    residual_scale = 0.02 / math.sqrt(2.0 * max(depth, 1))
     if backbone == "mamba":
-        return MambaEncoder(dim, depth, mlp_ratio, grad_checkpoint)
+        return MambaEncoder(dim, depth, mlp_ratio, grad_checkpoint, residual_scale)
     if backbone == "hybrid":
-        return HybridEncoder(dim, heads, depth, mlp_ratio, attn_layers, grad_checkpoint)
-    return TransformerEncoder(dim, heads, depth, mlp_ratio, grad_checkpoint)
+        return HybridEncoder(dim, heads, depth, mlp_ratio, attn_layers, grad_checkpoint, residual_scale)
+    return TransformerEncoder(dim, heads, depth, mlp_ratio, grad_checkpoint, residual_scale)
 
 
 class LinearMemory(nn.Module):
@@ -341,10 +363,12 @@ class SigLIP2Frontend(nn.Module):
 
 
 class ImageEncoder(nn.Module):
-    """E^I：把图像 [B,C,H,W] 编译成 patch token 序列 + [CLS]。
+    """E^I：把图像 [B,C,H,W] 编译成 patch token 序列，全局读出为 token 均值池化（B″-2）。
 
     掩码时把被掩 patch 替换为可学习 mask_token，供 JEPA 推理使用。
     主干在 hidden_dim（d_hidden）内混合，再经 head 投影到潜空间 d（§2.2.7 解耦）。
+    B″-2（math.md §2.2.8.1）：移除输入无关的 CLS，readout = L2 归一化的 token 均值池化，
+    与下游 [B,d] 契约兼容（§2.2.4(d) 锚点本就定义为池化 token，公式不变）。
     """
 
     def __init__(self, image_size, patch_size, channels, dim, heads, depth,
@@ -362,10 +386,16 @@ class ImageEncoder(nn.Module):
             self.patch_embed = SigLIP2Frontend(siglip2_model, hidden_dim, image_size, freeze_vision)
             self.n_patches = (image_size // 16) ** 2
         else:
-            self.patch_embed = nn.Conv2d(channels, hidden_dim, kernel_size=patch_size, stride=patch_size)
+            # B″-1（math.md §2.2.8.1）：patch_embed 不加 bias。Conv2d 默认非零 bias 是
+            # 输入无关常数，被广播到每个 patch → 配对差分不变（bias 抵消）但范数被共模主导
+            # → 余弦被压向 1（InitCollapse.bias_inflates_cosine），而 var/cov/gauss 居中后
+            # 看不见该共模，导致起步塌缩时反塌缩正则无逃逸梯度。置零零成本、GPU 友善。
+            self.patch_embed = nn.Conv2d(channels, hidden_dim, kernel_size=patch_size,
+                                         stride=patch_size, bias=False)
             self.n_patches = (image_size // patch_size) ** 2
-        self.cls_token = nn.Parameter(torch.zeros(1, 1, hidden_dim))
-        self.pos_embed = nn.Parameter(torch.zeros(1, self.n_patches + 1, hidden_dim))
+        # B″-2（math.md §2.2.8.1）：移除输入无关的 CLS，主干输入即纯 token 序列；
+        # 全局读出改用 token 均值池化（见 forward），消除根因③并使残差增益缩放安全。
+        self.pos_embed = nn.Parameter(torch.zeros(1, self.n_patches, hidden_dim))
         self.mask_token = nn.Parameter(torch.zeros(1, 1, hidden_dim))
         self.encoder = (
             shared_encoder if shared_encoder is not None
@@ -382,12 +412,10 @@ class ImageEncoder(nn.Module):
         self.last_keep = None  # 供测试/可视化读取最近一次的 ρ 判据
         self.last_rho = None
         self.last_b = None     # 最近一次比特门控 b_t（码率信号）
-        nn.init.trunc_normal_(self.cls_token, std=0.02)
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
         nn.init.trunc_normal_(self.mask_token, std=0.02)
 
     def forward(self, x, mask=None, rho_active=True):
-        batch = x.size(0)
         if self.frontend == "siglip2":
             tokens = self.patch_embed(x)  # [B,N,d_hidden]
         else:
@@ -396,17 +424,19 @@ class ImageEncoder(nn.Module):
             tokens, self.last_keep, self.last_rho, self.last_b = self.rho_compressor(tokens, self.mask_token, active=rho_active)
         if mask is not None:  # mask: [B,N] bool，True 处替换为 mask_token。
             tokens = torch.where(mask.unsqueeze(-1), self.mask_token, tokens)
-        cls = self.cls_token.expand(batch, -1, -1)
-        h = torch.cat([cls, tokens], dim=1) + self.pos_embed
-        h = self.head(self.encoder(h))  # [B, 1+L, d]
-        return h[:, 0], h[:, 1:]  # (cls [B,d], tokens [B,N,d])
+        # B″-2：无 CLS，主干输入即纯 token + 位置编码；readout = L2 归一化的 token 均值池化。
+        h = self.head(self.encoder(tokens + self.pos_embed))  # [B, N, d]
+        readout = F.normalize(h.mean(dim=1), dim=-1)           # [B, d]，范数有界化（控制 M 项）
+        return readout, h  # (readout [B,d], tokens [B,N,d])
 
 
 class TextEncoder(nn.Module):
-    """E^T：把 token id 序列 [B,L] 编译成 token 序列 + [CLS]。
+    """E^T：把 token id 序列 [B,L] 编译成 token 序列，全局读出为 pad 感知的均值池化（B″-2）。
 
     掩码由「把部分 token 替换为 mask_id」实现，与 BERT 一致。
     主干在 hidden_dim 内混合，再投影到潜空间 d。
+    B″-2（math.md §2.2.8.1）：移除输入无关的 CLS，readout = L2 归一化的均值池化；
+    pad_id 给定时排除 pad token（pad 感知池化），未给时退化为全序列均值。
     """
 
     def __init__(self, vocab_size, max_len, dim, heads, depth,
@@ -426,8 +456,8 @@ class TextEncoder(nn.Module):
         else:
             self.embedding = nn.Embedding(vocab_size, hidden_dim)
             self.embed_proj = None
-        self.cls_token = nn.Parameter(torch.zeros(1, 1, hidden_dim))
-        self.pos_embed = nn.Parameter(torch.zeros(1, max_len + 1, hidden_dim))
+        # B″-2（math.md §2.2.8.1）：移除 CLS，位置编码覆盖纯 token 序列（max_len）。
+        self.pos_embed = nn.Parameter(torch.zeros(1, max_len, hidden_dim))
         self.mask_embed = nn.Parameter(torch.zeros(1, 1, hidden_dim))  # ρ 压缩的 mask 填充
         self.encoder = (
             shared_encoder if shared_encoder is not None
@@ -444,18 +474,21 @@ class TextEncoder(nn.Module):
         self.last_keep = None
         self.last_rho = None
         self.last_b = None
-        nn.init.trunc_normal_(self.cls_token, std=0.02)
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
         nn.init.trunc_normal_(self.mask_embed, std=0.02)
 
-    def forward(self, ids, rho_active=True):
-        batch = ids.size(0)
+    def forward(self, ids, rho_active=True, pad_id=None):
         x = self.embedding(ids)
         if self.embed_proj is not None:
             x = self.embed_proj(x)  # 低秩分解：F → H
         if self.rho_compressor is not None:  # 先写后压：embedding 上算 ρ 丢冗余，mask 填充保 L
             x, self.last_keep, self.last_rho, self.last_b = self.rho_compressor(x, self.mask_embed, active=rho_active)
-        cls = self.cls_token.expand(batch, -1, -1)
-        h = torch.cat([cls, x], dim=1) + self.pos_embed[:, : x.size(1) + 1]
-        h = self.head(self.encoder(h))
-        return h[:, 0], h[:, 1:]
+        # B″-2：无 CLS，主干输入即纯 token + 位置编码；readout = L2 归一化的（pad 感知）均值池化。
+        h = self.head(self.encoder(x + self.pos_embed[:, : x.size(1)]))  # [B, L, d]
+        if pad_id is not None:
+            valid = (ids != pad_id).unsqueeze(-1).to(h.dtype)  # [B, L, 1]
+            pooled = (h * valid).sum(dim=1) / valid.sum(dim=1).clamp_min(1.0)
+        else:
+            pooled = h.mean(dim=1)
+        readout = F.normalize(pooled, dim=-1)  # [B, d]，范数有界化
+        return readout, h

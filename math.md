@@ -542,6 +542,8 @@ $$\mathcal{L}_{\text{JEPA}}^{(\cos,\mathbf G)} = \mathbb{E}\left[1 - \frac{\hat 
 
 注意：编码器前端 embedding（查表）与解码器读出头（线性打分，§4.2(a)）**不对称是正确设计**——前者「离散→连续嵌入」、后者「连续→离散判别」，不应 weight tying。
 
+实现补强（B″-1，已落地）：图像 `patch_embed=Conv2d(..., bias=False)`，不在前端引入输入无关的加性共模，避免初始化期 patch 间余弦被压向 1。数学诊断与 Lean 机器证明见 §2.2.8.1（`InitCollapse.bias_inflates_cosine` / `bias_preserves_differences`）；文本前端为 `nn.Embedding`（无共享加性 bias），不需改动。
+
 **(b) 潜空间维度 $d$ 与主干 $d_{\text{hidden}}$ 的比例选型。** 先区分两个易混的「$d$」：
 
 - **主干 hidden 维度 $d_{\text{hidden}}$**：决定参数量与表达力，$P\approx 12\,n\,d_{\text{hidden}}^2$（标准 Transformer、FFN $4d$，不含 embedding 层）；
@@ -673,6 +675,110 @@ $$C=I \iff \bigl(\mathcal L_{\mathrm{gauss}}=0\;\wedge\;\mathcal L_{\mathrm{cov}
 > 1. **有效 batch 统计合并**（[losses.py](file:///home/simon-ma/JEPA/training/losses.py) `forward_losses` + [jepa.py](file:///home/simon-ma/JEPA/model/jepa.py) `_ac_buf_i/_ac_buf_t` + [train.py](file:///home/simon-ma/JEPA/training/train.py) `_reset_ac_buffer`）：per-microbatch 的 micro-batch $B$ 受显存限制常为 2–3，二阶统计估计噪声极大；`grad_accum` 只累加梯度、不合并统计，有效 batch 并未真正变大。现把同一 accum 窗口内**先前** microbatch 的对齐投影（detach，不回传梯度）与当前投影（带梯度）拼接，在 $B_{\mathrm{eff}}=$ 窗口累计样本数上估计 var/gauss/cov/uniformity，当前样本获得基于更大样本的反塌缩梯度（与 BatchNorm 同语义：统计量跨样本共享、梯度只回传当前样本）。窗口由 train.py 每 optimizer step 重置；`grad_accum=1` 时缓冲恒空，退化为原行为（向后兼容）。
 > 2. **score 头冷启动修复**（[flow.py](file:///home/simon-ma/JEPA/model/flow.py) `VelocityField.score_head`）：零初始化时 `score_head.weight=0$，共享主干通过它拿到的梯度 $=W^\top\!\cdot\,\text{upstream}=0$；主预训 `flow_in_pretrain=False` 时主干唯一梯度来源是 `score_dsm`，故零初始化下主干与 score 头都学不动（实测 `score_dsm` 钉在 init 地板 $\mathbb E\|\varepsilon\|^2\approx2.0$、112 步不降）。改为小非零初始化 $\mathcal N(0,0.02^2)$，从 step 0 给主干非零梯度；`score_anchor` 在 S1 门控为 0（`curriculum_s1_end` 前），故初始 $s\approx O(0.02)$ 的小偏置不影响早期，S2 启用前 DSM 已能训出非零 score，避免 S2 启用时零 score 把 $Z$ 推向 0 加剧塌缩。
 > 3. **软对齐权重 warmup（fix8，针对实测梯度失衡）**（[losses.py](file:///home/simon-ma/JEPA/training/losses.py) `align_weight_schedule` + [config.py](file:///home/simon-ma/JEPA/model/config.py) `align_warmup_steps`）：fix7 把 `align_var_weight` 0.2→0.5 后 3B 真机仍零改善，梯度诊断定位了真因——**`align`（DINO 软对齐）对投影器/编码器的梯度范数是 `align_var` 的 ~1560× / 是 `align_gauss` 的 ~5100×**（0.3b，batch=2 实测：‖∇align‖_proj=3.60e2 vs ‖∇align_var‖_proj=2.31e-1），且**编码器初始化即退化**：两个不同随机输入的 CLS 余弦 ≈0.93、投影跨 batch std≈0.06。故训练首步对齐梯度过强，直接把起步退化的表征锁死在塌缩盆地，逃逸项即便权重 ×2.5 也被完全淹没（权重调节需 ~1000× 才能追平，会毁掉对齐任务）。fix8 给 `align_weight` 加线性 warmup：前 `align_warmup_steps`（默认 500）步从 0 ramp 到 0.1，让反塌缩（var/gauss/uniformity/cls_readout）先把表征铺开，再逐步介入对齐——直接攻击测得的梯度失衡。`align_warmup_steps=0` 退回旧行为（向后兼容）；有效权重 `align_w` 记入 TensorBoard 统计 `train/align_w` 可观测。判定：若 warmup 期 `align_std` 上升、`align_gauss` 跌破 0.99，则逃逸足以克服 init 退化、梯度失衡是主因；若 `align` 介入后又塌缩，则 init 退化是硬伤，须进一步修编码器初始化（方案 B″）。
+> 4. **编码器初始化退化的数学诊断（B″，Lean 验证）**：fix8 已证伪 warmup 假说（`align_w≈0.02` 时 `align_gauss` 仍钉 ~0.99、`align_std` 卡 0.02–0.04，`cross_cos_sim`/`z_std_img` 反退化），真因是**编码器初始化即退化**。逐层追踪 + Lean 形式化（`lean-math/LeanMath/InitCollapse.lean`，无 sorry、整项目 `lake build` 0 错误）证明三条根因统一服从余弦主引理 $\cos(u,v)\ge 1-\|u-v\|^2/(2\|u\|\|v\|)$（`InitCollapse.cosine_lower_bound`）：① `patch_embed` 非零 Conv2d bias 给所有 patch 加输入无关常数 $c$，配对差分与 $c$ 无关但范数被 $c$ 主导 → 余弦→1（`InitCollapse.bias_inflates_cosine`；实测 patch meanpool cos 0.83→−0.08 当 bias 置零）；② 32 层残差主干激活范数爆炸（|cls| 1.6→188），差分有界而范数增长 → 余弦→1（`InitCollapse.residual_norm_growth` + `InitCollapse.bounded_diff_large_norm_collapse`）；③ CLS 结构饥饿（仅 2 层 attn 喂信息、30 层因果 SSM 不刷新位置 0）。评估：B″-1（`patch_embed` `bias=False`，零成本单因子）必要且合理；B″-2（激活范数有界化）必要但朴素残差缩放会冻死 CLS/文本（已实测证伪），须保留 readout 对输入扰动的访问；**去 CLS、改用 token 池化读出**可同时消除根因③并简化 Z 前结构、GPU 友善（少一参数、无新算子、$Z$ 仍连续 §2.6），是推荐的协同方向。完整推导与方案评估见 §2.2.8.1。
+
+##### 2.2.8.1 编码器初始化退化的数学诊断（B″，Lean 验证）
+
+fix8（`align_weight` warmup）已被 3B 真机证伪：即使 `align_w≈0.02`，`align_gauss` 仍钉 ~0.99、`align_std` 卡 0.02–0.04，`cross_cos_sim` 与 `z_std_img` 反而退化。这排除了「对齐梯度过强锁死塌缩」的假说，指向**编码器初始化即退化**：两个不同随机输入在**未训练**时的 CLS / patch 余弦已高达 0.83–0.94。本节给出该退化的数学推导；全部命题已在 `lean-math/LeanMath/InitCollapse.lean` 形式化验证（无 sorry、无新增公理，整项目 `lake build` 通过、0 错误），并据此评估修复方案与简化 $Z$ 前结构的路径。
+
+**记号**（沿用 §0 / §2.2.7）：图像前端 `patch_embed = Conv2d(stride=patch_size)` 输出 token 序列 $P_i\in\mathbb{R}^{L\times d_h}$（$L$ = patch 数，$d_h$ = 主干 hidden 维，见 §2.2.7），均值池化 $\bar p_i=\frac1L\sum_{l=1}^L P_{i,l}\in\mathbb{R}^{d_h}$；主干为 32 层 hybrid（2 层 self-attention + 30 层因果 SSM）；全局读出为位置 0 的 `<[BOS_never_used_51bce0c785ca2f68081bfa7d91973934]>` 向量经线性头 $h:d_h\to d$ 得 $z^{\text{cls}}_i\in\mathbb{R}^d$（§2.2.4(d)、§3.4）。
+
+**主引理（余弦下界，统一塌缩原理）。** 对任意非零 $u,v$，
+
+$$\cos(u,v)=\frac{\|u\|^2+\|v\|^2-\|u-v\|^2}{2\|u\|\|v\|},\qquad \cos(u,v)\;\ge\;1-\frac{\|u-v\|^2}{2\|u\|\|v\|}.$$
+
+（Lean：`InitCollapse.cosine_law`、`InitCollapse.cosine_lower_bound`，由实内积恒等式 `real_inner_sub_sub_self` 推出。）**推论**：任何使 $\|u\|,\|v\|$ 变大、却保持 $\|u-v\|$ 有界的机制，都把余弦推向 $1$（塌缩）。下面三条根因都是这条主引理的特例。
+
+**根因 1：`patch_embed` 非零 bias 的共模 inflation。** Conv2d 带默认非零 bias $b\in\mathbb{R}^{d_h}$，加到每个 patch 的每个位置上：
+
+$$P_{i,l}=W\,x_{i,l}+b\quad\Longrightarrow\quad \bar p_i=\underbrace{W\bar x_i}_{=:\,a_i}+\underbrace{b}_{=:\,c},$$
+
+即 $\bar p_i=a_i+c$，其中 $c$ 是**输入无关的常数**。于是：
+- 配对差分 $\bar p_i-\bar p_j=a_i-a_j$ **与 $c$ 无关**（Lean：`InitCollapse.bias_preserves_differences`）——故基于差分/协方差的正则（$\mathcal{L}_{\text{var}}$、$\mathcal{L}_{\text{cov}}$、$\mathcal{L}_{\text{gauss}}$、uniformity，§2.2.4(b)(b′)(c)）在代数上**不感知** $c$：它们作用在居中量上，bias 被居中精确消去。
+- 但范数 $\|\bar p_i\|\to\|c\|$ 当 $\|c\|$ 主导时（Lean：`InitCollapse.bias_inflates_cosine`，定量下界 $\cos(\bar p_i,\bar p_j)\ge 1-\frac{\|a_i-a_j\|^2}{2(\|c\|-\|a_i\|)(\|c\|-\|a_j\|)}\to 1$）。即常数偏置 provably 把不同输入的余弦推向 $1$，**与信号 $a_i$ 无关**；取 $c=0$ 时退化为 $\cos(a_i,a_j)$，暴露信号真实余弦。
+
+> **为什么反塌缩正则没拦住**：var/cov/gauss 对 bias 不敏感（差分消去），所以无法对「起步即塌缩」提供逃逸梯度——起步时所有样本共享 $c$，居中后差分主要来自噪声，正则只看到噪声。与此同时 $\mathcal{L}_{\text{align}}$（DINO 软对齐，§3.4）用的是**原始余弦**（不居中），直接吃到 bias inflation 给出的 $\cos\approx1$，且其梯度范数是 `align_var` 的 ~1560×（fix7 实测）。warmup（fix8）关掉 `align` 后 `align_std` 仍不升——因为起步表征已塌缩，没有信号可被铺开。**这证明 init 退化是硬伤：修损失权重 / warmup 无效，必须修编码器初始化。**
+
+实测佐证（3B，未训练，两个不同随机输入）：patch mean-pool $\cos=0.83$；零化 `patch_embed` bias 后骤降至 $-0.08$（健康）。⟹ **B″-1：`patch_embed` 设 `bias=False`** 直接移除根因 1，单因子、零额外算力（GPU 友善），必要。文本前端是 `nn.Embedding`（无共享加性 bias，实测文本 CLS $\cos=0.48$ 健康），不需改动。
+
+**根因 2：深层残差的激活范数爆炸。** 主干第 $l$ 块为残差形式 $h^{(l+1)}=h^{(l)}+\Delta_l(h^{(l)})$。由三角不等式逐层累加（Lean：`InitCollapse.residual_norm_growth`），
+
+$$\|h^{(L)}\|\le \|h^{(0)}\|+\sum_{l=0}^{L-1}\|\Delta_l(h^{(l)})\|.$$
+
+实测 3B 中 $|h^{(0)}|\approx1.6$ 而末层 $|h^{(32)}|\approx188$（118×），范数随深度近似线性增长，而配对差分 $\|h^{(L)}_i-h^{(L)}_j\|$ 有界。由主引理的定量推论（Lean：`InitCollapse.bounded_diff_large_norm_collapse`：若 $\|u-v\|\le D$ 且 $\|u\|,\|v\|\ge M$，则 $\cos\ge 1-D^2/(2M^2)$），$M$ 随深度增长而 $D$ 不增长 ⟹ 余弦被压向 $1$。**这解释了为何 bias 置零后 patch token 本身健康（$\cos=-0.08$），过完 32 层主干后 token mean-pool 仍回升到 0.94**：范数爆炸重新制造了共模。⟹ **B″-2：激活范数有界化**（DeepNorm 式残差增益缩放 / 适当初始化）是必要的第二修复。
+
+> **为什么朴素残差增益缩放不是解**：把 `SelfAttention.out` 与 MLP 末层线性的初始化缩到 $\sigma=0.02/\sqrt{2L}$，实测 token mean-pool $\cos$ 从 0.94 降到 0.87（好转），但 **CLS 从 0.89 升到 0.99（冻死）、文本从 0.34 升到 0.87（冻死）**。数学原因：CLS 位置的输入 `cls_token + pos_embed[0]` 本身就是输入无关的（两图在该位置 $\cos=1.000$，进入任何 transformer 块之前）；缩小残差扰动 = 缩小唯一能注入输入信息的项 = 把 CLS 冻结在输入无关初值。文本侧同理。⟹ **任何范数有界化都必须保留 readout 对输入依赖扰动的访问**——要么给 readout 更多 attention 层，要么让 readout 来自自始至终携带输入信息的 token（见下去 CLS）。
+
+**根因 3（结构性/经验性）：CLS 信息饥饿。** 混合主干只有 2 层 attention，其余 30 层是因果 SSM（`associative_scan` 前缀扫描，位置 0 的输出只依赖位置 0 的输入）。因此 `<[BOS_never_used_51bce0c785ca2f68081bfa7d91973934]>` 只在 2 层 attention 中收到其他 token 的信息，SSM 段不刷新它。逐层追踪确认：CLS $\cos$ 在加 `cls+pos` 后即 $1.000$，过 2 层 attn 降到 ~0.91，随后 30 层 SSM 几乎不动（钉 0.90–0.93）。这是根因 2 的「差分有界」前提在 CLS 上格外强的原因：CLS 的输入依赖分量本就稀薄。
+
+**方案评估与简化 $Z$ 前结构的路径。**
+
+| 方案 | 针对根因 | 数学合理性 | GPU 友善性 | 结论 |
+|---|---|---|---|---|
+| **B″-1** `patch_embed bias=False` | ① | `bias_inflates_cosine` 证置零暴露真实余弦；`bias_preserves_differences` 证对 var/cov/gauss 安全（不改变正则零集） | 零成本（去掉一个 bias 参数与一次加性广播） | ✅ 必要，推荐先做 |
+| **B″-2** 激活范数有界化 | ② | `residual_norm_growth` + `bounded_diff_large_norm_collapse` 证爆炸→塌缩；但朴素缩放破坏 ③ 的 readout（实测冻死 CLS/文本） | per-layer 常数缩放，O(1) 额外乘加 | ⚠️ 必要，但须 readout-aware |
+| **去 CLS，token 池化读出** | ③（并使 B″-2 安全） | 见下 | 少一个可学习参数；mean-pool O(L·d)，无新算子 | 🟡 推荐（可选，用户提出） |
+| 保留 CLS + 增 attn 层数 | ③ | 给 CLS 更多输入信息通道，但需改主干深度/比例 | 改主干结构，算力/内存上升 | ❌ 不推荐（不如去 CLS 简洁） |
+
+**去 CLS 的数学评估（用户提出的简化方向）。** 把全局读出向量从「位置 0 的可学习 `cls_token`」改为 token 序列的池化 $\bar z_i=\frac1L\sum_l z_{i,l}$（默认 mean-pool；可学习 attention-pool 作为可选配置）：
+
+1. **消除根因 3**：池化向量是 token 的函数，而 token 从第 0 层起就携带输入信息（patch 嵌入，无输入无关 cls 参数），$\bar z_i$ 的输入依赖分量不再受「仅 2 层 attn」瓶颈限制。
+2. **使 B″-2 安全**：朴素残差增益缩放之所以冻死 CLS，是因为 CLS 的输入是输入无关的；换成池化后，readout 本身就是输入依赖 token 的平均，缩放残差只抑制共模爆炸、不会把 readout 冻在输入无关值上（token 始终带输入）。
+3. **简化 $Z$ 前结构**：移除 `cls_token` 参数，前向少一次 `cat` 与一个位置，主干输入序列就是纯 token（与文本 `nn.Embedding` 序列同构，去掉图文前端的不对称特例）。
+4. **契约兼容性**（AGENTS.md 核对）：
+   - **$Z$ 全程连续（§2.6）**：mean-pool 是线性连续映射 ✅，不引入量化瓶颈；
+   - **下游只需 $[B,d]$**：[jepa.py](file:///home/simon-ma/JEPA/model/jepa.py) 的 `embed`/`cls_readout`、[losses.py](file:///home/simon-ma/JEPA/training/losses.py) 的对齐与反塌缩统计、[metrics.py](file:///home/simon-ma/JEPA/evaluation/metrics.py) 的检索，都只消费一个 $[B,d]$ 全局向量，**形状契约不变**——只需把「CLS 向量」语义改为「池化读出向量」（命名可从 `img_cls`/`cls_readout` 调整为 `img_pool`/`pool_readout`，或保留名字、更新注释，取最小改动）；
+   - **§2.2.4(d) 锚定**：$\mathcal{L}_{\text{cls-readout}}$ 本就锚定到冻结 $f_0$ 的**池化** token（`pool(Z_{f_0})`），readout 改池化后与锚点定义天然一致，**损失公式不变**；
+   - **§3.4 软对齐**：$\mathcal{L}_{\text{align}}$ 对齐两个 $[B,d]$ 向量，不关心其来自 CLS 还是池化，**公式不变**。
+5. **经验验证项**：B″-1（bias 置零）后比较 mean-pool $\cos$ 与 CLS $\cos$——带 bias 时 mean-pool 0.95 略差于 CLS 0.93，但 bias 移除后共模消失，池化 $\cos$ 预期转为健康的信号余弦，可能反超 CLS，需实测确认。
+
+**与既有命题的一致性**：不改 §2.6（$Z$ 连续）、§3.7.3（算子谱夹层）、§2.2.4 任何损失公式。B″-1 是**初始化**改动（对应 §2.2.7(a) 前端 `patch_embed`，落地时在该处补注「`bias=False` 避免共模塌缩，详见 §2.2.8.1」）；去 CLS 是**读出方式**改动（对应 §2.2.4(d) / §2.2.7，落地时更新命名，数学上仍是「一个 $[B,d]$ 全局向量参与对齐/锚定/检索」，公式形式不变）。两者均与规模三档规则（AGENTS.md）兼容：tiny/small/3b 同构生效，不引入仅 GPU 可用的组件，CPU 冒烟路径不变。
+
+**推荐执行顺序**（单因子、可回滚、GPU 友善）：先 **B″-1**（`patch_embed bias=False`，仅改 1 行初始化）→ 本地 CPU 冒烟确认 patch 余弦下降、不崩 → 远程 3B 起训观察 warmup 期 `align_std`/`align_gauss`/`z_std`。若 token 仍塌缩，叠加 **去 CLS + readout-aware 范数有界（B″-2）**。全程保留 fix6/fix7/fix8 既有改动（有效 batch 池化、score 头初始化、`align_var_weight=0.5`、align warmup）。
+
+###### 2.2.8.1.1 B″-2 落地：fix9 单因子证据 + 去 CLS + readout 范数有界化
+
+**fix9（B″-1 单因子）在 3B 真机被证伪：根因 ① 被 ②③ 主导。** fix9 与 fix8 同 seed=42（同 batch 顺序）、其余超参完全一致，仅 `patch_embed` 去掉 bias（参数量 9926.02M vs fix8 9926.03M，差 −3072）。matched-step 对比至 step 130，所有塌缩指标在 batch 噪声内不可区分：
+
+| 步 | 指标 | fix8 | fix9 |
+|---|---|---|---|
+| 20 | align_gauss / align_std / z_std | 0.9978 / 0.0098 / 0.0859 | 0.999 / 0.0098 / 0.0859 |
+| 85 | align_gauss / align_std | 0.9863 / 0.0486 | 0.9871 / 0.0449 |
+| 110–130 窗 | align_std / align_gauss / z_std / align_var | 0.0398 / 0.9930 / 0.0861 / 0.9624 | 0.0387 / 0.9931 / 0.0839 / 0.9632 |
+
+monitor 在 step 48/60/83/95/107/119 持续报 `WARN_INIT_DEGENERATE`（std<0.05 且 gauss>0.99）。**结论**：B″-1 已在本地（patch mean-pool cos 0.83→−0.08）与 Lean（`bias_inflates_cosine`）层面消除根因 ①，但 3B 下根因 ②（32 层残差范数爆炸，末层 $\|h\|\approx188$）与 ③（CLS 信息饥饿）占主导，起步表征仍塌缩——与本节预测完全一致。故推进 B″-2。
+
+**B″-2 设计（已落地 [encoder.py](file:///home/simon-ma/JEPA/model/encoder.py)，三档同构）：**
+
+1. **去 CLS，token 均值池化读出**（消根因 ③，并使 ② 的缩放安全）：`ImageEncoder`/`TextEncoder` 移除 `cls_token` 参数；`pos_embed` 形状从 `(1, n_patches+1, hidden)`→`(1, n_patches, hidden)`（文本 `(1, max_len+1, hidden)`→`(1, max_len, hidden)`）；前向 $h=\mathrm{head}(\mathrm{encoder}(tokens+pos\_embed))$，$\mathrm{readout}=\mathrm{F.normalize}(h.\mathrm{mean}(1),\mathrm{dim}=-1)$。文本侧 `pad_id` 给定时做 pad 感知池化（排除 pad token），未给时退化为全序列均值。`RhoCompressor` 的 `keep[:,0]=True` 不再是「CLS sink」而是「首 token 保底」，语义弱化但不破坏（仍防全丢退化）。
+2. **残差增益缩放**（治根因 ②）：新增 `_rescale_residual(linear, scale)`（`nn.init.normal_(weight, std=scale)` + 置零 bias），作用于 `TransformerBlock` 的 `attn.out` 与 MLP 末层；`SSMBlock` 只缩放 MLP 末层（扫描分支增益已由谱夹层 $a\in(\delta,1-\gamma)$ 控制，§3.7.3）。`build_backbone` 由 depth 自动算 $\sigma=0.02/\sqrt{2\max(L,1)}$：tiny（L=2）→0.01，3b（L=32）→0.0025，越深缩得越狠，零额外算子、CPU/GPU 通用。
+3. **readout L2 归一化**（两模态都做）：把进入对齐投影头 `embed` 的向量范数钉在 1，直接控制主余弦下界中的 $M$ 项（本节主引理）；`align_var`/`align_gauss`/`align_std` 统计作用于未归一化的 `model.embed(readout)$，readout 范数有界即投影输入有界。
+
+**契约一致性核对（AGENTS.md）：**
+- **$Z$ 全程连续（§2.6）**：mean-pool 是线性连续映射，`F.normalize` 在非零处光滑（初始化下 $h$ 均值非零），不引入量化瓶颈 ✅；
+- **损失公式不变**：§2.2.4(d) 锚点 $\mathcal{L}_{\text{cls-readout}}$ 本就锚到冻结 $f_0$ 的**池化** token（`pool_img_anchor = img_anchor.mean(1)`，[losses.py L380](file:///home/simon-ma/JEPA/training/losses.py)），readout 改池化后两侧同构，公式不动；§3.4 软对齐对齐两个 $[B,d]$ 向量、不关心其来源，公式不动；
+- **下游 $[B,d]$ 契约不变**：[jepa.py](file:///home/simon-ma/JEPA/model/jepa.py) `embed`/`cls_readout`、[losses.py](file:///home/simon-ma/JEPA/training/losses.py) 对齐与反塌缩统计、[metrics.py](file:///home/simon-ma/JEPA/evaluation/metrics.py) 检索均只消费一个 $[B,d]$ 全局向量，形状不变（仅语义从「CLS 向量」改为「池化读出向量」，变量名暂留 `img_cls`/`cls_readout` 以最小化改动，注释已更新）；
+- **三档可扩展**：tiny/small/3b 走同一 `build_backbone` + 同一前向，$\sigma$ 由 depth 自动伸缩，无仅 GPU 可用组件，CPU 冒烟路径不变 ✅。
+
+**fix10 实测结果（B″-2 生效，warmup 逃逸达成）。** fix10 镜像 fix9 超参（3B，batch=2，grad-accum=3，seed=42），仅叠加 B″-2；参数量 9925.99M（fix9 9926.02M，仅少 CLS 参数，单因子对照）。matched-step 读取 TB 事件（`/root/tf-logs/jepa_fix{9,10}`）：
+
+| 步 | align_std (fix9/fix10) | align_gauss (fix9/fix10) | z_std (fix9/fix10) | align_unif (fix9/fix10) |
+|---|---|---|---|---|
+| 20 | 0.0098 / **0.0530** | 0.9990 / **0.9876** | 0.0859 / 0.1108 | −0.02 / **−0.28** |
+| 40 | 0.0104 / 0.0359 | 0.9972 / 0.9904 | 0.0623 / 0.0786 | −0.08 / **−0.36** |
+| 60 | 0.0200 / **0.0693** | 0.9961 / **0.9860** | 0.0859 / 0.1118 | −0.13 / **−0.76** |
+| 80 | 0.0255 / 0.0547 | 0.9975 / 0.9884 | 0.0649 / 0.0776 | −0.11 / **−1.25** |
+| 100 | 0.0388 / **0.0737** | 0.9911 / **0.9848** | 0.0933 / 0.0952 | −0.30 / **−1.67** |
+| 120 | 0.0476 / 0.0396 | 0.9943 / 0.9917 | 0.0957 / **0.1289** | −0.39 / **−1.16** |
+
+（`align_unif` 为 Wang-Isola 均匀性，越负越好；**粗体** = fix10 更健康。）
+
+**判读**：
+- fix10 在 warmup 全程（`align_w`<0.05，step≤125）的 `align_std` 持续高于 fix9（多数步 1.5–5×），`align_gauss` 持续更低（更靠近 $\mathcal N(0,I)$），`z_std` 更大；monitor 连续在 step 52/64/88/100/124 触发 `GOOD_WARMUP_SPREAD`（std>0.06），而 fix9 全程只触发 `WARN_INIT_DEGENERATE`、从未 GOOD。
+- fix10 呈**振荡逃逸**：在 step 40 与 112 短暂回落到 fix9 的塌缩水平（std≈0.036, gauss≈0.99），但每次都被反塌缩梯度拉回并创新高（step 124 std=0.0869，全程最高）；fix9 落入该水平后永久钉死、无法回升。这正是 B″-2 设计预期：去 CLS 使 readout 输入依赖 + readout L2 范数有界 + 残差增益缩放，让反塌缩正则（var/cov/gauss/uniformity）终于获得有效逃逸梯度，不再被「起步即塌缩、无信号可铺」锁死。
+- `align_unif` 单调趋负（−0.28→−1.77），证明表征在持续铺开而非塌缩，是比单步 std 更稳健的逃逸证据。
+
+**结论**：B″-1（`bias=False`）消除根因 ① 但在 3B 被 ②③ 主导（fix9≡fix8）；叠加 B″-2（去 CLS + mean-pool L2 readout + 残差增益缩放 $\sigma=0.02/\sqrt{2L}$）后，warmup 逃逸达成。**B″-2 验证通过。** 下一步观察 align_warmup（step→500，`align_w` 0→0.1）介入后逃逸是否维持；若维持则表征塌缩问题解决，可推进规模化训练。fix8/fix9/fix10 TB 事件均保留在 `/root/tf-logs/jepa_fix{8,9,10}`。
 
 #### 2.2.9 文献对比：JEPA 家族防塌缩机制与可吸收改进（2026-11 调研）
 

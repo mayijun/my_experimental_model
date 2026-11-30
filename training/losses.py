@@ -351,7 +351,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
 
     # —— 编码（在线，干净 + 掩码）——
     img_cls, img_tokens = model.image_online(img, rho_active=rho_active)
-    txt_cls, txt_tokens = model.text_online(txt, rho_active=rho_active)
+    txt_cls, txt_tokens = model.text_online(txt, rho_active=rho_active, pad_id=pad_id)
     # 码率信号 b_t（§2.6 式 665）：取自在线编码器干净输入，表示编码完整输入所需码率。
     # 必须在掩码 forward（下面）覆盖 last_b 之前捕获。
     img_b = model.image_online.last_b
@@ -363,18 +363,18 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     )
     txt_masked = mask_text(txt, mask_id, cfg.mask_ratio, device)
     _, img_ctx = model.image_online(img, mask=img_mask, rho_active=rho_active)
-    _, txt_ctx = model.text_online(txt_masked, rho_active=rho_active)
+    _, txt_ctx = model.text_online(txt_masked, rho_active=rho_active, pad_id=pad_id)
 
     # —— 目标（EMA、无梯度）——
     with torch.no_grad():
         _, img_tgt = model.image_target(img, rho_active=rho_active)
-        _, txt_tgt = model.text_target(txt, rho_active=rho_active)
+        _, txt_tgt = model.text_target(txt, rho_active=rho_active, pad_id=pad_id)
         pool_img_tgt = img_tgt.mean(dim=1)
         pool_txt_tgt = txt_tgt.mean(dim=1)
         # 冻结锚点 f₀（§2.2.4(d)）：cls_readout 与 Gram-anchoring 的不漂移目标
         if getattr(model, "anchor_image", None) is not None:
             _, img_anchor = model.anchor_image(img, rho_active=False)
-            _, txt_anchor = model.anchor_text(txt, rho_active=False)
+            _, txt_anchor = model.anchor_text(txt, rho_active=False, pad_id=pad_id)
         else:
             img_anchor, txt_anchor = img_tgt, txt_tgt
         pool_img_anchor = img_anchor.mean(dim=1)
@@ -473,7 +473,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         cm_img_mask = mask_patches(batch, cfg.n_patches, cm_ratio, device)
         cm_txt_masked = mask_text(txt, mask_id, cm_ratio, device)
         _, cm_img_ctx = model.image_online(img, mask=cm_img_mask, rho_active=rho_active)
-        _, cm_txt_ctx = model.text_online(cm_txt_masked, rho_active=rho_active)
+        _, cm_txt_ctx = model.text_online(cm_txt_masked, rho_active=rho_active, pad_id=pad_id)
         cm_pred_img, cm_pred_txt = model.cross_mask_predictor(cm_img_ctx, cm_txt_ctx)
         cross_pred_i = cosine_loss(cm_pred_img, img_tgt)
         cross_pred_t = cosine_loss(cm_pred_txt, txt_tgt)
