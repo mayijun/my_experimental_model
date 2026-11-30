@@ -26,3 +26,5 @@ import LeanMath.KernelFullDistribution
 import LeanMath.KernelSpectralPotential
 import LeanMath.DiscreteOperator
 import LeanMath.TemporalHierarchy
+import LeanMath.AttentionPooling
+import LeanMath.AcBufferH
