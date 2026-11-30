@@ -660,6 +660,8 @@ def run_train(args, manifest_path, ckpt, logdir):
         "--save", str(ckpt), "--save-dtype", "bf16",
         "--eval-samples", str(args.eval_samples), "--seed", str(args.seed),
         "--logdir", str(logdir),
+        "--readout-pool", str(args.readout_pool),
+        "--psi-h-ac-buffer", str(args.psi_h_ac_buffer),
     ]
     if args.rho:
         # token 层 ρ 压缩（§2.6 / §3.4.2 先写后压）：--rho 开启，课程 S1 冻结 ρ 记忆、S2 解冻。
@@ -775,6 +777,11 @@ def parse_args():
                    help="每 N 步原子落盘（0=仅结束时）；长跑防中断丢进度")
     p.add_argument("--grad-accum", type=int, default=1,
                    help="梯度累积步数（>1 等效增大有效 batch，稳定 VICReg 方差/协方差等 batch 统计量）")
+    # —— 读出池化（math.md §2.2.8.1.2 命题 A）+ h 空间 AC buffer（§2.2.8 实现补强 item 5）——
+    p.add_argument("--readout-pool", type=str, default="mean", choices=["mean", "attn"],
+                   help="编码器/算子读出池化：mean（基线）或 attn（可学习 query，缓解 mean-pool 1/L 稀释）")
+    p.add_argument("--psi-h-ac-buffer", type=int, default=1, choices=[0, 1],
+                   help="psi_losses 中 h 空间 VICReg 统计是否跨微批累积（1=开，对齐 align buffer 语义）")
     # —— Flickr30k（真实图文对，跨模态对齐信号）——
     p.add_argument("--flickr-root", type=str, default="",
                    help="显式指定 Flickr30k 目录（含 flickr30k_train.parquet）；默认按 公开数据→数据盘 自动发现")

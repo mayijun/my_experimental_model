@@ -22,6 +22,7 @@ class MJEPAConfig:
     attn_layers: int = 2       # hybrid 下前 attn_layers 层为注意力，其余为 SSM。
     share_trunk: bool = False   # 图文编码器共享同一条主干（§2.8 共享 E；省 ~44% 静态显存）
     embed_factor: int = 0       # 文本词嵌入低秩分解维 F（ALBERT 式 V×H → V×F + F×H；0=关闭，§2.2.7）
+    readout_pool: str = "mean"  # 全局读出池化：mean（默认，B″-2）/ attn（§2.2.8.1.2 命题 A：可学习 query + SDPA，恢复读出方差；保持 Z 连续 §2.6、[B,d] 契约不变；mean 是 attn 均匀权重特例）
     # 图像前端：patch（单层卷积，冒烟）/ siglip2（LLaDA-V 前端：SigLIP-2 + MLP 投影 → 连续 Z）
     image_frontend: str = "patch"
     siglip2_model: str = "google/siglip2-base-patch16-224"
@@ -118,6 +119,7 @@ class MJEPAConfig:
     # —— §3.7.3 防线 4：h 信息量约束（VICReg 方差 + 协方差，防 h 塌缩为常数 → 算子退化为常值映射）——
     psi_h_var_weight: float = 0.8    # h 的方差下界 relu(1−σ_j)：σ=0（常数塌缩）处取严格正值 1（Lean 已证 AntiCollapse.lean）。实测 h 塌缩最严重，0.1→0.5→0.8。
     psi_h_cov_weight: float = 0.3    # h 的协方差去相关：防 h 各维度冗余、退化为低秩子空间
+    psi_h_ac_buffer: bool = True     # §2.2.8 实现补强第 5 条（命题 B）：h 的反塌缩统计跨 grad_accum microbatch 合并（与对齐投影 AC buffer 同语义），把 h 方差/协方差的有效样本从 B 扩到 grad_accum·B，降低估计噪声、补回组间信号；False 退回 per-microbatch（单因子对照用）
     # —— §3.7.3 防线 5：轨迹非平凡性（瞬态段首步位移下界，防算子首步跳不动点/瞬态段被跳过）——
     psi_nontriv_weight: float = 0.1  # 首步位移下界惩罚权重
     psi_nontriv_eps: float = 0.1     # 首步位移下界阈值（设计断言，须实测标定）

@@ -304,10 +304,23 @@ def psi_losses(model, img_z, txt_z, img_ctx, txt_ctx, img_tgt, txt_tgt):
     # §3.7.3 防线 4：h 信息量约束（VICReg 方差 + 协方差，防 h 塌缩为常数 → 算子退化为常值映射）
     h_i = model.psi_layer.infer_h(img_z)
     h_t = model.psi_layer.infer_h(txt_z)
-    out["h_var_i"] = variance_loss(h_i)
-    out["h_var_t"] = variance_loss(h_t)
-    out["h_cov_i"] = covariance_loss(h_i)
-    out["h_cov_t"] = covariance_loss(h_t)
+    # 命题 B（§2.2.8 实现补强第 5 条）：h 的反塌缩统计跨 grad_accum microbatch 合并，
+    # 与对齐投影 AC buffer 同语义（BatchNorm：统计共享、梯度只回传当前样本）——
+    # 把有效样本从 microbatch B 扩到 grad_accum·B，降低方差/协方差估计噪声、补回组间信号，
+    # 使 ψ_h_var/ψ_h_cov 的逃逸梯度在小 B 下也稳定（定理 B2：单样本杠杆 ~1/n）。
+    if getattr(model.cfg, "psi_h_ac_buffer", True):
+        buf_h_i = getattr(model, "_ac_buf_h_i", None) or []
+        buf_h_t = getattr(model, "_ac_buf_h_t", None) or []
+        pool_h_i = torch.cat([*buf_h_i, h_i], dim=0) if buf_h_i else h_i
+        pool_h_t = torch.cat([*buf_h_t, h_t], dim=0) if buf_h_t else h_t
+        model._ac_buf_h_i = buf_h_i + [h_i.detach()]
+        model._ac_buf_h_t = buf_h_t + [h_t.detach()]
+    else:
+        pool_h_i, pool_h_t = h_i, h_t
+    out["h_var_i"] = variance_loss(pool_h_i)
+    out["h_var_t"] = variance_loss(pool_h_t)
+    out["h_cov_i"] = covariance_loss(pool_h_i)
+    out["h_cov_t"] = covariance_loss(pool_h_t)
     # §3.7 L_consist：算子把掩码上下文变换到干净目标（改端，改分量 g_change→1）
     img_ctx_star = model.psi_layer(img_ctx)
     txt_ctx_star = model.psi_layer(txt_ctx)

@@ -495,6 +495,11 @@ def main():
     # 主干选型（§2.2.5）
     parser.add_argument("--backbone", choices=["transformer", "mamba", "hybrid"], default=None)
     parser.add_argument("--attn-layers", type=int, default=None)
+    # 读出池化（§2.2.8.1.2 命题 A）+ h 反塌缩有效 batch 统计（§2.2.8 实现补强第 5 条 命题 B）
+    parser.add_argument("--readout-pool", choices=["mean", "attn"], default=None,
+                        help="全局读出池化：mean（默认）/ attn（可学习 query + SDPA，恢复读出方差）")
+    parser.add_argument("--psi-h-ac-buffer", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="h 反塌缩统计跨 grad_accum microbatch 合并（默认开启；传 0 退回 per-microbatch 单因子对照）")
     # 图像前端（§2.2.7）：patch（单层卷积）/ siglip2（LLaDA-V 前端：SigLIP-2 + MLP）
     parser.add_argument("--image-frontend", choices=["patch", "siglip2"], default=None)
     parser.add_argument("--siglip2-model", type=str, default=None)
@@ -643,6 +648,7 @@ def main():
         hidden_dim=args.hidden_dim,
         depth=args.depth,
         heads=args.heads,
+        readout_pool=args.readout_pool,
         backbone=args.backbone,
         attn_layers=args.attn_layers,
         image_frontend=args.image_frontend,
@@ -687,6 +693,7 @@ def main():
         psi_consist_weight=args.psi_consist_weight,
         psi_h_var_weight=args.psi_h_var_weight,
         psi_h_cov_weight=args.psi_h_cov_weight,
+        psi_h_ac_buffer=args.psi_h_ac_buffer,
         psi_nontriv_weight=args.psi_nontriv_weight,
         psi_nontriv_eps=args.psi_nontriv_eps,
         flow_enabled=args.flow,

@@ -66,6 +66,40 @@ class SelfAttention(nn.Module):
         return self.out(y)
 
 
+class AttnPool(nn.Module):
+    """可学习 query 的注意力池化（math.md §2.2.8.1.2 命题 A）：替代 token 均值池化读出。
+
+    单头、无额外投影（k=v=输入 token，仅 1 个可学习 query，新增参数 d 个）：
+        α_l = softmax(qᵀ k_l / √d)，  pool = Σ_l α_l v_l
+    数学上是均值池化（α≡1/L）向「数据依赖 softmax 权重」的放松：把权重集中到跨样本
+    差异大的位置，恢复被 1/L（最坏 1/L²）稀释的读出方差（命题 A）。softmax 光滑 ⇒
+    读出映射 C^∞，保持 Z 全程连续（§2.6）、不引入量化瓶颈；输出 [B,d] 契约不变。
+
+    GPU 上走 F.scaled_dot_product_attention ⇒ 自动分派 FlashAttention / Memory-Efficient
+    Attention（与 SelfAttention 同一内核），CPU 有 math 回退，tiny 冒烟可用 ✅。
+    pad_mask: [B, L] bool，True=该位置允许被注意（文本 pad 感知池化用）。
+    """
+
+    def __init__(self, dim):
+        super().__init__()
+        self.dim = dim
+        # 小 std 初始化：起步 softmax 近均匀（≈mean-pool 的平滑推广），训练中锐化。
+        self.query = nn.Parameter(torch.randn(dim) * 0.02)
+        self.scale = dim ** -0.5
+
+    def forward(self, x, pad_mask=None):
+        B, L, _ = x.shape
+        q = self.query.reshape(1, 1, 1, self.dim).expand(B, 1, 1, self.dim)  # [B,1,1,d]
+        k = x.unsqueeze(1)   # [B,1,L,d]
+        v = x.unsqueeze(1)   # [B,1,L,d]
+        attn_mask = None
+        if pad_mask is not None:
+            # SDPA bool mask：True=允许注意；形状 [B,1,1,L]，broadcast 到单头。
+            attn_mask = pad_mask.unsqueeze(1).unsqueeze(1)
+        y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, scale=self.scale)
+        return y.squeeze(1).squeeze(1)  # [B, d]
+
+
 class TransformerBlock(nn.Module):
     """Pre-LN 自注意力块：残差 + 多头注意力 + 残差 + MLP。"""
 
@@ -377,7 +411,8 @@ class ImageEncoder(nn.Module):
                  freeze_vision=True, rho_compress=False, rho_head_dim=64,
                  rho_beta=0.1, rho_eps=0.0, rho_eps_z=0.0, rho_eps_keep=0.02,
                  rho_b_a=1.0, rho_b_c=0.5, rho_b_min=0.0, rho_b_max=4.0,
-                 rho_eps_keep_modal=0.0, grad_checkpoint=False, shared_encoder=None):
+                 rho_eps_keep_modal=0.0, grad_checkpoint=False, shared_encoder=None,
+                 readout_pool="mean"):
         super().__init__()
         hidden_dim = hidden_dim or dim
         self.frontend = image_frontend
@@ -402,6 +437,8 @@ class ImageEncoder(nn.Module):
             else build_backbone(backbone, hidden_dim, heads, depth, mlp_ratio, attn_layers, grad_checkpoint)
         )
         self.head = nn.Linear(hidden_dim, dim) if hidden_dim != dim else nn.Identity()
+        # 读出池化（§2.2.8.1.2 命题 A）：attn 用可学习 query + SDPA 替代均值池化，恢复读出方差。
+        self.attn_pool = AttnPool(dim) if readout_pool == "attn" else None
         # token 层 ρ 压缩（§2.6）：私有记忆 M，图像模态一份。
         self.rho_compressor = (
             RhoCompressor(hidden_dim, rho_head_dim, rho_beta, rho_eps, rho_eps_z,
@@ -424,9 +461,12 @@ class ImageEncoder(nn.Module):
             tokens, self.last_keep, self.last_rho, self.last_b = self.rho_compressor(tokens, self.mask_token, active=rho_active)
         if mask is not None:  # mask: [B,N] bool，True 处替换为 mask_token。
             tokens = torch.where(mask.unsqueeze(-1), self.mask_token, tokens)
-        # B″-2：无 CLS，主干输入即纯 token + 位置编码；readout = L2 归一化的 token 均值池化。
+        # B″-2：无 CLS，主干输入即纯 token + 位置编码；readout = L2 归一化的池化读出。
+        # 命题 A（§2.2.8.1.2）：默认 mean-pool；readout_pool="attn" 时换可学习 query 注意力池化，
+        # 恢复被 1/L 稀释的读出方差（softmax 光滑保 Z 连续，[B,d] 契约不变）。
         h = self.head(self.encoder(tokens + self.pos_embed))  # [B, N, d]
-        readout = F.normalize(h.mean(dim=1), dim=-1)           # [B, d]，范数有界化（控制 M 项）
+        pooled = self.attn_pool(h) if self.attn_pool is not None else h.mean(dim=1)
+        readout = F.normalize(pooled, dim=-1)           # [B, d]，范数有界化（控制 M 项）
         return readout, h  # (readout [B,d], tokens [B,N,d])
 
 
@@ -444,7 +484,8 @@ class TextEncoder(nn.Module):
                  rho_compress=False, rho_head_dim=64, rho_beta=0.1,
                  rho_eps=0.0, rho_eps_z=0.0, rho_eps_keep=0.02,
                  rho_b_a=1.0, rho_b_c=0.5, rho_b_min=0.0, rho_b_max=4.0,
-                 rho_eps_keep_modal=0.0, embed_factor=0, grad_checkpoint=False, shared_encoder=None):
+                 rho_eps_keep_modal=0.0, embed_factor=0, grad_checkpoint=False, shared_encoder=None,
+                 readout_pool="mean"):
         super().__init__()
         hidden_dim = hidden_dim or dim
         # 词嵌入低秩分解（§2.2.7，ALBERT factorized embedding）：V×H → V×F + F×H。
@@ -464,6 +505,8 @@ class TextEncoder(nn.Module):
             else build_backbone(backbone, hidden_dim, heads, depth, mlp_ratio, attn_layers, grad_checkpoint)
         )
         self.head = nn.Linear(hidden_dim, dim) if hidden_dim != dim else nn.Identity()
+        # 读出池化（§2.2.8.1.2 命题 A）：attn 用可学习 query + SDPA 替代均值池化；pad 感知。
+        self.attn_pool = AttnPool(dim) if readout_pool == "attn" else None
         # token 层 ρ 压缩（§2.6）：私有记忆 M，文本模态一份。
         self.rho_compressor = (
             RhoCompressor(hidden_dim, rho_head_dim, rho_beta, rho_eps, rho_eps_z,
@@ -483,12 +526,18 @@ class TextEncoder(nn.Module):
             x = self.embed_proj(x)  # 低秩分解：F → H
         if self.rho_compressor is not None:  # 先写后压：embedding 上算 ρ 丢冗余，mask 填充保 L
             x, self.last_keep, self.last_rho, self.last_b = self.rho_compressor(x, self.mask_embed, active=rho_active)
-        # B″-2：无 CLS，主干输入即纯 token + 位置编码；readout = L2 归一化的（pad 感知）均值池化。
+        # B″-2：无 CLS，主干输入即纯 token + 位置编码；readout = L2 归一化的（pad 感知）池化读出。
+        # 命题 A（§2.2.8.1.2）：默认 mean-pool；readout_pool="attn" 时换可学习 query 注意力池化
+        # （pad 感知：pad 位置经 attn_mask 屏蔽），恢复被 1/L 稀释的读出方差。
         h = self.head(self.encoder(x + self.pos_embed[:, : x.size(1)]))  # [B, L, d]
         if pad_id is not None:
-            valid = (ids != pad_id).unsqueeze(-1).to(h.dtype)  # [B, L, 1]
-            pooled = (h * valid).sum(dim=1) / valid.sum(dim=1).clamp_min(1.0)
+            valid = (ids != pad_id)  # [B, L] bool，True=有效 token
+            if self.attn_pool is not None:
+                pooled = self.attn_pool(h, pad_mask=valid)
+            else:
+                v = valid.unsqueeze(-1).to(h.dtype)  # [B, L, 1]
+                pooled = (h * v).sum(dim=1) / v.sum(dim=1).clamp_min(1.0)
         else:
-            pooled = h.mean(dim=1)
+            pooled = self.attn_pool(h) if self.attn_pool is not None else h.mean(dim=1)
         readout = F.normalize(pooled, dim=-1)  # [B, d]，范数有界化
         return readout, h

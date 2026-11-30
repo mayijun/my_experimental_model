@@ -24,6 +24,7 @@
 import torch
 import torch.nn as nn
 
+from .encoder import AttnPool
 from .psco import make_contractive_a, associative_scan, fixed_point
 
 
@@ -35,9 +36,13 @@ class PsiLayer(nn.Module):
     前向 = 瞬态段（m 步完整算子，含门控 + 残差）+ 渐近段（N 步线性骨架并行扫描）。
     """
 
-    def __init__(self, dim, transient_steps=2, scan_steps=16, delta=0.05, gamma=0.10, residual="none"):
+    def __init__(self, dim, transient_steps=2, scan_steps=16, delta=0.05, gamma=0.10, residual="none",
+                 readout_pool="mean"):
         super().__init__()
         self.dim = dim
+        # 命题 A（§2.2.8.1.2）：h=H(Z) 的池化默认 mean；readout_pool="attn" 时换可学习 query
+        # 注意力池化，恢复被 1/L 稀释的 h 信号方差（infer_h 继承读出塌缩的根因）。
+        self.attn_pool = AttnPool(dim) if readout_pool == "attn" else None
         self.transient_steps = transient_steps   # 瞬态段串行步数 m
         self.scan_steps = scan_steps             # 渐近段并行扫描步数 N
         self.delta = delta                       # 谱夹层下界 δ
@@ -64,8 +69,13 @@ class PsiLayer(nn.Module):
         self.readout = nn.Linear(dim, dim)
 
     def infer_h(self, z):
-        """z: [B, L, d] → h: [B, d]（沿序列池化）。"""
-        return self.h_proj(z.mean(dim=1))
+        """z: [B, L, d] → h: [B, d]（沿序列池化）。
+
+        命题 A：默认均值池化；readout_pool="attn" 时用可学习 query 注意力池化，
+        使 h 的跨样本方差不被 1/L（最坏 1/L²）稀释，防线 4 获得非零逃逸信号。
+        """
+        pooled = self.attn_pool(z) if self.attn_pool is not None else z.mean(dim=1)
+        return self.h_proj(pooled)
 
     def linear_coeffs(self, h):
         """h: [B, d] → a_h ∈ (δ,1-γ)、b_h、g_change ∈ (0,1)，均 [B, d]。"""

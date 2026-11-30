@@ -55,6 +55,7 @@ class MultimodalJEPA(nn.Module):
             rho_eps=cfg.rho_eps, rho_eps_z=cfg.rho_eps_z, rho_eps_keep=cfg.rho_eps_keep, rho_eps_keep_modal=cfg.rho_eps_keep_modal,
             rho_b_a=cfg.rho_b_a, rho_b_c=cfg.rho_b_c, rho_b_min=cfg.rho_b_min, rho_b_max=cfg.rho_b_max,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_online,
+            readout_pool=cfg.readout_pool,
         )
         self.text_online = TextEncoder(
             vocab_size, length, cfg.dim, cfg.heads, cfg.depth, cfg.mlp_ratio,
@@ -64,6 +65,7 @@ class MultimodalJEPA(nn.Module):
             rho_b_a=cfg.rho_b_a, rho_b_c=cfg.rho_b_c, rho_b_min=cfg.rho_b_min, rho_b_max=cfg.rho_b_max,
             embed_factor=cfg.embed_factor,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_online,
+            readout_pool=cfg.readout_pool,
         )
 
         # —— 编码（目标，EMA、stop-gradient）——
@@ -77,6 +79,7 @@ class MultimodalJEPA(nn.Module):
             rho_eps=cfg.rho_eps, rho_eps_z=cfg.rho_eps_z, rho_eps_keep=cfg.rho_eps_keep, rho_eps_keep_modal=cfg.rho_eps_keep_modal,
             rho_b_a=cfg.rho_b_a, rho_b_c=cfg.rho_b_c, rho_b_min=cfg.rho_b_min, rho_b_max=cfg.rho_b_max,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_target,
+            readout_pool=cfg.readout_pool,
         )
         self.text_target = TextEncoder(
             vocab_size, length, cfg.dim, cfg.heads, cfg.depth, cfg.mlp_ratio,
@@ -86,6 +89,7 @@ class MultimodalJEPA(nn.Module):
             rho_b_a=cfg.rho_b_a, rho_b_c=cfg.rho_b_c, rho_b_min=cfg.rho_b_min, rho_b_max=cfg.rho_b_max,
             embed_factor=cfg.embed_factor,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_target,
+            readout_pool=cfg.readout_pool,
         )
         self.image_target.load_state_dict(self.image_online.state_dict())
         self.text_target.load_state_dict(self.text_online.state_dict())
@@ -150,7 +154,8 @@ class MultimodalJEPA(nn.Module):
         # —— PSCO 状态依赖收缩算子（§3.7.3）：共享 Z 上的自映射，防塌缩 ——
         self.psi_layer = (
             PsiLayer(cfg.dim, cfg.psi_transient_steps, cfg.psi_scan_steps,
-                     cfg.psi_delta, cfg.psi_gamma, cfg.psi_residual)
+                     cfg.psi_delta, cfg.psi_gamma, cfg.psi_residual,
+                     readout_pool=cfg.readout_pool)
             if cfg.psi_enabled else None
         )
 
@@ -162,16 +167,24 @@ class MultimodalJEPA(nn.Module):
             if cfg.flow_enabled else None
         )
 
-        # —— 有效 batch 反塌缩统计缓冲（§2.2.8）：跨 grad_accum microbatch 累积对齐投影，
+        # —— 有效 batch 反塌缩统计缓冲（§2.2.8）：跨 grad_accum microbatch 累积，
         #    由 train.py 每 optimizer step 重置（_reset_ac_buffer），forward_losses 读写。
         #    仅存 detach 后的小张量（[B, d]），不入 state_dict、不参与 DDP 同步 ——
+        #    _ac_buf_{i,t}：对齐投影（原实装）；_ac_buf_h_{i,t}：算子层 h（命题 B，§2.2.8 实现补强第 5 条）。
         self._ac_buf_i: list = []
         self._ac_buf_t: list = []
+        self._ac_buf_h_i: list = []
+        self._ac_buf_h_t: list = []
 
     def _reset_ac_buffer(self):
-        """清空跨 microbatch 的对齐投影缓冲（每个 optimizer step 开始时调用）。"""
+        """清空跨 microbatch 的反塌缩统计缓冲（每个 optimizer step 开始时调用）。
+
+        对齐投影（_ac_buf_{i,t}）与算子层 h（_ac_buf_h_{i,t}，命题 B）同窗口、同语义。
+        """
         self._ac_buf_i = []
         self._ac_buf_t = []
+        self._ac_buf_h_i = []
+        self._ac_buf_h_t = []
 
     def forward(self, img, txt, pad_id=None, mask_id=None, step=None, total_steps=None, mode="pretrain"):
         """训练前向。mode="pretrain"：编码→对齐/推理→解码（§2-§5）；
