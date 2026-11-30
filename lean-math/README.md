@@ -33,6 +33,7 @@
 | `LeanMath/SpectralAntiCollapse.lean` | §2.2.10 **一般反塌缩机制（谱势族）**：把现行全部二阶 / 谱反塌缩正则统一为特例——谱势 $\rho$（非负 / 唯一零点在 $1$ / $\rho(0)>0$ / 连续）⇒ 一般损失 $L_\rho=\sum_i\rho(\lambda_i)$ 非负、$L_\rho=0\Leftrightarrow$ 谱全 $1$（各向同性满秩）、塌缩 $\Rightarrow L_\rho\ge\rho(0)>0$；Bures $(\sqrt s-1)^2$ 与谱高斯 $(s-1)^2$ 是实例还原；主桥接：可对角化协方差 $\Rightarrow L_\rho=0\Leftrightarrow C=I\Leftrightarrow$ gauss$=0\land$cov$=0\Rightarrow$ var$=0$（统一并严格加强二阶族） |
 | `LeanMath/GeneralizedSpectralAntiCollapse.lean` | §2.2.11 **反塌缩分类、可替代性边界与更一般机制（广义谱势族 GSP）**：沿「作用对象 / 统计阶数 / 目标集 / 所防塌缩类型」四轴分类；谱势族可替代 var/gauss/cov/Bures/log-det（零集等价或蕴含）、不能替代全分布匹配 / 算子谱夹层 / 锚点 / 结构（有限 batch witness）；GSP $(\varphi,\mathrm{healthy})$ 把谱势族（点目标 $\{1\}$）与算子夹层（区间目标 $[\delta,1-\gamma]$）统一为特例，两实例零集互不蕴含 ⇒ GSP 为真推广；连续 $\varphi$ 保 $Z$ 连续、GPU 仅一次 eigvalsh |
 | `LeanMath/KernelFullDistribution.lean` | §2.2.12 **从二阶谱到全分布（核技巧 / 核均值嵌入 / MMD）**：线性核 Gram 谱 = 协方差谱（Sylvester）⇒ 协方差 / 谱势族 / GSP 只到二阶；换非线性特征核（Gaussian RBF 为特征核 ⇒ 均值嵌入单射 ⇒ 匹配核均值 = 匹配全分布，Bochner + Fourier 唯一性为 prose）；MMD² 为核 Gram 上纯二次型，GPU 友善（一次 matmul + 逐元素 exp，无需 SVD）、连续核保 $Z$ 连续。Lean 核心：线性核 MMD 只看均值；存在均值与方差都相同（=0/1）但 Gaussian 核 MMD²>0 的 witness——核机制严格强于二阶，闭式经 Bernoulli 有理界归约到 `norm_num` |
+| `LeanMath/KernelSpectralPotential.lean` | §2.2.13 **从二阶谱到全分布谱（核 Gram 谱势族）**：把**同一个**谱势 $\rho$（`SpectralAntiCollapse.SpectralPotential`）从协方差谱搬到中心化核 Gram $K_c=(I-J)K(I-J)$ 的谱上，得 $L_\rho^k=\sum_i\rho(\lambda_i(K_c^k/n))$。机器验证两层恢复：迹层面 $\operatorname{tr}(K_c^{\text{lin}})=n\cdot\operatorname{Var}$（一般 $n$，`linear_kernel_trace_eq_n_variance`），特征多项式层面 Sylvester `charpoly_mul_comm'` 给出 $A_cA_c^\top$ 与 $A_c^\top A_c$ 非零谱相同（一般 $d$，`linear_gram_covariance_charpoly_same_nonzero`）⇒ 线性核退化为 GSP / 二阶。witness（均值 0 方差 1 相同）：二阶谱迹（/n）相同（`witness_second_order_trace_equal`）但 Gaussian 核谱迹不同（`witness_gauss_trace_X_lt_Y`，仅需 `Real.exp_lt_one_iff`，无需 Bernoulli 界）⇒ 核谱势族严格强于二阶谱势族；谱势只依赖谱多重集（`kernelSpectralPenalty_permutation_invariant`）；GPU 与 GSP 同路径（一次 matmul + 逐元素 op + 一次 eigvalsh），连续核保 $Z$ 连续 |
 | `LeanMath/TemporalHierarchy.lean` | §3.11–§3.14 时间分层与隐式时间轴：慢 / 快谱分离单调性、跨步幂加法性、跨步保收缩、不动点跨步不变性、序列输入注入递推闭式（$Z$ 隐式时间轴）、慢特征保护 / 快特征自反馈、ZHierarchy 逐维软门控（GPU 并行 + 保收缩 + 保谱夹层） |
 
 ## 形式化结果 ↔ math.md 命题对照
@@ -473,6 +474,25 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | 证明工具：Bernoulli 有理界（把 `Real.exp` 比较化为有理比较，交给 `norm_num`） | `exp_ge_bernoulli` / `exp_le_bernoulli` / `pow_mono` | §2.2.12.4（证明技巧） |
 
 关键：**协方差只到二阶，因为它是线性特征图 $\phi(x)=x$ 的 Gram**——由 Sylvester 恒等式（`Matrix.charpoly_mul_comm'`），线性核 Gram 的谱 = 协方差的谱，故谱势族 / GSP 作用在线性核上 = 作用在协方差上 = 二阶约束。把线性核换成**非线性特征核**（Gaussian RBF 为特征核 ⇒ 核均值嵌入 $\mu_{\mathbb P}=\mathbb E[\phi(X)]$ 单射 ⇒ 匹配核均值 = 匹配全分布），就迈出了从二阶到全分布的一步；可计算证人是 $\mathrm{MMD}^2=\|\mu_{\mathbb P}-\mu_{\mathbb Q}\|_{\mathcal H}^2$，在经验分布上退化为核 Gram 上的纯二次型。Lean 证明的核心是**区分方向**（二阶不可区分的两 batch 被 Gaussian 核 MMD 区分）；**完备方向**（特征核 ⇒ 均值嵌入单射 ⇒ 全分布）依赖 Bochner 定理与 Fourier 唯一性，以 prose 记录（§2.2.12.5，与本 README「问题 4」同口径，不夸大为 Lean 已证）。与 GSP 的关系：GSP 是「单矩阵谱 → 固定目标集」，线性核谱 = 协方差谱故 GSP 在线性核上 = 二阶；Gaussian 核 MMD 是**向外的下一步**（轴 A3），与 GSP 互补而非包含。GPU 友善性：Gram = 一次 matmul + 逐元素 exp，MMD 为独立张量收缩，batch 全并行、无需 SVD，连续核保持 $Z$ 连续性契约、不引入量化瓶颈；切换核 / 目标只是 config，三档（tiny / small / large）共用同一实现。
+
+### 25. 从二阶谱到全分布谱：核 Gram 谱势族（§2.2.13）
+
+`LeanMath/KernelSpectralPotential.lean`（命名空间 `KernelSpectralPotential`，`import Mathlib` / `LeanMath.SpectralAntiCollapse` / `LeanMath.KernelFullDistribution`）把 §2.2.10 的**谱势族模板本身**从协方差谱推广到**中心化核 Gram 谱**——用**同一个**谱势 $\rho$，只换被作用谱的矩阵（`lake build` 通过、无 `sorry` / 无新增公理）：
+
+| 断言 | 定理 | math.md |
+|------|------|---------|
+| 中心化核 Gram $K_c=(I-J)K(I-J)$ 与核谱迹 $\operatorname{tr}(K_c)=\sum_i(K_c)_{ii}$（谱的一阶幂和，只依赖谱） | `kernelGram` / `centeredKernelGram` / `kernelGramTrace` | §2.2.13 |
+| 一般恒等式 $\operatorname{tr}(K_c)=\sum_i k(x_i,x_i)-\tfrac1n\sum_{i,j}k(x_i,x_j)$ | `kernelGramTrace_eq` | §2.2.13.1 |
+| **恢复（迹层面，一般 $n$）**：$\operatorname{tr}(K_c^{\text{lin}})=n\cdot\operatorname{Var}$ ⇒ 线性核谱迹是二阶量 | `linear_kernel_trace_eq_n_variance` | §2.2.13.1 |
+| **恢复（特征多项式层面，一般 $d$）**：Sylvester `charpoly_mul_comm'` ⇒ $A_cA_c^\top$ 与 $A_c^\top A_c$ 特征多项式只差 $X$ 的幂 ⇒ 非零谱相同 | `linear_gram_covariance_charpoly_same_nonzero` | §2.2.13.1 |
+| 核谱势族定义：复用 `SpectralAntiCollapse.SpectralPotential` 的 $\rho$ 与 `spectralPenalty`，作用在 $K_c^k$ 的谱上 | `kernelSpectralPenalty` | §2.2.13 |
+| 谱势只依赖谱多重集（置换特征值不变，坐标无关） | `kernelSpectralPenalty_permutation_invariant` | §2.2.13 |
+| witness 二阶谱迹（/n）相同：$\operatorname{tr}(K_c^{\text{lin}})(X)/2=\operatorname{tr}(K_c^{\text{lin}})(Y)/6=1$ | `witness_second_order_trace_equal` | §2.2.13.2 |
+| witness Gaussian 核谱迹闭式：$\operatorname{tr}(K_c^{\text{gauss}})(X)=1-e^{-2}$，$\operatorname{tr}(K_c^{\text{gauss}})(Y)=\tfrac{11}{3}-\tfrac23 e^{-9/2}-e^{-2}-2e^{-1/2}$ | `witness_gauss_trace_X` / `witness_gauss_trace_Y` | §2.2.13.2 |
+| 关键严格不等式：$e^{-9/2}+3e^{-1/2}<4$（仅需 `Real.exp_lt_one_iff`，**无需** Bernoulli 界） | `exp_bound_for_trace` | §2.2.13.2 |
+| **主结论**：二阶谱迹相同但 Gaussian 核谱迹不同 ⇒ 核谱势族严格强于二阶谱势族 / GSP | `witness_gauss_trace_X_lt_Y` / `witness_kernel_spectral_strictly_stronger` | §2.2.13.2 |
+
+与 §2.2.12 的分工：§2.2.12 用 **MMD**（核 Gram 的二次型 = 核均值嵌入距离，分布的**均值**摘要）证明核机制强于二阶；本节用**核 Gram 的谱**（分布形状的**谱**摘要）证明同一个谱势模板本身可以从二阶谱推广到全分布谱。两层恢复（迹 + 特征多项式）把「线性核 ⇒ 退化为 GSP」从 prose 落到了 Lean 里。证明技巧上，本节 witness 的严格不等式只需 `Real.exp_lt_one_iff`（$a>0\Rightarrow e^{-a}<1$）+ `linarith`，比 §2.2.12 的 MMD 证明（需 Bernoulli 有理界）更简单。诚实边界：特征核 ⇒ 谱携带全分布信息仍为 prose（Bochner，同问题 4 口径）；核谱势与核 MMD 是全分布的两种不同摘要，互补不互推，都保 $Z$ 连续；GPU 与 GSP 同路径（一次 matmul + 逐元素 op + 一次 eigvalsh），切换核 / $\rho$ 只是 config，三档共用实现。
 
 ## 数值校验结果
 

@@ -1,0 +1,236 @@
+/-
+# 全分布谱势族：把谱势族从协方差谱（二阶）推广到中心化核 Gram 谱（全分布）
+
+## 对照 math.md §2.2.13
+
+继 §2.2.12（核技巧 / MMD 证明核机制严格强于二阶）之后，本节把 **谱势族** 这个
+反塌缩模板本身从「协方差谱」推广到「中心化核 Gram 谱」——即用**同一个**谱势 ρ，
+作用对象从协方差 C 的谱换成中心化核 Gram K_c 的谱：
+
+    L_ρ^k(X) = Σ_i ρ(λ_i(K_c^k / n))
+
+要点：
+1. **线性核恢复 GSP**：k 取线性核时，中心化线性 Gram K_c^lin 的非零谱 = 协方差 C 的谱
+   （Sylvester 恒等式 `Matrix.charpoly_mul_comm'`；迹层面由一般恒等式给出
+   K_c^lin/n 的迹 = 方差），故 L_ρ^lin 退化为二阶 GSP。
+2. **严格强于二阶**：存在两 batch，均值、方差（=全部二阶统计）完全相同，故任何二阶谱势
+   取值相同；但中心化 **Gaussian** 核 Gram 的迹不同 ⇒ 核谱势可区分。核为特征核时，K_c
+   谱携带全分布信息，故这是从二阶到全分布的谱形式推广。
+3. **GPU 友善**：K_c = (I−J)K(I−J) 由一次 matmul + 逐元素 op 得到；谱势只需一次
+   `eigvalsh`（与 GSP 同路径）；连续核保 Z 连续，不引入量化瓶颈。
+
+`lake build` 通过、无 sorry / 无新增公理。
+-/
+
+import Mathlib
+import LeanMath.SpectralAntiCollapse
+import LeanMath.KernelFullDistribution
+
+open BigOperators Finset Real
+
+namespace KernelSpectralPotential
+
+/- ======================================================================== -/
+-- 0. 中心化核 Gram 与核谱迹（纯 ℝ 代数，不依赖谱定理 / 测度论）
+/- ======================================================================== -/
+
+/-- 核 Gram：K_{ij} = k(X_i, X_j)。 -/
+def kernelGram (k : ℝ → ℝ → ℝ) {n : ℕ} (X : Fin n → ℝ) : Fin n → Fin n → ℝ :=
+  fun i j => k (X i) (X j)
+
+/-- 行均值 m_i = (1/n) Σ_j k(X_i, X_j)。 -/
+noncomputable def rowMean (k : ℝ → ℝ → ℝ) {n : ℕ} (X : Fin n → ℝ) (i : Fin n) : ℝ :=
+  (∑ j : Fin n, k (X i) (X j)) / (n : ℝ)
+
+/-- 全局均值 m̄ = (1/n²) Σ_{i,j} k(X_i, X_j)。 -/
+noncomputable def grandMean (k : ℝ → ℝ → ℝ) {n : ℕ} (X : Fin n → ℝ) : ℝ :=
+  (∑ i : Fin n, ∑ j : Fin n, k (X i) (X j)) / ((n : ℝ) * (n : ℝ))
+
+/-- 中心化核 Gram：K_c = (I−J) K (I−J)，即
+    (K_c)_{ij} = k(X_i,X_j) − m_i − m_j + m̄。 -/
+noncomputable def centeredKernelGram (k : ℝ → ℝ → ℝ) {n : ℕ} (X : Fin n → ℝ) :
+    Fin n → Fin n → ℝ :=
+  fun i j => kernelGram k X i j - rowMean k X i - rowMean k X j + grandMean k X
+
+/-- 核谱迹 = Σ_i (K_c)_{ii} = 谱的一阶幂和（不依赖基，只依赖谱）。 -/
+noncomputable def kernelGramTrace (k : ℝ → ℝ → ℝ) {n : ℕ} (X : Fin n → ℝ) : ℝ :=
+  ∑ i : Fin n, centeredKernelGram k X i i
+
+/- ======================================================================== -/
+-- 1. 迹的一般化简：tr(K_c) = Σ_i k(X_i,X_i) − (1/n) Σ_{i,j} k(X_i,X_j)
+/- ======================================================================== -/
+
+/-- 纯代数化简：Σ_i (a i − b i − b i + c) = Σ a i − 2·Σ b i + n·c。 -/
+lemma sum_double_centering {n : ℕ} (a b : Fin n → ℝ) (c : ℝ) :
+    (∑ i : Fin n, (a i - b i - b i + c)) =
+      (∑ i : Fin n, a i) - 2 * (∑ i : Fin n, b i) + (n : ℝ) * c := by
+  simp [Finset.sum_sub_distrib, Finset.sum_add_distrib, Finset.sum_const]
+  <;> ring
+
+/-- Σ_i m_i = n · m̄。 -/
+lemma sum_rowMean_eq (k : ℝ → ℝ → ℝ) {n : ℕ} (X : Fin n → ℝ) (hn : 0 < n) :
+    (∑ i : Fin n, rowMean k X i) = (n : ℝ) * grandMean k X := by
+  have hn' : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr hn.ne'
+  simp only [rowMean, grandMean]
+  rw [← Finset.sum_div]
+  field_simp [hn'] <;> ring
+
+/-- 一般恒等式：tr(K_c) = Σ_i K_{ii} − (1/n) Σ_{i,j} K_{ij}。 -/
+theorem kernelGramTrace_eq (k : ℝ → ℝ → ℝ) {n : ℕ} (X : Fin n → ℝ) (hn : 0 < n) :
+    kernelGramTrace k X =
+      (∑ i : Fin n, k (X i) (X i)) - (1 : ℝ) / (n : ℝ) * (∑ i : Fin n, ∑ j : Fin n, k (X i) (X j)) := by
+  have hn' : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr hn.ne'
+  have hsumrow : (∑ i : Fin n, rowMean k X i) = (n : ℝ) * grandMean k X :=
+    sum_rowMean_eq k X hn
+  simp only [kernelGramTrace, centeredKernelGram, kernelGram]
+  rw [sum_double_centering (a := fun i => k (X i) (X i)) (b := rowMean k X) (c := grandMean k X),
+      hsumrow]
+  simp only [grandMean]
+  field_simp [hn'] <;> ring
+
+/- ======================================================================== -/
+-- 2. 恢复定理（迹层面，一般）：线性核的中心化 Gram 迹 = n · 方差 ⇒ 二阶
+/- ======================================================================== -/
+
+/-- 线性核行均值 = X_i · μ（μ = 均值）。 -/
+lemma linear_rowMean_eq (n : ℕ) (X : Fin n → ℝ) (hn : 0 < n) (i : Fin n) :
+    rowMean KernelFullDistribution.linKer X i =
+      X i * KernelFullDistribution.mean1D n X := by
+  have hn' : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr hn.ne'
+  simp only [rowMean, KernelFullDistribution.linKer, KernelFullDistribution.mean1D]
+  rw [← Finset.mul_sum]
+  field_simp [hn'] <;> ring
+
+/-- 线性核全局均值 = μ²。 -/
+lemma linear_grandMean_eq (n : ℕ) (X : Fin n → ℝ) (hn : 0 < n) :
+    grandMean KernelFullDistribution.linKer X =
+      (KernelFullDistribution.mean1D n X) ^ 2 := by
+  have hn' : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr hn.ne'
+  have hmean : (∑ i : Fin n, X i * KernelFullDistribution.mean1D n X) =
+      KernelFullDistribution.mean1D n X * (∑ i : Fin n, X i) := by
+    rw [← Finset.sum_mul, mul_comm]
+  simp only [grandMean, KernelFullDistribution.linKer]
+  rw [← Fintype.sum_mul_sum]
+  simp only [KernelFullDistribution.mean1D]
+  field_simp [hn'] <;> ring
+
+/-- 中心化线性 Gram 对角元 = (X_i − μ)²。 -/
+lemma linear_centered_diag (n : ℕ) (X : Fin n → ℝ) (hn : 0 < n) (i : Fin n) :
+    centeredKernelGram KernelFullDistribution.linKer X i i =
+      (X i - KernelFullDistribution.mean1D n X) ^ 2 := by
+  simp only [centeredKernelGram, kernelGram, KernelFullDistribution.linKer]
+  rw [linear_rowMean_eq n X hn i, linear_grandMean_eq n X hn]
+  <;> ring
+
+/-- 恢复定理（迹层面，一般 n）：中心化线性 Gram 的迹 = n · 方差。
+    即线性核的谱势（取迹这一谱统计量）恰好是二阶量——恢复谱势族在协方差上的口径。 -/
+theorem linear_kernel_trace_eq_n_variance (n : ℕ) (X : Fin n → ℝ) (hn : 0 < n) :
+    kernelGramTrace KernelFullDistribution.linKer X =
+      (n : ℝ) * KernelFullDistribution.variance1D n X := by
+  have hn' : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr hn.ne'
+  simp only [kernelGramTrace, KernelFullDistribution.variance1D]
+  field_simp [hn']
+  apply Finset.sum_congr rfl
+  intro i _
+  exact linear_centered_diag n X hn i
+
+/- ======================================================================== -/
+-- 3. 谱势族作用在核 Gram 谱上（同一个 SpectralPotential ρ）
+/- ======================================================================== -/
+
+/-- 核谱势：把谱势 ρ 作用在中心化核 Gram 的谱 lam 上（lam 为 K_c 的特征值，
+    与 SpectralAntiCollapse 完全相同的 `spectralPenalty`；lam 作为数据传入，
+    与该文件把「可对角化 / 谱」作为前提的风格一致）。
+    线性核 ⇒ lam 非零部分 = 协方差谱（见 §2 与 charpoly 定理）⇒ 退化为 GSP。 -/
+def kernelSpectralPenalty (sp : SpectralAntiCollapse.SpectralPotential)
+    {n : ℕ} (lam : Fin n → ℝ) : ℝ :=
+  SpectralAntiCollapse.spectralPenalty sp lam
+
+/-- 核谱势只依赖谱的多重集：置换特征值不改变损失（谱函数的坐标无关性）。 -/
+theorem kernelSpectralPenalty_permutation_invariant
+    (sp : SpectralAntiCollapse.SpectralPotential) {n : ℕ} (lam : Fin n → ℝ)
+    (σ : Equiv.Perm (Fin n)) :
+    kernelSpectralPenalty sp (lam ∘ σ) = kernelSpectralPenalty sp lam := by
+  simp only [kernelSpectralPenalty, SpectralAntiCollapse.spectralPenalty, Function.comp_apply]
+  exact Equiv.sum_comp σ (fun i => sp.ρ (lam i))
+
+/- ======================================================================== -/
+-- 4. Sylvester：中心化线性 Gram 与协方差特征多项式相同（非零谱一致）
+/- ======================================================================== -/
+
+/-- Sylvester 恢复：对任意 batch 矩阵 A_c（n×d，行 = 中心化后的样本），中心化线性 Gram
+    A_c·A_cᵀ（n×n）与协方差阵 A_cᵀ·A_c（d×d）的特征多项式只差 X 的幂
+    ⇒ **非零特征值完全相同**。取 d=1 即一维：非零特征值 = A_cᵀA_c = Σ(X_i−μ)² = n·方差，
+    与协方差标量一致；配合 `linear_kernel_trace_eq_n_variance`（迹层面），这是
+    「线性核谱 = 协方差谱」在特征多项式层面的机器验证。谱定理的解释见 math.md。 -/
+theorem linear_gram_covariance_charpoly_same_nonzero
+    {n d : ℕ} (A_c : Matrix (Fin n) (Fin d) ℝ) :
+    (Polynomial.X : Polynomial ℝ) ^ Fintype.card (Fin d) * (A_c * A_c.transpose).charpoly =
+    (Polynomial.X : Polynomial ℝ) ^ Fintype.card (Fin n) * (A_c.transpose * A_c).charpoly := by
+  exact Matrix.charpoly_mul_comm' A_c A_c.transpose
+
+/- ======================================================================== -/
+-- 5. Witness：二阶谱势相同，但核谱势（迹）不同 ⇒ 核谱势族严格强于二阶
+/- ======================================================================== -/
+
+/-- 复用 §2.2.12 的 witness：X={−1,1}，Y={−2,1,1,0,0,0}，二者均值 0、方差 1。
+    用 abbrev 使其对 rw 透明（与 KernelFullDistribution 中的定义可直接合一）。 -/
+abbrev witnessX : Fin 2 → ℝ := KernelFullDistribution.witnessX
+abbrev witnessY : Fin 6 → ℝ := KernelFullDistribution.witnessY
+
+/-- 二者二阶（方差 / 线性核谱迹 / n）完全相同：都等于 1。 -/
+theorem witness_second_order_trace_equal :
+    kernelGramTrace KernelFullDistribution.linKer witnessX / (2 : ℝ) =
+    kernelGramTrace KernelFullDistribution.linKer witnessY / (6 : ℝ) := by
+  rw [linear_kernel_trace_eq_n_variance 2 witnessX (by norm_num),
+      linear_kernel_trace_eq_n_variance 6 witnessY (by norm_num),
+      KernelFullDistribution.witnessX_variance_one,
+      KernelFullDistribution.witnessY_variance_one] <;> norm_num
+
+/-- 中心化 Gaussian Gram 在 X 上的迹 = 1 − e⁻²。 -/
+theorem witness_gauss_trace_X :
+    kernelGramTrace KernelFullDistribution.gaussKer witnessX = 1 - Real.exp (-2) := by
+  rw [kernelGramTrace_eq KernelFullDistribution.gaussKer witnessX (by norm_num)]
+  simp [kernelGram, witnessX, KernelFullDistribution.witnessX, KernelFullDistribution.gaussKer,
+        Fin.sum_univ_two] <;> ring
+
+/-- 中心化 Gaussian Gram 在 Y 上的迹 = 11/3 − (2/3)e⁻⁹ᐟ² − e⁻² − 2e⁻¹ᐟ²。 -/
+theorem witness_gauss_trace_Y :
+    kernelGramTrace KernelFullDistribution.gaussKer witnessY =
+      (11 / 3 : ℝ) - (2 / 3 : ℝ) * Real.exp (-(9 / 2 : ℝ))
+      - Real.exp (-2) - 2 * Real.exp (-(1 / 2 : ℝ)) := by
+  rw [kernelGramTrace_eq KernelFullDistribution.gaussKer witnessY (by norm_num)]
+  simp [kernelGram, witnessY, KernelFullDistribution.witnessY, KernelFullDistribution.gaussKer,
+        Fin.sum_univ_six] <;> ring
+
+/-- 关键严格不等式：4 > e⁻⁹ᐟ² + 3·e⁻¹ᐟ²（因 −9/2 < 0、−1/2 < 0，由 Real.exp_lt_one_iff
+    得两个指数都严格 < 1）。无需 Bernoulli 有理界——比 MMD 证明更简单。 -/
+lemma exp_bound_for_trace :
+    Real.exp (-(9 / 2 : ℝ)) + 3 * Real.exp (-(1 / 2 : ℝ)) < 4 := by
+  have h1 : Real.exp (-(9 / 2 : ℝ)) < 1 := Real.exp_lt_one_iff.mpr (by norm_num)
+  have h2 : Real.exp (-(1 / 2 : ℝ)) < 1 := Real.exp_lt_one_iff.mpr (by norm_num)
+  linarith
+
+/-- 主结论：中心化 Gaussian 核 Gram 迹在 X 上严格小于 Y 上。
+    由于迹 = Σ λ_i 是谱的一阶幂和（只依赖谱），这证明 K_c^gauss(X) 与 K_c^gauss(Y)
+    的谱不同 ⇒ 存在谱势（取迹，或任一非平凡 ρ）能区分它们；
+    而二阶谱势（线性核 = 方差）对二者取值相同（witness_second_order_trace_equal）。
+    故**核谱势族严格强于二阶谱势族 / GSP**——迈出到全分布的谱形式推广。 -/
+theorem witness_gauss_trace_X_lt_Y :
+    kernelGramTrace KernelFullDistribution.gaussKer witnessX <
+    kernelGramTrace KernelFullDistribution.gaussKer witnessY := by
+  rw [witness_gauss_trace_X, witness_gauss_trace_Y]
+  have h : (8 / 3 : ℝ) - (2 / 3 : ℝ) * Real.exp (-(9 / 2 : ℝ)) - 2 * Real.exp (-(1 / 2 : ℝ)) > 0 := by
+    have : (4 : ℝ) > Real.exp (-(9 / 2 : ℝ)) + 3 * Real.exp (-(1 / 2 : ℝ)) := exp_bound_for_trace
+    linarith
+  linarith
+
+/-- 综合：X 与 Y 二阶谱迹（/n）相同，但 Gaussian 核谱迹不同。 -/
+theorem witness_kernel_spectral_strictly_stronger :
+    kernelGramTrace KernelFullDistribution.linKer witnessX / (2 : ℝ) =
+      kernelGramTrace KernelFullDistribution.linKer witnessY / (6 : ℝ) ∧
+    kernelGramTrace KernelFullDistribution.gaussKer witnessX ≠
+      kernelGramTrace KernelFullDistribution.gaussKer witnessY := by
+  exact ⟨witness_second_order_trace_equal, ne_of_lt witness_gauss_trace_X_lt_Y⟩
+
+end KernelSpectralPotential

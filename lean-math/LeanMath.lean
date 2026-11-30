@@ -22,5 +22,6 @@ import LeanMath.Uniformity
 import LeanMath.SpectralAntiCollapse
 import LeanMath.GeneralizedSpectralAntiCollapse
 import LeanMath.KernelFullDistribution
+import LeanMath.KernelSpectralPotential
 import LeanMath.DiscreteOperator
 import LeanMath.TemporalHierarchy
