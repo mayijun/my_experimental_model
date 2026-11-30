@@ -162,6 +162,17 @@ class MultimodalJEPA(nn.Module):
             if cfg.flow_enabled else None
         )
 
+        # —— 有效 batch 反塌缩统计缓冲（§2.2.8）：跨 grad_accum microbatch 累积对齐投影，
+        #    由 train.py 每 optimizer step 重置（_reset_ac_buffer），forward_losses 读写。
+        #    仅存 detach 后的小张量（[B, d]），不入 state_dict、不参与 DDP 同步 ——
+        self._ac_buf_i: list = []
+        self._ac_buf_t: list = []
+
+    def _reset_ac_buffer(self):
+        """清空跨 microbatch 的对齐投影缓冲（每个 optimizer step 开始时调用）。"""
+        self._ac_buf_i = []
+        self._ac_buf_t = []
+
     def forward(self, img, txt, pad_id=None, mask_id=None, step=None, total_steps=None, mode="pretrain"):
         """训练前向。mode="pretrain"：编码→对齐/推理→解码（§2-§5）；
         mode="flow"：只训速度场 v_ψ（§4.2(e)），冻结 E_ξ/E_θ，仅 velocity 产生梯度。

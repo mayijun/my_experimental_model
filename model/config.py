@@ -49,9 +49,10 @@ class MJEPAConfig:
     recon_weight: float = 1.0
     cross_weight: float = 0.5   # 硬对齐（双向重建）权重。
     align_weight: float = 0.1   # InfoNCE 软对齐权重。
+    align_warmup_steps: int = 500  # 软对齐权重 warmup：前 N 步把 align_weight 从 0 线性 ramp 到 0.1。动机见 math.md §2.2.8（实测 align 梯度是反塌缩逃逸项 align_var/align_gauss 的 ~1000×，训练首步即把起步退化的 CLS——不同输入 cos≈0.93——锁死在塌缩盆地；warmup 让反塌缩先把表征铺开，再逐步介入对齐）。=0 关闭（恒为 align_weight，旧行为，向后兼容）。
     var_weight: float = 0.1     # VICReg 方差正则（防塌缩，作用在 token 序列上）。
     cov_weight: float = 0.1     # VICReg 协方差正则（作用在 token 序列 Z 上，防维度冗余/低秩塌缩；§2.2.4(c) 补足：原协方差只作用在对齐投影空间）。
-    align_var_weight: float = 0.0  # 对齐投影空间方差正则（§2.2.4(b)）。Lean 已证 gauss=0 ⟹ var=0（AntiCollapseRedundancy.gaussLoss_zero_implies_varianceLoss_zero）：align_gauss 零集 {σ=1} 严格强于 align_var 零集 {σ≥1}，故最优处冗余，默认置零；仅保留 align_gauss（对角）+ align_cov（非对角）。若实测对齐空间深度塌缩恢复慢（gauss 在 σ≈0 处梯度平坦），可调回 0.1–0.3 作梯度兜底（见 math.md §2.2.8 冗余性分析）。
+    align_var_weight: float = 0.5  # 对齐投影空间方差正则（§2.2.4(b)），逃逸项：gauss (σ²-1)² 在 σ≈0 处逃逸梯度 ∝4σ(σ²-1)→0 拉不回塌缩投影，而 var=relu(1-σ) 在 σ<1 处梯度恒为 -1（强逃逸）。Lean 已证 gauss=0 ⟹ var=0，故最优处冗余、但逃逸动力学互补——默认并用。fix6 取 0.2 时 3B 真机仍塌缩（align_std 卡 ~0.02 不动），fix7 提至 0.5 验证是否纯逃逸强度不足（见 math.md §2.2.8 梯度动力学 caveat）。
     align_cov_weight: float = 0.3  # VICReg 协方差正则（惩罚对齐投影维度间协方差，防维度冗余塌缩）。
     cls_readout_weight: float = 0.3  # CLS 读出头锚定（§3.7.3 防线 2）：CLS 预测池化目标 token，给 CLS 非退化锚点。
     # Wang-Isola 均匀性损失（§2.2.9 EBReg/IConE 退化方案）：作用于 [CLS] 对齐嵌入，

@@ -306,6 +306,9 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         optimizer.zero_grad()
         agg_loss = torch.zeros((), device=device)
         parts, stats = {}, {}
+        # 有效 batch 反塌缩统计：清空跨 microbatch 的对齐投影缓冲（见 losses.forward_losses
+        # 与 math.md §2.2.8）；grad_accum 个 microbatch 的投影在此窗口内累积、共享二阶统计。
+        raw._reset_ac_buffer()
         # 梯度累积：grad_accum 个 micro-batch 累加梯度后再 step，等效增大有效 batch。
         for _ in range(grad_accum):
             img, txt = batch_fn()

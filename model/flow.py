@@ -108,9 +108,13 @@ class VelocityField(nn.Module):
         self.head = nn.Linear(dim, dim)  # 速度头（§4.1 Flow 生成）
         if score_enabled:
             # EBReg 反塌缩 score 头（§2.2.9 速度-分数对偶：与速度头共享主干）。
-            # 零初始化使初始 score=0，entropy_max_loss 初始无偏置、DSM 从零学起。
+            # 小非零初始化（std=0.02）：零初始化时 score_head.weight=0，共享主干通过 score_head
+            # 拿到的梯度 = weightᵀ·upstream = 0 → 主干拿不到梯度；主预训 flow_in_pretrain 关闭时
+            # 主干唯一梯度来源就是 score_dsm，故零初始化下主干永远学不起来、score_dsm 钉在 init
+            # 地板（实测 112 步不降）。小非零从 step 0 给主干非零梯度，打破冷启动；score_anchor
+            # 在 S1 门控为 0，故初始 s≈O(0.02) 的小偏置不影响早期，S2 启用前 DSM 已能训出非零 score。
             self.score_head = nn.Linear(dim, dim)
-            nn.init.zeros_(self.score_head.weight)
+            nn.init.normal_(self.score_head.weight, std=0.02)
             nn.init.zeros_(self.score_head.bias)
 
     def _trunk(self, z_t, t, c=None):

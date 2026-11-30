@@ -259,6 +259,24 @@ def curriculum_gates(step, total_steps, cfg):
                 rate=rate_gate, anchor=anchor_gate, new=new_gate, score_anchor=score_anchor_gate)
 
 
+def align_weight_schedule(step, cfg):
+    """软对齐权重 warmup：前 align_warmup_steps 步把 align_weight 从 0 线性 ramp 到目标值。
+
+    实测依据（math.md §2.2.8 梯度动力学 caveat，fix7 梯度诊断）：DINO 软对齐损失对投影器/
+    编码器的梯度范数是反塌缩逃逸项（align_var/align_gauss）的 ~1000×，而编码器初始化时
+    不同输入的 CLS 已 ~0.93 余弦相似（投影 std≈0.06，起步即退化）。故训练首步对齐梯度就
+    把表征锁死在塌缩盆地，逃逸项（即使权重提到 0.5）被完全淹没。warmup 让反塌缩先把表征
+    铺开，再逐步介入对齐——直接攻击测得的梯度失衡。
+    align_warmup_steps=0 时关闭，恒返回 cfg.align_weight（旧行为，向后兼容）；step=None
+    （评估/缺步数）按已收敛处理，返回全权重。
+    """
+    w = float(cfg.align_weight)
+    ws = int(getattr(cfg, "align_warmup_steps", 0))
+    if ws <= 0 or step is None:
+        return w
+    return w * min(1.0, max(0.0, float(step) / float(ws)))
+
+
 def psi_losses(model, img_z, txt_z, img_ctx, txt_ctx, img_tgt, txt_tgt):
     """PSCO 算子（§3.7.3 + §3.7）损失：防塌缩五道 + 推理两目标。
 
@@ -392,6 +410,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
 
     # 跨模态软对齐：锚/新共同参与（正是「新模态向锚对齐」的信号），不按 p_anchor 门控
     align = alignment_loss(model, img_cls, txt_cls)
+    # 软对齐权重 warmup（§2.2.8）：前 align_warmup_steps 步从 0 ramp，让反塌缩先铺开表征。
+    align_w = align_weight_schedule(step, cfg)
     var_i = variance_loss(img_tokens)
     var_t = variance_loss(txt_tokens)
     # —— token 序列 Z 的协方差去相关（§2.2.4(c) 补足）：原协方差只作用在对齐投影空间（CLS），
@@ -408,12 +428,28 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     if model.align is not None or cfg.alignment_method == "infonce":
         align_rep_i = model.embed(img_cls)
         align_rep_t = model.embed(txt_cls)
-        align_var = 0.5 * (variance_loss(align_rep_i) + variance_loss(align_rep_t))
-        align_cov = 0.5 * (covariance_loss(align_rep_i) + covariance_loss(align_rep_t))
-        align_gauss = 0.5 * (gauss_penalty(align_rep_i) + gauss_penalty(align_rep_t))
+        # 有效 batch 统计（math.md §2.2.8 梯度动力学 + 小 batch caveat）：per-microbatch 的
+        # micro-batch B 太小（显存受限下常为 2–3）时，batch 内二阶统计（var/gauss/cov/uniformity）
+        # 估计噪声极大，且 gauss 在 σ≈0 处逃逸梯度消失；grad_accum 只累加梯度、不合并统计，
+        # 故有效 batch 并未真正变大。这里把同一 accum 窗口内**先前** microbatch 的对齐投影
+        # （detach，不回传梯度）与当前 microbatch 的投影（带梯度）拼接，在
+        # B_eff = 窗口内累计样本数上估计统计量——当前样本获得基于更大样本的反塌缩梯度
+        # （与 BatchNorm 同语义：统计量跨样本共享、梯度只回传当前样本）。
+        # 缓冲由 train.py 在每个 optimizer step 开始时 _reset_ac_buffer() 清空；
+        # grad_accum=1 时缓冲恒空，退化为原 per-microbatch 行为（向后兼容）。
+        buf_i = getattr(model, "_ac_buf_i", None) or []
+        buf_t = getattr(model, "_ac_buf_t", None) or []
+        pool_i = torch.cat([*buf_i, align_rep_i], dim=0) if buf_i else align_rep_i
+        pool_t = torch.cat([*buf_t, align_rep_t], dim=0) if buf_t else align_rep_t
+        align_var = 0.5 * (variance_loss(pool_i) + variance_loss(pool_t))
+        align_cov = 0.5 * (covariance_loss(pool_i) + covariance_loss(pool_t))
+        align_gauss = 0.5 * (gauss_penalty(pool_i) + gauss_penalty(pool_t))
         # Wang-Isola 均匀性（§2.2.9）：超球面铺开排斥，补方差/协方差之外的「样本级」防塌缩。
-        align_unif = 0.5 * (uniformity_loss(align_rep_i, cfg.uniformity_temp)
-                            + uniformity_loss(align_rep_t, cfg.uniformity_temp))
+        align_unif = 0.5 * (uniformity_loss(pool_i, cfg.uniformity_temp)
+                            + uniformity_loss(pool_t, cfg.uniformity_temp))
+        # 累积当前 microbatch（detach）供同窗口后续 microbatch 的统计估计使用
+        model._ac_buf_i = buf_i + [align_rep_i.detach()]
+        model._ac_buf_t = buf_t + [align_rep_t.detach()]
     # —— CLS 读出头锚定（§3.7.3 防线 2）：CLS 预测冻结锚点 f₀ 的池化 token（不漂移），防 CLS 退化塌缩 ——
     cls_readout_i = F.mse_loss(model.cls_readout(img_cls), pool_img_anchor)
     cls_readout_t = F.mse_loss(model.cls_readout(txt_cls), pool_txt_anchor)
@@ -498,7 +534,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         cfg.jepa_weight * mscale(jepa_i, jepa_t)
         + cfg.recon_weight * mscale(recon_img_self, recon_txt_self)
         + cfg.cross_weight * mscale(recon_img_cross, recon_txt_cross)
-        + cfg.align_weight * align
+        + align_w * align
         + cfg.var_weight * mscale(var_i, var_t)
         + cfg.cov_weight * mscale(cov_i, cov_t)
         + cfg.align_var_weight * align_var
@@ -572,6 +608,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         stats["cross_cos_sim"] = (zi * zt).sum(-1).mean()
         # 对齐投影空间实际标准差：直接观测 CLS 投影是否塌缩（align_var≈0.98 ⟹ std≈0.02）。
         stats["align_std"] = 0.5 * (ai.std(dim=0).mean() + at.std(dim=0).mean())
+        # 软对齐有效权重（warmup 后）：观测 ramp 是否按预期从 0 升到 align_weight。
+        stats["align_w"] = float(align_w)
     # 4) 交叉掩码实际比例：递进调度 ρ_mask(t)，诊断 cross_pred 曲线变化时需对照。
     if cm_ratio is not None:
         stats["cross_mask_ratio"] = torch.tensor(cm_ratio, device=device)
