@@ -139,6 +139,10 @@
 | §3.15 胞内 Banach 不动点（胞不变 + 各分支收缩 ⇒ 胞内唯一不动点） | — | ⚠️ prose 声明，未 Lean 形式化（边界诚实标注） |
 | §2.6 token 层 $\rho$ 残差压缩与自适应码率：$\rho=\|v-p\|^2$ 非负 / $\rho=0\Leftrightarrow$ 重建 / 正交能量分解；keep 与平均码率 $R$ 关于 $z$/$\rho$ 单调；KKT 充分性 + 对偶超梯度 + 投影更新不动点 $\Rightarrow$ 互补松弛（自适应 $\lambda$ 命中率失真最优的代数根基） | `RhoCompress.lean` : `rho_zero_iff` / `rho_pythagorean` / `keep_antitone_in_z` / `b_monotone_in_rho` / `meanRate_monotone_in_rho` / `kkt_sufficient` / `dual_supergradient` / `update_fixedpoint_implies_cs` | ✅ 已证 |
 | §4.1.7 retraction-based RFM 的 GPU 友好近似：retraction 公理（$R_z(0)=z$、$dR_z(0)=\mathrm{id}$）$\Rightarrow$ 一阶一致 $R(v)=z+v+o(\|v\|)$；低秩度量 $\operatorname{rank}(J^\top J)\le\min(|\mathcal V|,d)$；线性软投影 $R_z(v)=z+P_zv$ 导数恰为 $P_z$、在像空间上恒等、$P=\mathrm{id}$ 时退化为欧氏 retraction | `Retraction.lean` : `first_order_consistency` / `rank_pullbackMetric_le_min` / `linearProjectionRetraction_fderiv` / `linearProjection_idOnImage` / `linearProjectionRetraction_eq_euclidean_of_id` | ✅ 已证 |
+| §2.2.8.1.2 命题 A（注意力池化读出方差保持）：位置不相关 regime 下池化方差分解 $\sum_{l,m}\alpha_l\alpha_m C_{lm}$、仅对角 $\sum_l\alpha_l^2 v_l$、mean-pool 仅达 $\frac1L\max$（最坏 $\frac1{L^2}$）、attn 可达 $\max$；softmax 光滑保 $Z$ 连续 | `AttentionPooling.lean` : `poolVar_decomposition` / `poolVar_uncorrelated` / `poolVar_mean` / `poolVar_le_max` / `meanPool_le_over_L` / `singlePos_dilution` | ✅ 已证 |
+| §2.2.8 命题 B（AC buffer 扩展到 $h$）：合并补回组间项 $\ge0$（per-microbatch 漏掉的信号）、样本方差有界差分（每样本杠杆 $O(1/n)$）$\Rightarrow$ 有效 batch 越大逃逸梯度越稳；必要不充分，须与命题 A 配对 | `AcBufferH.lean` : `law_total_variance` / `pooled_recovers_between` / `variance_bounded_difference` / `variance_stability_bound` | ✅ 已证 |
+| §2.2.8.1.3 命题 C（共模低秩读出 / attn_pool 失效的对偶条件）：共模下池化 = 公共信号标量缩放、$\mathrm{Cov}=c_l c_m\mathrm{Var}(y)$ 违反不相关前提、attn 增益由位置增益离散度决定（非 $L^2$）、纯幅度共模下归一化读出与 $\alpha$ 无关 $\Rightarrow$ mean 与 attn 归一化读出恒等 | `ReadoutRankCollapse.lean` : `pool_commonMode` / `poolVar_commonMode` / `posCov_commonMode` / `commonMode_not_uncorrelated` / `poolVar_le_maxgain` / `normalized_pool_constant` / `normalizedPool_variance_zero` / `mean_and_attn_normalized_equal` | ✅ 已证 |
+| §2.2.8.1.4 命题 D（两个修复的可行性）：修复 1 逃逸损失前移——共模下归一化前 pooled 方差 $s^2\mathrm{Var}(y)>0$ 但归一化后 readout 方差 $=0$（$\sigma=0\Rightarrow$ 方差惩罚钉在 1、逃逸通道死亡）⇒ 前移是恢复逃逸梯度的必要操作；修复 2 token 有效秩 IPR 正则——谱 $p_i\ge0,\sum p_i=1$ 下 $\mathrm{IPR}=\sum p_i^2=1\iff$ 秩$\le1$（Cauchy-Schwarz 下界 $1/B$），居中共模 token $\Rightarrow$ Gram 外积 $\Rightarrow$ $\mathrm{IPR}=1$（吸引子即损失全局最大）⇒ 最小化 IPR 直接打破命题 C「$c_l$ 均匀」根因；均保 $Z$ 连续、tiny CPU 可跑 | `EscapeLossFeasibility.lean` : `poolVar_pos_of_commonMode` / `variance_zero_iff_std_zero` / `escape_loss_pre_norm_feasible` / `post_norm_escape_penalty_degenerate` / `ipr_one_iff_at_most_one_nonzero` / `ipr_lower_bound` / `commonMode_gram_factor` / `commonMode_gram_ipr_one` | ✅ 已证 |
 
 **成熟要点（直接引用，不重证）**：
 
@@ -818,6 +822,83 @@ $$\mathrm{Var}_b(\mathrm{pool})=\sum_{l,m}\alpha_l\alpha_m\,C_{lm}.$$
 **GPU 优化（验证过程中发现）**：注意力池化无需新写 attention 核——复用 `torch.nn.functional.scaled_dot_product_attention`：query 为可学习向量 $q\in\mathbb R^{1\times d}$（广播到 $[B,1,d]$），key/value 为 token 序列 $[B,L,d]$，输出 $[B,1,d]\to[B,d]$。SDPA 在 GPU 上自动选择 FlashAttention（cuDNN）或 memory-efficient kernel，长序列 $L$ 下显存/算力显著优于手写 $\mathrm{softmax}(QK^\top)V$；CPU 上退化为数学实现，tiny 冒烟可用。新增参数量仅 $d$（query），可忽略。
 
 > **与 B″-2 的关系**：B″-2 已把读出从 CLS 改为 mean-pool（消根因 ③），但 mean-pool 本身制造了本小节的位置维稀释。命题 A 是对 B″-2 读出方式的**升级**：mean-pool 是 attn-pool 在均匀权重下的特例，故 B″-2 的全部契约结论（$Z$ 连续、形状不变、锚点同构）继续成立；attn-pool 只是把权重从「固定均匀」放松为「数据依赖 softmax」，在保持契约的前提下恢复读出方差。
+
+###### 2.2.8.1.3 attn_pool 失效的对偶条件：共模低秩读出（命题 C，Lean 验证）
+
+**问题**：§2.2.8.1.2 命题 A 预测「attn-pool 相对 mean-pool 恢复 $L\times$（最坏 $L^2\times$）读出方差」，但 `jepa_attn_ab` 实测（3B，step-300 checkpoint，B=32 真实数据前向）不支持：
+- 图像 attn query 训练后 $\|q\|$ 与初始化期望范数（$0.02\sqrt{768}\approx0.5543$）之比 $\approx1.009$（基本未动），注意力熵 $=\ln 1024$ 精确均匀 → 训练 attn 读出 $\equiv$ mean 读出；
+- 但从零「拟合」query 的读出方差上界仅 $1.83\times$（远非 $L$ 或 $L^2$）；
+- 图像 mean-pool 读出 std $0.107\approx$ token 平均位置 std $0.134$ → mean-pool 几乎没稀释信号（命题 A 预测的 $1/L$ 稀释不存在）；
+- 读出跨样本成对余弦 $=0.9815$ → 方向近常数，`F.normalize` 后 std 从 $0.107$ 塌到 $0.006$；
+- 梯度探针：align 项对 query 的梯度是 escape 项的 $50$–$56\times$（text query $50\times$、`align_proj` $56\times$）→ query 被对齐项钉住。
+
+**根因**：命题 A 的全部 $L\times/L^2\times$ 上界都建立在**位置不相关**前提（$\forall l\ne m,\ \mathrm{Cov}(x_{\cdot,l},x_{\cdot,m})=0$，见 `AttentionPooling.lean` A2–A6）上。图像编码器的实测输出违反该前提，落在**对偶的共模 / 秩 1 regime**：位置 $l$ 的跨样本变异可分解为「位置增益 $c_l$」×「样本分 $y_b$」，即 $x_{b,l}=c_l\,y_b$（沿任意单位方向 $u$ 投影后成立；实测 mean-pool 读出 $\approx$ 平均位置 std 正是这一分解的证据——变异是跨位置共享的公共模式，而非位置特异）。形式化见 [`lean-math/LeanMath/ReadoutRankCollapse.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/ReadoutRankCollapse.lean)（命名空间 `ReadoutRankCollapse`，有限 batch、纯 $\mathbb R$ 代数，`lake build` 通过、无 `sorry`/`axiom`）。核心命题：
+
+**定理 1（共模下池化 = 公共信号的标量缩放，`pool_commonMode` / `poolVar_commonMode`）**：若 $x_{b,l}=c_l y_b$，则对任意权重 $\alpha$，$\mathrm{pool}_b=\bigl(\sum_l\alpha_l c_l\bigr)y_b$，故 $\mathrm{Var}_b(\mathrm{pool})=\bigl(\sum_l\alpha_l c_l\bigr)^2\mathrm{Var}(y)$。**池化只改变公共信号 $y$ 的标量幅度，不改变其方向**——mean-pool 与 attn-pool 的差异仅为标量 $\frac1L\sum_l c_l$ 与 $\sum_l\alpha_l c_l$ 之比。
+
+**定理 2（共模违反命题 A 的前提，`posCov_commonMode` / `commonMode_not_uncorrelated`）**：共模下 $\mathrm{Cov}(x_{\cdot,l},x_{\cdot,m})=c_l c_m\,\mathrm{Var}(y)$。当 $c_l,c_m\ne0$ 且 $\mathrm{Var}(y)>0$ 时协方差非零 ⇒ A2–A6 的不相关前提为假，$L\times/L^2\times$ 上界不适用。
+
+**定理 3（attn 增益由位置增益离散度决定，非 $L^2$，`poolVar_le_maxgain`）**：共模下任意单纯形 $\alpha$ 有 $\mathrm{Var}_b(\mathrm{pool})\le\max_l c_l^2\,\mathrm{Var}(y)$，故 attn 相对 mean 的增益上界为 $\bigl(\max_l|c_l|\cdot L/\sum_l c_l\bigr)^2$。当 $c_l$ 近似相等（图像），attn $\approx$ mean——这精确解释了实测 fit 上界仅 $1.83\times$（对应 $\max|c|/|\bar c|\approx\sqrt{1.83}\approx1.35$，位置增益高度均匀）。
+
+**定理 4（纯幅度共模下归一化读出与 $\alpha$ 无关，`normalized_pool_constant` / `normalizedPool_variance_zero`）**：若 $c_l>0$ 且 $y_b>0$（纯幅度变异、方向固定），则对任意单纯形 $\alpha$，归一化池化值 $\mathrm{pool}_b/|\mathrm{pool}_b|\equiv1$，跨样本方差 $=0$，与 $\alpha$ 完全无关。
+
+**定理 5（核心结论，`mean_and_attn_normalized_equal`）**：在定理 4 条件下，**mean-pool 与任意 attn-pool 产生完全相同的归一化读出**。因此把读出从 mean-pool 换成 attn-pool **不可能**改变归一化读出，也就不可能修复读出塌缩——实测「训练 attn 读出 $\equiv$ mean 读出」正是本命题的实例。
+
+**为什么这解释了负结果**：瓶颈不在池化算子的选择，而在编码器输出的跨样本变异是秩 1 / 共模的。此时（a）池化无法改变读出方向（定理 1），（b）L2 归一化把仅剩的幅度变异也抹平（定理 4），所以换任何池化都无效；attn query 收不到能区分样本的梯度信号（方向已塌缩），再叠加 align:escape 梯度 $50$–$56\times$ 的压倒性对齐压力，query 自然停在初始化的均匀对称点（熵 $=\ln L$）。
+
+**与命题 A 的关系（对偶而非矛盾）**：命题 A 处理「位置不相关、判别信号集中在少数位置」regime（文本更接近：text query 学到了数据无关的 pad-避让掩码，fit 上界 $0.369$ vs 训练 $0.263$，仍有提升空间）；命题 C 处理「位置完全共模、变异是公共模式」regime（图像）。两者覆盖互补的协方差结构，A 的 $L^2\times$ 保证在 C 中被违反（定理 2）。
+
+**契约一致性核对（AGENTS.md）**：本结论是对**诊断**的数学刻画，不改变模型结构或损失；若据此修改，改动必须对应 §2.2.8 防线并保持 $Z$ 连续（§2.6，不引入语义量化瓶颈）、下游 $[B,d]$ 契约不变、三档可扩展（tiny CPU 冒烟仍可运行）。
+
+**验证顺序**：① tiny/CPU 复现图像 token 的共模结构（验证 $x_{b,l}\approx c_l y_b$ 的拟合优度 / 有效秩）→ ② 在 tiny 上验证修复方向（见下）→ ③ 3B 对比。
+
+###### 2.2.8.1.4 修复可行性：逃逸损失前移 + token 有效秩正则（命题 D，Lean 验证）
+
+**（Lean 形式化：`EscapeLossFeasibility.lean`，命名空间 `EscapeLossFeasibility`，`import Mathlib` / `LeanMath.AntiCollapse` / `LeanMath.ReadoutRankCollapse`；`lake build` 通过、无 `sorry` / 无新增公理；与 §1.0 对照表一致。）**
+
+命题 C（§2.2.8.1.3）定位了根因：编码器输出跨样本变异为共模 / 秩 1 ⇒ 读出方向塌缩 + L2 归一化抹平幅度。据此有两条互补的修复路线，本小节证明它们在数学上**可行**——即在共模吸引子处能产生**非零、非退化**的逃逸梯度，且不破坏 $Z$ 连续性契约。
+
+**修复 1（首选，低风险）：把逃逸方差/协方差损失从归一化后的 readout 前移到归一化前的 pooled。**
+
+现行 `psi_h_var` / `align_var` 等逃逸项作用在归一化读出（`img_cls = F.normalize(pooled)`）上。命题 C 定理 4 已证：纯幅度共模下归一化读出跨样本方差 $=0$。本小节补一个严格正对照：
+
+- 记 $s = \sum_l \alpha_l c_l$，$p_b = \mathrm{pool}_b = s\, y_b$（命题 C 定理 1）。则 $\mathrm{Var}_b(p) = s^2 \mathrm{Var}(y)$（`poolVar_commonMode`）。
+- 若 $\mathrm{Var}(y) > 0$ 且 $s \ne 0$，则 $\mathrm{Var}(p) > 0$（定理 `poolVar_pos_of_commonMode`）——**归一化前** pooled 携带非零跨样本变异。
+- 同时 $\mathrm{Var}(\mathrm{normalize}(p)) = 0$（命题 C 定理 4，`normalizedPool_variance_zero`）——**归一化后** readout 变异为零。
+- 桥接引理 `variance_zero_iff_std_zero`（$\mathrm{Var}=0 \iff \sigma=0$）给出：归一化后方差惩罚 $\mathrm{varPenalty}(\sigma)$ 钉在塌缩值 $1$（`post_norm_escape_penalty_degenerate`），损失饱和、不携带方向信息；而归一化前 $\sigma > 0$，惩罚 $<1$ 且有非零梯度。
+
+主定理 `escape_loss_pre_norm_feasible` 把两侧并置：
+
+$$\big(\mathrm{Var}(p) > 0\big) \ \wedge\ \big(\mathrm{Var}(\mathrm{normalize}(p)) = 0\big).$$
+
+故把逃逸损失从 readout 前移到 pooled 是**恢复逃逸梯度的必要操作**。注意它只恢复**幅度**信号（$s^2\mathrm{Var}(y)$ 项），不恢复**方向秩**——须配合修复 2。梯度动力学 caveat 同 §2.2.8：gauss 惩罚 $(\sigma^2-1)^2$ 在 $\sigma\to0$ 时梯度 $\propto 4\sigma(\sigma^2-1)\to0$，故 pooled 上的主逃逸项应选方差 hinge（$\nabla=-1$，$\sigma<1$ 时恒活），gauss/cov 为辅，与现行 `align_var`+`align_gauss` 配对一致。
+
+**修复 2（治本，直接打根因）：对编码器输出的居中 token 施加样本有效秩正则（IPR）。**
+
+命题 C 定理 3 指出 attn 增益由位置增益离散度决定；根因是 $c_l$ 均匀 ⇒ token 跨样本为共模 ⇒ 样本 Gram 秩 1。显式惩罚样本 Gram 的谱集中度可直接打破该吸引子。
+
+设 $Z \in \mathbb{R}^{B\times Nd}$ 为 batch 居中的摊平编码器 token（$\sum_b Z_{b,:}=0$），样本 Gram $G = \tfrac1B Z Z^\top \succeq 0$，归一化谱 $p_i = \lambda_i / \mathrm{tr}(G)$（$\lambda_i\ge0$，$\sum_i p_i = 1$）。逆参与比
+
+$$\mathrm{IPR}(G) = \frac{\mathrm{tr}(G^2)}{\mathrm{tr}(G)^2} = \sum_i p_i^2.$$
+
+两条已证事实：
+
+1. **谱刻画（`ipr_one_iff_at_most_one_nonzero`）**：$p_i\ge0,\ \sum p_i=1 \Rightarrow \big(\sum p_i^2 = 1 \iff \forall i,\ p_i\in\{0,1\}\big)$。即 $\mathrm{IPR}=1 \iff$ 至多一个特征值非零 $\iff \mathrm{rank}(G)\le1$。下界（`ipr_lower_bound`，Cauchy-Schwarz）：$\sum p_i^2 \ge 1/B$，等号 $\iff$ 谱均匀（满秩 $B$）。故 $\mathrm{IPR}\in[1/B,1]$：$1$ = 秩 1 塌缩，$1/B$ = 各向同性满秩——最小化 IPR 严格推离秩 1。
+2. **共模 ⟹ IPR=1（`commonMode_gram_ipr_one`）**：居中共模 $v_{b,k}=(y_b-\bar y)c_k$（`centeredCommonMode`）⟹ Gram 分解为外积 $W_{ij}=\|c\|^2(y_i-\bar y)(y_j-\bar y)$（`commonMode_gram_factor`）⟹ $\mathrm{tr}(W^2)=\mathrm{tr}(W)^2$ ⟹ $\mathrm{IPR}=1$（非退化 batch $\|y-\bar y\|^2>0$、非平凡增益 $\|c\|^2>0$）。
+
+即**共模吸引子恰是 IPR 损失的全局最大值**，$\nabla\mathrm{IPR}$ 严格把编码器推离共模——直接打破命题 C 定理 3 的「$c_l$ 均匀」根因。IPR 是 $Z$ 的光滑有理函数（一次 $B\times B$ Gram + 两个迹，`sampleGram` / `ipr`），保 $Z$ 连续；GPU 代价 $O(B^2 Nd)$，$B$ 小（2–8），比现行 $N^2$ Gram-anchor 项在大 $N$ 时更省；无新参数；tiny CPU 可跑（matmul + trace）。
+
+**两修复的协同**：修复 1 恢复逃逸梯度的"存在性"（让 escape 通道在吸引子处不死），修复 2 提供逃逸的"方向性"（把 token 推离秩 1 共模）。前者是后者生效的前提——若 escape 总梯度为零，任何方向正则都被 align 的 $50\times$ 压力淹没。
+
+**契约一致性核对（AGENTS.md）**：
+
+- $Z$ 连续（§2.6）：IPR 是连续有理函数，pooled 方差/协方差是连续函数 ⇒ 不引入语义量化瓶颈。✓
+- 下游 $[B,d]$ 读出契约不变：仅改损失，不改 `forward` 输出形状。✓
+- 三档可扩展：tiny CPU 冒烟可运行（无新模块、无 GPU-only 依赖）；mid/large 走 `torch.compile`/SDPA，IPR 的 $B\times B$ Gram 可熔入现有 fused 路径。✓
+- 配置驱动：新增权重默认 $0.0$（关闭）⇒ 旧 run 行为完全不变（向后兼容）。✓
+- dev 冒烟代码放 `dev/`，不混入生产模块。✓
+
+**验证顺序**：① tiny/CPU 冒烟确认新损失项进计算图、`total` 下降、无崩溃 → ② 3B 从 `jepa_attn_ab`（step-300，已塌缩）resume 施加修复，监控 readout 余弦相似度（目标：从 $\approx0.98$ 下降）、`pooled` 方差（目标：上升）、token IPR（目标：从 $\approx1$ 下降），对比 fix10 基线（`align_gauss`≈0.99、`align_std`≈0.05、`psi_h_var`≈1.94）且不撑爆 align。
 
 #### 2.2.9 文献对比：JEPA 家族防塌缩机制与可吸收改进（2026-11 调研）
 

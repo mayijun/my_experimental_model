@@ -561,6 +561,9 @@ def main():
     parser.add_argument("--psi-consist-weight", type=float, default=None)
     parser.add_argument("--psi-h-var-weight", type=float, default=None)   # 防线 4：h 方差下界（防 h 塌缩为常数）
     parser.add_argument("--psi-h-cov-weight", type=float, default=None)   # 防线 4：h 协方差去相关（防 h 低秩）
+    parser.add_argument("--psi-pooled-var-weight", type=float, default=None)  # 命题 D 修复 1：归一化前 pooled 方差（逃逸前移）
+    parser.add_argument("--psi-pooled-cov-weight", type=float, default=None)  # 命题 D 修复 1：归一化前 pooled 协方差
+    parser.add_argument("--token-rank-weight", type=float, default=None)       # 命题 D 修复 2：token IPR 正则
     parser.add_argument("--psi-nontriv-weight", type=float, default=None) # 防线 5：轨迹非平凡性惩罚
     parser.add_argument("--psi-nontriv-eps", type=float, default=None)    # 防线 5：首步位移下界阈值
     parser.add_argument("--flow", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
@@ -693,6 +696,9 @@ def main():
         psi_consist_weight=args.psi_consist_weight,
         psi_h_var_weight=args.psi_h_var_weight,
         psi_h_cov_weight=args.psi_h_cov_weight,
+        psi_pooled_var_weight=args.psi_pooled_var_weight,
+        psi_pooled_cov_weight=args.psi_pooled_cov_weight,
+        token_rank_weight=args.token_rank_weight,
         psi_h_ac_buffer=args.psi_h_ac_buffer,
         psi_nontriv_weight=args.psi_nontriv_weight,
         psi_nontriv_eps=args.psi_nontriv_eps,
@@ -720,6 +726,13 @@ def main():
     if resume_blob is not None:
         # resume：cfg 以 checkpoint 为准，忽略本次 CLI 覆盖项（保证权重形状一致）。
         cfg = MJEPAConfig(**resume_blob["cfg"])
+        # 命题 D 修复：纯损失标量不影响权重形状，resume 时显式重覆盖（旧 ckpt 的 cfg 里这些字段=0）。
+        if args.psi_pooled_var_weight is not None:
+            cfg.psi_pooled_var_weight = args.psi_pooled_var_weight
+        if args.psi_pooled_cov_weight is not None:
+            cfg.psi_pooled_cov_weight = args.psi_pooled_cov_weight
+        if args.token_rank_weight is not None:
+            cfg.token_rank_weight = args.token_rank_weight
     assert cfg.width % cfg.heads == 0, f"主干宽度 ({cfg.width}) 必须能被 heads ({cfg.heads}) 整除"
     assert cfg.image_size % cfg.vision_patch == 0, "image_size 必须能被前端 patch 边长整除"
 

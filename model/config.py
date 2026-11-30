@@ -120,6 +120,10 @@ class MJEPAConfig:
     psi_h_var_weight: float = 0.8    # h 的方差下界 relu(1−σ_j)：σ=0（常数塌缩）处取严格正值 1（Lean 已证 AntiCollapse.lean）。实测 h 塌缩最严重，0.1→0.5→0.8。
     psi_h_cov_weight: float = 0.3    # h 的协方差去相关：防 h 各维度冗余、退化为低秩子空间
     psi_h_ac_buffer: bool = True     # §2.2.8 实现补强第 5 条（命题 B）：h 的反塌缩统计跨 grad_accum microbatch 合并（与对齐投影 AC buffer 同语义），把 h 方差/协方差的有效样本从 B 扩到 grad_accum·B，降低估计噪声、补回组间信号；False 退回 per-microbatch（单因子对照用）
+    # —— §2.2.8.1.4 命题 D：打破共模读出塌缩的两个修复（默认 0=关闭，向后兼容）——
+    psi_pooled_var_weight: float = 0.0   # 修复 1：逃逸方差损失从归一化后 readout 前移到归一化前 pooled（readout 上 Var=0 逃逸已死，pooled 上方差>0 复活）
+    psi_pooled_cov_weight: float = 0.0   # 修复 1：归一化前 pooled 的协方差去相关权重
+    token_rank_weight: float = 0.0       # 修复 2：居中 token 样本 Gram 的 IPR（有效秩倒数）正则——共模下 IPR=1（吸引子=全局最大），最小化即推离共模秩-1
     # —— §3.7.3 防线 5：轨迹非平凡性（瞬态段首步位移下界，防算子首步跳不动点/瞬态段被跳过）——
     psi_nontriv_weight: float = 0.1  # 首步位移下界惩罚权重
     psi_nontriv_eps: float = 0.1     # 首步位移下界阈值（设计断言，须实测标定）

@@ -449,6 +449,7 @@ class ImageEncoder(nn.Module):
         self.last_keep = None  # 供测试/可视化读取最近一次的 ρ 判据
         self.last_rho = None
         self.last_b = None     # 最近一次比特门控 b_t（码率信号）
+        self.last_pooled = None  # 命题 D（§2.2.8.1.4）：最近一次归一化前 pooled [B,d]，供逃逸损失前移
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
         nn.init.trunc_normal_(self.mask_token, std=0.02)
 
@@ -466,6 +467,9 @@ class ImageEncoder(nn.Module):
         # 恢复被 1/L 稀释的读出方差（softmax 光滑保 Z 连续，[B,d] 契约不变）。
         h = self.head(self.encoder(tokens + self.pos_embed))  # [B, N, d]
         pooled = self.attn_pool(h) if self.attn_pool is not None else h.mean(dim=1)
+        # 命题 D（§2.2.8.1.4 修复 1）：暴露归一化前 pooled（保留计算图，不 detach），
+        # 供 losses 把逃逸方差/协方差损失前移到此处——readout 上 Var=0 使逃逸梯度死亡。
+        self.last_pooled = pooled
         readout = F.normalize(pooled, dim=-1)           # [B, d]，范数有界化（控制 M 项）
         return readout, h  # (readout [B,d], tokens [B,N,d])
 
@@ -517,6 +521,7 @@ class TextEncoder(nn.Module):
         self.last_keep = None
         self.last_rho = None
         self.last_b = None
+        self.last_pooled = None  # 命题 D（§2.2.8.1.4）：最近一次归一化前 pooled [B,d]，供逃逸损失前移
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
         nn.init.trunc_normal_(self.mask_embed, std=0.02)
 
@@ -539,5 +544,8 @@ class TextEncoder(nn.Module):
                 pooled = (h * v).sum(dim=1) / v.sum(dim=1).clamp_min(1.0)
         else:
             pooled = self.attn_pool(h) if self.attn_pool is not None else h.mean(dim=1)
+        # 命题 D（§2.2.8.1.4 修复 1）：暴露归一化前 pooled（保留计算图，不 detach），
+        # 供 losses 把逃逸方差/协方差损失前移到此处——readout 上 Var=0 使逃逸梯度死亡。
+        self.last_pooled = pooled
         readout = F.normalize(pooled, dim=-1)  # [B, d]，范数有界化
         return readout, h

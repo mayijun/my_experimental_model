@@ -27,4 +27,6 @@ import LeanMath.KernelSpectralPotential
 import LeanMath.DiscreteOperator
 import LeanMath.TemporalHierarchy
 import LeanMath.AttentionPooling
+import LeanMath.ReadoutRankCollapse
 import LeanMath.AcBufferH
+import LeanMath.EscapeLossFeasibility

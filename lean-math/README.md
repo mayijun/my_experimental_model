@@ -37,6 +37,8 @@
 | `LeanMath/TemporalHierarchy.lean` | §3.11–§3.14 时间分层与隐式时间轴：慢 / 快谱分离单调性、跨步幂加法性、跨步保收缩、不动点跨步不变性、序列输入注入递推闭式（$Z$ 隐式时间轴）、慢特征保护 / 快特征自反馈、ZHierarchy 逐维软门控（GPU 并行 + 保收缩 + 保谱夹层） |
 | `LeanMath/AttentionPooling.lean` | §2.2.8.1.2 **命题 A：注意力池化读出方差保持**：池化方差分解 $\sum_l\sum_m\alpha_l\alpha_m\mathrm{Cov}$、位置不相关 $\Rightarrow\sum_l\alpha_l^2\cdot\mathrm{Var}$、mean-pool 仅达 $\frac1L\max$（最坏 $\frac1{L^2}$）、注意力可达 $\max$；证明 attn-pool 相对 mean-pool 保持 $L\times$（最坏 $L^2\times$）跨样本方差，修复读出塌缩；softmax 光滑保 $Z$ 连续（§2.6）；GPU 走 SDPA/FlashAttention |
 | `LeanMath/AcBufferH.lean` | §2.2.8 实现补强第 5 条 / §3.7.3 防线 4 **命题 B：AC buffer 扩展到 $h$ 的统计效率**：有限全方差公式（合并补回组间项 $\ge0$，per-microbatch 漏掉的信号）、样本方差有界差分（每样本杠杆 $2\delta/n=O(1/n)$）$\Rightarrow$ 有效 batch 越大逃逸梯度越稳；必要不充分，须与命题 A 配对；GPU 用 Welford 在线矩 |
+| `LeanMath/ReadoutRankCollapse.lean` | §2.2.8.1.3 **命题 C：共模低秩读出 / attn_pool 失效的对偶条件**：命题 A 的 $L\times/L^2\times$ 上界依赖位置不相关；图像实测落在对偶共模 regime $x_{b,l}=c_l y_b$ ⇒ 任意池化 = 公共信号标量缩放（方向与 $\alpha$ 无关）、$\mathrm{Cov}=c_l c_m\mathrm{Var}(y)\ne0$ 违反不相关前提、attn 增益由位置增益离散度决定而非 $L^2$（解释实测 fit 上界仅 1.83×）、纯幅度共模下 L2 归一化读出与 $\alpha$ 无关 ⇒ **mean 与 attn 产生完全相同的归一化读出**——瓶颈在编码器输出秩 1，不在池化选择 |
+| `LeanMath/EscapeLossFeasibility.lean` | §2.2.8.1.4 **命题 D：两个修复方案的可行性**：命题 C 定位根因（共模/秩 1）后，证明两条修复在共模吸引子处能产生非零逃逸梯度且保 $Z$ 连续——修复 1 把逃逸损失前移到归一化前（`poolVar>0` vs 归一化后 `=0`，`escape_loss_pre_norm_feasible`）；修复 2 对居中 token 施加样本有效秩 IPR 正则（谱 $\sum p_i^2=1\iff$ 秩$\le1$，共模 ⟹ Gram 外积 ⟹ `ipr=1`，`commonMode_gram_ipr_one`），最小化 IPR 直接打破「$c_l$ 均匀」根因 |
 
 ## 形式化结果 ↔ math.md 命题对照
 
@@ -495,6 +497,38 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | **主结论**：二阶谱迹相同但 Gaussian 核谱迹不同 ⇒ 核谱势族严格强于二阶谱势族 / GSP | `witness_gauss_trace_X_lt_Y` / `witness_kernel_spectral_strictly_stronger` | §2.2.13.2 |
 
 与 §2.2.12 的分工：§2.2.12 用 **MMD**（核 Gram 的二次型 = 核均值嵌入距离，分布的**均值**摘要）证明核机制强于二阶；本节用**核 Gram 的谱**（分布形状的**谱**摘要）证明同一个谱势模板本身可以从二阶谱推广到全分布谱。两层恢复（迹 + 特征多项式）把「线性核 ⇒ 退化为 GSP」从 prose 落到了 Lean 里。证明技巧上，本节 witness 的严格不等式只需 `Real.exp_lt_one_iff`（$a>0\Rightarrow e^{-a}<1$）+ `linarith`，比 §2.2.12 的 MMD 证明（需 Bernoulli 有理界）更简单。诚实边界：特征核 ⇒ 谱携带全分布信息仍为 prose（Bochner，同问题 4 口径）；核谱势与核 MMD 是全分布的两种不同摘要，互补不互推，都保 $Z$ 连续；GPU 与 GSP 同路径（一次 matmul + 逐元素 op + 一次 eigvalsh），切换核 / $\rho$ 只是 config，三档共用实现。
+
+### 26. 共模低秩读出 / attn_pool 失效的对偶条件（§2.2.8.1.3，命题 C）
+
+`LeanMath/ReadoutRankCollapse.lean`（命名空间 `ReadoutRankCollapse`，`import Mathlib` / `LeanMath.AntiCollapse`）给出 `jepa_attn_ab` 负结果（换 attn-pool 未修复读出塌缩）的精确数学根因。它与 `AttentionPooling.lean`（命题 A）互为**对偶 regime**：命题 A 假设位置不相关（$\forall l\ne m,\mathrm{Cov}=0$），本节证明当编码器输出是**共模 / 秩 1**（$x_{b,l}=c_l y_b$，沿任意单位方向投影）时，命题 A 的前提被违反且换池化不可能逃逸归一化塌缩（`lake build` 通过、无 `sorry` / 无新增公理）：
+
+| 断言 | 定理 | math.md |
+|------|------|---------|
+| 方差二次齐次：$\mathrm{Var}(k\cdot x)=k^2\mathrm{Var}(x)$ | `variance_const_mul` | §2.2.8.1.3 |
+| **定理 1**：共模下池化 = 公共信号的标量缩放 $\mathrm{pool}_b=(\sum_l\alpha_l c_l)y_b$，方向与 $\alpha$ 无关 | `pool_commonMode` / `poolVar_commonMode` | §2.2.8.1.3 定理 1 |
+| **定理 2**：共模下位置协方差 $=c_l c_m\,\mathrm{Var}(y)$；非零增益 + 非退化样本 $\Rightarrow$ 协方差 $\ne0$ $\Rightarrow$ 命题 A 不相关前提为假 | `posCov_commonMode` / `commonMode_not_uncorrelated` | §2.2.8.1.3 定理 2 |
+| **定理 3**：共模下任意单纯形 $\alpha$ 的池化方差 $\le(\max_l c_l)^2\mathrm{Var}(y)$ $\Rightarrow$ attn 相对 mean 增益由位置增益离散度决定（非 $L^2$），解释图像实测 fit 仅 1.83× | `poolVar_le_maxgain` | §2.2.8.1.3 定理 3 |
+| **定理 4**：$c_l>0\land y_b>0$（纯幅度变异）时归一化池化值 $\equiv1$、跨样本方差 $=0$，与 $\alpha$ 无关 | `normalized_pool_constant` / `normalizedPool_variance_zero` | §2.2.8.1.3 定理 4 |
+| **定理 5（核心）**：定理 4 条件下 mean-pool 与任意 attn-pool 产生**完全相同**的归一化读出 | `mean_and_attn_normalized_equal` | §2.2.8.1.3 定理 5 |
+
+**结论**：读出塌缩的瓶颈在编码器输出的跨样本变异是秩 1 / 共模，不在池化算子选择；换 mean→attn 不能改变归一化读出（定理 5）。修复必须在上游（让编码器产生位置特异的样本变异）或在读出归一化 / 投影层，而不是池化层。结论是对诊断的数学刻画，不改变结构；任何据此的修改须保持 $Z$ 连续（§2.6）、下游 $[B,d]$ 契约不变、三档可扩展（tiny CPU 冒烟）。
+
+### 27. 两个修复方案的可行性（§2.2.8.1.4，命题 D）
+
+`LeanMath/EscapeLossFeasibility.lean`（命名空间 `EscapeLossFeasibility`，`import Mathlib` / `LeanMath.AntiCollapse` / `LeanMath.ReadoutRankCollapse`）在命题 C（§26）定位根因之后，形式化两条修复在共模吸引子处能产生**非零、非退化**逃逸梯度，且不破坏 $Z$ 连续性（`lake build` 通过、无 `sorry` / 无新增公理）：
+
+| 断言 | 定理 | math.md |
+|------|------|---------|
+| **修复 1**：共模 + $\mathrm{Var}(y)>0$ + $s=\sum\alpha_l c_l\ne0$ $\Rightarrow$ 归一化前 pooled 方差 $s^2\mathrm{Var}(y)>0$（逃逸活） | `poolVar_pos_of_commonMode` | §2.2.8.1.4 修复 1 |
+| 桥接：$\mathrm{Var}=0 \iff \sigma=0$ | `variance_zero_iff_std_zero` | §2.2.8.1.4 修复 1 |
+| **修复 1 主定理**：归一化前 pooled 方差 $>0$ $\wedge$ 归一化后 readout 方差 $=0$（纯幅度共模）⇒ 前移是恢复逃逸梯度的必要操作 | `escape_loss_pre_norm_feasible` | §2.2.8.1.4 修复 1 |
+| 推论：归一化后方差惩罚 $\mathrm{varPenalty}(\sigma)$ 钉在塌缩值 $1$（逃逸通道饱和死亡） | `post_norm_escape_penalty_degenerate` | §2.2.8.1.4 修复 1 |
+| **修复 2 谱刻画**：$p_i\ge0,\sum p_i=1$ $\Rightarrow$ $\sum p_i^2=1 \iff \forall i, p_i\in\{0,1\}$（$\mathrm{IPR}=1\iff$ 秩$\le1$） | `ipr_one_iff_at_most_one_nonzero` | §2.2.8.1.4 修复 2 |
+| 谱下界（Cauchy-Schwarz）：$\sum p_i^2\ge 1/n$，等号 $\iff$ 满秩均匀 ⇒ $\mathrm{IPR}\in[1/n,1]$ | `ipr_lower_bound` | §2.2.8.1.4 修复 2 |
+| 居中共模 token $\Rightarrow$ 样本 Gram 为外积 $W_{ij}=\|c\|^2(y_i-\bar y)(y_j-\bar y)$ | `commonMode_gram_factor` | §2.2.8.1.4 修复 2 |
+| **修复 2 主定理**：居中共模 + 非退化 batch $\Rightarrow$ $\mathrm{IPR}=1$（共模吸引子 = IPR 损失全局最大，最小化即推离共模） | `commonMode_gram_ipr_one` | §2.2.8.1.4 修复 2 |
+
+**结论**：修复 1 恢复逃逸梯度的存在性（escape 通道在吸引子处不死），修复 2 提供逃逸的方向性（token 推离秩 1 共模），前者是后者生效的前提。两者均为 $Z$ 的连续函数（不引入量化瓶颈）、无新参数、tiny CPU 可跑、配置默认关闭（向后兼容）。验证顺序见 math.md §2.2.8.1.4。
 
 ## 数值校验结果
 

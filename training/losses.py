@@ -82,6 +82,23 @@ def gauss_penalty(z):
     return ((std ** 2 - 1.0) ** 2).mean()
 
 
+def token_rank_loss(tokens, eps=1e-8):
+    """命题 D（§2.2.8.1.4 修复 2）：居中 token 的样本有效秩倒数 IPR = tr(G²)/tr(G)²。
+
+    G = (1/B) Z_c Z_cᵀ 为 batch 居中、摊平 token 的样本 Gram（PSD）。IPR∈[1/B,1]：
+    1 ⟺ 秩≤1（共模吸引子，Lean `commonMode_gram_ipr_one`），1/B ⟺ 各向同性满秩。
+    最小化 IPR 直接把编码器推离共模秩-1 吸引子；连续有理函数保 Z 连续，GPU O(B²·N·d)，B 小。
+    """
+    z = tokens.reshape(tokens.size(0), -1)          # [B, N*d]
+    zc = z - z.mean(dim=0, keepdim=True)            # batch 居中
+    b = zc.size(0)
+    G = (zc @ zc.t()) / float(b)                    # [B, B] 样本 Gram
+    tr = G.diagonal().sum().clamp_min(eps)
+    tr2 = (G * G).sum()                             # tr(G²) = Σ G_ij²（G 对称）
+    ipr = tr2 / (tr * tr).clamp_min(eps)
+    return ipr
+
+
 def uniformity_loss(z, t=2.0):
     """Wang-Isola 均匀性损失（§2.2.9 EBReg/IConE 退化方案）：log Σ_{i≠j} exp(-t·‖z_i-z_j‖²)。
 
@@ -365,6 +382,10 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     # —— 编码（在线，干净 + 掩码）——
     img_cls, img_tokens = model.image_online(img, rho_active=rho_active)
     txt_cls, txt_tokens = model.text_online(txt, rho_active=rho_active, pad_id=pad_id)
+    # 命题 D 修复 1（§2.2.8.1.4）：捕获归一化前 pooled——必须在下方掩码 forward 覆盖
+    # last_pooled 之前取，逃逸损失前移需 clean 输入的 pooled（保留计算图，不 detach）。
+    img_pooled = model.image_online.last_pooled
+    txt_pooled = model.text_online.last_pooled
     # 码率信号 b_t（§2.6 式 665）：取自在线编码器干净输入，表示编码完整输入所需码率。
     # 必须在掩码 forward（下面）覆盖 last_b 之前捕获。
     img_b = model.image_online.last_b
@@ -542,6 +563,21 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         score_anchor_i = score_anchor_loss(img_tokens, model.velocity.score, cfg.score_anchor_sigma)
         score_anchor_t = score_anchor_loss(txt_tokens, model.velocity.score, cfg.score_anchor_sigma)
 
+    # —— 命题 D（§2.2.8.1.4）：修复 1 逃逸损失前移到归一化前 pooled + 修复 2 token 有效秩 IPR ——
+    # 默认权重 0（向后兼容）；gates["psi_reg"] 门控与 h 反塌缩一致（S1/S2 课程缩放）。
+    if img_pooled is not None:
+        pooled_var_i = variance_loss(img_pooled)
+        pooled_cov_i = covariance_loss(img_pooled)
+    else:
+        pooled_var_i = pooled_cov_i = torch.zeros((), device=device)
+    if txt_pooled is not None:
+        pooled_var_t = variance_loss(txt_pooled)
+        pooled_cov_t = covariance_loss(txt_pooled)
+    else:
+        pooled_var_t = pooled_cov_t = torch.zeros((), device=device)
+    token_rank_i = token_rank_loss(img_tokens)
+    token_rank_t = token_rank_loss(txt_tokens)
+
     # —— 组装总损失：PAC 模态门控（mscale）× 课程阶段门控（gates）——
     total = (
         cfg.jepa_weight * mscale(jepa_i, jepa_t)
@@ -563,6 +599,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + cfg.psi_var_weight * mscale(psi_var_i, psi_var_t) * gates["psi_reg"]
         + cfg.psi_h_var_weight * mscale(psi_h_var_i, psi_h_var_t) * gates["psi_reg"]
         + cfg.psi_h_cov_weight * mscale(psi_h_cov_i, psi_h_cov_t) * gates["psi_reg"]
+        + cfg.psi_pooled_var_weight * mscale(pooled_var_i, pooled_var_t) * gates["psi_reg"]
+        + cfg.psi_pooled_cov_weight * mscale(pooled_cov_i, pooled_cov_t) * gates["psi_reg"]
+        + cfg.token_rank_weight * mscale(token_rank_i, token_rank_t) * gates["psi_reg"]
         + cfg.psi_consist_weight * mscale(psi_consist_i, psi_consist_t) * gates["psi_change"]
         + cfg.psi_nontriv_weight * mscale(psi_nontriv_i, psi_nontriv_t) * gates["psi_change"]
         + cfg.psi_gen_weight * mscale(psi_gen_i, psi_gen_t) * gates["psi_change"]
@@ -584,6 +623,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "psi_var": psi_var_i + psi_var_t,
         "psi_h_var": (psi_h_var_i + psi_h_var_t) * gates["psi_reg"],
         "psi_h_cov": (psi_h_cov_i + psi_h_cov_t) * gates["psi_reg"],
+        "psi_pooled_var": (pooled_var_i + pooled_var_t) * gates["psi_reg"],
+        "psi_pooled_cov": (pooled_cov_i + pooled_cov_t) * gates["psi_reg"],
+        "token_rank": (token_rank_i + token_rank_t) * gates["psi_reg"],
         "psi_stop": psi_stop_i + psi_stop_t,
         # 改端（consist/nontriv/gen）记入阶段门控后的值：S1/S2 为 0，S3 起非 0（课程可观测）
         "psi_consist": (psi_consist_i + psi_consist_t) * gates["psi_change"],
@@ -631,5 +673,18 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         pred = txt_self.detach().argmax(-1)
         valid = txt != pad_id
         stats["txt_acc"] = ((pred == txt) & valid).sum().float() / valid.sum().clamp_min(1).float()
+    # 6) 命题 D 塌缩诊断：readout 两两余弦（→1 全塌缩）、pooled std（修复 1 信号）、token IPR（修复 2 信号）
+    with torch.no_grad():
+        ri = img_cls.detach()  # readout 已是单位范数
+        B = ri.size(0)
+        if B > 1:
+            cos = ri @ ri.t()
+            stats["readout_cos_img"] = (cos.sum() - cos.diagonal().sum()) / float(B * (B - 1))
+        if img_pooled is not None:
+            stats["pooled_std_img"] = img_pooled.detach().std(dim=0).mean()
+        if txt_pooled is not None:
+            stats["pooled_std_txt"] = txt_pooled.detach().std(dim=0).mean()
+        stats["token_ipr_img"] = token_rank_loss(img_tokens.detach())
+        stats["token_ipr_txt"] = token_rank_loss(txt_tokens.detach())
 
     return total, parts, stats
