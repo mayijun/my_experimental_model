@@ -118,6 +118,7 @@
 | §2.2.8 不可过度简化（防误删）：gauss ⇏ cov（witness C=[[1,1],[1,1]]）、cov ⇏ gauss/var（witness 常数塌缩 C=0）⟹ gauss 管对角、cov 管非对角，互补不可互替 | `AntiCollapse/SecondOrder/AntiCollapseRedundancy.lean` : `gauss_not_imply_cov_witness` / `cov_not_imply_gauss_witness` | ✅ 已证 |
 | §2.2.8/§2.2.9 score_anchor 主正则：$\mathcal N(0,I)$ 协方差为 I ⟹ 同空间 var/gauss/cov 全归零；score_anchor 收敛后蕴含全部二阶正则，var/cov/gauss 为其二阶近似与 S1 门控关闭时的早期兜底 | `AntiCollapse/SecondOrder/AntiCollapseRedundancy.lean` : `score_anchor_target_subsumes_second_order` | ✅ 已证 |
 | §2.2.8.1 编码器初始化退化（B″）诊断：余弦主引理 $\cos(u,v)\ge 1-\|u-v\|^2/(2\|u\|\|v\|)$ 统一三条根因——① patch_embed 非零 bias 给所有 patch 加输入无关常数，差分与 bias 无关但范数被其主导 ⇒ 余弦→1；② 深层残差激活范数爆炸、差分有界 ⇒ 余弦→1；③ CLS 结构饥饿；证伪 warmup 假说（align_w≈0.02 时 align_gauss 仍钉 ~0.99），评估去 CLS + token 池化读出方向 | `AntiCollapse/SecondOrder/InitCollapse.lean` : `cosine_lower_bound` / `bias_preserves_differences` / `bias_inflates_cosine` / `residual_norm_growth` / `bounded_diff_large_norm_collapse` | ✅ 已证 |
+| §2.2.8.2 `align_gauss` 钉死 0.9x 的代数根因：gauss 在塌缩点 σ=0 导数=0 ⟹ 总损失 L=αA+βG 在 0 处导数=αA'(0)，与反塌缩权重 β 无关（解释 fix7 权重×2.5 无效）；A'(0)<0 ⟹ σ=0 是右侧严格局部极小（低位锁死）；var 在 0 处导数=−1≠0 但需 β≈1560α 追平不现实；余弦对齐对正缩放不变（归一化解耦使 A 对幅度分量不敏感，是更根本修复路径） | `AntiCollapse/SecondOrder/LowVarianceEquilibrium.lean` : `totalLoss_deriv_at_collapse` / `collapse_is_descent_direction` / `local_min_right_of_collapse` / `varPenalty_deriv_at_collapse` / `var_needs_huge_weight` / `cosineAlignLoss_scale_invariant` | ✅ 已证 |
 | §2.2.1 块掩码：块内部位置无抄捷径；孤立掩码有抄捷径（逐位置 Bernoulli 正概率产生） | `AntiCollapse/SecondOrder/JEPAAntiCollapse.lean` : `block_interior_no_shortcut` / `singleton_has_shortcut` | ✅ 已证 |
 | §3.4 DINO centering：居中平移等变（保留相对差异）、把常数塌缩方向精确映到 0 | `AntiCollapse/SecondOrder/JEPAAntiCollapse.lean` : `centered_preserves_differences` / `centered_constant_is_zero` | ✅ 已证 |
 | §3.4 DINOv3 Gram-anchoring：塌缩学生 Gram=全 1（秩 1）；非塌缩 teacher 差异>0，损失>0 推开塌缩 | `AntiCollapse/SecondOrder/JEPAAntiCollapse.lean` : `collapsed_gram_is_ones` / `gram_anchor_excludes_collapse` | ✅ 已证 |
@@ -923,6 +924,45 @@ $$\mathrm{IPR}(G) = \frac{\mathrm{tr}(G^2)}{\mathrm{tr}(G)^2} = \sum_i p_i^2.$$
 - dev 冒烟代码放 `dev/`，不混入生产模块。✓
 
 **验证顺序**：① tiny/CPU 冒烟确认新损失项进计算图、`total` 下降、无崩溃 → ② 3B 从 `jepa_attn_ab`（step-300，已塌缩）resume 施加修复，监控 readout 余弦相似度（目标：从 $\approx0.98$ 下降）、`pooled` 方差（目标：上升）、token IPR（目标：从 $\approx1$ 下降），对比 fix10 基线（`align_gauss`≈0.99、`align_std`≈0.05、`psi_h_var`≈1.94）且不撑爆 align。
+
+##### 2.2.8.2 `align_gauss` 钉死在 0.9x 的代数根因：梯度量级失衡与低位均衡锁死（Lean 验证）
+
+**现象（3B 真机，多轮复现）**：`align_gauss = \mathbb E_j[(\sigma_j^2-1)^2]`（作用于对齐投影空间 `model.embed(\text{img\_cls})` 的跨样本标准差）长期钉在 $0.9$–$0.99$，对应投影每维标准差 $\sigma\approx0.05$–$0.2$（解 $(\sigma^2-1)^2\approx0.9\Rightarrow\sigma^2\approx0.05$），远低于健康值 $\sigma=1$。把 `align_gauss_weight` / `align_var_weight` 调大若干倍（fix7：$0.2\to0.5$，$\times2.5$）后零改善。梯度诊断实测：$\|\nabla\text{align}\|_{\text{proj}}/\|\nabla\text{align\_gauss}\|_{\text{proj}}\approx5100\times$，$\|\nabla\text{align}\|_{\text{proj}}/\|\nabla\text{align\_var}\|_{\text{proj}}\approx1560\times$。本节把该经验现象提升为严格定理。
+
+**标量化模型**。把对齐投影空间的「展开程度」抽象为标量 $\sigma\ge0$（$\sigma=0$ 全塌缩，$\sigma$ 大则展开）。总损失
+
+$$L(\sigma)=\alpha\cdot A(\sigma)+\beta\cdot G(\sigma),$$
+
+其中 $A$ 是对齐损失（余弦/DINO CE，本质：样本靠拢 $\Rightarrow$ 损失下降，故 $A'(0)<0$），$G$ 是反塌缩正则。这是对高维动力学的标量化近似，只捕捉「对齐倾向于压缩跨样本展开度」这一本质，不刻画各向异性。
+
+**定理 1（权重无关性，`totalLoss_deriv_at_collapse`）**。gauss 反塌缩 $G(\sigma)=(\sigma^2-1)^2$ 在塌缩点 $\sigma=0$ 处导数为 $0$（已证 `gaussPenalty_hasDerivAt_collapse`：$G'(0)=4\sigma(\sigma^2-1)|_{\sigma=0}=0$），故
+
+$$L'(0)=\alpha\cdot A'(0)+\beta\cdot G'(0)=\alpha\cdot A'(0),$$
+
+**与反塌缩权重 $\beta$ 完全无关**。代数根因：$\beta\cdot G'(0)=\beta\cdot0=0$ 被精确消去。$\Rightarrow$ 调大 `align_gauss_weight` 无法改变塌缩点的梯度方向——逃逸项在该点根本不贡献梯度，只有对齐项 $\alpha\cdot A'(0)$ 在起作用。这定量解释了 fix7 的失败。
+
+**推论 1（下降方向，`collapse_is_descent_direction`）**。若 $\alpha>0$ 且对齐在塌缩点仍有拉力 $A'(0)<0$，则 $L'(0)<0$：$\sigma$ 减小（更塌缩）使损失下降，$\sigma$ 增大（逃逸）使损失上升。该方向与 $\beta$ 无关。
+
+**定理 2（局部锁死，`local_min_right_of_collapse`）**。若 $f$ 在 $0$ 处可微且 $f'(0)<0$，则存在 $\delta>0$ 使得对所有 $\sigma\in(0,\delta)$，$f(\sigma)<f(0)$。即 $\sigma=0$ 是 $f$ 的**右侧严格局部极小**：表征一旦进入塌缩盆地，在逃逸梯度（gauss）于 $0$ 处消失的情况下，无法靠自身梯度推出。这正是 `align_gauss` 钉在 $0.9$x、`align_std` 卡在低位不动的代数根因——不是「没收敛」，而是被锁在一个低方差均衡点。
+
+**修复的两条数学路径（必要条件，非充分）**。要打破定理 2 的锁死，必须让 $L'(0)\ge0$，即要么削弱 $A'(0)$，要么让 $G'(0)\neq0$：
+
+- **路径 (a)：反塌缩正则在 $\sigma=0$ 处须有非零导数**。定理 3（`varPenalty_deriv_at_collapse`）：$\text{varPenalty}=\mathrm{relu}(1-\sigma)$ 在 $\sigma=0$ 处导数 $=-1\neq0$（对比 gauss 的 $0$）。这正是项目默认并用 `align_var`（relu，梯度 $-1$，负责从深度塌缩逃逸）与 `align_gauss`（$(\sigma^2-1)^2$，收敛到目标 $\sigma=1$）的原因。但推论 2（`var_needs_huge_weight`）：改用 var 后 $L'(0)=\alpha\cdot A'(0)-\beta$，要使 $\sigma=0$ 变为上升方向需 $\beta>\alpha\cdot|A'(0)|$；实测 $|A'(0)|$ 对应的梯度比是 $\sim1560\times$，故需 $\beta\approx1560\cdot\alpha$ 才能追平——会毁掉对齐任务。$\Rightarrow$ **仅靠加强反塌缩权重不是可行修复**。
+
+- **路径 (b)：对齐损失在塌缩点的导数 $A'(0)=0$（归一化解耦）**。定理 4（`cosineAlignLoss_scale_invariant`）：余弦对齐损失 $1-\cos(x,y)$ 对任意正缩放 $r>0$ 不变：$\text{cosineAlignLoss}(rx,ry)=\text{cosineAlignLoss}(x,y)$。意义：对齐损失只依赖表征的**方向**，不依赖**幅度**，因此 align 无法通过「压缩所有样本的整体幅度」来降低损失——这条获利路径被堵死。让对齐损失对塌缩的幅度分量不敏感，从而 $A'(0)$ 的幅度分量消失，打破定理 2 的锁死条件（align 不再把 $\sigma$ 往 $0$ 拉）。DINO 的 softmax CE 理论上已具备此性质（softmax 对均匀缩放不变）；BYOL 的 cosine 同样满足。但需注意：**定理 4 针对「共同幅度缩放」**，跨样本方差塌缩（样本间方向靠拢）仍需 gauss/var/uniformity 约束；归一化的作用是移除幅度塌缩捷径、降低逃逸难度，而非单独解决全部塌缩。
+
+**与上游根因的关系**。本节分析的是「对齐投影空间」的梯度动力学。但 §2.2.8.1（命题 C）已确认上游 readout（mean-pool）本身先塌缩：喂给投影头的 `img_cls` 跨样本方差就接近 $0$，投影头第一层 LayerNorm 是 per-sample 归一化、不增加跨样本变异。因此**完整修复必须上游下游同时治理**：上游用命题 D 的逃逸损失前移 + token IPR 打破 readout 共模（已落地），下游用本节路径 (b) 的归一化解耦削弱 align 拉力——两者缺一不可。这也解释了为什么仅修上游后 `align_gauss` 仍可能不佳：下游 1000:1 的量级失衡未被打破。
+
+**契约一致性核对（AGENTS.md）**。
+
+- $Z$ 连续（§2.6）：定理 1–3 是一元微积分，定理 4 涉及的余弦/范数/内积都是连续映射，不引入量化或离散瓶颈。✓
+- 不修改现有损失公式：本节是**诊断 + 修复方向的理论凭据**，落地（路径 (b)）需在 `alignment.py` / `losses.py` 中对对齐输入加 L2 归一化，属后续实现；本节不改 `math.md` 任何已有公式。✓
+- 三档可扩展：定理 4 的归一化是逐样本 $O(d)$ 运算，tiny/CPU 冒烟与 mid/large 同构生效，无 GPU-only 依赖。✓
+- 诚实边界：标量化 $\sigma$ 模型是近似，未刻画跨维度/跨样本的各向异性塌缩；定理 4 只排除幅度塌缩捷径，不排除方向塌缩。完整修复需命题 D（上游）+ 路径 (b)（下游）联合，并经远程训练验证。
+
+形式化证明见 [`lean-math/LeanMath/AntiCollapse/SecondOrder/LowVarianceEquilibrium.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/LowVarianceEquilibrium.lean)，已由 `lake build`（Lean 4.36.0 + mathlib）编译通过、无 `sorry`/`axiom`。
+
+**落地状态**：路径 (b) 已实现为配置项 `align_normalize`（[model/config.py](file:///home/simon-ma/JEPA/model/config.py)，默认 `False` 向后兼容），在 [training/losses.py `alignment_loss`](file:///home/simon-ma/JEPA/training/losses.py) 中对四个对齐张量（online/target × img/txt）进损失前做 `F.normalize`。关键解耦：反塌缩 `align_gauss`/`align_var` 仍作用在**未归一化**的 `model.embed` 原始输出上（需测原始 std 才有逃逸梯度），归一化只影响 align 项——二者彻底解耦。`byol`/`infonce` 的 cosine 已天然满足定理 4（归一化幂等无副作用），本项主要补齐 `dino`/`dinov3` 的缺口（softmax 对正缩放不不变 + `DINOHead.student` 无 final LayerNorm ⇒ 输出幅度自由）。已通过 tiny/CPU 冒烟（总损失下降、无 NaN/Inf、梯度正常回传、默认关闭等价旧行为）；3B 从头训练的效果验证见远程 run。该落地保持 $Z$ 全程连续（L2 归一化是连续映射，`eps` 兜底零向量）、三档同构（逐样本 $O(d)$，tiny/CPU 与 mid/large 一致）、不修改任何既有损失公式（仅新增一个默认关闭的归一化分支）。
 
 #### 2.2.9 文献对比：JEPA 家族防塌缩机制与可吸收改进（2026-11 调研）
 

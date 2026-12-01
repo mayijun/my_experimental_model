@@ -179,20 +179,44 @@ def dino_loss(s_img, s_txt, t_img, t_txt, student_temp, teacher_temp):
     ).mean()
 
 
+def _maybe_l2_normalize(x, enabled):
+    """align_normalize 开启时对对齐张量做 L2 归一化（§2.2.8.2 路径 b / 定理 4）。
+
+    让软对齐损失 A 只依赖表征方向、不依赖整体幅度；F.normalize 在零向量处返回 0（eps 兜底），
+    连续映射保 Z 连续（§2.6，不引入量化瓶颈）。enabled=False 时恒等（旧行为，向后兼容）。
+    """
+    return F.normalize(x, dim=-1) if enabled else x
+
+
 def alignment_loss(model, img_cls, txt_cls):
-    """按 cfg.alignment_method 分派软对齐损失（§3.4），默认 BYOL。"""
+    """按 cfg.alignment_method 分派软对齐损失（§3.4），默认 BYOL。
+
+    cfg.align_normalize=True 时，四个对齐张量（online img/txt + target img/txt）在进损失前
+    做 L2 归一化：align 与表征幅度解耦（定理 cosineAlignLoss_scale_invariant），无法通过压缩
+    跨样本幅度降低损失 ⇒ 削弱 A'(0) 的幅度分量、打破低位锁死（local_min_right_of_collapse）。
+    注意：反塌缩 align_gauss/align_var 仍作用在未归一化的 model.embed 原始输出上（forward_losses
+    单独取 model.embed），需测原始 std 才能产生逃逸梯度——归一化只影响 align 项，二者解耦。
+    byol/infonce 的 cosine 内部已归一化（定理 4 天然满足），归一化幂等无副作用；主要补齐
+    dino/dinov3（softmax 对正缩放不不变 + DINOHead.student 无 final LayerNorm ⇒ 幅度自由）。
+    """
     cfg = model.cfg
+    norm = bool(getattr(cfg, "align_normalize", False))
     if cfg.alignment_method == "infonce":
+        # info_nce 内部已 F.normalize，对齐幅度天然解耦（定理 4），无需额外动作
         return info_nce(model.proj(img_cls), model.proj(txt_cls), cfg.temperature)
     if cfg.alignment_method == "byol":
         return byol_loss(
-            model.align(img_cls), model.align(txt_cls),
-            model.align.target(img_cls), model.align.target(txt_cls),
+            _maybe_l2_normalize(model.align(img_cls), norm),
+            _maybe_l2_normalize(model.align(txt_cls), norm),
+            _maybe_l2_normalize(model.align.target(img_cls), norm),
+            _maybe_l2_normalize(model.align.target(txt_cls), norm),
         )
     if cfg.alignment_method in ("dino", "dinov3"):
         return dino_loss(
-            model.align(img_cls), model.align(txt_cls),
-            model.align.teacher_forward(img_cls), model.align.teacher_forward(txt_cls),
+            _maybe_l2_normalize(model.align(img_cls), norm),
+            _maybe_l2_normalize(model.align(txt_cls), norm),
+            _maybe_l2_normalize(model.align.teacher_forward(img_cls), norm),
+            _maybe_l2_normalize(model.align.teacher_forward(txt_cls), norm),
             cfg.dino_student_temp, cfg.dino_teacher_temp,
         )
     return torch.zeros((), device=img_cls.device)

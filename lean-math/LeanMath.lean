@@ -19,6 +19,7 @@ import LeanMath.AntiCollapse.SecondOrder.EBReg
 import LeanMath.AntiCollapse.SecondOrder.IConE
 import LeanMath.AntiCollapse.SecondOrder.CovarianceReg
 import LeanMath.AntiCollapse.SecondOrder.Uniformity
+import LeanMath.AntiCollapse.SecondOrder.LowVarianceEquilibrium
 
 -- 反塌缩：谱势族推广
 import LeanMath.AntiCollapse.Spectral.SpectralAntiCollapse

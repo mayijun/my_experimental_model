@@ -32,6 +32,7 @@
 | `LeanMath/AntiCollapse/SecondOrder/JEPAAntiCollapse.lean` | §2.2.4 / §3.4 防塌缩实装：EMA 唯一不动点 + 冻结锚点静止（切断「在线塌缩→目标跟塌缩」）、`gaussPenalty` 零集 $\{\sigma^2=1\}$ 严格强于 var 且连续、块掩码内部无抄捷径 / 孤立掩码有抄捷径、DINO centering 保差异且映常数为 $0$、DINOv3 Gram-anchoring 塌缩 Gram $=$ 全 $1$ $\Rightarrow$ 损失 $>0$ 推开塌缩 |
 | `LeanMath/AntiCollapse/SecondOrder/AntiCollapseRedundancy.lean` | §2.2.4/§2.2.8 防塌缩机制**冗余性分析**：gauss=0 ⟹ var=0（严格，witness 证伪反向）、gauss=0 ∧ cov=0 ⟺ C=I、score_anchor 收敛 ⟹ 同空间 var/gauss/cov 全归零；给出唯一安全删减（`align_var` 默认置零） |
 | `LeanMath/AntiCollapse/SecondOrder/InitCollapse.lean` | §2.2.8.1 编码器初始化退化（B″）诊断：余弦主引理 统一三条根因——patch_embed 非零 bias 给所有 patch 加输入无关常数 ⇒ 余弦→1、深层残差激活范数爆炸 ⇒ 余弦→1、CLS 结构饥饿；证伪 warmup 假说，评估去 CLS + token 池化读出方向 |
+| `LeanMath/AntiCollapse/SecondOrder/LowVarianceEquilibrium.lean` | §2.2.8.2 `align_gauss` 钉死 0.9x 的代数根因：gauss 反塌缩在塌缩点 $\sigma=0$ 导数为 $0$ ⇒ 总损失 $L=\alpha A+\beta G$ 在 $0$ 处导数 $=\alpha A'(0)$，与反塌缩权重 $\beta$ 无关（解释 fix7 权重 $\times2.5$ 无效）；$A'(0)<0$ ⇒ $\sigma=0$ 是右侧严格局部极小（低位锁死）；var 在 $0$ 处导数 $=-1\neq0$ 但需 $\beta\approx1560\alpha$ 追平不现实；余弦对齐对正缩放不变（归一化解耦使 $A$ 对幅度分量不敏感，为更根本修复路径） |
 | `LeanMath/AntiCollapse/SecondOrder/EBReg.lean` | §2.2.9 EBReg：OT 直线路径速度–分数对偶 $(1-t)\,s=t\,u-z_t$（Flow 速度场 $\Leftrightarrow$ score 场仿射等价）、高斯 score 针在 $\mathcal N(0,I)$ 处归零、塌缩 score（$s=0$）非原点处 $>0$、均匀性两两距离：塌缩 $\Rightarrow 0$ / 存在不同样本 $\Rightarrow >0$ |
 | `LeanMath/AntiCollapse/SecondOrder/IConE.lean` | §2.2.9 IConE：instance anchor 表塌缩 $\Rightarrow$ 多样性距离 $=0$、存在不同实例 $\Rightarrow >0$、anchor 表参数 $n\cdot d$ 严格大于无参数均匀性 |
 | `LeanMath/AntiCollapse/SecondOrder/CovarianceReg.lean` | §2.2.9 全协方差升级：Bures–Wasserstein 惩罚非负 / 零 $\Leftrightarrow\Sigma=I$ / 塌缩 $(\lambda_i=0)$ 惩罚 $\ge 1$（有界梯度）；log-det 惩罚全 $1$ 时 $=0$、下界 $d-\mathrm{tr}(\lambda)$（$\lambda\to 0$ 无界防低秩） |
@@ -608,6 +609,20 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | 根因 ②：差分有界而范数大 ⇒ 余弦→1（塌缩） | `bounded_diff_large_norm_collapse` | §2.2.8.1 |
 
 **结论**：B″-1（`patch_embed` `bias=False`，零成本单因子）必要且合理；B″-2（激活范数有界化）必要但朴素残差缩放会冻死 CLS/文本（已实测证伪），须保留 readout 对输入扰动的访问；**去 CLS、改用 token 池化读出**可同时消除根因③（CLS 结构饥饿）并简化 $Z$ 前结构，GPU 友善（少一参数、无新算子、$Z$ 仍连续 §2.6）。完整推导见 math.md §2.2.8.1。
+
+### 30. `align_gauss` 钉死 0.9x 的代数根因：梯度量级失衡与低位均衡锁死（§2.2.8.2）
+
+`LeanMath/AntiCollapse/SecondOrder/LowVarianceEquilibrium.lean`（命名空间 `AntiCollapse`，`import Mathlib` / `LeanMath.AntiCollapse.SecondOrder.AntiCollapse` / `LeanMath.AntiCollapse.SecondOrder.JEPAAntiCollapse`）形式化 3B 真机观测到的 `align_gauss` 长期钉在 $0.9$–$0.99$、调大反塌缩权重（fix7：$\times2.5$）零改善的现象，把它从经验归因提升为标量化梯度动力学的严格定理。全部命题机器证明（`lake build` 通过、无 `sorry` / 无新增公理）：
+
+| 断言 | 定理 | math.md |
+|------|------|---------|
+| gauss 反塌缩 $G=(\sigma^2-1)^2$ 在塌缩点 $\sigma=0$ 导数为 $0$（依赖 `gaussPenalty_hasDerivAt_collapse`） | `totalLoss_deriv_at_collapse`：$L'(0)=\alpha A'(0)$，与 $\beta$ 无关 | §2.2.8.2 定理 1 |
+| $\alpha>0\land A'(0)<0\Rightarrow L'(0)<0$：塌缩方向是下降方向，逃逸方向是上升方向，与反塌缩权重无关 | `collapse_is_descent_direction` | §2.2.8.2 推论 1 |
+| $f'(0)<0\Rightarrow\exists\delta>0,\forall\sigma\in(0,\delta),f(\sigma)<f(0)$：$\sigma=0$ 是右侧严格局部极小 ⇒ 低位锁死 | `local_min_right_of_collapse` | §2.2.8.2 定理 2 |
+| 对比：var（relu）在 $\sigma=0$ 处导数 $=-1\neq0$（非零逃逸梯度）；但总损失导数 $=\alpha A'(0)-\beta$，追平需 $\beta\approx\alpha\cdot\lvert A'(0)\rvert\approx1560\alpha$，不现实 | `varPenalty_deriv_at_collapse` / `var_needs_huge_weight` | §2.2.8.2 定理 3 / 推论 2 |
+| 修复路径 (b)：余弦对齐损失对任意正缩放 $r>0$ 不变 ⇒ $A$ 不依赖整体幅度 ⇒ align 无法通过压缩幅度获利，削弱 $A'(0)$ 的幅度分量 | `cosineAlignLoss_scale_invariant` | §2.2.8.2 定理 4 |
+
+**结论**：调大 `align_gauss_weight` / `align_var_weight` 不能打破低位锁死——gauss 在塌缩点梯度精确为 $0$（被 $\beta\cdot0$ 消去），var 则需 $\sim1560\times$ 权重才追平 align 拉力，会毁掉对齐。更根本的修复是**归一化解耦**（让对齐损失对幅度分量不敏感，定理 4），配合上游 readout 逃逸（命题 D）。诚实边界：标量化 $\sigma$ 模型是近似，定理 4 只排除「共同幅度」塌缩捷径，不排除跨样本方向塌缩；完整修复需上游 + 下游联合并经远程训练验证。完整推导见 math.md §2.2.8.2。
 
 ## 数值校验结果
 

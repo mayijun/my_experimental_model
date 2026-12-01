@@ -103,6 +103,15 @@ class MJEPAConfig:
     dino_teacher_temp: float = 0.04  # DINO 教师温度（锐化，越低越尖）
     dino_student_temp: float = 0.1   # DINO 学生温度
     dino_center_momentum: float = 0.9  # DINO centering 动量
+    # —— 对齐归一化解耦（§2.2.8.2 路径 b / Lean 定理 cosineAlignLoss_scale_invariant）——
+    # 对齐损失前对四个张量（online img/txt + target img/txt）做 L2 归一化，使软对齐 A 只依赖
+    # 表征方向、不依赖整体幅度 ⇒ align 无法通过压缩跨样本幅度获利，A'(0) 的幅度分量消失，
+    # 打破低位锁死（定理 local_min_right_of_collapse）。反塌缩 align_gauss/align_var 仍作用在
+    # 未归一化的 model.embed 原始输出上（需测原始 std 才有逃逸梯度），二者彻底解耦。
+    # byol/infonce 的 cosine 内部已归一化（定理 4 已天然满足），此项主要补齐 dino/dinov3
+    # （softmax 对正缩放不不变 + student 无 final LayerNorm ⇒ 幅度自由）的缺口。
+    # 默认 False = 旧行为，向后兼容；开启不破坏 Z 连续（L2 归一化连续，eps 兜底）。
+    align_normalize: bool = False
 
     # —— 交叉掩码（§3.2 式 18）：本模态剩余 + 其他模态联合预测被掩部分，防模态坍缩 ——
     cross_mask: bool = True          # 启用跨模态交叉掩码

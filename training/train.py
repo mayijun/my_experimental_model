@@ -529,6 +529,9 @@ def main():
                         help="梯度累积步数（>1 等效增大有效 batch：micro-batch=batch-size，每 grad-accum 个 micro-batch 累加梯度后 step）")
     # 对齐方法（§3.4）：infonce / byol / dino / dinov3（默认：DINO centering + Gram-anchoring）
     parser.add_argument("--alignment-method", choices=["infonce", "byol", "dino", "dinov3"], default=None)
+    # 对齐归一化解耦（§2.2.8.2 路径 b / 定理 4）：对齐损失前 L2 归一化，使 align 只看方向不看幅度，
+    # 打破低位锁死（align_gauss 钉 0.9x）。默认 False=旧行为（不传）；传 1 开启。
+    parser.add_argument("--align-normalize", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     # 交叉掩码（§3.2 式 18）与 PAC（§3.4 式 21）
     parser.add_argument("--cross-mask", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     parser.add_argument("--pac", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
@@ -680,6 +683,7 @@ def main():
         rho_b_max=args.rho_b_max,
         rho_rate_weight=args.rho_rate_weight,
         alignment_method=args.alignment_method,
+        align_normalize=args.align_normalize,
         anchor_frozen=args.anchor_frozen,
         block_mask=args.block_mask,
         block_mask_num=args.block_mask_num,

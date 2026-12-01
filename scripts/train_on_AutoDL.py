@@ -662,6 +662,8 @@ def run_train(args, manifest_path, ckpt, logdir):
         "--logdir", str(logdir),
         "--readout-pool", str(args.readout_pool),
         "--psi-h-ac-buffer", str(args.psi_h_ac_buffer),
+        # —— 归一化解耦（§2.2.8.2 路径 b）：默认开启以验证 align_gauss 低位锁死修复 ——
+        "--align-normalize", str(args.align_normalize),
     ]
     if args.rho:
         # token 层 ρ 压缩（§2.6 / §3.4.2 先写后压）：--rho 开启，课程 S1 冻结 ρ 记忆、S2 解冻。
@@ -782,6 +784,9 @@ def parse_args():
                    help="编码器/算子读出池化：mean（基线）或 attn（可学习 query，缓解 mean-pool 1/L 稀释）")
     p.add_argument("--psi-h-ac-buffer", type=int, default=1, choices=[0, 1],
                    help="psi_losses 中 h 空间 VICReg 统计是否跨微批累积（1=开，对齐 align buffer 语义）")
+    # —— 对齐归一化解耦（math.md §2.2.8.2 路径 b / 定理 4）：对齐损失前 L2 归一化，治 align_gauss 钉 0.9x ——
+    p.add_argument("--align-normalize", type=int, default=1, choices=[0, 1],
+                   help="对齐损失前 L2 归一化（1=开，验证低位锁死修复；0=关，旧行为）")
     # —— Flickr30k（真实图文对，跨模态对齐信号）——
     p.add_argument("--flickr-root", type=str, default="",
                    help="显式指定 Flickr30k 目录（含 flickr30k_train.parquet）；默认按 公开数据→数据盘 自动发现")
