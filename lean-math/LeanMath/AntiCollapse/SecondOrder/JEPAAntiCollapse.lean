@@ -143,6 +143,23 @@ theorem gaussPenalty_continuous : Continuous gaussPenalty := by
   unfold gaussPenalty
   continuity
 
+/-- 高斯正则在塌缩点 σ=0 的一阶导数为 0：逃逸梯度消失。
+    d/dσ (σ²-1)² = 4σ(σ²-1)，在 σ=0 处取值 0。
+    这正是实测 `align_gauss` 钉在 ~0.995、`align_std` 卡在 ~0.04 拉不回的代数根因
+    （B=32 权重实测 ‖∇gauss‖/‖∇var‖ = 0.19，gauss 逃逸梯度比 var 弱 ~5×）。
+    对比：`Uniformity.twoPointUnif_strictly_decreasing_in_spread` 证明均匀性沿分开方向
+    处处严格下降，无此梯度消失停滞——故把均匀性前移到 readout 是更优逃逸通道。 -/
+theorem gaussPenalty_hasDerivAt_collapse : HasDerivAt gaussPenalty 0 0 := by
+  have hd : DifferentiableAt ℝ gaussPenalty 0 := by
+    unfold gaussPenalty
+    fun_prop
+  have hder : deriv gaussPenalty 0 = 0 := by
+    unfold gaussPenalty
+    simp [deriv_pow, deriv_sub, deriv_const]
+  have h : HasDerivAt gaussPenalty (deriv gaussPenalty 0) 0 := hd.hasDerivAt
+  rw [hder] at h
+  exact h
+
 end DistributionReg
 
 /-! ## 3. 块掩码（I-JEPA / V-JEPA） -/

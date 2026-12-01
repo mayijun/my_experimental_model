@@ -487,6 +487,14 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     # —— CLS 读出头锚定（§3.7.3 防线 2）：CLS 预测冻结锚点 f₀ 的池化 token（不漂移），防 CLS 退化塌缩 ——
     cls_readout_i = F.mse_loss(model.cls_readout(img_cls), pool_img_anchor)
     cls_readout_t = F.mse_loss(model.cls_readout(txt_cls), pool_txt_anchor)
+    # —— readout 均匀性（§2.2.8 修复：塌缩精确发生点=归一化 readout 方向）——
+    # 直接把 uniformity_loss 作用在 L2 归一化 readout img_cls/txt_cls（投影前），命中
+    # readout_cos_img 可观测坐标（fresh-init 0.94→训练 0.98 的结构性均值池化塌缩；
+    # token 主干 rank-1 R²=0.37 未塌，被 N=1024 均值池化洗掉）。无门控、从 step 1 生效
+    # （同 align_var/align_gauss）；B<2 时 uniformity_loss 自返 0，安全。
+    # 不拼接 ac 缓冲：两点均匀性在 B=2 非退化（Lean: twoPointUnif_*），恰是本配置 microbatch。
+    readout_unif = 0.5 * (uniformity_loss(img_cls, cfg.uniformity_temp)
+                          + uniformity_loss(txt_cls, cfg.uniformity_temp))
     # —— DINOv3 Gram-anchoring（§3.4）：dense 特征 Gram 锚到冻结 Gram teacher（anchor f₀）——
     gram_i = gram_t = torch.zeros((), device=device)
     if cfg.alignment_method == "dinov3" and getattr(model, "anchor_image", None) is not None:
@@ -607,6 +615,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + cfg.align_cov_weight * align_cov
         + cfg.align_gauss_weight * align_gauss
         + cfg.uniformity_weight * align_unif
+        + cfg.readout_unif_weight * readout_unif
         + cfg.gram_anchor_weight * mscale(gram_i, gram_t)
         + cfg.cls_readout_weight * mscale(cls_readout_i, cls_readout_t)
         + cfg.rho_rate_weight * rate * gates["rate"]
@@ -633,6 +642,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "align": align, "var": var_i + var_t, "cov": cov_i + cov_t, "rate": rate,
         "align_var": align_var, "align_cov": align_cov,
         "align_gauss": align_gauss, "align_unif": align_unif,
+        "readout_unif": readout_unif,
         "gram_anchor": gram_i + gram_t,
         "cls_readout": cls_readout_i + cls_readout_t,
         "cross_pred": cross_pred_i + cross_pred_t,

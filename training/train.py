@@ -565,6 +565,7 @@ def main():
     parser.add_argument("--psi-pooled-var-weight", type=float, default=None)  # 命题 D 修复 1：归一化前 pooled 方差（逃逸前移）
     parser.add_argument("--psi-pooled-cov-weight", type=float, default=None)  # 命题 D 修复 1：归一化前 pooled 协方差
     parser.add_argument("--token-rank-weight", type=float, default=None)       # 命题 D 修复 2：token IPR 正则
+    parser.add_argument("--readout-unif-weight", type=float, default=None)     # §2.2.8 修复：归一化 readout 均匀性（命中 readout_cos_img，默认 0 关闭）
     parser.add_argument("--psi-nontriv-weight", type=float, default=None) # 防线 5：轨迹非平凡性惩罚
     parser.add_argument("--psi-nontriv-eps", type=float, default=None)    # 防线 5：首步位移下界阈值
     parser.add_argument("--flow", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
@@ -707,6 +708,7 @@ def main():
         psi_pooled_var_weight=args.psi_pooled_var_weight,
         psi_pooled_cov_weight=args.psi_pooled_cov_weight,
         token_rank_weight=args.token_rank_weight,
+        readout_unif_weight=args.readout_unif_weight,
         psi_h_ac_buffer=args.psi_h_ac_buffer,
         psi_nontriv_weight=args.psi_nontriv_weight,
         psi_nontriv_eps=args.psi_nontriv_eps,
@@ -741,6 +743,8 @@ def main():
             cfg.psi_pooled_cov_weight = args.psi_pooled_cov_weight
         if args.token_rank_weight is not None:
             cfg.token_rank_weight = args.token_rank_weight
+        if args.readout_unif_weight is not None:
+            cfg.readout_unif_weight = args.readout_unif_weight
     assert cfg.width % cfg.heads == 0, f"主干宽度 ({cfg.width}) 必须能被 heads ({cfg.heads}) 整除"
     assert cfg.image_size % cfg.vision_patch == 0, "image_size 必须能被前端 patch 边长整除"
 

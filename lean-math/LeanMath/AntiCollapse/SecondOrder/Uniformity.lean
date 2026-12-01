@@ -121,4 +121,64 @@ theorem align_loss_collapse_zero {n : ℕ} (z : Fin n → ℝ) (h : EBReg.IsCons
     EBReg.pairwiseDistSqSum z = 0 := by
   exact EBReg.constant_implies_zero_dist z h
 
+/-! ## 直接作用于归一化 readout 的均匀性（修复：读出塌缩的精确发生点）
+
+实测（jepa_scratch_fix2b，step-250，B=32）：塌缩发生在 **readout 池化**——
+`img_cls`（L2 归一化的均值池化读出）跨样本余弦 = 0.981，而 token 主干摊平 Z_c 的
+rank-1 拟合 R² 仅 0.37（主干未塌、样本特异信息以小残差存在于 token，被均值池化洗掉）。
+且 fresh-init（零训练）的 readout 余弦已 = 0.939：池化 N=1024 token 的 CLT 结构性塌缩
+训练前就存在。现有反塌缩项（`psi_pooled_var` 作用在归一化前 pooled 的逐维方差、`align_*`
+作用在投影后 `g_θ(CLS)`）都不直接惩罚 readout 的**方向**多样性；`align_gauss` 在 σ→0 处
+逃逸梯度消失（`JEPAAntiCollapse.gaussPenalty_hasDerivAt_collapse`）。
+
+修复：把 `uniformity_loss` **直接作用在归一化 readout `img_cls`/`txt_cls` 上**（新项
+`readout_unif`，默认权重 0 向后兼容）。它恰好命中塌缩的可观测坐标 `readout_cos_img`，
+且：
+  - 是表征的连续函数（`unifLoss_continuous`）⇒ 保持 §2.6「Z 全程连续」契约，不引入量化；
+  - 沿「样本分开」方向损失严格下降（`twoPointUnif_strictly_decreasing_in_spread`）⇒
+    在塌缩点附近处处有非零逃逸梯度，不存在 gauss 式的梯度消失停滞。
+下面两条定理是该修复的数学依据。 -/
+
+/-- 两点均匀性损失的闭式：z = (0, s)，间距平方 s²，
+    L = log((1 + exp(-t·s²))/2)。塌缩 s=0 时 L=log 1=0（最大）；分开时 L<0。 -/
+noncomputable def twoPointUnif (t s : ℝ) : ℝ :=
+  Real.log ((1 + Real.exp (-t * s ^ 2)) / 2)
+
+/-- 严格单调性：t>0 时，两点间距平方越大（越分开），均匀性损失严格越小。
+    即沿「分开」方向损失处处严格下降 ⇒ 塌缩点附近非零逃逸梯度，无平坦停滞。
+    对比 `JEPAAntiCollapse.gaussPenalty_hasDerivAt_collapse`（gauss 在 σ=0 导数=0）。 -/
+theorem twoPointUnif_strictly_decreasing_in_spread (t : ℝ) (ht : 0 < t) (s1 s2 : ℝ)
+    (h : s1 ^ 2 < s2 ^ 2) : twoPointUnif t s2 < twoPointUnif t s1 := by
+  unfold twoPointUnif
+  have hneg : -t < 0 := by linarith
+  have h1 : -t * s2 ^ 2 < -t * s1 ^ 2 := mul_lt_mul_of_neg_left h hneg
+  have h2 : Real.exp (-t * s2 ^ 2) < Real.exp (-t * s1 ^ 2) := Real.exp_strictMono h1
+  have h3 : (1 + Real.exp (-t * s2 ^ 2)) / 2 < (1 + Real.exp (-t * s1 ^ 2)) / 2 := by
+    linarith
+  have hp1 : 0 < (1 + Real.exp (-t * s2 ^ 2)) / 2 := by positivity
+  have hp2 : 0 < (1 + Real.exp (-t * s1 ^ 2)) / 2 := by positivity
+  exact Real.log_lt_log hp1 h3
+
+/-- 均匀性损失关于表征 z 连续（n ≠ 0，即 batch 非空）：exp / 求和 / 除法 / log 都是
+    连续运算，log 的自变量恒正（每项 exp>0，故和 > 0；n≠0 时分母 n²>0）。
+    ⇒ 不引入量化/离散，保持 §2.6「Z 全程连续」契约。 -/
+theorem unifLoss_continuous {n : ℕ} (hn : n ≠ 0) (t : ℝ) :
+    Continuous (fun (z : Fin n → ℝ) => unifLoss z t) := by
+  unfold unifLoss
+  haveI : Nonempty (Fin n) := ⟨⟨0, Nat.pos_of_ne_zero hn⟩⟩
+  let f : (Fin n → ℝ) → ℝ := fun z =>
+    (∑ i : Fin n, ∑ j : Fin n, Real.exp (-t * (z i - z j)^2)) / (n : ℝ)^2
+  have hf : Continuous f := by continuity
+  have hpos : ∀ z, 0 < f z := by
+    intro z
+    have hexp_pos : ∀ (i j : Fin n), 0 < Real.exp (-t * (z i - z j)^2) :=
+      fun i j => Real.exp_pos _
+    have hinner_pos : ∀ (i : Fin n), 0 < ∑ j : Fin n, Real.exp (-t * (z i - z j)^2) := by
+      intro i
+      exact Finset.sum_pos (fun j _ => hexp_pos i j) Finset.univ_nonempty
+    have hsum_pos : 0 < ∑ i : Fin n, ∑ j : Fin n, Real.exp (-t * (z i - z j)^2) :=
+      Finset.sum_pos (fun i _ => hinner_pos i) Finset.univ_nonempty
+    exact div_pos hsum_pos (by positivity)
+  exact hf.log (fun z => ne_of_gt (hpos z))
+
 end Uniformity

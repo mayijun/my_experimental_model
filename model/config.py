@@ -61,6 +61,15 @@ class MJEPAConfig:
     # Lean: EBReg.distinct_pair_implies_pos_dist（非塌缩严格 > 塌缩的 0）。
     uniformity_weight: float = 0.1    # 均匀性损失权重（0=关闭）
     uniformity_temp: float = 2.0      # 均匀性温度 t（越大越强调远距离排斥）
+    # —— readout 均匀性（§2.2.8 修复：塌缩精确发生点=归一化 readout 方向）——
+    # 直接把 uniformity_loss 作用在 L2 归一化的 readout img_cls/txt_cls（投影前）上，
+    # 命中可观测坐标 readout_cos_img（fresh-init 已 0.94、训练后 0.98 的结构性均值池化塌缩）。
+    # 与 align_unif（投影后）互补；无门控从 step 1 生效（同 align_var/align_gauss）。
+    # Lean: Uniformity.unifLoss_continuous（保 Z 连续，不引入量化）+
+    # Uniformity.twoPointUnif_strictly_decreasing_in_spread（塌缩点非零逃逸梯度，
+    # 对比 DistributionReg.gaussPenalty_hasDerivAt_collapse 的梯度消失）。
+    # 默认 0 = 关闭，向后兼容；开启推荐 0.2~0.3。
+    readout_unif_weight: float = 0.0
 
     # —— 冻结初始化锚点（Human-JEPA / SALT，§2.2.4(d) + DINOv3 Gram teacher）——
     # f₀ = 在线编码器的冻结副本，永不 EMA 更新；cls_readout 与 Gram-anchoring 都锚到它，

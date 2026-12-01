@@ -48,6 +48,7 @@ import LeanMath.Reasoning.LoopedZReasoner
 import LeanMath.Reasoning.DiscreteOperator
 import LeanMath.Reasoning.TemporalHierarchy
 import LeanMath.Reasoning.Curriculum
+import LeanMath.Reasoning.CurriculumGating
 import LeanMath.Reasoning.StreamingFeedback
 
 -- 阶段三·解码 / 生成
