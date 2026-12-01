@@ -483,6 +483,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     align_cov = torch.zeros((), device=device)
     align_gauss = torch.zeros((), device=device)
     align_unif = torch.zeros((), device=device)
+    align_ema_var = torch.zeros((), device=device)
     if model.align is not None or cfg.alignment_method == "infonce":
         align_rep_i = model.embed(img_cls)
         align_rep_t = model.embed(txt_cls)
@@ -502,6 +503,21 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         align_var = 0.5 * (variance_loss(pool_i) + variance_loss(pool_t))
         align_cov = 0.5 * (covariance_loss(pool_i) + covariance_loss(pool_t))
         align_gauss = 0.5 * (gauss_penalty(pool_i) + gauss_penalty(pool_t))
+        # —— EMA 方差估计量反塌缩(命题 9/P3,§2.2.8):目标固定=1,估计量跨 step EMA 平滑降噪声 ——
+        # 小 batch 逐维 var 秩亏+噪声大,EMA 把瞬时估计方差降到 α/(2−α) 倍(Lean: weight_sq_sum_tendsto);
+        # α=1 退化为瞬时估计,w=0 关闭(默认)。v_ema 写回 model(跨 step 持久,与 _ac_buf 每 step 重置不同)。
+        ema_w = float(getattr(cfg, "align_ema_weight", 0.0))
+        if ema_w > 0:
+            ema_alpha = float(getattr(cfg, "align_ema_alpha", 1.0))
+            v_cur_i = pool_i.reshape(-1, pool_i.size(-1)).var(dim=0, unbiased=False)
+            v_cur_t = pool_t.reshape(-1, pool_t.size(-1)).var(dim=0, unbiased=False)
+            if getattr(model, "_ema_var_buf_i", None) is None:
+                model._ema_var_buf_i = v_cur_i.detach()
+                model._ema_var_buf_t = v_cur_t.detach()
+            model._ema_var_buf_i = ema_alpha * v_cur_i + (1.0 - ema_alpha) * model._ema_var_buf_i.detach()
+            model._ema_var_buf_t = ema_alpha * v_cur_t + (1.0 - ema_alpha) * model._ema_var_buf_t.detach()
+            align_ema_var = 0.5 * (((model._ema_var_buf_i - 1.0) ** 2).mean()
+                                   + ((model._ema_var_buf_t - 1.0) ** 2).mean())
         # Wang-Isola 均匀性（§2.2.9）：超球面铺开排斥，补方差/协方差之外的「样本级」防塌缩。
         align_unif = 0.5 * (uniformity_loss(pool_i, cfg.uniformity_temp)
                             + uniformity_loss(pool_t, cfg.uniformity_temp))
@@ -653,6 +669,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + cfg.align_var_weight * align_var
         + cfg.align_cov_weight * align_cov
         + cfg.align_gauss_weight * align_gauss
+        + cfg.align_ema_weight * align_ema_var
         + cfg.uniformity_weight * align_unif
         + cfg.readout_unif_weight * readout_unif
         + cfg.pair_readout_align_weight * pair_readout_align
@@ -681,7 +698,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "cross_img": recon_img_cross, "cross_txt": recon_txt_cross,
         "align": align, "var": var_i + var_t, "cov": cov_i + cov_t, "rate": rate,
         "align_var": align_var, "align_cov": align_cov,
-        "align_gauss": align_gauss, "align_unif": align_unif,
+        "align_gauss": align_gauss, "align_ema_var": align_ema_var, "align_unif": align_unif,
         "readout_unif": readout_unif,
         "pair_readout_align": pair_readout_align,
         "gram_anchor": gram_i + gram_t,
@@ -733,6 +750,10 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         stats["align_std"] = 0.5 * (ai.std(dim=0).mean() + at.std(dim=0).mean())
         # 软对齐有效权重（warmup 后）：观测 ramp 是否按预期从 0 升到 align_weight。
         stats["align_w"] = float(align_w)
+        # EMA 方差估计量均值(命题 9):观测 v_ema 是否被拉向目标 1(塌缩→0,健康→1)。
+        if getattr(cfg, "align_ema_weight", 0.0) > 0 and getattr(model, "_ema_var_buf_i", None) is not None:
+            stats["align_ema_v"] = 0.5 * (model._ema_var_buf_i.detach().mean()
+                                          + model._ema_var_buf_t.detach().mean())
     # 4) 交叉掩码实际比例：递进调度 ρ_mask(t)，诊断 cross_pred 曲线变化时需对照。
     if cm_ratio is not None:
         stats["cross_mask_ratio"] = torch.tensor(cm_ratio, device=device)

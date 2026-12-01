@@ -548,6 +548,8 @@ def main():
                         help="图像 block masking（I-JEPA 多块连续掩码；默认开启，传 0 退回逐位置 Bernoulli）")
     parser.add_argument("--block-mask-num", type=int, default=None)          # I-JEPA 式多块掩码的块数
     parser.add_argument("--align-gauss-weight", type=float, default=None)    # 对齐空间高斯 χ² 分布正则 (σ²-1)²
+    parser.add_argument("--align-ema-weight", type=float, default=None)    # 命题 9/P3:EMA 方差估计量反塌缩(目标固定=1,默认 0 关闭)
+    parser.add_argument("--align-ema-alpha", type=float, default=None)     # 命题 9:EMA 平滑系数 α∈(0,1](默认 1=瞬时估计)
     parser.add_argument("--uniformity-weight", type=float, default=None)    # Wang-Isola 均匀性损失（§2.2.9 无参数超球面排斥，防 CLS 投影塌缩）
     parser.add_argument("--uniformity-temp", type=float, default=None)      # 均匀性温度 t（越大越强调远距离排斥）
     parser.add_argument("--gram-anchor-weight", type=float, default=None)    # DINOv3 Gram-anchoring 权重
@@ -688,6 +690,8 @@ def main():
         block_mask=args.block_mask,
         block_mask_num=args.block_mask_num,
         align_gauss_weight=args.align_gauss_weight,
+        align_ema_weight=args.align_ema_weight,
+        align_ema_alpha=args.align_ema_alpha,
         uniformity_weight=args.uniformity_weight,
         uniformity_temp=args.uniformity_temp,
         gram_anchor_weight=args.gram_anchor_weight,

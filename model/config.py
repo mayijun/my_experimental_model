@@ -87,6 +87,15 @@ class MJEPAConfig:
     block_mask_num: int = 4          # I-JEPA 式多块掩码的块数
     # —— 分布正则（LeWorldModel/LeJEPA/UniJEPA，§2.2.4(b) 补强）：对齐空间高斯 χ² 正则 ——
     align_gauss_weight: float = 0.3  # (σ²-1)² 双端正则，严格强于 relu(1-σ)（Lean: DistributionReg.gauss_strictly_stronger）
+    # —— EMA 方差估计量反塌缩（math.md §2.2.8 命题 9 / P3，Lean: EmaVarianceEstimator.*）——
+    # 小 batch(B=2)时逐维二阶统计量秩亏(经验协方差秩≤2≪d)+ gauss 在 σ→0 逃逸梯度消失,
+    # 双重锁死 align_std~0.10(3B 实测)。本项把 σ² 的估计量用 EMA 跨 step 平滑(目标仍固定=1,
+    # 与 gauss 一致),把瞬时估计方差降到 α/(2−α) 倍,给逃逸梯度一个低噪声的「σ 是否真塌缩」判据。
+    # 与 P2(被否定)的本质区别:目标固定=1 而非「目标=当前 σ 的 EMA」(后者恒为 0,Lean 已证
+    # adaptive_target_vanishes)。α=1 退化为瞬时估计(等价再加一份 gauss),w=0 关闭——
+    # 默认 w=0 即旧行为,向后兼容。GPU 友善(逐维 var + 向量 EMA,O(d)),三档同构。
+    align_ema_alpha: float = 1.0   # EMA 平滑系数 α∈(0,1];1=瞬时(现状),越小越平滑(稳态噪声 ∝α/(2−α))
+    align_ema_weight: float = 0.0  # L_ema_var = w·0.5·[mean_j(v_ema_i,j−1)² + mean_j(v_ema_t,j−1)²];0=关闭
     # —— DINOv3 Gram-anchoring（§3.4）：冻结 Gram teacher 锚定 dense 特征 Gram 矩阵 ——
     gram_anchor_weight: float = 0.1  # ‖X_S·X_Sᵀ − X_G·X_Gᵀ‖²_F，X_G 来自冻结锚点
     # Gram 矩阵为 O(N²)（N=token 数）。3B/7B 档 N=4096，峰值显存 = 4·B·N²·2B（gs+gg+diff+grad，bf16）。

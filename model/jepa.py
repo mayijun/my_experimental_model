@@ -178,6 +178,12 @@ class MultimodalJEPA(nn.Module):
         self._ac_buf_h_t: list = []
         self._ac_buf_tok_i: list = []
         self._ac_buf_tok_t: list = []
+        # —— EMA 方差估计量缓冲(命题 9/P3,§2.2.8):跨 step 持久的逐维方差 EMA([d] 向量),
+        #    不在 _reset_ac_buffer 清空——EMA 是估计量、需跨 step 累积降噪声,与 _ac_buf 每 step
+        #    重置的「同 accum 窗口拼接」语义不同。plain attribute、不入 state_dict:resume 时首
+        #    batch 重新初始化,EMA 半衰期 ~1/α 步,瞬态可忽略(与 dev/diag_ema_estimator 一致)。
+        self._ema_var_buf_i = None   # Optional[Tensor([d])]
+        self._ema_var_buf_t = None   # Optional[Tensor([d])]
 
     def _reset_ac_buffer(self):
         """清空跨 microbatch 的反塌缩统计缓冲（每个 optimizer step 开始时调用）。
