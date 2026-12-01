@@ -33,7 +33,7 @@
 -/
 
 import Mathlib
-import LeanMath.TemporalHierarchy   -- 复用 fast_decay / persistence_mono（§3.11 谱衰减）
+import LeanMath.Reasoning.TemporalHierarchy   -- 复用 fast_decay / persistence_mono（§3.11 谱衰减）
 
 open scoped BigOperators
 

@@ -43,11 +43,11 @@ DEQ 数值稳定性、状态依赖段 m 的最优取值——这些依赖实测�
 -/
 
 import Mathlib
-import LeanMath.Affine
-import LeanMath.AssociativeMemory
-import LeanMath.Contractive
-import LeanMath.FixedPoint
-import LeanMath.LoopedEncoder
+import LeanMath.Reasoning.Affine
+import LeanMath.Encoder.AssociativeMemory
+import LeanMath.Reasoning.Contractive
+import LeanMath.Reasoning.FixedPoint
+import LeanMath.Encoder.LoopedEncoder
 
 open scoped BigOperators
 open Asymptotics Filter

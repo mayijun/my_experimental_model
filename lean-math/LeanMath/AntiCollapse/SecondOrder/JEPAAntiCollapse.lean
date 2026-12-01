@@ -17,7 +17,7 @@
 -/
 
 import Mathlib
-import LeanMath.AntiCollapse
+import LeanMath.AntiCollapse.SecondOrder.AntiCollapse
 
 /-! ## 1. 冻结初始化锚点（Human-JEPA / SALT） -/
 

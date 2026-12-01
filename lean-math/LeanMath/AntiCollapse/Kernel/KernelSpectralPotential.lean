@@ -23,8 +23,8 @@
 -/
 
 import Mathlib
-import LeanMath.SpectralAntiCollapse
-import LeanMath.KernelFullDistribution
+import LeanMath.AntiCollapse.Spectral.SpectralAntiCollapse
+import LeanMath.AntiCollapse.Kernel.KernelFullDistribution
 
 open BigOperators Finset Real
 

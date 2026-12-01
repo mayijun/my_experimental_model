@@ -25,7 +25,7 @@ Wang & Isola（ICML 2020, arXiv:2005.10242）证明：InfoNCE 对比损失在负
 -/
 
 import Mathlib
-import LeanMath.EBReg
+import LeanMath.AntiCollapse.SecondOrder.EBReg
 
 namespace Uniformity
 

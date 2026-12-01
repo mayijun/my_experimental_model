@@ -1,5 +1,5 @@
 import Mathlib
-import LeanMath.AntiCollapse
+import LeanMath.AntiCollapse.SecondOrder.AntiCollapse
 
 open BigOperators Finset
 

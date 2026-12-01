@@ -23,8 +23,8 @@
 -/
 
 import Mathlib
-import LeanMath.Affine
-import LeanMath.Contractive
+import LeanMath.Reasoning.Affine
+import LeanMath.Reasoning.Contractive
 
 open scoped BigOperators
 

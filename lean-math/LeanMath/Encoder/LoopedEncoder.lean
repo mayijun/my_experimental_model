@@ -34,9 +34,9 @@
 -/
 
 import Mathlib
-import LeanMath.Affine
-import LeanMath.AssociativeMemory
-import LeanMath.Contractive
+import LeanMath.Reasoning.Affine
+import LeanMath.Encoder.AssociativeMemory
+import LeanMath.Reasoning.Contractive
 
 open scoped BigOperators
 open Asymptotics Filter

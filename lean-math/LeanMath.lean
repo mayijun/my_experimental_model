@@ -1,32 +1,54 @@
-import LeanMath.Entropy
-import LeanMath.InfoTheory
-import LeanMath.Numeric
-import LeanMath.Lossy
-import LeanMath.Affine
-import LeanMath.Contractive
-import LeanMath.AssociativeMemory
-import LeanMath.FixedPoint
-import LeanMath.Semigroup
-import LeanMath.Retraction
-import LeanMath.LoopedEncoder
-import LeanMath.LoopedZReasoner
-import LeanMath.RhoCompress
-import LeanMath.Curriculum
-import LeanMath.AntiCollapse
-import LeanMath.JEPAAntiCollapse
-import LeanMath.AntiCollapseRedundancy
-import LeanMath.InitCollapse
-import LeanMath.EBReg
-import LeanMath.IConE
-import LeanMath.CovarianceReg
-import LeanMath.Uniformity
-import LeanMath.SpectralAntiCollapse
-import LeanMath.GeneralizedSpectralAntiCollapse
-import LeanMath.KernelFullDistribution
-import LeanMath.KernelSpectralPotential
-import LeanMath.DiscreteOperator
-import LeanMath.TemporalHierarchy
-import LeanMath.AttentionPooling
-import LeanMath.ReadoutRankCollapse
-import LeanMath.AcBufferH
-import LeanMath.EscapeLossFeasibility
+/- 根模块：按功能/组件分组导入全部形式化证明。
+   子目录对应 math.md 的阶段与组件：InfoTheory（信息论根基）、
+   AntiCollapse（反塌缩机制，下分 SecondOrder / Spectral / Kernel / ReadoutCollapse）、
+   Encoder（阶段一·编码）、Reasoning（阶段二·对齐与推理/算子谱系）、
+   Decoder（阶段三·解码/生成）。scratch/ 下的实验文件不导入。 -/
+
+-- 信息论与率失真根基
+import LeanMath.InfoTheory.Entropy
+import LeanMath.InfoTheory.InfoTheory
+import LeanMath.InfoTheory.Numeric
+import LeanMath.InfoTheory.Lossy
+
+-- 反塌缩：二阶族
+import LeanMath.AntiCollapse.SecondOrder.AntiCollapse
+import LeanMath.AntiCollapse.SecondOrder.JEPAAntiCollapse
+import LeanMath.AntiCollapse.SecondOrder.AntiCollapseRedundancy
+import LeanMath.AntiCollapse.SecondOrder.InitCollapse
+import LeanMath.AntiCollapse.SecondOrder.EBReg
+import LeanMath.AntiCollapse.SecondOrder.IConE
+import LeanMath.AntiCollapse.SecondOrder.CovarianceReg
+import LeanMath.AntiCollapse.SecondOrder.Uniformity
+
+-- 反塌缩：谱势族推广
+import LeanMath.AntiCollapse.Spectral.SpectralAntiCollapse
+import LeanMath.AntiCollapse.Spectral.GeneralizedSpectralAntiCollapse
+
+-- 反塌缩：核 / 全分布推广
+import LeanMath.AntiCollapse.Kernel.KernelFullDistribution
+import LeanMath.AntiCollapse.Kernel.KernelSpectralPotential
+
+-- 反塌缩：读出塌缩与修复（命题 A/B/C/D）
+import LeanMath.AntiCollapse.ReadoutCollapse.AttentionPooling
+import LeanMath.AntiCollapse.ReadoutCollapse.AcBufferH
+import LeanMath.AntiCollapse.ReadoutCollapse.ReadoutRankCollapse
+import LeanMath.AntiCollapse.ReadoutCollapse.EscapeLossFeasibility
+
+-- 阶段一·编码结构
+import LeanMath.Encoder.AssociativeMemory
+import LeanMath.Encoder.LoopedEncoder
+import LeanMath.Encoder.RhoCompress
+
+-- 阶段二·对齐与推理 / 算子谱系
+import LeanMath.Reasoning.Affine
+import LeanMath.Reasoning.Contractive
+import LeanMath.Reasoning.FixedPoint
+import LeanMath.Reasoning.Semigroup
+import LeanMath.Reasoning.LoopedZReasoner
+import LeanMath.Reasoning.DiscreteOperator
+import LeanMath.Reasoning.TemporalHierarchy
+import LeanMath.Reasoning.Curriculum
+import LeanMath.Reasoning.StreamingFeedback
+
+-- 阶段三·解码 / 生成
+import LeanMath.Decoder.Retraction

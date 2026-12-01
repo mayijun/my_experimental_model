@@ -22,7 +22,7 @@
 -/
 
 import Mathlib
-import LeanMath.Affine
+import LeanMath.Reasoning.Affine
 
 open scoped BigOperators
 open scoped NNReal

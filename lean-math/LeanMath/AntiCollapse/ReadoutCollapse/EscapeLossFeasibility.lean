@@ -1,6 +1,6 @@
 import Mathlib
-import LeanMath.AntiCollapse
-import LeanMath.ReadoutRankCollapse
+import LeanMath.AntiCollapse.SecondOrder.AntiCollapse
+import LeanMath.AntiCollapse.ReadoutCollapse.ReadoutRankCollapse
 
 open BigOperators Finset
 

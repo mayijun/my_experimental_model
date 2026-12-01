@@ -56,7 +56,7 @@ O(d³)），与谱势族 / CovarianceReg 落地口径完全一致；连续 φ �
 -/
 
 import Mathlib
-import LeanMath.SpectralAntiCollapse
+import LeanMath.AntiCollapse.Spectral.SpectralAntiCollapse
 
 open BigOperators
 

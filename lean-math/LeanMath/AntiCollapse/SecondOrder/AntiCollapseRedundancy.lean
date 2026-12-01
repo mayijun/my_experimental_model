@@ -31,8 +31,8 @@
 -/
 
 import Mathlib
-import LeanMath.AntiCollapse
-import LeanMath.JEPAAntiCollapse
+import LeanMath.AntiCollapse.SecondOrder.AntiCollapse
+import LeanMath.AntiCollapse.SecondOrder.JEPAAntiCollapse
 
 namespace AntiCollapseRedundancy
 

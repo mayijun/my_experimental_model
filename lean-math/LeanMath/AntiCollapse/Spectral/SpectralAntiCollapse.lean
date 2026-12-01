@@ -54,8 +54,8 @@ L_ρ 只依赖一个 d×d 经验协方差矩阵的特征值谱：每 batch 一�
 -/
 
 import Mathlib
-import LeanMath.CovarianceReg
-import LeanMath.AntiCollapseRedundancy
+import LeanMath.AntiCollapse.SecondOrder.CovarianceReg
+import LeanMath.AntiCollapse.SecondOrder.AntiCollapseRedundancy
 
 open BigOperators
 

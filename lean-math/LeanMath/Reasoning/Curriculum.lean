@@ -24,7 +24,7 @@
 -/
 
 import Mathlib
-import LeanMath.AssociativeMemory
+import LeanMath.Encoder.AssociativeMemory
 
 namespace Curriculum
 

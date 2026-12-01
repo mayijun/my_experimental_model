@@ -9,7 +9,7 @@
 并证明确定性标记不增加熵、从而 I(Z;T) = H(T)。
 -/
 
-import LeanMath.Entropy
+import LeanMath.InfoTheory.Entropy
 
 open scoped BigOperators
 
