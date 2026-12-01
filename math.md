@@ -725,6 +725,23 @@ $$C=I \iff \bigl(\mathcal L_{\mathrm{gauss}}=0\;\wedge\;\mathcal L_{\mathrm{cov}
 >    - **保 $Z$ 连续契约**：EMA 是线性递推（加法、数乘），$(V-1)^2$ 是多项式，均连续；不引入量化、离散瓶颈，detach 只切断历史对梯度的回传、不切断前向信息流（与 BatchNorm 的 running stats 同语义），满足 §2.6。
 >    - **GPU 友善 / 三档同构**：EMA buffer 是 $[d]$ 向量（align 维度），每步一次 elementwise `lerp`，无 `cat`、无大张量分配，bf16 友好；tiny / small / 3B 共用同一实现，α=1 时 buffer 恒不生效（纯 CPU 冒烟路径不变）。
 >    - **默认关闭 = 向后兼容**：`align_ema_alpha` 默认 1.0（= 瞬时估计，现状），`align_ema_weight` 默认 0.0；需显式开启才生效，与现有 `align_var`/`align_gauss` 并用（不替换）。
+>    - **3B 真机验证：负结果，标记为死路（仅保留为可选诊断项，不再作为逃逸方案推进）**。部署 run `jepa_scratch_ema`（α=0.1、w=10、`align_normalize=True`，B=2 / `grad_accum`=3），TB 事件同 step 对比旧 baseline `jepa_scratch_alignnorm`：step 75 `pooled_std_txt` EMA=0.112 vs OLD=0.253（**更差**）、`align_gauss` 0.989 vs 0.974（**更差**）、`align_ema_v≈0.008`（估计量 v̂ 塌到 ~0，而非目标 1）、`align_ema_var` 连续 85 步纹丝不动 ≈0.99。run 无 checkpoint（save-every=250，仅到 step 75），已停。
+>      - **根因（9.5 诚实边界的致命化）**：v̂ 由 `v_cur = pool.var(dim=0)` 更新，在深度塌缩点 $\partial v_{\text{cur}}/\partial\text{pool}\propto 2(\text{pool}-\bar{\text{pool}})/B\to 0$，逃逸梯度消失 → EMA 无法把表征推出塌缩盆地。tiny 探针（9. 探针证据）能拉到 σ=0.258，是因为 tiny 未完全塌缩、残差梯度非零；3B 塌缩更彻底、更早进入零梯度区，EMA 的降噪声收益无法补偿「单样本梯度恒零」的结构缺陷。这正应验了 9.5 的边界声明——它不是良性近似，而是规模化下的失败模式。结论：EMA 不提供规模化逃逸，保持 `align_ema_weight=0.0` 默认关闭，代码仅作可选诊断保留。
+> 10. **冻结参考集（frozen reference bank）——tiny 负结果，标记为死路**（探针 `dev/diag_escape_frozenref.py`，tiny B=2 从 scratch，align warmup 开，250 步）：把当前 batch 表征 `rep` 与固定参考集 $R$（fresh-init 模型在 $K{=}32$ 样本上的 embed 投影，detach、永不更新）拼接，在 concat 上算二阶统计，意图是 $R$ 不随 batch 塌缩 ⇒ 全塌缩时逃逸梯度非零。四组候选全部差于 baseline（end σ：baseline 0.081；I frozen_ref+xmodal 0.041；I2 frozen_ref only **0.005** 灾难性塌缩；J ref+anchor+xmodal 0.026）。
+>     - **根因**：$R$ 取自未训练模型，本身就是退化塌缩态（探针实测 `ref_i σ=0.0759`；fresh-init readout cos≈0.94，见 B″ 根因）。用塌缩参考集充当「健康目标」，反而把当前表征拉向塌缩。要让 frozenref 生效，$R$ 须来自已健康模型（鸡生蛋）或固定解析目标（如各向同性高斯，但丢失语义结构、与重建目标冲突）。故作为「从 scratch 逃逸」不可行；固定参考仅在已有健康表征时才能作锚（如 `cls_readout` 锚定冻结 f₀，已落地且有效，非本方案）。
+>
+> **已尝试且证伪的反塌缩逃逸方案汇总（死路标记，勿重走）**：
+>
+> | 方案 | 证据 | 根因 | 状态 |
+> |---|---|---|---|
+> | P2 自适应 gauss 目标 $\sigma^*=\mathrm{EMA}(\sigma)$ | Lean `gaussAdaptive_*` 恒 0 | 目标自适应 ⇒ 损失恒 0、处处导数 0 | ❌ Lean 否定（项目 8） |
+> | 跨模态 InfoNCE（xmodal） | tiny 探针崩到 σ≈0.008 | 尺度不变无幅度锚 + B=2 仅 1 负样本拉不开方向 | ❌ 死路（项目 9 已排除） |
+> | 标量幅度锚 $\mathbb{E}\|r\|^2\to1$ | tiny 探针幅度→1 但 σ↓0.05 | 幅度-秩解耦：标量锚管不了方向/秩，B=2 协方差秩亏约束不了余维 | ❌ 死路（项目 9 已排除） |
+> | AC buffer 持久环形（跨 optimizer step） | tiny 探针崩到 σ≈0.004 | 陈旧掩盖：detach 历史渐变塌缩态，统计量「看起来健康」逃逸不触发 | ❌ 死路（项目 9 已排除） |
+> | EMA 方差估计量（P3，固定目标 τ=1） | 3b run `jepa_scratch_ema`：v̂→0、σ 更差 | 单样本梯度在深度塌缩恒零（$\partial\mathrm{var}/\partial x\propto(x-\bar x)\to0$，9.5 边界致命化） | ❌ 3b 死路；tiny 仅诊断（项目 9） |
+> | 冻结参考集 frozenref | tiny：I2 σ→0.005 | 参考集自身取自 fresh-init 塌缩态，拉当前表征向塌缩 | ❌ 死路（项目 10） |
+>
+> 当前仍有效的逃逸通道：`align_var`（relu hinge，$\sigma<1$ 梯度恒 −1）、`readout_unif`/`uniformity`（两点严格下降，`twoPointUnif_strictly_decreasing_in_spread`）、`cls_readout`/`gram_anchor`（冻结锚）。下一验证方向是**命题 A attn-pool 读出（§2.2.8.1.2）+ 命题 D 逃逸前移（§2.2.8.1.4）**的组合——针对实测根因「mean-pool 把 token 跨样本方差稀释到读出 σ≈0.005，逃逸损失无信号可作用」（见 §2.2.8.1.4 命题 D 的协同说明与 3b baseline `jepa_scratch_pairalign` 的实测）。
 
 ##### 2.2.8.1 编码器初始化退化的数学诊断（B″，Lean 验证）
 
