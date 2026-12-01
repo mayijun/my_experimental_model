@@ -539,13 +539,17 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         psi_h_cov_i, psi_h_cov_t = p["h_cov_i"], p["h_cov_t"]
         psi_nontriv_i, psi_nontriv_t = p["nontriv_i"], p["nontriv_t"]
         img_ctx_star, txt_ctx_star = p["img_ctx_star"], p["txt_ctx_star"]
-        # §3.9 生成 = D(Ψ(Z))：把算子不动点 Z*=Ψ(Z_ctx)（掩码上下文的完成）解码回目标
-        img_gen = model.image_decoder(img_ctx_star)
-        txt_gen = model.text_decoder(txt_ctx_star)
-        psi_gen_i = F.mse_loss(img_gen, img)
-        psi_gen_t = F.cross_entropy(
-            txt_gen.reshape(-1, txt_gen.size(-1)), txt.reshape(-1), ignore_index=pad_id
-        )
+        # §3.9 生成 = D(Ψ(Z))：把算子不动点 Z*=Ψ(Z_ctx)（掩码上下文的完成）解码回目标。
+        # L1 效率：gates["psi_change"]==0（S1/S2，t<curriculum_s3_start）时总损失此项乘 0
+        # （L633），跳过 decoder 前向 + mse/ce——损失值与梯度完全等价（psi_gen_i/t 已初始化为
+        # 0 张量，0*gate(0)≡0；不构建计算图 ⇒ 反向也不遍历该分支）。S3 门控开启后照常计算。
+        if gates["psi_change"] > 0:
+            img_gen = model.image_decoder(img_ctx_star)
+            txt_gen = model.text_decoder(txt_ctx_star)
+            psi_gen_i = F.mse_loss(img_gen, img)
+            psi_gen_t = F.cross_entropy(
+                txt_gen.reshape(-1, txt_gen.size(-1)), txt.reshape(-1), ignore_index=pad_id
+            )
 
     # —— Flow Matching（§4.1.2 + §4.1.8）：curriculum 门控（flow_in_pretrain=False 时主预训不计）——
     flow_i = flow_t = torch.zeros((), device=device)
@@ -568,8 +572,12 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             and (cfg.score_dsm_weight > 0 or cfg.score_anchor_weight > 0)):
         score_dsm_i = denoising_score_loss(model.velocity, img_tokens, cfg.score_sigma_min, cfg.score_sigma_max)
         score_dsm_t = denoising_score_loss(model.velocity, txt_tokens, cfg.score_sigma_min, cfg.score_sigma_max)
-        score_anchor_i = score_anchor_loss(img_tokens, model.velocity.score, cfg.score_anchor_sigma)
-        score_anchor_t = score_anchor_loss(txt_tokens, model.velocity.score, cfg.score_anchor_sigma)
+        # L1 效率：gates["score_anchor"]==0（S1，t<curriculum_s1_end）时总损失此项乘 0
+        # （L637），跳过 score 头前向——损失值与梯度等价（score_anchor_i/t 已初始化为 0）。
+        # S2 起门控=1 后照常计算。DSM 不受影响（始终是表征层反塌缩主信号）。
+        if gates["score_anchor"] > 0:
+            score_anchor_i = score_anchor_loss(img_tokens, model.velocity.score, cfg.score_anchor_sigma)
+            score_anchor_t = score_anchor_loss(txt_tokens, model.velocity.score, cfg.score_anchor_sigma)
 
     # —— 命题 D（§2.2.8.1.4）：修复 1 逃逸损失前移到归一化前 pooled + 修复 2 token 有效秩 IPR ——
     # 默认权重 0（向后兼容）；gates["psi_reg"] 门控与 h 反塌缩一致（S1/S2 课程缩放）。
