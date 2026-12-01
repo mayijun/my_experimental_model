@@ -170,21 +170,27 @@ class MultimodalJEPA(nn.Module):
         # —— 有效 batch 反塌缩统计缓冲（§2.2.8）：跨 grad_accum microbatch 累积，
         #    由 train.py 每 optimizer step 重置（_reset_ac_buffer），forward_losses 读写。
         #    仅存 detach 后的小张量（[B, d]），不入 state_dict、不参与 DDP 同步 ——
-        #    _ac_buf_{i,t}：对齐投影（原实装）；_ac_buf_h_{i,t}：算子层 h（命题 B，§2.2.8 实现补强第 5 条）。
+        #    _ac_buf_{i,t}：对齐投影（原实装）；_ac_buf_h_{i,t}：算子层 h（命题 B，§2.2.8 实现补强第 5 条）；
+        #    _ac_buf_tok_{i,t}：摊平 token [B, N*d]，供 token_rank IPR 在 B_eff 上估计（命题 D 修正）。
         self._ac_buf_i: list = []
         self._ac_buf_t: list = []
         self._ac_buf_h_i: list = []
         self._ac_buf_h_t: list = []
+        self._ac_buf_tok_i: list = []
+        self._ac_buf_tok_t: list = []
 
     def _reset_ac_buffer(self):
         """清空跨 microbatch 的反塌缩统计缓冲（每个 optimizer step 开始时调用）。
 
-        对齐投影（_ac_buf_{i,t}）与算子层 h（_ac_buf_h_{i,t}，命题 B）同窗口、同语义。
+        对齐投影（_ac_buf_{i,t}）、算子层 h（_ac_buf_h_{i,t}，命题 B）与 token 摊平
+        （_ac_buf_tok_{i,t}，命题 D IPR）同窗口、同语义：B_eff = 窗口内累计样本数。
         """
         self._ac_buf_i = []
         self._ac_buf_t = []
         self._ac_buf_h_i = []
         self._ac_buf_h_t = []
+        self._ac_buf_tok_i = []
+        self._ac_buf_tok_t = []
 
     def forward(self, img, txt, pad_id=None, mask_id=None, step=None, total_steps=None, mode="pretrain"):
         """训练前向。mode="pretrain"：编码→对齐/推理→解码（§2-§5）；

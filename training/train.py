@@ -29,6 +29,7 @@ from data_prepare.hf_datasets import (
     real_batch_iterator,
 )
 from data_prepare.synthetic import CharTokenizer, build_dataset, synthetic_batch_fn
+from evaluation.health import assert_health, collect_health_stats
 from evaluation.metrics import evaluate, evaluate_real
 from model import MJEPAConfig, PRESETS, MultimodalJEPA, build_config
 from model.representation import update_target
@@ -603,6 +604,13 @@ def main():
     parser.add_argument("--ledger", type=str, default="")  # 数据台账 SQLite 路径（空=关闭；记录已训练数据集）
     # TensorBoard：默认开启，事件写入 --logdir（空字符串关闭）；AutoDL 用 /root/tf-logs
     parser.add_argument("--logdir", type=str, default="runs/tensorboard")
+    # —— 健康断言门控（冒烟真实度优化）：训练结束检查塌缩指标，失败则 exit 1 ——
+    parser.add_argument("--assert-health", action="store_true",
+                        help="训练结束后断言潜空间/读出/对齐空间健康指标，任一塌缩则 exit 1")
+    parser.add_argument("--health-samples", type=int, default=4,
+                        help="健康断言平均的 batch 数（降低小 batch 统计噪声）")
+    parser.add_argument("--health-expect-collapse", action="store_true",
+                        help="反转健康断言语义（负向测试：确认关闭反塌缩后确实塌缩）")
     # 数据源：synthetic（内置合成图文对，离线） / real（HF datasets 真实图文对）
     parser.add_argument("--data", choices=["synthetic", "real"], default="synthetic")
     # 文本 tokenizer：llada（现成词表，内置 mask id，见 math.md §2.2.7） / char（字符级，离线冒烟）
@@ -859,6 +867,14 @@ def main():
                         optimizer=optimizer, step=max(start_step, args.steps),
                         rng_state=_capture_rng())
         os.replace(tmp, args.save)
+
+    # —— 健康断言门控（冒烟真实度优化）：保存后、评测前检查塌缩指标，失败 exit 1 ——
+    # 放在 save 之后：即使塌缩也保留 checkpoint 供事后诊断；放在 eval 之前：塌缩模型的检索指标无意义。
+    if rank == 0 and args.assert_health:
+        hstats = collect_health_stats(
+            model, batch_fn, pad_id, mask_id, args.steps, n_batches=args.health_samples,
+        )
+        assert_health(hstats, expect_collapse=args.health_expect_collapse)
 
     # —— 数据台账收尾：记录本次训练会话 + 累加数据集进度（仅 rank0）——
     if rank == 0 and ledger is not None:

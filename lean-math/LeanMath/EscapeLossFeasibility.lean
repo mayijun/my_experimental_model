@@ -259,4 +259,70 @@ theorem commonMode_gram_ipr_one (v : Fin B → Fin D → ℝ) (y : Fin B → ℝ
   simp only [ipr, htr2, htr]
   field_simp [htr_ne]
 
+-- ============================================================
+-- 命题 D 修正：B=2 时居中样本 Gram 的 IPR 退化为常数 1（Fix 2 失效根因）
+-- ============================================================
+
+/-- batch 居中：把样本矩阵 $v$ 沿 batch 维减均值，得 $\sum_b Z_{b,:}=0$。
+    这是 `token_rank_loss` 里 `zc = z - z.mean(0)` 的数学形式。 -/
+noncomputable def batchCentered {B D : ℕ} (v : Fin B → Fin D → ℝ) : Fin B → Fin D → ℝ :=
+  fun b k => v b k - AntiCollapse.mean (fun b' : Fin B => v b' k)
+
+/-- 两点居中恒反对称：B=2 时居中后两行互为相反数 ⇒ 居中矩阵秩 ≤ 1。
+    $\bar z=(z_0+z_1)/2$ ⇒ $z_0-\bar z=-(z_1-\bar z)$。 -/
+lemma batchCentered_two_antisymm {D : ℕ} (v : Fin 2 → Fin D → ℝ) (k : Fin D) :
+    batchCentered v 1 k = - batchCentered v 0 k := by
+  simp only [batchCentered, AntiCollapse.mean, Fin.sum_univ_two]
+  ring
+
+/-- **B=2 居中 Gram 退化（根因定理）**：任意两点 $z_0,z_1$（不重合），batch 居中后样本
+    Gram 的 $\mathrm{IPR}=1$，与数据真实秩无关。两点居中恒秩 1（`batchCentered_two_antisymm`）
+    ⇒ 满足居中共模 `centeredCommonMode`（取 $y=[1,-1]$，$\bar y=0$，$c=z_0-\bar z$），
+    由 `commonMode_gram_ipr_one` 得 IPR=1。
+
+    推论：per-microbatch $B=2$ 时 `token_rank_loss` 是常数 1、$\nabla\mathrm{IPR}=0$，
+    Fix 2 不提供任何逃逸信号（实测 TF `token_ipr_img` 钉 0.9996 即此测量假象，B=32 真值≈0.20）。
+    必须 $B_{\mathrm{eff}}\ge 3$（AC buffer 合并 grad_accum 窗口样本）才能测到真实秩。 -/
+theorem centered_two_gram_ipr_one {D : ℕ} (v : Fin 2 → Fin D → ℝ)
+    (hnd : 0 < ∑ k : Fin D, (batchCentered v 0 k) ^ 2) :
+    ipr (batchCentered v) = 1 := by
+  let w : Fin 2 → Fin D → ℝ := batchCentered v
+  let y : Fin 2 → ℝ := fun b => if b = 0 then (1 : ℝ) else -1
+  let c : Fin D → ℝ := fun k => w 0 k
+  have hcm : centeredCommonMode w y c := by
+    intro b k
+    fin_cases b
+    · simp [w, c, y, AntiCollapse.mean, Fin.sum_univ_two]
+    · have h := batchCentered_two_antisymm v k
+      simp [w, c, y, AntiCollapse.mean, Fin.sum_univ_two] at h ⊢
+      <;> linarith
+  have hmean : AntiCollapse.mean y = 0 := by
+    simp [y, AntiCollapse.mean, Fin.sum_univ_two] <;> norm_num
+  have hypos : 0 < ∑ b : Fin 2, (y b - AntiCollapse.mean y) ^ 2 := by
+    rw [hmean]
+    simp [y, Fin.sum_univ_two] <;> norm_num
+  have hcpos : 0 < ∑ k : Fin D, c k ^ 2 := by simpa [c, w] using hnd
+  exact commonMode_gram_ipr_one w y c hcm (by norm_num) hypos hcpos
+
+/-- **B≥3 非退化见证**：存在已居中的 B=3 数据使 IPR < 1，证明 $B_{\mathrm{eff}}\ge 3$ 时
+    IPR 不是常数、能反映真实秩——与 B=2 的 `centered_two_gram_ipr_one` 精确对照。
+    取 $v_0=(1,0),\ v_1=(0,1),\ v_2=(-1,-1)$（已居中 $\sum_b v_b=0$，秩 2）⇒ IPR=5/8。 -/
+theorem ipr_three_centered_lt_one :
+    ∃ (v : Fin 3 → Fin 2 → ℝ), ipr (batchCentered v) < 1 := by
+  let v : Fin 3 → Fin 2 → ℝ := ![![1, 0], ![0, 1], ![-1, -1]]
+  have hc : ∀ (b : Fin 3) (k : Fin 2), batchCentered v b k = v b k := by
+    intro b k
+    simp [batchCentered, v, AntiCollapse.mean, Fin.sum_univ_three]
+    <;> fin_cases b <;> fin_cases k <;> norm_num
+  have heq : batchCentered v = v := by
+    funext b k
+    exact hc b k
+  refine' ⟨v, _⟩
+  rw [heq]
+  have hmain : ipr v = 5 / 8 := by
+    simp only [ipr, sampleGram, v, Fin.sum_univ_two, Fin.sum_univ_three]
+    <;> norm_num
+  rw [hmain]
+  <;> norm_num
+
 end EscapeLossFeasibility

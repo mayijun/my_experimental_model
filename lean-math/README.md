@@ -527,8 +527,11 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | 谱下界（Cauchy-Schwarz）：$\sum p_i^2\ge 1/n$，等号 $\iff$ 满秩均匀 ⇒ $\mathrm{IPR}\in[1/n,1]$ | `ipr_lower_bound` | §2.2.8.1.4 修复 2 |
 | 居中共模 token $\Rightarrow$ 样本 Gram 为外积 $W_{ij}=\|c\|^2(y_i-\bar y)(y_j-\bar y)$ | `commonMode_gram_factor` | §2.2.8.1.4 修复 2 |
 | **修复 2 主定理**：居中共模 + 非退化 batch $\Rightarrow$ $\mathrm{IPR}=1$（共模吸引子 = IPR 损失全局最大，最小化即推离共模） | `commonMode_gram_ipr_one` | §2.2.8.1.4 修复 2 |
+| **修正（B=2 退化根因）**：两点 batch 居中恒反对称 $z_c=[v;-v]$（秩 $\le1$） | `batchCentered_two_antisymm` | §2.2.8.1.4 有效 batch caveat |
+| **修正主定理**：任意不重合两点 $\Rightarrow$ 居中样本 Gram $\mathrm{IPR}\equiv1$（常数、$\nabla\mathrm{IPR}=0$，与真实秩无关）⇒ per-microbatch $B=2$ 时 Fix 2 失效 | `centered_two_gram_ipr_one` | §2.2.8.1.4 有效 batch caveat |
+| **修正对照**：存在居中 $B=3$ 数据使 $\mathrm{IPR}=5/8<1$ ⇒ $B_{\mathrm{eff}}\ge3$ 时 IPR 非退化、能反映真实秩 | `ipr_three_centered_lt_one` | §2.2.8.1.4 有效 batch caveat |
 
-**结论**：修复 1 恢复逃逸梯度的存在性（escape 通道在吸引子处不死），修复 2 提供逃逸的方向性（token 推离秩 1 共模），前者是后者生效的前提。两者均为 $Z$ 的连续函数（不引入量化瓶颈）、无新参数、tiny CPU 可跑、配置默认关闭（向后兼容）。验证顺序见 math.md §2.2.8.1.4。
+**结论**：修复 1 恢复逃逸梯度的存在性（escape 通道在吸引子处不死），修复 2 提供逃逸的方向性（token 推离秩 1 共模），前者是后者生效的前提。**实测失效根因**：修复 2 原以 per-microbatch $B=2$ 估计 IPR，但 `centered_two_gram_ipr_one` 证 $B=2$ 时 $\mathrm{IPR}\equiv1$（零梯度），故需 $B_{\mathrm{eff}}\ge3$——给 `token_rank` 加 AC buffer（$B_{\mathrm{eff}}=\mathrm{grad\_accum}\cdot B$，与 align 路径同语义）即恢复逃逸信号。两者均为 $Z$ 的连续函数（不引入量化瓶颈）、无新参数、tiny CPU 可跑、配置默认关闭（向后兼容）。验证顺序见 math.md §2.2.8.1.4。
 
 ## 数值校验结果
 

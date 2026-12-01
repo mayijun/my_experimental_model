@@ -575,8 +575,25 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         pooled_cov_t = covariance_loss(txt_pooled)
     else:
         pooled_var_t = pooled_cov_t = torch.zeros((), device=device)
-    token_rank_i = token_rank_loss(img_tokens)
-    token_rank_t = token_rank_loss(txt_tokens)
+    # —— 命题 D 修正：token_rank IPR 必须在 B_eff≥3 上估计 ——
+    # B=2 时 batch 居中恒为秩 1（zc=[v;-v]）⇒ IPR≡1（常数、零梯度，Lean
+    # centered_two_gram_ipr_one），故 Fix2 在 per-microbatch B=2 完全失效——TF token_ipr_img
+    # 钉在 0.9996 是测量假象，并非 token 真塌缩（B=32 实测真值 IPR≈0.20）。把同一 grad_accum
+    # 窗口内先前 microbatch 的摊平 token（detach，不回传梯度）与当前 microbatch（带梯度）拼接，
+    # 在 B_eff = 窗口累计样本数上估计 IPR——与 align 路径 _ac_buf_{i,t} 同语义（见 L462-486）：
+    # 统计量跨样本共享、梯度只回传当前样本。缓冲由 train.py 每 optimizer step _reset_ac_buffer
+    # 清空；grad_accum=1 时缓冲恒空，退化为原 per-microbatch 行为（向后兼容）。
+    # 显存：仅存 (grad_accum-1) 份 detach 摊平 token；3B 档 N=4096,d=768,B=2,gs=3 ⇒ ~50MB，可忽略。
+    tok_buf_i = getattr(model, "_ac_buf_tok_i", None) or []
+    tok_buf_t = getattr(model, "_ac_buf_tok_t", None) or []
+    img_tok_flat = img_tokens.reshape(img_tokens.size(0), -1)
+    txt_tok_flat = txt_tokens.reshape(txt_tokens.size(0), -1)
+    tok_pool_i = torch.cat([*tok_buf_i, img_tok_flat], dim=0) if tok_buf_i else img_tok_flat
+    tok_pool_t = torch.cat([*tok_buf_t, txt_tok_flat], dim=0) if tok_buf_t else txt_tok_flat
+    token_rank_i = token_rank_loss(tok_pool_i)
+    token_rank_t = token_rank_loss(tok_pool_t)
+    model._ac_buf_tok_i = tok_buf_i + [img_tok_flat.detach()]
+    model._ac_buf_tok_t = tok_buf_t + [txt_tok_flat.detach()]
 
     # —— 组装总损失：PAC 模态门控（mscale）× 课程阶段门控（gates）——
     total = (
@@ -684,7 +701,11 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             stats["pooled_std_img"] = img_pooled.detach().std(dim=0).mean()
         if txt_pooled is not None:
             stats["pooled_std_txt"] = txt_pooled.detach().std(dim=0).mean()
-        stats["token_ipr_img"] = token_rank_loss(img_tokens.detach())
-        stats["token_ipr_txt"] = token_rank_loss(txt_tokens.detach())
+        # 命题 D 修正：监控的 IPR 须与损失同口径（pooled B_eff），否则 B=2 时恒为 ~1
+        # （centered_two_gram_ipr_one），指标无意义。同时保留 raw per-microbatch B=2 值作对照。
+        stats["token_ipr_img"] = token_rank_i.detach()
+        stats["token_ipr_txt"] = token_rank_t.detach()
+        stats["token_ipr_img_raw_b2"] = token_rank_loss(img_tokens.detach())
+        stats["token_ipr_txt_raw_b2"] = token_rank_loss(txt_tokens.detach())
 
     return total, parts, stats
