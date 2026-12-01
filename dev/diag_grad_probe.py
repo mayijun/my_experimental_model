@@ -15,24 +15,13 @@
     --batch-size 16 --device cuda
 """
 import argparse
-import json
 
 import torch
 import torch.nn.functional as F
 
-from model import MJEPAConfig, MultimodalJEPA
 from training.losses import forward_losses
-from data_prepare.hf_datasets import mixture_iterator, real_batch_fn, LLaDATokenizer
-from data_prepare.synthetic import CharTokenizer, build_dataset, synthetic_batch_fn
-
-
-def restore_tok(blob):
-    meta = blob.get("tokenizer_meta") or {}
-    if meta.get("type") == "llada":
-        return LLaDATokenizer(meta["model"])
-    if meta.get("type") == "char":
-        return CharTokenizer.from_itos(meta["itos"])
-    return None
+from dev.common.ckpt import load_blob, restore_tok, build_model, make_batch_fn
+from dev.common.stats import cos_pairwise
 
 
 def grad_norm(params):
@@ -49,15 +38,6 @@ def zero_all(model):
             p.grad = None
 
 
-def cos_pairwise(x):
-    """x [B,d] → 平均成对余弦（排除自身）。"""
-    xn = F.normalize(x, dim=-1)
-    sim = xn @ xn.t()  # [B,B]
-    B = x.shape[0]
-    mask = ~torch.eye(B, dtype=bool, device=x.device)
-    return sim[mask].mean().item()
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--checkpoint", required=True)
@@ -69,26 +49,12 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
     device = torch.device(args.device)
-    blob = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-    cfg = MJEPAConfig(**blob["cfg"])
-    tok = restore_tok(blob)
-    model = MultimodalJEPA(cfg, blob["vocab_size"]).to(device)
-    model.load_state_dict(blob["model"], strict=False)
-    model.init_target_from_online()
-    model.train()  # train mode 以匹配训练时的梯度路径
+    blob = load_blob(args.checkpoint)
+    cfg, tok, model = build_model(blob, device, eval_mode=False)  # train mode 以匹配训练时的梯度路径
 
-    if args.manifest:
-        manifest = json.load(open(args.manifest))
-        gen = mixture_iterator(manifest["train"], tok, tok.pad_id, cfg.text_len, cfg.image_size,
-                               seed=args.seed, shuffle_buffer=2000)
-        batch_fn = real_batch_fn(gen, args.batch_size, device)
-        img, txt = batch_fn()
-    else:
-        images, caption_ids, _, tok2 = build_dataset(
-            args.batch_size * 2, cfg.image_size, cfg.text_len, seed=args.seed)
-        batch_fn = synthetic_batch_fn(images, caption_ids, args.batch_size, device)
-        img, txt = batch_fn()
-        tok = tok2
+    batch_fn, eff_tok = make_batch_fn(cfg, tok, args.manifest, args.batch_size, device, seed=args.seed)
+    img, txt = batch_fn()
+    tok = eff_tok
 
     loss, parts, stats = forward_losses(model, img, txt, tok.pad_id, tok.mask_id,
                                         step=args.step, total_steps=args.total_steps)

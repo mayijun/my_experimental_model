@@ -10,15 +10,8 @@
 #   READOUT_POOL=attn
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="${REPO:-$(cd "$SCRIPT_DIR/.." && pwd)}"
-VENV_PY="$REPO/.venv/bin/python"
-if [[ -x "$VENV_PY" ]]; then
-  PY="$VENV_PY"
-else
-  PY="$(command -v python3 || command -v python || true)"
-  [[ -z "$PY" ]] && { echo "[attn-pool] 找不到 python"; exit 2; }
-fi
+source "$(dirname "${BASH_SOURCE[0]}")/_lib.sh"
+jepa_resolve_python "attn-pool"
 
 RUNS_DIR="${RUNS_DIR:-/root/autodl-tmp/jepa_autodl/runs}"
 DATA_CONFIG="${DATA_CONFIG:-/root/autodl-tmp/jepa_autodl/data/autodl_manifest.json}"
@@ -44,10 +37,9 @@ if [[ ! -f "$DATA_CONFIG" ]]; then
 fi
 
 mkdir -p "$LOGDIR" "$(dirname "$SAVE")"
-export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
+jepa_export_env
 export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
 export PYTHONUNBUFFERED=1
-export TOKENIZERS_PARALLELISM=false
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 
 echo "[attn-pool] repo=$REPO  从 scratch 随机初始化，不 resume"

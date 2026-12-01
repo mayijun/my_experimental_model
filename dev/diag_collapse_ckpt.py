@@ -28,47 +28,14 @@
     --batch-size 32 --device cuda
 """
 import argparse
-import json
 
 import torch
 import torch.nn.functional as F
 
 from model import MJEPAConfig, MultimodalJEPA
 from training.losses import mask_patches
-from data_prepare.hf_datasets import mixture_iterator, real_batch_fn, LLaDATokenizer
-from data_prepare.synthetic import CharTokenizer
-
-
-def restore_tok(blob):
-    meta = blob.get("tokenizer_meta") or {}
-    if meta.get("type") == "llada":
-        return LLaDATokenizer(meta["model"])
-    if meta.get("type") == "char":
-        return CharTokenizer.from_itos(meta["itos"])
-    return None
-
-
-def offdiag_cos(x):
-    """x [B,D] → 跨样本两两余弦的 off-diag 均值（与 losses.readout_cos_img 同口径）。"""
-    B = x.size(0)
-    if B < 2:
-        return float("nan")
-    xn = F.normalize(x.float().flatten(1), dim=-1)
-    cos = xn @ xn.t()
-    return ((cos.sum() - cos.diagonal().sum()) / float(B * (B - 1))).item()
-
-
-def rank1_r2(z):
-    """居中摊平 [B,D] 的最佳 rank-1 拟合 R²（共模→1）。"""
-    zf = z.flatten(1).float()
-    zc = zf - zf.mean(0, keepdim=True)
-    u, s, vh = torch.linalg.svd(zc, full_matrices=False)
-    z1 = (u[:, :1] * s[:1]) @ vh[:1, :]
-    ss_res = ((zc - z1) ** 2).sum()
-    ss_tot = (zc ** 2).sum().clamp_min(1e-12)
-    eff = (lambda p: (-(p * p.clamp_min(1e-12).log()).sum()).exp().item())(
-        (s ** 2).clamp_min(0) / (s ** 2).sum().clamp_min(1e-12))
-    return (1.0 - ss_res / ss_tot).item(), eff, s[:5].tolist()
+from dev.common.ckpt import load_blob, restore_tok, make_batch_fn
+from dev.common.stats import offdiag_cos, rank1_r2
 
 
 def measure_one(model, img, txt, pad_id, label, cfg):
@@ -147,7 +114,7 @@ def main():
     args = ap.parse_args()
     device = torch.device(args.device)
 
-    blob = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    blob = load_blob(args.checkpoint)
     cfg_dict = blob["cfg"]
     cfg = MJEPAConfig(**cfg_dict)
     tok = restore_tok(blob)
@@ -155,19 +122,9 @@ def main():
           f"dim={cfg.dim} depth={cfg.depth}  n_patches={cfg.n_patches} mask_ratio={cfg.mask_ratio}")
 
     # 数据
-    if args.manifest:
-        manifest = json.load(open(args.manifest))
-        gen = mixture_iterator(manifest["train"], tok, tok.pad_id, cfg.text_len,
-                               cfg.image_size, seed=args.seed, shuffle_buffer=2000)
-        batch_fn = real_batch_fn(gen, args.batch_size, device)
-    else:
-        from data_prepare.synthetic import build_dataset, synthetic_batch_fn
-        images, caption_ids, _, tok2 = build_dataset(
-            args.batch_size * 2, cfg.image_size, cfg.text_len, seed=args.seed)
-        batch_fn = synthetic_batch_fn(images, caption_ids, args.batch_size, device)
-        tok = tok2
+    batch_fn, eff_tok = make_batch_fn(cfg, tok, args.manifest, args.batch_size, device, seed=args.seed)
     img, txt = batch_fn()
-    pad_id = tok.pad_id
+    pad_id = eff_tok.pad_id
 
     # ── [B] fresh-init 先测（占 GPU，测完释放），再加载训练权重 ──
     print("\n################ [B] FRESH-INIT (random seed=42, f₀ 替身) ################")

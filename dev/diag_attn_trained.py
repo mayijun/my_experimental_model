@@ -21,51 +21,14 @@
     --batch-size 32 --device cuda --fit-steps 120
 """
 import argparse
-import json
 
 import torch
 import torch.nn.functional as F
 
-from model import MJEPAConfig, MultimodalJEPA
+from model import MJEPAConfig
 from model.encoder import AttnPool
-from data_prepare.hf_datasets import mixture_iterator, real_batch_fn, LLaDATokenizer
-from data_prepare.synthetic import CharTokenizer, build_dataset, synthetic_batch_fn
-
-
-def restore_tok(blob):
-    meta = blob.get("tokenizer_meta") or {}
-    if meta.get("type") == "llada":
-        return LLaDATokenizer(meta["model"])
-    if meta.get("type") == "char":
-        return CharTokenizer.from_itos(meta["itos"])
-    return None
-
-
-def std0(x):
-    """跨样本（dim=0）每维 std 的均值。"""
-    return x.std(dim=0, unbiased=False).mean().item()
-
-
-def attn_weights(pool, x, pad_mask=None):
-    """手动算 α = softmax(qᵀk/√d)，[B, L]，避开 SDPA 不暴露权重。"""
-    q = pool.query  # [d]
-    scale = pool.scale
-    scores = (x @ q) * scale  # [B, L]
-    if pad_mask is not None:
-        scores = scores.masked_fill(~pad_mask, float("-inf"))
-    return F.softmax(scores, dim=-1)
-
-
-def fit_query(pool, z, steps, lr=0.2, pad_mask=None):
-    """冻结 token，拟合 query 最大化读出跨样本方差（命题 A4 上界）。"""
-    opt = torch.optim.Adam([pool.query], lr=lr)
-    for _ in range(steps):
-        opt.zero_grad()
-        p = pool(z, pad_mask=pad_mask) if pad_mask is not None else pool(z)
-        loss = -p.var(dim=0, unbiased=False).mean()
-        loss.backward()
-        opt.step()
-    return pool
+from dev.common.ckpt import load_blob, restore_tok, build_model, make_batch_fn
+from dev.common.stats import std0, attn_weights, fit_query
 
 
 def summarize(modality, z, trained_pool, model, pad_mask, fit_steps, label):
@@ -141,32 +104,16 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
     device = torch.device(args.device)
-    blob = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    blob = load_blob(args.checkpoint)
     # 关键：保留 readout_pool="attn"，加载训练好的 query
     cfg = MJEPAConfig(**blob["cfg"])
     assert cfg.readout_pool == "attn", f"ckpt readout_pool={cfg.readout_pool}, 应为 attn"
-    tok = restore_tok(blob)
-    model = MultimodalJEPA(cfg, blob["vocab_size"]).to(device)
-    model.load_state_dict(blob["model"], strict=False)
-    model.init_target_from_online()
-    model.eval()
+    _, tok, model = build_model(blob, device)
 
-    if args.manifest:
-        manifest = json.load(open(args.manifest))
-        gen = mixture_iterator(manifest["train"], tok, tok.pad_id, cfg.text_len, cfg.image_size,
-                               seed=args.seed, shuffle_buffer=2000)
-        batch_fn = real_batch_fn(gen, args.batch_size, device)
-        img, txt = batch_fn()
-        real = True
-    else:
-        images, caption_ids, _, tok2 = build_dataset(
-            args.batch_size * 2, cfg.image_size, cfg.text_len, seed=args.seed)
-        batch_fn = synthetic_batch_fn(images, caption_ids, args.batch_size, device)
-        img, txt = batch_fn()
-        tok = tok2
-        real = False
-    pad_id = tok.pad_id
-    lbl = f"ckpt step={blob.get('step')} " + ("real" if real else "synthetic")
+    batch_fn, eff_tok = make_batch_fn(cfg, tok, args.manifest, args.batch_size, device, seed=args.seed)
+    img, txt = batch_fn()
+    pad_id = eff_tok.pad_id
+    lbl = f"ckpt step={blob.get('step')} " + ("real" if args.manifest else "synthetic")
 
     with torch.no_grad():
         _, z_img = model.image_online(img, rho_active=False)

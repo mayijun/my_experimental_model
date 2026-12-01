@@ -15,11 +15,7 @@ import torch.nn.functional as F
 from model import build_config, MultimodalJEPA
 from model.encoder import AttnPool
 from data_prepare.synthetic import build_dataset, synthetic_batch_fn
-
-
-def std0(x):
-    """跨样本（dim=0）每维 std 的均值，标量。"""
-    return x.std(dim=0, unbiased=False).mean().item()
+from dev.common.stats import std0
 
 
 def test_propA_mechanism():

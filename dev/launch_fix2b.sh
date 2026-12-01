@@ -28,16 +28,8 @@
 set -euo pipefail
 
 # ---- 路径解析 ----
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="${REPO:-$(cd "$SCRIPT_DIR/.." && pwd)}"
-VENV_PY="$REPO/.venv/bin/python"
-if [[ -x "$VENV_PY" ]]; then
-  PY="$VENV_PY"
-else
-  PY="$(command -v python3 || command -v python || true)"
-  [[ -z "$PY" ]] && { echo "[fix2b] 找不到 python（.venv 不存在且系统无 python3）"; exit 2; }
-  echo "[fix2b] 警告：仓库 .venv 不存在，回退到系统 $PY"
-fi
+source "$(dirname "${BASH_SOURCE[0]}")/_lib.sh"
+jepa_resolve_python "fix2b"
 
 # ---- 可覆盖参数（默认 = 远程已验证生效的 AutoDL 配方）----
 RUNS_DIR="${RUNS_DIR:-/root/autodl-tmp/jepa_autodl/runs}"
@@ -69,10 +61,9 @@ if [[ ! -f "$DATA_CONFIG" ]]; then
 fi
 
 mkdir -p "$LOGDIR" "$(dirname "$SAVE")"
-export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
+jepa_export_env
 export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
 export PYTHONUNBUFFERED=1
-export TOKENIZERS_PARALLELISM=false
 
 echo "[fix2b] repo=$REPO"
 echo "[fix2b] resume=$RESUME_CKPT  data=$DATA_CONFIG"

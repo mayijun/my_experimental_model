@@ -6,16 +6,8 @@
 #   PP_VAR / PP_COV / TKR  命题 D 修复权重，默认 0.5 / 0.1 / 0.05
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="${REPO:-$(cd "$SCRIPT_DIR/.." && pwd)}"
-VENV_PY="$REPO/.venv/bin/python"
-if [[ -x "$VENV_PY" ]]; then
-  PY="$VENV_PY"
-else
-  PY="$(command -v python3 || command -v python || true)"
-  [[ -z "$PY" ]] && { echo "[scratch] 找不到 python（.venv 不存在且系统无 python3）"; exit 2; }
-  echo "[scratch] 警告：仓库 .venv 不存在，回退到系统 $PY"
-fi
+source "$(dirname "${BASH_SOURCE[0]}")/_lib.sh"
+jepa_resolve_python "scratch"
 
 RUNS_DIR="${RUNS_DIR:-/root/autodl-tmp/jepa_autodl/runs}"
 DATA_CONFIG="${DATA_CONFIG:-/root/autodl-tmp/jepa_autodl/data/autodl_manifest.json}"
@@ -37,10 +29,9 @@ if [[ ! -f "$DATA_CONFIG" ]]; then
 fi
 
 mkdir -p "$LOGDIR" "$(dirname "$SAVE")"
-export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
+jepa_export_env
 export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
 export PYTHONUNBUFFERED=1
-export TOKENIZERS_PARALLELISM=false
 # 10B 模型 backward 峰值接近 80GB 上限，Adafactor 状态 + EMA 在 step1 后才分配，
 # 配合 PyTorch 默认分配器的碎片化会导致 step2 需要连续大块时 OOM。expandable_segments
 # 让分配器按需扩段而非预占大块，直接回收 9GB+ 预留未分配内存（错误信息官方推荐）。

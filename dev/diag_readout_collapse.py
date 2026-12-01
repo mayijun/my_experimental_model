@@ -13,40 +13,12 @@ attn 的 query 在该 batch 上拟合（最大化读出方差），展示可恢�
     --batch-size 32 --device cuda --fit-steps 80
 """
 import argparse
-import json
 
 import torch
 
-from model import MJEPAConfig, MultimodalJEPA
 from model.encoder import AttnPool
-from data_prepare.hf_datasets import mixture_iterator, real_batch_fn, LLaDATokenizer
-from data_prepare.synthetic import CharTokenizer, build_dataset, synthetic_batch_fn
-
-
-def restore_tok(blob):
-    meta = blob.get("tokenizer_meta") or {}
-    if meta.get("type") == "llada":
-        return LLaDATokenizer(meta["model"])
-    if meta.get("type") == "char":
-        return CharTokenizer.from_itos(meta["itos"])
-    return None
-
-
-def std0(x):
-    """跨样本（dim=0）每维 std 的均值，标量。"""
-    return x.std(dim=0, unbiased=False).mean().item()
-
-
-def fit_query(pool, z, steps, lr=0.2):
-    """在固定 token z 上拟合 query，使 attn-pool 读出跨样本方差最大（命题 A4 上界可达）。"""
-    opt = torch.optim.Adam([pool.query], lr=lr)
-    for _ in range(steps):
-        opt.zero_grad()
-        p = pool(z)
-        loss = -p.var(dim=0, unbiased=False).mean()  # 最大化方差
-        loss.backward()
-        opt.step()
-    return pool
+from dev.common.ckpt import load_blob, restore_tok, build_model, make_batch_fn
+from dev.common.stats import std0, fit_query
 
 
 def measure(model, img, txt, pad_id, fit_steps, label):
@@ -101,29 +73,14 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
     device = torch.device(args.device)
-    blob = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    blob = load_blob(args.checkpoint)
     # 用 mean 模型提取 token（编码器权重已训练好、固定）；attn 在 token 上另外施加。
-    cfg = MJEPAConfig(**blob["cfg"])
-    cfg.readout_pool = "mean"
-    tok = restore_tok(blob)
-    model = MultimodalJEPA(cfg, blob["vocab_size"]).to(device)
-    model.load_state_dict(blob["model"], strict=False)
-    model.init_target_from_online()
-    model.eval()
+    cfg, tok, model = build_model(blob, device, readout_pool="mean")
 
-    if args.manifest:
-        manifest = json.load(open(args.manifest))
-        gen = mixture_iterator(manifest["train"], tok, tok.pad_id, cfg.text_len, cfg.image_size,
-                               seed=args.seed, shuffle_buffer=2000)
-        batch_fn = real_batch_fn(gen, args.batch_size, device)
-        img, txt = batch_fn()
-        measure(model, img, txt, tok.pad_id, args.fit_steps, f"ckpt step={blob.get('step')} real")
-    else:
-        images, caption_ids, _, tok2 = build_dataset(
-            args.batch_size * 2, cfg.image_size, cfg.text_len, seed=args.seed)
-        batch_fn = synthetic_batch_fn(images, caption_ids, args.batch_size, device)
-        img, txt = batch_fn()
-        measure(model, img, txt, tok2.pad_id, args.fit_steps, f"ckpt step={blob.get('step')} synthetic")
+    batch_fn, eff_tok = make_batch_fn(cfg, tok, args.manifest, args.batch_size, device, seed=args.seed)
+    img, txt = batch_fn()
+    label = f"ckpt step={blob.get('step')} " + ("real" if args.manifest else "synthetic")
+    measure(model, img, txt, eff_tok.pad_id, args.fit_steps, label)
 
 
 if __name__ == "__main__":

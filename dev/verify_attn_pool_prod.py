@@ -29,13 +29,7 @@ from model import MultimodalJEPA
 from model.config import build_config
 from training.losses import forward_losses
 from data_prepare.synthetic import build_dataset
-
-
-def reset_buffers(m):
-    if hasattr(m, "_reset_ac_buffer"):
-        m._reset_ac_buffer()
-    if hasattr(m, "align") and hasattr(m.align, "center"):
-        m.align.center.zero_()
+from dev.common.probe import reset_ac_buffers
 
 
 def eval_metrics(m, img, txt, pad_id):
@@ -65,7 +59,7 @@ def run_variant(name, cfg, imgs, caps, tok, sd_init, n_steps, grad_accum, lr, ev
     align_log.append(eval_metrics(m, eval_img, eval_txt, tok.pad_id)[1])
     last_tk = 1.0
     for step in range(1, n_steps + 1):
-        reset_buffers(m)
+        reset_ac_buffers(m)
         for _ in range(grad_accum):
             idx = torch.randint(0, N, (2,))
             img, txt = imgs[idx], caps[idx]

@@ -7,7 +7,7 @@
 2. EMA 开启：align_ema_var 非零有限、_ema_var_buf_{i,t} 被写入、stats["align_ema_v"] 出现、
    损失不发散。
 3. 效果：tiny/B=2 下，开启 EMA（α=0.2, w=5）的 align_std 终点 > 默认（w=0）baseline，
-   复现 dev/diag_ema_estimator 的探针结论，但走完整 forward_losses 生产路径。
+   复现 EMA 探针结论，但走完整 forward_losses 生产路径。
 
 用法：
   cd /home/simon-ma/JEPA && PYTHONPATH=. .venv/bin/python dev/verify_ema_prod.py
@@ -17,29 +17,16 @@ import copy
 import torch
 
 from model import MultimodalJEPA
-from model.config import build_config
 from training.losses import forward_losses
-from data_prepare.synthetic import build_dataset
+from dev.common.probe import (make_probe_setup, eval_align_sigma as eval_sigma,
+                              reset_ac_buffers)
 
 
 def reset_buffers(m):
-    if hasattr(m, "_reset_ac_buffer"):
-        m._reset_ac_buffer()
-    if hasattr(m, "align") and hasattr(m.align, "center"):
-        m.align.center.zero_()
+    reset_ac_buffers(m)
     # EMA buffer 不重置（跨 step 持久），但为公平对比不同 run，每个 run 从 None 重新开始：
     m._ema_var_buf_i = None
     m._ema_var_buf_t = None
-
-
-def eval_sigma(m, img, txt, pad_id):
-    m.eval()
-    with torch.no_grad():
-        ic, _ = m.image_online(img, rho_active=False)
-        tc, _ = m.text_online(txt, rho_active=False, pad_id=pad_id)
-        ri = m.embed(ic); rt = m.embed(tc)
-    m.train()
-    return 0.5 * (float(ri.std(0).mean()) + float(rt.std(0).mean()))
 
 
 def run(cfg, imgs, caps, tok, sd_init, n_steps, lr, label, eval_img, eval_txt):
@@ -75,22 +62,15 @@ def run(cfg, imgs, caps, tok, sd_init, n_steps, lr, label, eval_img, eval_txt):
 
 
 def main():
-    torch.manual_seed(42)
-    cfg_base = build_config(preset="tiny", align_normalize=True)
-    cfg_base.curriculum_enabled = False
     # 缩短 warmup 让反塌缩更快进入对比（探针同设置）
-    cfg_base.align_warmup_steps = 100
-
-    m0 = MultimodalJEPA(cfg_base, 256)
-    if hasattr(m0, "init_target_from_online"):
-        m0.init_target_from_online()
-    sd_init = copy.deepcopy(m0.state_dict())
-
-    imgs, caps, _, tok = build_dataset(128, cfg_base.image_size, cfg_base.text_len, seed=42)
-    eval_img, eval_txt = imgs[:16], caps[:16]
+    setup = make_probe_setup(42, cfg_overrides={"align_warmup_steps": 100})
+    cfg_base = setup.cfg
+    sd_init = setup.sd_init
+    imgs, caps, tok = setup.imgs, setup.caps, setup.tok
+    eval_img, eval_txt = setup.eval_img, setup.eval_txt
     n_steps, lr = 400, 0.002
 
-    print(f"fresh init σ={eval_sigma(m0, eval_img, eval_txt, tok.pad_id):.4f}")
+    print(f"fresh init σ={eval_sigma(setup.model, eval_img, eval_txt, tok.pad_id):.4f}")
 
     # ---- 1. 向后兼容：w=0 ----
     cfg0 = copy.deepcopy(cfg_base)

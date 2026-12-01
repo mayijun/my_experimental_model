@@ -29,16 +29,8 @@
 set -u
 
 # ---- 路径解析（候选回退：优先仓库内 .venv，否则系统 python）----
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
-VENV_PY="$REPO/.venv/bin/python"
-if [[ -x "$VENV_PY" ]]; then
-  PY="$VENV_PY"
-else
-  PY="$(command -v python3 || command -v python || true)"
-  [[ -z "$PY" ]] && { echo "[smoke_L1] 找不到 python（.venv 不存在且系统无 python3）"; exit 2; }
-  echo "[smoke_L1] 警告：仓库 .venv 不存在，回退到系统 $PY"
-fi
+source "$(dirname "${BASH_SOURCE[0]}")/_lib.sh"
+jepa_resolve_python "smoke_L1"
 
 # ---- 可覆盖参数 ----
 PRESET="${PRESET:-small}"
@@ -74,8 +66,7 @@ mkdir -p "$OUT_DIR"
 CKPT="$OUT_DIR/ckpt.pt"
 LOG="$OUT_DIR/smoke.log"
 
-export TOKENIZERS_PARALLELISM=false
-export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
+jepa_export_env
 
 echo "[smoke_L1] repo=$REPO"
 echo "[smoke_L1] python=$PY  device=$DEVICE_TAG  preset=$PRESET  steps=$STEPS  batch=$BATCH"
