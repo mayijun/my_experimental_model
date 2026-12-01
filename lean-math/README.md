@@ -68,6 +68,7 @@
 | `LeanMath/Encoder/AssociativeMemory.lean` | §2.9 CARO 替代结构（门控结合扫描态）的代数核心：更新是仿射（复用 `PSCO.Aff` 幺半群 ⇒ 并行扫描）、内容可寻址读出恒等式、残差⇔被历史重建、不动点/误差/收敛、反塌缩 |
 | `LeanMath/Encoder/LoopedEncoder.lean` | §2.10 Looped Encoder 替代结构：把 $E$ 主干→$Z$ 的前馈链折叠为权重共享循环；形式化表达力包含（回环=同深度前馈的权重绑定对角）、参数计数、仿射误差恒等式、反输入塌缩、梯度衰减界 |
 | `LeanMath/Encoder/RhoCompress.lean` | §2.6 token 层 ρ 残差压缩与自适应码率控制：ρ 的几何（非负/零⇔重建/正交能量分解）、keep 与码率 R 关于 z/ρ 的单调性、率失真约束 min{D:R≤R*} 的拉格朗日 KKT 充分性、对偶超梯度方向、投影更新 λ←max(0,λ+η(R−R*)) 的不动点 ⟹ 互补松弛 |
+| `LeanMath/Encoder/ModalityAlignment.lean` | §2.11 跨模态训练速率对齐：方向 A 模态前端可逆仿射统计标定（保秩、$C^\infty$、方差谱匹配压缩 Bures 距离）；方向 B $Z$ 序列级健康信号调制 $\rho$ 阈值（$\rho$ 作用于 token 输入而非 $Z$、调制保 KKT 代数结构、反馈符号一致）；方向 C per-modality 自适应 $\lambda$（共享单 $\lambda$ 一般不可行的有限 witness、块对角 KKT、投影更新不动点⇒互补松弛）。复用 `RhoCompress` 的 KKT / 对偶超梯度定理 |
 
 ### `LeanMath/Reasoning/` — 阶段二·对齐与推理 / 算子谱系（§3.4 / §3.7 / §3.9–§3.15）
 
@@ -624,6 +625,24 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 
 **结论**：调大 `align_gauss_weight` / `align_var_weight` 不能打破低位锁死——gauss 在塌缩点梯度精确为 $0$（被 $\beta\cdot0$ 消去），var 则需 $\sim1560\times$ 权重才追平 align 拉力，会毁掉对齐。更根本的修复是**归一化解耦**（让对齐损失对幅度分量不敏感，定理 4），配合上游 readout 逃逸（命题 D）。诚实边界：标量化 $\sigma$ 模型是近似，定理 4 只排除「共同幅度」塌缩捷径，不排除跨样本方向塌缩；完整修复需上游 + 下游联合并经远程训练验证。完整推导见 math.md §2.2.8.2。
 
+### 31. 跨模态训练速率对齐：模态前端统计标定 / ρ 阈值调制 / per-modality λ（§2.11）
+
+`LeanMath/Encoder/ModalityAlignment.lean`（三个命名空间 `ModalityCalibration` / `RhoThresholdModulation` / `MultiModalRateControl`，`import Mathlib` / `LeanMath.Encoder.RhoCompress`）形式化多模态 JEPA 训练中两类顽疾——**统计特征传不到后面**与**跨模态训练速率不一致**——的三个修复方向的代数根基。方向 B 先澄清一个关键概念混淆：$\rho$ 的有损压缩只发生在 **token 输入层**（把低残差 token 替换为 `mask_token`），$Z$ 潜空间**从不丢弃**；调制的是 $\rho$ 的判定阈值 $\epsilon$，而非对 $Z$ 做有损丢弃。全部命题机器证明（`lake build` 通过、无 `sorry` / 无新增公理），方向 B2 / C2 / C3 直接复用 `RhoCompress` 的通用 KKT / 对偶定理：
+
+| 断言 | 定理 | math.md |
+|------|------|---------|
+| (A1) 可逆线性左乘保持子空间有限秩：标定层 $u\mapsto Au+b$（$A$ 可逆）不降低 batch 特征矩阵有效秩，本身不可能是塌缩因 | `rank_preserved_by_invertible_left` | §2.11.1 命题 A1 |
+| (A2) 仿射映射 $x\mapsto Ax+b$（$A$ 连续线性）处处 $C^\infty$ ⇒ 标定层不引入量化瓶颈，保 $Z$ 连续性契约 | `calibration_smooth` | §2.11.1 命题 A2 |
+| (A3) 方差谱失配 ⇒ Bures 距离上界：对角协方差下 $d_B=\|\sigma_I-\sigma_T\|_2\le\|\sigma_I-\bar\sigma\|_2+\|\sigma_T-\bar\sigma\|_2$，对齐到共享目标 $\bar\sigma$ 压缩二阶分布距离 | `var_mismatch_bures_bound` | §2.11.1 命题 A3 |
+| (B1) $\rho$ 判据作用于 token 输入 $u$ 而非 $Z$：前向 `keep = ρ(u) > ε` ⇒ $Z$ 从不被丢弃；有损只在输入层 | `rho_acts_on_input_not_z` | §2.11.2 命题 B1 |
+| (B2) 阈值调制 $\epsilon(s)=\epsilon_0-\kappa\max(0,s_0-s)$ 不改变率失真优化代数结构，KKT 充分性原样适用 | `modulation_preserves_kkt_structure` | §2.11.2 命题 B2 |
+| (B3) 反馈符号一致：$s_1\le s_2$（更塌缩）⇒ 健康态保留的 token 在塌缩态一定也保留（塌缩触发保留更多，指向逃逸） | `feedback_sign_consistent` | §2.11.2 命题 B3 |
+| (C1) 共享单 $\lambda$ 一般无法同时命中两模态紧约束：有限 witness 下两模态约束方程联立矛盾 | `shared_lambda_generically_infeasible` | §2.11.3 命题 C1 |
+| (C2) 可分问题的块对角 KKT：两模态独立决策 ⇒ 联合 KKT 系统分块对角、可并行求解 | `block_diagonal_kkt` | §2.11.3 命题 C2 |
+| (C3) per-modality 投影更新不动点 ⇒ 各模态互补松弛（复用 `RhoCompress.update_fixedpoint_implies_cs`） | `per_modality_update_fixedpoint_implies_cs` | §2.11.3 命题 C3 |
+
+**结论**：统一诊断是沿流水线四个决策活在不同统计空间（$\rho$ 在 64 维记忆投影、主干在 $H$ 维、反塌缩在 $d$ 维 token、对齐在 $B$ 行 readout，彼此无梯度通路）。方向 A 给模态前端可逆仿射标定（保秩不给丢弃自由度），方向 B 用 $Z$ 序列级健康标量 $s_m$ 调制 $\epsilon$ 形成塌缩→少压缩的自限负反馈，方向 C 让两模态各自持 $\lambda_m$ 超梯度上升。三者合拢为统一方案 D（共享低维序列级摘要 $\hat W$ 作公共坐标，$\rho$ keep / 反塌缩 / 分布匹配 / 码率预算统一从 $\hat W$ 读取）。诚实边界：B 的闭环动力学收敛性、$\hat W$ 充分性、$\kappa$ 与 $\lambda$ 步长选择均为设计断言，未形式化（见问题 16）；实现须 tiny CPU 冒烟后再上中型 GPU。完整推导见 math.md §2.11。
+
 ## 数值校验结果
 
 `lake build` 的 `#eval` 输出与 `norm_num` 精确结果：
@@ -908,6 +927,17 @@ $H(T)=I(T;Y)+H(T\mid Y)$——指向以下效率方向：
 
 1. **此前算子族隐含「全连续」**：§3.9 把 $\Omega$ 定义为 $Z\to Z$ 的自映射幺半群（式 30，本身允许不连续映射），但 §3.7.1 / §3.10 围绕「收缩 $\rho<1$ ⇒ 全局 Banach 不动点」的论述实际只覆盖**连续**算子（`LipschitzWith.continuous` 的前提）。Kind 2 模式开关在决策边界不连续 ⇒ 不是 Lipschitz ⇒ 不进入该收敛保证（定理 E 的逆否）。math.md §3.15.5 已把这点作为**已知边界**显式标注：硬开关属于 $\Omega$ 的 $L_3$ 扩展，不享有 $L_2$ 收缩子族的全局不动点；胞内收缩 + 胞不变时才存在胞内不动点。
 2. **胞内 Banach 未形式化**：「胞不变 + 各分支各自收缩 ⇒ 每个收缩分支在其胞内有唯一不动点」只在 math.md §3.15.5 以 prose 声明，`LeanMath/Reasoning/DiscreteOperator.lean` 未给出胞内版本的 Lean 证明（需定义「胞」与「胞不变迭代」，机械化成本高于收益，暂作为设计 / 分析断言）。§1.0 对照表中该行如实标为 `⚠️ prose 声明，未 Lean 形式化`。
+
+### 问题 16（§2.11 跨模态对齐：B 的闭环动力学收敛 / $\hat W$ 充分性 / 步长选择为设计断言，未形式化）
+
+`LeanMath/Encoder/ModalityAlignment.lean` 机械化的是三个方向的**代数根基**——保秩、光滑、Bures 界（A）；$\rho$ 作用域与 KKT 结构保持、反馈符号（B）；共享 $\lambda$ 不可行 witness、块对角 KKT、不动点⇒互补松弛（C）。但以下断言**未在 Lean 中形式化**，属优化动力学 / 表征理论 / 工程实现，需实测或额外理论：
+
+1. **方向 B 闭环动力学的收敛性**：`feedback_sign_consistent` 只证「塌缩→保留更多」的符号方向（单调比较），不证序列 $s_m^{(t)}$ 收敛到健康区间、也不证无振荡。$\epsilon(s)$ 调制构成带延迟的反馈环（$s$ 由上一步 $Z$ 统计估计，$\epsilon$ 影响当前 keep，keep 又影响 $Z$），其稳定性依赖 $\kappa$ 与估计平滑窗口，是控制论标准问题但未机械化。
+2. **统一方案 D 的 $\hat W$ 充分性**：共享低维序列级摘要 $\hat W$ 作为 $\rho$ keep / 反塌缩 / 分布匹配 / 码率预算的公共坐标——「$\hat W$ 保留了足够统计量使四类决策不丢信息」是信息论 / 充分统计量断言，依赖 $\hat W$ 的维度与构造，未形式化（math.md §2.11.4 标为设计断言）。
+3. **步长 / 速率选择**：$\kappa_m$（B 调制增益）、$\eta_m$（C 对偶步长）、A 的方差谱匹配学习率，以及三者与 SGD 主梯度的耦合比例，均为超参，需在线标定；小 batch 下 $s_m$ 估计方差与闭环稳定性的耦合未形式化。
+4. **方向 A 的目标谱 $\bar\sigma$ 选取**：$\bar\sigma$ 取共享几何均值 / 中位数 / 健康模态锚点各有 trade-off，未形式化；A 只证「对齐到任意固定 $\bar\sigma$ 压缩两模态 Bures 距离」，不证哪个 $\bar\sigma$ 最优。
+
+形式化与未形式化的边界在 math.md §2.11.5 / §2.11.6 与 §1.0 对照表中如实标注（9 条定理为已证结论；收敛性 / 充分性 / 步长均标为设计断言），不把设计断言伪装成定理。
 
 ## 复现
 

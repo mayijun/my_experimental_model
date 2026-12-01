@@ -56,6 +56,8 @@ class MultimodalJEPA(nn.Module):
             rho_b_a=cfg.rho_b_a, rho_b_c=cfg.rho_b_c, rho_b_min=cfg.rho_b_min, rho_b_max=cfg.rho_b_max,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_online,
             readout_pool=cfg.readout_pool,
+            rho_kappa=cfg.rho_health_kappa, rho_s0=cfg.rho_health_s0,
+            calib_enabled=cfg.calib_enabled,
         )
         self.text_online = TextEncoder(
             vocab_size, length, cfg.dim, cfg.heads, cfg.depth, cfg.mlp_ratio,
@@ -66,6 +68,8 @@ class MultimodalJEPA(nn.Module):
             embed_factor=cfg.embed_factor,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_online,
             readout_pool=cfg.readout_pool,
+            rho_kappa=cfg.rho_health_kappa, rho_s0=cfg.rho_health_s0,
+            calib_enabled=cfg.calib_enabled,
         )
 
         # —— 编码（目标，EMA、stop-gradient）——
@@ -80,6 +84,8 @@ class MultimodalJEPA(nn.Module):
             rho_b_a=cfg.rho_b_a, rho_b_c=cfg.rho_b_c, rho_b_min=cfg.rho_b_min, rho_b_max=cfg.rho_b_max,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_target,
             readout_pool=cfg.readout_pool,
+            rho_kappa=cfg.rho_health_kappa, rho_s0=cfg.rho_health_s0,
+            calib_enabled=cfg.calib_enabled,
         )
         self.text_target = TextEncoder(
             vocab_size, length, cfg.dim, cfg.heads, cfg.depth, cfg.mlp_ratio,
@@ -90,6 +96,8 @@ class MultimodalJEPA(nn.Module):
             embed_factor=cfg.embed_factor,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_target,
             readout_pool=cfg.readout_pool,
+            rho_kappa=cfg.rho_health_kappa, rho_s0=cfg.rho_health_s0,
+            calib_enabled=cfg.calib_enabled,
         )
         self.image_target.load_state_dict(self.image_online.state_dict())
         self.text_target.load_state_dict(self.text_online.state_dict())
@@ -101,6 +109,18 @@ class MultimodalJEPA(nn.Module):
         for module in target_modules:
             for p in module.parameters():
                 p.requires_grad_(False)
+
+        # —— §2.11 跨模态训练速率对齐的状态 buffer（随 state_dict 存档/恢复）——
+        # 方向 B：滞后 Z 健康标量 s_m 的 EMA（起步满健康 = 不干预）。ρ 在 trunk 前算、s_m 在
+        # trunk 后算 ⇒ 循环依赖，诚实用上一步的 s_m 调制当前 ρ（math.md §2.11.2 边界声明）。
+        self.register_buffer("health_s_img", torch.tensor(1.0))
+        self.register_buffer("health_s_txt", torch.tensor(1.0))
+        # 方向 C：per-modality 自适应码率权重 λ_m（投影超梯度上升命题 C3；
+        # rho_rate_adaptive=False 时为静态只读副本，等价 cfg 中的静态权重）。
+        lam_i = cfg.rho_rate_weight if cfg.rho_rate_weight_i < 0 else cfg.rho_rate_weight_i
+        lam_t = cfg.rho_rate_weight if cfg.rho_rate_weight_t < 0 else cfg.rho_rate_weight_t
+        self.register_buffer("lambda_rate_i", torch.tensor(float(lam_i)))
+        self.register_buffer("lambda_rate_t", torch.tensor(float(lam_t)))
 
         # —— 冻结初始化锚点 f₀（Human-JEPA / SALT，§2.2.4(d) + DINOv3 Gram teacher）——
         # 在线编码器的冻结副本：永不 EMA 更新，为 cls_readout（pool 目标）与 Gram-anchoring

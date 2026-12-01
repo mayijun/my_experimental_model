@@ -84,10 +84,24 @@ def build_param_groups(model, lr):
         if rc is not None:
             rho_params.extend(rc.parameters())
     rho_ids = {id(p) for p in rho_params}
+    # 方案 B（§3.4）：读出头 attn_pool.query 独立成组、给高 lr，加速其学到非平凡 token 加权。
+    # query 只做读出加权、不产生 Z，剥离它不改变损失景观与锚定不动点（见 math.md 项目 12）。
+    # 默认 scale=1.0 不剥离（query 留在原组），严格向后兼容。
+    readout_scale = getattr(cfg, "pac_readout_lr_scale", 1.0)
+    readout_params = []
+    readout_ids = set()
+    if readout_scale != 1.0:
+        for n, p in model.named_parameters():
+            # 只剥离可训练的在线 query；target/anchor 的 query 冻结（requires_grad=False），留在原组不动。
+            if p.requires_grad and "attn_pool.query" in n:
+                readout_params.append(p)
+                readout_ids.add(id(p))
     anchor_params = [p for p in anchor_enc.parameters()
-                     if id(p) not in shared_ids and id(p) not in rho_ids]
+                     if id(p) not in shared_ids and id(p) not in rho_ids
+                     and id(p) not in readout_ids]
     new_params = [p for p in new_enc.parameters()
-                  if id(p) not in shared_ids and id(p) not in rho_ids]
+                  if id(p) not in shared_ids and id(p) not in rho_ids
+                  and id(p) not in readout_ids]
     new_dec_params = list(new_dec.parameters())
     anchor_ids = {id(p) for p in anchor_params}
     new_ids = {id(p) for p in new_params}
@@ -96,6 +110,7 @@ def build_param_groups(model, lr):
         p for p in model.parameters()
         if id(p) not in anchor_ids and id(p) not in new_ids
         and id(p) not in new_dec_ids and id(p) not in rho_ids
+        and id(p) not in readout_ids
     ]
     groups = [
         {"name": "anchor", "params": anchor_params, "lr": lr, "base_lr": lr},
@@ -105,6 +120,9 @@ def build_param_groups(model, lr):
          "base_lr": lr * cfg.pac_new_lr_scale},
         {"name": "shared", "params": rest, "lr": lr, "base_lr": lr},
     ]
+    if readout_params:
+        groups.append({"name": "readout", "params": readout_params,
+                       "lr": lr * readout_scale, "base_lr": lr * readout_scale})
     if rho_params:
         groups.append({"name": "rho_memory", "params": rho_params, "lr": lr, "base_lr": lr})
     return groups
@@ -537,6 +555,8 @@ def main():
     parser.add_argument("--pac", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="覆盖 PAC 开关（默认开启；传 0 关闭）")
     parser.add_argument("--anchor-modality", choices=["image", "text"], default=None)
+    parser.add_argument("--pac-readout-lr-scale", type=float, default=None,
+                        help="方案 B：读出头 attn_pool.query 独立 lr 倍数（1.0=不剥离，向后兼容；>1 加速 query 学习）")
     # 表征层 VICReg 反塌缩权重（§2.2.4）：作用于 token 序列 Z / 对齐投影空间
     parser.add_argument("--cov-weight", type=float, default=None)          # token 序列协方差去相关（防低秩塌缩）
     parser.add_argument("--align-var-weight", type=float, default=None)    # 对齐投影空间方差正则
@@ -618,6 +638,28 @@ def main():
                         help="健康断言平均的 batch 数（降低小 batch 统计噪声）")
     parser.add_argument("--health-expect-collapse", action="store_true",
                         help="反转健康断言语义（负向测试：确认关闭反塌缩后确实塌缩）")
+    # —— math.md §2.11 跨模态训练速率对齐：方向 A/B/C/D（默认全 None = 用 config 默认 = 旧行为，向后兼容）——
+    _b = lambda s: s.lower() in ("1", "true", "yes")
+    parser.add_argument("--calib-enabled", type=_b, default=None,
+                        help="方向 A：模态前端可逆仿射标定（传 1 开）")
+    parser.add_argument("--calib-var-weight", type=float, default=None,
+                        help="方向 A：标定后方差谱匹配到共享 σ̄ 的权重")
+    parser.add_argument("--rho-health-enabled", type=_b, default=None,
+                        help="方向 B：Z 健康标量 s_m 调制 ρ 阈值（传 1 开）")
+    parser.add_argument("--rho-health-kappa", type=float, default=None, help="方向 B：调制增益 κ")
+    parser.add_argument("--rho-health-s0", type=float, default=None, help="方向 B：健康阈值 s0")
+    parser.add_argument("--rho-health-ema", type=float, default=None, help="方向 B：s_m EMA 系数")
+    parser.add_argument("--rho-rate-weight-i", type=float, default=None,
+                        help="方向 C：图像码率权重 λ_I（-1=回退共享 rho-rate-weight）")
+    parser.add_argument("--rho-rate-weight-t", type=float, default=None,
+                        help="方向 C：文本码率权重 λ_T（-1=回退共享）")
+    parser.add_argument("--rho-rate-adaptive", type=_b, default=None,
+                        help="方向 C：自适应投影超梯度上升 λ_m（传 1 开）")
+    parser.add_argument("--rho-rate-lr", type=float, default=None, help="方向 C：自适应步长 η")
+    parser.add_argument("--rho-rate-target-i", type=float, default=None, help="方向 C：图像目标码率 R*_I")
+    parser.add_argument("--rho-rate-target-t", type=float, default=None, help="方向 C：文本目标码率 R*_T")
+    parser.add_argument("--summary-align-weight", type=float, default=None,
+                        help="方向 D：共享摘要 Ŵ 跨模态方差谱对齐权重")
     # 数据源：synthetic（内置合成图文对，离线） / real（HF datasets 真实图文对）
     parser.add_argument("--data", choices=["synthetic", "real"], default="synthetic")
     # 文本 tokenizer：llada（现成词表，内置 mask id，见 math.md §2.2.7） / char（字符级，离线冒烟）
@@ -702,6 +744,7 @@ def main():
         align_cov_weight=args.align_cov_weight,
         pac_enabled=args.pac,
         anchor_modality=args.anchor_modality,
+        pac_readout_lr_scale=args.pac_readout_lr_scale,
         psi_enabled=args.psi,
         psi_transient_steps=args.psi_transient_steps,
         psi_scan_steps=args.psi_scan_steps,
@@ -742,6 +785,20 @@ def main():
         curriculum_enabled=args.curriculum_enabled,
         curriculum_psi_reg_scale=args.curriculum_psi_reg_scale,
         flow_in_pretrain=args.flow_in_pretrain,
+        # §2.11 A/B/C/D（None ⇒ build_config 保留 dataclass 默认 = 全关，向后兼容）
+        calib_enabled=args.calib_enabled,
+        calib_var_weight=args.calib_var_weight,
+        rho_health_enabled=args.rho_health_enabled,
+        rho_health_kappa=args.rho_health_kappa,
+        rho_health_s0=args.rho_health_s0,
+        rho_health_ema=args.rho_health_ema,
+        rho_rate_weight_i=args.rho_rate_weight_i,
+        rho_rate_weight_t=args.rho_rate_weight_t,
+        rho_rate_adaptive=args.rho_rate_adaptive,
+        rho_rate_lr=args.rho_rate_lr,
+        rho_rate_target_i=args.rho_rate_target_i,
+        rho_rate_target_t=args.rho_rate_target_t,
+        summary_align_weight=args.summary_align_weight,
     )
     if resume_blob is not None:
         # resume：cfg 以 checkpoint 为准，忽略本次 CLI 覆盖项（保证权重形状一致）。

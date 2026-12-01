@@ -703,6 +703,24 @@ def run_train(args, manifest_path, ckpt, logdir):
         argv += ["--score-sigma-max", str(args.score_sigma_max)]
     if args.score_anchor_sigma is not None:
         argv += ["--score-anchor-sigma", str(args.score_anchor_sigma)]
+    # —— §2.11 A/B/C/D：转发非 None 覆盖项到 train.py（None ⇒ 用 config 默认 = 全关）——
+    for _k, _v in [
+        ("--calib-enabled", args.calib_enabled),
+        ("--calib-var-weight", args.calib_var_weight),
+        ("--rho-health-enabled", args.rho_health_enabled),
+        ("--rho-health-kappa", args.rho_health_kappa),
+        ("--rho-health-s0", args.rho_health_s0),
+        ("--rho-health-ema", args.rho_health_ema),
+        ("--rho-rate-weight-i", args.rho_rate_weight_i),
+        ("--rho-rate-weight-t", args.rho_rate_weight_t),
+        ("--rho-rate-adaptive", args.rho_rate_adaptive),
+        ("--rho-rate-lr", args.rho_rate_lr),
+        ("--rho-rate-target-i", args.rho_rate_target_i),
+        ("--rho-rate-target-t", args.rho_rate_target_t),
+        ("--summary-align-weight", args.summary_align_weight),
+    ]:
+        if _v is not None:
+            argv += [_k, str(_v)]
     if args.resume:
         argv += ["--resume", str(args.resume)]
     if args.save_every:
@@ -833,6 +851,21 @@ def parse_args():
                    help="DSM 噪声尺度上界（不指定则用 config 默认 1.0）")
     p.add_argument("--score-anchor-sigma", type=float, default=None,
                    help="score 锚平滑评估尺度（不指定则用 config 默认 0.1）")
+    # —— math.md §2.11 跨模态训练速率对齐：方向 A/B/C/D（默认 None = 不转发 = config 默认全关）——
+    _b = lambda s: s.lower() in ("1", "true", "yes")
+    p.add_argument("--calib-enabled", type=_b, default=None)
+    p.add_argument("--calib-var-weight", type=float, default=None)
+    p.add_argument("--rho-health-enabled", type=_b, default=None)
+    p.add_argument("--rho-health-kappa", type=float, default=None)
+    p.add_argument("--rho-health-s0", type=float, default=None)
+    p.add_argument("--rho-health-ema", type=float, default=None)
+    p.add_argument("--rho-rate-weight-i", type=float, default=None)
+    p.add_argument("--rho-rate-weight-t", type=float, default=None)
+    p.add_argument("--rho-rate-adaptive", type=_b, default=None)
+    p.add_argument("--rho-rate-lr", type=float, default=None)
+    p.add_argument("--rho-rate-target-i", type=float, default=None)
+    p.add_argument("--rho-rate-target-t", type=float, default=None)
+    p.add_argument("--summary-align-weight", type=float, default=None)
     return p.parse_args()
 
 

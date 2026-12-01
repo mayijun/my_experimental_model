@@ -42,6 +42,29 @@ class MJEPAConfig:
     rho_b_min: float = 0.0      # b_t clamp 下界。
     rho_b_max: float = 4.0      # b_t clamp 上界。
     rho_rate_weight: float = 0.1  # 码率正则权重 λ（§2.6 式 665，R+λD）；--rho-compress 开启时的默认值。课程 §3.4.2 在 t<curriculum_rho_start 时门控为 0，故默认权重不与「先写后压」冲突。
+
+    # —— §2.11 跨模态训练速率对齐：方向 A / B / C / D（默认全关 = 旧行为，向后兼容；Lean 已验证）——
+    # 方向 A（§2.11.1）：模态前端可逆仿射标定 C_m: u ↦ A_m u + b_m（A 对角正定 ⇒ 保秩，命题 A1/A2）
+    # + 序列级方差谱匹配到共享目标 σ̄（命题 A3 压缩两模态 Bures 距离）。A 是 B/C 的基础。
+    calib_enabled: bool = False        # 在 ρ 前插模态专属可逆仿射标定层
+    calib_var_weight: float = 0.0      # L_align-var = Σ_j [(σ̂_I,j−σ̄_j)² + (σ̂_T,j−σ̄_j)²] 权重；0=关闭
+    # 方向 B（§2.11.2）：Z 序列级健康标量 s_m 调制 ρ 阈值。澄清：ρ 只在 token 层有损，Z 从不丢弃；
+    # 这里用滞后 EMA 的 s_m 调制阈值 ε_ρ = μ + z·σ − κ·max(0, s0−s_m)，塌缩 ⇒ 少压缩（命题 B1/B2/B3）。
+    rho_health_enabled: bool = False   # 开关；关闭时 rho_health_kappa=0 也等价无调制（旧行为）
+    rho_health_kappa: float = 0.0      # 调制增益 κ_m；0=不调制（向后兼容）
+    rho_health_s0: float = 0.5         # 健康阈值 s0：s_m ≥ s0 不干预
+    rho_health_ema: float = 0.1        # s_m 的 EMA 系数（滞后反馈环；诚实边界：不保证收敛速率）
+    # 方向 C（§2.11.3）：per-modality 码率权重 λ_m。共享单 λ 一般无法同时命中两模态紧约束
+    # （命题 C1）；可分问题块对角 KKT（命题 C2）。−1 = 回退到共享 rho_rate_weight（向后兼容）。
+    rho_rate_weight_i: float = -1.0    # 图像码率权重 λ_I
+    rho_rate_weight_t: float = -1.0    # 文本码率权重 λ_T
+    rho_rate_adaptive: bool = False    # 自适应投影超梯度上升 λ_m ← max(0, λ_m + η_m(R_m − R*_m))（命题 C3）
+    rho_rate_lr: float = 0.01          # 自适应步长 η_m
+    rho_rate_target_i: float = 1.0     # 图像目标码率 R*_I
+    rho_rate_target_t: float = 0.5     # 文本目标码率 R*_T（文本失真地板更低，§2.4）
+    # 方向 D（§2.11.4）：共享序列级摘要 Ŵ_m = [μ_m; σ_m]（沿 L 聚合，B 稳健）为公共坐标；
+    # 跨模态 Ŵ 方差谱对齐 = "两模态在 Ŵ 边缘对齐"（命题 A3 在 z 空间的合拢）。0=关闭。
+    summary_align_weight: float = 0.0
     ema_decay: float = 0.99    # 目标编码器的 EMA 系数 μ。
     mask_ratio: float = 0.5    # JEPA 掩码比例。
     temperature: float = 0.07  # InfoNCE 温度。
@@ -137,6 +160,7 @@ class MJEPAConfig:
     pac_t0: float = 0.2              # 锚概率开始下降的归一化时刻
     pac_new_lr_scale: float = 3.0    # 新模态 lr 倍数（锚低 lr、新高 lr）
     pac_z_lr_scale: float = 0.1      # S2 起 Z/共享层 lr 缩放
+    pac_readout_lr_scale: float = 1.0  # 读出头 attn_pool.query 独立 lr 倍数（方案 B，§3.4；1.0=不剥离=向后兼容）
 
     # —— PSCO 状态依赖收缩算子（§3.7.3）：Z 空间自映射 Ψ_h，谱夹层防塌缩 ——
     psi_enabled: bool = True         # 启用 PsiLayer（§3.7.3 算子层，防塌缩第三层，已接入默认训练）
