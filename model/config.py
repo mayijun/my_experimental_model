@@ -71,6 +71,13 @@ class MJEPAConfig:
     # 默认 0 = 关闭，向后兼容；开启推荐 0.2~0.3。
     readout_unif_weight: float = 0.0
 
+    # —— readout 空间配对跨模态对齐（命题 C，§2.2.8 实现补强第 7 项）——
+    # L_pair_readout = mean_k (1 - cos(img_cls_k, txt_cls_k))，在归一化 readout 空间拉近
+    # 配对跨模态对，治 cross_cos_sim 塌向 0；与 readout_unif 作用在不相交的对上。
+    # 保 Z 连续 + 不破坏塌缩排除（Lean Uniformity.pairAlign_continuous /
+    # combined_excludes_collapse）。默认 0 = 关闭，向后兼容。
+    pair_readout_align_weight: float = 0.0
+
     # —— 冻结初始化锚点（Human-JEPA / SALT，§2.2.4(d) + DINOv3 Gram teacher）——
     # f₀ = 在线编码器的冻结副本，永不 EMA 更新；cls_readout 与 Gram-anchoring 都锚到它，
     # 切断「在线塌缩 → EMA 目标跟塌缩 → 锚点失守」的连锁（Lean: Anchor.frozen_anchor_stationary）。

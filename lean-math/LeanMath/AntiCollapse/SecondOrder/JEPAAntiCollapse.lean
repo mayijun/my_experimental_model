@@ -160,6 +160,38 @@ theorem gaussPenalty_hasDerivAt_collapse : HasDerivAt gaussPenalty 0 0 := by
   rw [hder] at h
   exact h
 
+/-! ### P2 否定结果：自适应目标 gauss 削弱反塌缩（AGENTS.md 规则 3：否定即停止改进）
+
+    动机：实测 `align_std≈0.085` 远低于固定目标 σ=1，`align_gauss≈0.97` 近饱和。
+    一个诱人的修法是把目标改成「当前 std 的 EMA」，使惩罚「可达 0」。但目标若跟踪
+    当前 std，塌缩时 std→0、目标也→0，惩罚恒满足 ⇒ 完全丧失塌缩分离信号与逃逸梯度。
+    下面证明该方案严格弱于固定目标 gauss，按规则 3 不得实施；安全替代见 math.md §2.2.8。 -/
+
+/-- 自适应目标 gauss：目标 σ* = 当前 σ（EMA 极限）。惩罚 = (σ² - σ²)² ≡ 0。 -/
+def gaussAdaptive (σ : ℝ) : ℝ := (σ ^ 2 - σ ^ 2) ^ 2
+
+/-- 自适应目标 gauss 恒为 0：任何 σ（含塌缩 σ=0）都被「满足」，无任何信号。 -/
+theorem gaussAdaptive_zero (σ : ℝ) : gaussAdaptive σ = 0 := by
+  unfold gaussAdaptive; ring
+
+/-- 自适应目标 gauss 处处导数为 0：没有逃逸梯度。对比固定目标 gauss 在 σ≠0,1 处导数
+    `4σ(σ²-1)` 非零（如 σ=0.085 时 ≈ -0.34，仍提供恢复力）——自适应严格更弱。 -/
+theorem gaussAdaptive_hasDerivAt_zero (σ : ℝ) : HasDerivAt gaussAdaptive 0 σ := by
+  have h : gaussAdaptive = fun (_ : ℝ) => (0 : ℝ) := by
+    funext x; exact gaussAdaptive_zero x
+  rw [h]
+  exact hasDerivAt_const σ 0
+
+/-- **否定结论**：自适应目标不能分离塌缩——它在塌缩处 = 0（与健康处完全相同），而固定
+    目标 `gaussPenalty 0 = 1 > 0` 严格分离塌缩（`gaussPenalty_collapse`）。故把 gauss
+    目标改为跟踪当前 std 会**削弱反塌缩**，按 AGENTS.md 规则 3 必须拒绝，不得落地。 -/
+theorem gaussAdaptive_cannot_separate_collapse :
+    gaussAdaptive 0 = 0 ∧ gaussPenalty 0 ≠ 0 := by
+  constructor
+  · exact gaussAdaptive_zero 0
+  · have h : gaussPenalty 0 = 1 := gaussPenalty_collapse
+    rw [h]; norm_num
+
 end DistributionReg
 
 /-! ## 3. 块掩码（I-JEPA / V-JEPA） -/

@@ -495,6 +495,13 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     # 不拼接 ac 缓冲：两点均匀性在 B=2 非退化（Lean: twoPointUnif_*），恰是本配置 microbatch。
     readout_unif = 0.5 * (uniformity_loss(img_cls, cfg.uniformity_temp)
                           + uniformity_loss(txt_cls, cfg.uniformity_temp))
+    # —— readout 空间配对跨模态对齐（命题 C，math.md §2.2.8 实现补强第 7 项）——
+    # 实测 cross_cos_sim（配对 img-txt 投影余弦）从 0.51 降至 ~0：readout_unif 只推开
+    # 同模态对，无项把配对跨模态对拉到一起。本项在 L2 归一化 readout 空间拉近配对对
+    # （1-cos = ½‖u-v‖²），与 uniformity 作用在不相交的对上；保 Z 连续、不破坏塌缩排除
+    # （Lean Uniformity.pairAlign_continuous / combined_excludes_collapse）。
+    # 默认权重 0 = 关闭，向后兼容；B≥1 恒良定义（单配对亦无 0/0）。
+    pair_readout_align = (1.0 - F.cosine_similarity(img_cls, txt_cls, dim=-1)).mean()
     # —— DINOv3 Gram-anchoring（§3.4）：dense 特征 Gram 锚到冻结 Gram teacher（anchor f₀）——
     gram_i = gram_t = torch.zeros((), device=device)
     if cfg.alignment_method == "dinov3" and getattr(model, "anchor_image", None) is not None:
@@ -624,6 +631,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + cfg.align_gauss_weight * align_gauss
         + cfg.uniformity_weight * align_unif
         + cfg.readout_unif_weight * readout_unif
+        + cfg.pair_readout_align_weight * pair_readout_align
         + cfg.gram_anchor_weight * mscale(gram_i, gram_t)
         + cfg.cls_readout_weight * mscale(cls_readout_i, cls_readout_t)
         + cfg.rho_rate_weight * rate * gates["rate"]
@@ -651,6 +659,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "align_var": align_var, "align_cov": align_cov,
         "align_gauss": align_gauss, "align_unif": align_unif,
         "readout_unif": readout_unif,
+        "pair_readout_align": pair_readout_align,
         "gram_anchor": gram_i + gram_t,
         "cls_readout": cls_readout_i + cls_readout_t,
         "cross_pred": cross_pred_i + cross_pred_t,
@@ -715,6 +724,13 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         if B > 1:
             cos = ri @ ri.t()
             stats["readout_cos_img"] = (cos.sum() - cos.diagonal().sum()) / float(B * (B - 1))
+            # 文本 readout 塌缩诊断（与 img 对称）：此前只有 img，文本侧是盲区。
+            rt = txt_cls.detach()
+            if rt.size(0) > 1:
+                cost = rt @ rt.t()
+                stats["readout_cos_txt"] = (cost.sum() - cost.diagonal().sum()) / float(
+                    B * (B - 1)
+                )
         if img_pooled is not None:
             stats["pooled_std_img"] = img_pooled.detach().std(dim=0).mean()
         if txt_pooled is not None:

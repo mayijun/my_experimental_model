@@ -181,4 +181,68 @@ theorem unifLoss_continuous {n : ℕ} (hn : n ≠ 0) (t : ℝ) :
     exact div_pos hsum_pos (by positivity)
   exact hf.log (fun z => ne_of_gt (hpos z))
 
+/-! ## readout 空间配对跨模态对齐（命题 C，math.md §2.2.8 实现补强第 7 项）
+
+实测 `cross_cos_sim`（配对 img-txt 投影余弦）从 0.51 降至 ~0：配对样本未被拉近。
+`readout_unif` 只推开同模态对，无项拉配对跨模态对。补上
+`pairAlign z w = (1/n) Σ_i (z_i - w_i)^2`（readout 已 L2 归一化，故与 `1-cos`
+等价，因子 2 并入权重）。需证明：(1) 连续 → 保 §2.6 Z 连续；(2) ≥ 0 且配对时 = 0；
+(3) 与 uniformity 之和不破坏塌缩排除——关键是存在「配对铺开」方向（w = z，z 非恒定）
+使 pairAlign ≡ 0 而 unif < 0，故总和 < 0 = 塌缩值，对任意 λ ≥ 0 塌缩都不是极小。 -/
+
+/-- 配对对齐损失（1D 模型；高维各坐标独立同证）：`pairAlign z w = (1/n) Σ_i (z_i - w_i)^2`。
+    readout L2 归一化时 `1 - cos = ½‖u-v‖²`，与本式等价（因子 2 并入权重 λ）。 -/
+noncomputable def pairAlign {n : ℕ} (z w : Fin n → ℝ) : ℝ :=
+  (∑ i : Fin n, (z i - w i)^2) / (n : ℝ)
+
+/-- pairAlign 非负：平方和均值。 -/
+theorem pairAlign_nonneg {n : ℕ} (z w : Fin n → ℝ) : 0 ≤ pairAlign z w := by
+  unfold pairAlign
+  apply div_nonneg
+  · exact Finset.sum_nonneg (fun i _ => sq_nonneg _)
+  · positivity
+
+/-- 完美配对（w = z）时 pairAlign = 0：配对对齐项在「txt 跟踪 img 的铺开」方向上恒为 0，
+    不阻挡 uniformity 的逃逸梯度。 -/
+theorem pairAlign_self_zero {n : ℕ} (hn : n ≠ 0) (z : Fin n → ℝ) : pairAlign z z = 0 := by
+  unfold pairAlign
+  have h : ∀ i : Fin n, (z i - z i)^2 = 0 := by intro i; simp
+  have hsum : (∑ i : Fin n, (z i - z i)^2) = 0 := by
+    rw [Finset.sum_congr rfl (fun i _ => h i)]; simp
+  rw [hsum]
+  simp
+
+/-- pairAlign 关于 (z, w) 联合连续：逐坐标求值（`continuous_apply`）、减法、平方、
+    有限和、除以非零常数 n 都是连续运算 ⇒ 不引入量化/离散，保持 §2.6「Z 全程连续」契约。 -/
+theorem pairAlign_continuous {n : ℕ} (hn : n ≠ 0) :
+    Continuous (fun p : (Fin n → ℝ) × (Fin n → ℝ) => pairAlign p.1 p.2) := by
+  unfold pairAlign
+  have hnz : (n : ℝ) ≠ 0 := by exact_mod_cast hn
+  have hterm : ∀ i : Fin n, Continuous (fun p : (Fin n → ℝ) × (Fin n → ℝ) => (p.1 i - p.2 i)^2) := by
+    intro i
+    apply Continuous.pow
+    apply Continuous.sub
+    · exact (continuous_apply i).comp continuous_fst
+    · exact (continuous_apply i).comp continuous_snd
+  have hsum_cont : Continuous (fun p : (Fin n → ℝ) × (Fin n → ℝ) =>
+      ∑ i : Fin n, (p.1 i - p.2 i)^2) := by
+    exact?
+  apply Continuous.div
+  · exact hsum_cont
+  · exact continuous_const
+  · intro _; exact hnz
+
+/-- **塌缩排除不被破坏**：取「配对铺开」构型 w = z（txt 跟踪 img）且 z 非恒定，则
+    `unifLoss z t + λ · pairAlign z z < 0`，而塌缩（z、w 同恒定且对齐）处两项皆为 0、
+    总和 = 0。故对任意 λ（特别地 λ ≥ 0 的训练 regime），塌缩都不是 `unif + λ·pairAlign`
+    的极小值——配对对齐项不会把表征重新锁死到塌缩点。逃逸完全由 uniformity 承担
+    （`unifLoss_nonconstant_neg`），pairAlign 在该方向恒 0 不抵抗。 -/
+theorem combined_excludes_collapse {n : ℕ} (hn : n ≠ 0) (z : Fin n → ℝ)
+    (t l : ℝ) (ht : 0 < t) (hnc : ∃ i j : Fin n, z i ≠ z j) :
+    unifLoss z t + l * pairAlign z z < 0 := by
+  have h1 : unifLoss z t < 0 := unifLoss_nonconstant_neg z hnc ht
+  have h2 : pairAlign z z = 0 := pairAlign_self_zero hn z
+  rw [h2, mul_zero]
+  linarith
+
 end Uniformity
