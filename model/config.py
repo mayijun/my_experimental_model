@@ -168,6 +168,8 @@ class MJEPAConfig:
     score_sigma_min: float = 0.01      # DSM 噪声尺度下界
     score_sigma_max: float = 1.0       # DSM 噪声尺度上界
     score_anchor_sigma: float = 0.1    # score 锚的平滑评估尺度
+    score_anchor_start: float = 0.0    # score_anchor 激活起点（归一化步数），与课程阶段解耦；
+                                       # 默认 0.0=全程开启（实测无 ρ 下最优；原与 curriculum_s1_end 耦合）
 
     # —— 平稳性门控的多阶段课程（§3.4.2：上游 ε-平稳是下游适定的必要条件）——
     # 阶段偏序 S1 写/建 Z → S2 压/ρ → S3 推理/Ψ 改端 → S4 生成/Flow，

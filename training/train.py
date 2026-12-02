@@ -577,6 +577,12 @@ def main():
                         help="平稳性门控多阶段课程（默认开启；传 0 关闭，退回旧行为）")
     parser.add_argument("--curriculum-psi-reg-scale", type=float, default=None,
                         help="S1/S2 期间 Ψ 纯正则（var/h_var/h_cov）权重缩放（默认 1.0 全权重，区别于读端薄接口 psi_read ×0.3）")
+    parser.add_argument("--curriculum-s1-end", type=float, default=None,
+                        help="S1→S2 边界（归一化步数）：S1 只写/建 Z（默认 0.45；score_anchor 激活已解耦到 --score-anchor-start）")
+    parser.add_argument("--curriculum-s3-start", type=float, default=None,
+                        help="S3 起始（归一化步数），即 Ψ 改端 L_consist/L_gen 激活起点（默认 0.55）")
+    parser.add_argument("--score-anchor-start", type=float, default=None,
+                        help="score_anchor 激活起点（归一化步数），与课程阶段解耦（默认 0.0=全程开启）")
     parser.add_argument("--flow-in-pretrain", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="主预训是否计 flow 损失（默认 False：Flow 仅在 --flow-stage-steps 冻结 E 阶段）")
     parser.add_argument("--flow-stage-steps", type=int, default=0)  # >0 时主训练后进入 Flow 阶段（§4.2(e)）
@@ -709,6 +715,9 @@ def main():
         grad_checkpoint=args.grad_checkpoint,
         curriculum_enabled=args.curriculum_enabled,
         curriculum_psi_reg_scale=args.curriculum_psi_reg_scale,
+        curriculum_s1_end=args.curriculum_s1_end,
+        curriculum_s3_start=args.curriculum_s3_start,
+        score_anchor_start=args.score_anchor_start,
         flow_in_pretrain=args.flow_in_pretrain,
     )
     if resume_blob is not None:

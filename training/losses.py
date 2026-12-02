@@ -270,9 +270,11 @@ def curriculum_gates(step, total_steps, cfg):
     psi_read = cfg.curriculum_psi_read_scale if before_s3 else 1.0
     psi_reg = cfg.curriculum_psi_reg_scale if before_s3 else 1.0
     psi_change = 0.0 if before_s3 else cfg.curriculum_psi_change_scale
-    # score_anchor（EBReg encoder 反塌缩）依赖 DSM score 头预热 + Z 建立：score 头零初始化时
-    # s=0，‖z+s‖² 会把 z 拉向 0（加剧塌缩），故 S1 阶段（先写/建 Z）门控为 0，S2 起启用。
-    score_anchor_gate = 0.0 if t < cfg.curriculum_s1_end else 1.0
+    # score_anchor（EBReg encoder 反塌缩：‖z+s‖² 把 encoder 推向 N(0,I)）的激活时机由独立参数
+    # score_anchor_start 控制（默认 0.0=全程开启），与课程阶段解耦。实测依据（无 ρ 状态下扫描）：
+    # 全程开启未加剧塌缩，反而 z_std 更高、readout_cos 更低——score 头虽零初始化，s 几步内学到
+    # 非零值，"拉向 0"窗口极短，被 var 正则抵消。
+    score_anchor_gate = 0.0 if t < cfg.score_anchor_start else 1.0
     if cfg.pac_enabled:
         if step is None or total_steps is None:
             p = cfg.pac_anchor_pinf
@@ -594,9 +596,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             and (cfg.score_dsm_weight > 0 or cfg.score_anchor_weight > 0)):
         score_dsm_i = denoising_score_loss(model.velocity, img_tokens, cfg.score_sigma_min, cfg.score_sigma_max)
         score_dsm_t = denoising_score_loss(model.velocity, txt_tokens, cfg.score_sigma_min, cfg.score_sigma_max)
-        # L1 效率：gates["score_anchor"]==0（S1，t<curriculum_s1_end）时总损失此项乘 0
+        # L1 效率：gates["score_anchor"]==0（t<score_anchor_start）时总损失此项乘 0
         # （L637），跳过 score 头前向——损失值与梯度等价（score_anchor_i/t 已初始化为 0）。
-        # S2 起门控=1 后照常计算。DSM 不受影响（始终是表征层反塌缩主信号）。
+        # 门控=1 后照常计算。DSM 不受影响（始终是表征层反塌缩主信号）。
         if gates["score_anchor"] > 0:
             score_anchor_i = score_anchor_loss(img_tokens, model.velocity.score, cfg.score_anchor_sigma)
             score_anchor_t = score_anchor_loss(txt_tokens, model.velocity.score, cfg.score_anchor_sigma)

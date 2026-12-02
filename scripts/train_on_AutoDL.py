@@ -682,6 +682,8 @@ def run_train(args, manifest_path, ckpt, logdir):
         argv += ["--score-sigma-max", str(args.score_sigma_max)]
     if args.score_anchor_sigma is not None:
         argv += ["--score-anchor-sigma", str(args.score_anchor_sigma)]
+    if args.score_anchor_start is not None:
+        argv += ["--score-anchor-start", str(args.score_anchor_start)]
     for _k, _v in [
         ("--align-ema-weight", args.align_ema_weight),
         ("--align-ema-alpha", args.align_ema_alpha),
@@ -804,6 +806,8 @@ def parse_args():
                    help="DSM 噪声尺度上界（不指定则用 config 默认 1.0）")
     p.add_argument("--score-anchor-sigma", type=float, default=None,
                    help="score 锚平滑评估尺度（不指定则用 config 默认 0.1）")
+    p.add_argument("--score-anchor-start", type=float, default=None,
+                   help="score_anchor 激活起点（归一化步数，不指定则用 config 默认 0.0=全程开启）")
     # 命题 9/P3：EMA 平滑方差估计量反塌缩（目标固定=1），默认 0 关闭；
     # 小 batch 瞬时方差在 σ≈0 处逃逸梯度消失（math.md §2.2.8）时开启，跨 step 平滑保住梯度
     p.add_argument("--align-ema-weight", type=float, default=None)
