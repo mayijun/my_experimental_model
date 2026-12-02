@@ -172,8 +172,10 @@ class MJEPAConfig:
                                        # 默认 0.0=全程开启（实测无 ρ 下最优；原与 curriculum_s1_end 耦合）
 
     # —— 平稳性门控的多阶段课程（§3.4.2：上游 ε-平稳是下游适定的必要条件）——
-    # 阶段偏序 S1 写/建 Z → S2 压/ρ → S3 推理/Ψ 改端 → S4 生成/Flow，
+    # 阶段偏序 S1 写/建 Z → S2 过渡 → S3 推理/Ψ 改端 → S4 生成/Flow，
     # 由 Curriculum.lean 定理 5（stage_chain_well_posedness）给出必要性排序。
+    # 注：S2 原为「压/ρ」阶段，压缩子系统已移除（math.md §2.6），score_anchor 激活
+    # 已解耦到 score_anchor_start（默认 0.0），故 S2 当前无独立训练内容，仅为向后兼容标签。
     # 全部带默认值，tiny/CPU 冒烟可直接跑；curriculum_enabled=False 时旁路，等价旧行为。
     curriculum_enabled: bool = True        # 总开关；False ⇒ 所有门控旁路（向后兼容）
     curriculum_s1_end: float = 0.45        # S1→S2 边界（归一化步数）：S1 只写/建 Z

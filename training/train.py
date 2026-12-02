@@ -324,7 +324,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             _log_scalar("train/loss", loss.item(), step)
             for k, v in parts.items():
                 _log_scalar(f"train/{k}", v.item(), step)
-            # 诊断统计：keep_ratio / z_std / z_mean / cross_cos_sim / cross_mask_ratio / txt_acc
+            # 诊断统计：z_std / z_mean / cross_cos_sim / cross_mask_ratio / txt_acc 等
             for k, v in stats.items():
                 _log_scalar(f"train/{k}", v.item() if torch.is_tensor(v) else v, step)
             cur_lr = optimizer.param_groups[0].get("lr")

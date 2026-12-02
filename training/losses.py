@@ -230,9 +230,13 @@ def pac_anchor_prob(step, total_steps, cfg):
 
 
 def curriculum_stage(step, total_steps, cfg):
-    """§3.4.2 阶段标签：S1 写/建 Z → S2 压/ρ → S3 推理/Ψ 改端。
+    """§3.4.2 阶段标签：S1 写/建 Z → S2 过渡 → S3 推理/Ψ 改端。
 
     S4（生成/Flow）是主训练结束后独立的 train_flow_stage，不在此主预训阶段内。
+    S2 原为「压/ρ」阶段，压缩子系统已移除（见 math.md §2.6 标注），且 score_anchor
+    激活已解耦到独立参数 score_anchor_start（默认 0.0 全程开启），故 S2 当前无独立
+    训练内容，仅保留为课程阶段标签向后兼容；阶段链的适定性必要性仍由 S3（Ψ 改端）
+    与 S4（Flow）支撑（Curriculum.lean 实例 1/2，实例 3 ρ 记忆已随压缩移除）。
     curriculum_enabled=False 时返回 "off"（旁路，等价旧行为）；缺步数信息时按后期处理。
     """
     if not cfg.curriculum_enabled:
