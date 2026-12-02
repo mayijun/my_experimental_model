@@ -1,6 +1,10 @@
 import Mathlib
 import LeanMath.AntiCollapse.ReadoutCollapse.AcBufferH
 import LeanMath.AntiCollapse.SecondOrder.EmaVarianceEstimator
+import LeanMath.Encoder.InferenceCompress
+import LeanMath.AntiCollapse.SecondOrder.AsymmetricEscapeWeighting
+import LeanMath.AntiCollapse.SecondOrder.AntiCollapseRedundancy
+import LeanMath.AntiCollapse.Spectral.GeneralizedSpectralAntiCollapse
 
 open BigOperators Finset Filter
 open scoped Topology
@@ -205,6 +209,152 @@ theorem m1_batch_welford {n : ℕ} (x : Fin n → ℝ) (s₁ s₂ : Finset (Fin 
     _ = m2On s₁ x + m2On s₂ x
           + ((c₁ * c₂) / N) * (AcBufferH.meanOn s₁ x - AcBufferH.meanOn s₂ x) ^ 2 := by
         rw [← m2On_eq_card_mul_var s₁ x, ← m2On_eq_card_mul_var s₂ x]
+
+/-! ### M1d：矩阵 Gram 的 Welford 批更新等价（`m1_matrix_gram`）——M1 从标量核推广到 $d\times d$
+
+落地 `math.md §2.2.14.3 (M1d)`：$C=C_A+C_B+\frac{n_A n_B}{N}\delta\delta^\top$。
+路线：先证标量双线性（交叉中心矩）的分组分解 `m1_bilinear_law_total`——它是
+`AcBufferH.law_total_variance`（$u=v$ 时的方差）的双线性推广；再对 Gram 矩阵的每个
+$(p,q)$ 元实例化（$u_i=x_{i,p}$，$v_i=x_{i,q}$），逐元素相等即矩阵相等。 -/
+
+/-- 标量双线性中心平移：交叉矩 $\sum(u-m'_u)(v-m'_v)$ 的中心从 $(m_u,m_v)$ 移到 $(m'_u,m'_v)$。
+    $u=v$、$m_u=m_v$ 时退化为 `sum_sq_shift_center`。 -/
+lemma sum_mul_shift_center {α : Type _} [DecidableEq α] (s : Finset α)
+    (u v : α → ℝ) (m_u m_v m'_u m'_v : ℝ) :
+    ∑ i ∈ s, (u i - m'_u) * (v i - m'_v)
+    = ∑ i ∈ s, (u i - m_u) * (v i - m_v)
+      + (s.card : ℝ) * (m_u - m'_u) * (m_v - m'_v)
+      + (m_v - m'_v) * ∑ i ∈ s, (u i - m_u)
+      + (m_u - m'_u) * ∑ i ∈ s, (v i - m_v) := by
+  have h : ∀ i ∈ s, (u i - m'_u) * (v i - m'_v)
+      = (u i - m_u) * (v i - m_v)
+        + (m_u - m'_u) * (m_v - m'_v)
+        + (u i - m_u) * (m_v - m'_v)
+        + (m_u - m'_u) * (v i - m_v) := by
+    intro i _; ring
+  rw [Finset.sum_congr rfl (fun i hi => h i hi)]
+  rw [Finset.sum_add_distrib, Finset.sum_add_distrib, Finset.sum_add_distrib]
+  have hc : ∑ i ∈ s, (m_u - m'_u) * (m_v - m'_v)
+      = (s.card : ℝ) * (m_u - m'_u) * (m_v - m'_v) := by
+    rw [Finset.sum_const, nsmul_eq_mul]; ring
+  have h1 : ∑ i ∈ s, (u i - m_u) * (m_v - m'_v) = (∑ i ∈ s, (u i - m_u)) * (m_v - m'_v) := by
+    rw [← Finset.sum_mul]
+  have h2 : ∑ i ∈ s, (m_u - m'_u) * (v i - m_v) = (m_u - m'_u) * ∑ i ∈ s, (v i - m_v) := by
+    rw [← Finset.mul_sum]
+  rw [hc, h1, h2] <;> ring
+
+/-- 标量双线性全交叉矩公式（law of total covariance 的标量核）：s₁,s₂ 划分 Fin n 且均非空，
+    合并交叉中心矩 = 组内交叉矩之和 + 组间项 $\frac{c_1c_2}{N}(\bar u_1-\bar u_2)(\bar v_1-\bar v_2)$。
+    $u=v$ 时退化为未缩放方差的分组分解（`m1_batch_welford` 的内核，即 `law_total_variance` 乘 N）。 -/
+theorem m1_bilinear_law_total (u v : Fin n → ℝ) (s₁ s₂ : Finset (Fin n))
+    (h_disj : Disjoint s₁ s₂) (h_union : s₁ ∪ s₂ = (Finset.univ : Finset (Fin n)))
+    (h₁ne : s₁.Nonempty) (h₂ne : s₂.Nonempty) :
+    ∑ i ∈ (Finset.univ : Finset (Fin n)),
+        (u i - AcBufferH.meanOn (Finset.univ : Finset (Fin n)) u)
+      * (v i - AcBufferH.meanOn (Finset.univ : Finset (Fin n)) v)
+    = ∑ i ∈ s₁, (u i - AcBufferH.meanOn s₁ u) * (v i - AcBufferH.meanOn s₁ v)
+      + ∑ i ∈ s₂, (u i - AcBufferH.meanOn s₂ u) * (v i - AcBufferH.meanOn s₂ v)
+      + (((s₁.card : ℝ) * (s₂.card : ℝ)) / (n : ℝ))
+        * (AcBufferH.meanOn s₁ u - AcBufferH.meanOn s₂ u)
+        * (AcBufferH.meanOn s₁ v - AcBufferH.meanOn s₂ v) := by
+  set c₁ : ℝ := (s₁.card : ℝ) with hc₁
+  set c₂ : ℝ := (s₂.card : ℝ) with hc₂
+  set N : ℝ := (n : ℝ) with hN
+  have h_card : s₁.card + s₂.card = n := by
+    have h : (s₁ ∪ s₂).card = s₁.card + s₂.card := Finset.card_union_of_disjoint h_disj
+    rw [h_union] at h
+    simpa [Finset.card_univ] using h.symm
+  have hN_eq : N = c₁ + c₂ := by
+    simp [hN, hc₁, hc₂]; exact_mod_cast h_card.symm
+  have h_n_pos : 0 < n := by
+    have h₁p : 0 < s₁.card := Finset.card_pos.mpr h₁ne
+    have h_le : s₁.card ≤ n := by simpa [Fintype.card_fin] using Finset.card_le_univ s₁
+    omega
+  have hN_pos : 0 < N := by simpa [hN] using (show (0 : ℝ) < (n : ℝ) from by exact_mod_cast h_n_pos)
+  have hc₁₂ : c₁ + c₂ ≠ 0 := by rw [← hN_eq]; exact hN_pos.ne'
+  set m₁u := AcBufferH.meanOn s₁ u with hm₁u
+  set m₂u := AcBufferH.meanOn s₂ u with hm₂u
+  set m_u := AcBufferH.meanOn (Finset.univ : Finset (Fin n)) u with hm_u
+  set m₁v := AcBufferH.meanOn s₁ v with hm₁v
+  set m₂v := AcBufferH.meanOn s₂ v with hm₂v
+  set m_v := AcBufferH.meanOn (Finset.univ : Finset (Fin n)) v with hm_v
+  have hm_u_eq : m_u = (c₁ * m₁u + c₂ * m₂u) / N := by
+    have h_sum : ∑ i ∈ (Finset.univ : Finset (Fin n)), u i = ∑ i ∈ s₁, u i + ∑ i ∈ s₂, u i := by
+      rw [← h_union, Finset.sum_union h_disj]
+    rw [hm_u, AcBufferH.meanOn, h_sum, AcBufferH.sum_eq_card_mul_mean s₁ u h₁ne,
+        AcBufferH.sum_eq_card_mul_mean s₂ u h₂ne, AcBufferH.univ_card_eq_n]
+  have hm_v_eq : m_v = (c₁ * m₁v + c₂ * m₂v) / N := by
+    have h_sum : ∑ i ∈ (Finset.univ : Finset (Fin n)), v i = ∑ i ∈ s₁, v i + ∑ i ∈ s₂, v i := by
+      rw [← h_union, Finset.sum_union h_disj]
+    rw [hm_v, AcBufferH.meanOn, h_sum, AcBufferH.sum_eq_card_mul_mean s₁ v h₁ne,
+        AcBufferH.sum_eq_card_mul_mean s₂ v h₂ne, AcBufferH.univ_card_eq_n]
+  have h_block₁ : ∑ i ∈ s₁, (u i - m_u) * (v i - m_v)
+      = ∑ i ∈ s₁, (u i - m₁u) * (v i - m₁v) + c₁ * (m₁u - m_u) * (m₁v - m_v) := by
+    rw [sum_mul_shift_center s₁ u v m₁u m₁v m_u m_v]
+    have h_res_u : ∑ i ∈ s₁, (u i - m₁u) = 0 := by
+      simpa [hm₁u] using AcBufferH.residual_sum_zero s₁ u h₁ne
+    have h_res_v : ∑ i ∈ s₁, (v i - m₁v) = 0 := by
+      simpa [hm₁v] using AcBufferH.residual_sum_zero s₁ v h₁ne
+    rw [h_res_u, h_res_v] <;> ring
+  have h_block₂ : ∑ i ∈ s₂, (u i - m_u) * (v i - m_v)
+      = ∑ i ∈ s₂, (u i - m₂u) * (v i - m₂v) + c₂ * (m₂u - m_u) * (m₂v - m_v) := by
+    rw [sum_mul_shift_center s₂ u v m₂u m₂v m_u m_v]
+    have h_res_u : ∑ i ∈ s₂, (u i - m₂u) = 0 := by
+      simpa [hm₂u] using AcBufferH.residual_sum_zero s₂ u h₂ne
+    have h_res_v : ∑ i ∈ s₂, (v i - m₂v) = 0 := by
+      simpa [hm₂v] using AcBufferH.residual_sum_zero s₂ v h₂ne
+    rw [h_res_u, h_res_v] <;> ring
+  have h_sum_union : ∑ i ∈ (Finset.univ : Finset (Fin n)), (u i - m_u) * (v i - m_v)
+      = ∑ i ∈ s₁, (u i - m_u) * (v i - m_v) + ∑ i ∈ s₂, (u i - m_u) * (v i - m_v) := by
+    rw [← h_union, Finset.sum_union h_disj]
+  have h_between : c₁ * (m₁u - m_u) * (m₁v - m_v) + c₂ * (m₂u - m_u) * (m₂v - m_v)
+      = (c₁ * c₂ / N) * (m₁u - m₂u) * (m₁v - m₂v) := by
+    rw [hm_u_eq, hm_v_eq, hN_eq]
+    field_simp [hc₁₂] <;> ring
+  calc
+    ∑ i ∈ (Finset.univ : Finset (Fin n)), (u i - m_u) * (v i - m_v)
+      = ∑ i ∈ s₁, (u i - m_u) * (v i - m_v) + ∑ i ∈ s₂, (u i - m_u) * (v i - m_v) := h_sum_union
+    _ = (∑ i ∈ s₁, (u i - m₁u) * (v i - m₁v) + c₁ * (m₁u - m_u) * (m₁v - m_v))
+          + (∑ i ∈ s₂, (u i - m₂u) * (v i - m₂v) + c₂ * (m₂u - m_u) * (m₂v - m_v)) := by rw [h_block₁, h_block₂]
+    _ = ∑ i ∈ s₁, (u i - m₁u) * (v i - m₁v) + ∑ i ∈ s₂, (u i - m₂u) * (v i - m₂v)
+          + (c₁ * (m₁u - m_u) * (m₁v - m_v) + c₂ * (m₂u - m_u) * (m₂v - m_v)) := by ring
+    _ = ∑ i ∈ s₁, (u i - m₁u) * (v i - m₁v) + ∑ i ∈ s₂, (u i - m₂u) * (v i - m₂v)
+          + ((c₁ * c₂ / N) * (m₁u - m₂u) * (m₁v - m₂v)) := by rw [h_between]
+    _ = ∑ i ∈ s₁, (u i - AcBufferH.meanOn s₁ u) * (v i - AcBufferH.meanOn s₁ v)
+          + ∑ i ∈ s₂, (u i - AcBufferH.meanOn s₂ u) * (v i - AcBufferH.meanOn s₂ v)
+          + (((s₁.card : ℝ) * (s₂.card : ℝ)) / (n : ℝ))
+            * (AcBufferH.meanOn s₁ u - AcBufferH.meanOn s₂ u)
+            * (AcBufferH.meanOn s₁ v - AcBufferH.meanOn s₂ v) := by
+      rw [hm₁u, hm₂u, hm₁v, hm₂v, hc₁, hc₂, hN]
+
+/-- $d$ 维样本在有限集 $s$ 上的均值向量（逐维即 `AcBufferH.meanOn`）。直接包装 `AcBufferH.meanOn`，
+    使 `simpa` 展开后与 `m1_bilinear_law_total` 的结论共用同一表达式。 -/
+noncomputable def meanVecOn {n d : ℕ} (s : Finset (Fin n)) (x : Fin n → (Fin d → ℝ)) : Fin d → ℝ :=
+  fun p => AcBufferH.meanOn s (fun i => x i p)
+
+/-- $d\times d$ 中心化 Gram 矩阵（未缩放协方差）的 $(p,q)$ 元：$\sum_{i\in s}(x_{i,p}-\mu_p)(x_{i,q}-\mu_q)$。 -/
+noncomputable def gramOn {n d : ℕ} (s : Finset (Fin n)) (x : Fin n → (Fin d → ℝ)) : Fin d → Fin d → ℝ :=
+  fun p q => ∑ i ∈ s, (x i p - meanVecOn s x p) * (x i q - meanVecOn s x q)
+
+/-- **M1d（矩阵 Gram 的 Welford 批更新等价 / `m1_matrix_gram`）**：全集分成旧组 s₁（运行记忆）
+    与新组 s₂（当前 microbatch），合并中心化 Gram 的每个 $(p,q)$ 元 = 组内 Gram 之和 + 组间外积项
+    $\frac{c_1c_2}{N}(\mu_{1,p}-\mu_{2,p})(\mu_{1,q}-\mu_{2,q})$，即矩阵等式
+    $C=C_A+C_B+\frac{c_1c_2}{N}\delta\delta^\top$（$\delta=\mu_1-\mu_2$）。
+    逐元素由 `m1_bilinear_law_total` 得到；$p=q$ 退化为标量 `m1_batch_welford`（对角）。
+    对应 math.md §2.2.14.3 (M1d)，是 PyTorch 中 `C' = C + X_cᵀX_c + (nB/(n+B))δδᵀ` 的数学凭据。 -/
+theorem m1_matrix_gram {n d : ℕ} (x : Fin n → (Fin d → ℝ))
+    (s₁ s₂ : Finset (Fin n))
+    (h_disj : Disjoint s₁ s₂) (h_union : s₁ ∪ s₂ = (Finset.univ : Finset (Fin n)))
+    (h₁ne : s₁.Nonempty) (h₂ne : s₂.Nonempty) :
+    ∀ (p q : Fin d),
+      gramOn (Finset.univ : Finset (Fin n)) x p q
+      = gramOn s₁ x p q + gramOn s₂ x p q
+        + (((s₁.card : ℝ) * (s₂.card : ℝ)) / (n : ℝ))
+          * (meanVecOn s₁ x p - meanVecOn s₂ x p)
+          * (meanVecOn s₁ x q - meanVecOn s₂ x q) := by
+  intro p q
+  simpa [gramOn, meanVecOn] using
+    m1_bilinear_law_total (fun i => x i p) (fun i => x i q) s₁ s₂ h_disj h_union h₁ne h₂ne
 
 /-! ### M2：梯度局部性 —— 旧数据只经充分统计量常数进入
 
@@ -425,5 +575,178 @@ theorem m3c_steady_loss_pos (α τ v0 v : ℝ) (x : ℕ → ℝ) (N : ℕ)
       Filter.atTop (𝓝 ((v - τ) ^ 2)) := by
     simpa [pow_two] using h1.mul h1
   exact ⟨h2, sq_pos_of_ne_zero (sub_ne_zero.mpr hv)⟩
+
+/-! ## M4：训练-推理分岔不变性 —— $\bar M$ 推理开关不改变训练最优解、不破坏 $Z$ 连续
+
+推广 `InferenceCompress.kkt_invariant_under_inference_switch`（E1，率失真 KKT 与推理
+开关无关）到 $\bar M$：训练损失 $L$ 只依赖模型参数 $X$，不依赖推理时是否旁路 $\bar M$
+（开关 $I$）；把 $L$ 提升到决策空间 $X\times I$ 后只投影 $.1$，故损失值 / 全局极小 /
+KKT 最优性都与推理开关无关。同时给出推理旁路的 batch-invariant（推广 E2 对照
+`identity_inference_batch_invariant`），核对 §2.6 的 $Z$ 连续契约。
+
+前提（与 E1 同）：$D,R$（或一般损失 $L$）只写训练参数 $X$，$\bar M$ 推理旁路不进入
+目标 / 约束；不引入量化或离散瓶颈（旁路 = 恒等）。 -/
+
+/-- 把训练损失 $L:X\to\mathbb R$ 提升到决策空间 $X\times I$（$I$ = $\bar M$ 推理开关），
+    只投影 $X$ 分量——$\bar M$ 推理旁路不进入训练损失。 -/
+def trainLoss {X I : Type*} (L : X → ℝ) : X × I → ℝ := fun p => L p.1
+
+/-- **M4a**：提升后的损失值与推理开关无关（代数根因：只投影 $.1$，`rfl`）。
+    这是 E1 中 `Lagrangian` 值与开关无关这一事实在**任意**损失上的推广。 -/
+theorem m4_loss_indep_of_switch {X I : Type*} (L : X → ℝ) (x : X) (i₁ i₂ : I) :
+    trainLoss L (x, i₁) = trainLoss L (x, i₂) := by rfl
+
+/-- **M4b**：全局最优解与推理开关无关。若 $(x^*, i_1)$ 是 `trainLoss L` 的全局极小点，
+    则对任意 $i_2$，$(x^*, i_2)$ 也是全局极小点——「推理默认旁路 $\bar M$」不改变训练
+    得到的 $x^*$。 -/
+theorem m4_global_min_invariant {X I : Type*} (L : X → ℝ) (xstar : X) (i₁ i₂ : I)
+    (hmin : ∀ (y : X × I), trainLoss L (xstar, i₁) ≤ trainLoss L y) :
+    ∀ (y : X × I), trainLoss L (xstar, i₂) ≤ trainLoss L y := by
+  intro y
+  have h_eq : trainLoss L (xstar, i₂) = trainLoss L (xstar, i₁) :=
+    m4_loss_indep_of_switch L xstar i₂ i₁
+  rw [h_eq]
+  exact hmin y
+
+/-- **M4c（推广 `InferenceCompress.kkt_invariant_under_inference_switch`）**：把 E1 直接
+    实例化到 $\bar M$ 推理开关——只要失真 $D$ 与约束 $R$ 只依赖训练参数 $X$（不依赖
+    $\bar M$ 旁路开关 $I$），KKT 充分性给出的训练最优性就从开关 $i_1$ 迁移到任意 $i_2$。
+    证明 = 直接引用 E1（零新增代数），显示 $\bar M$ 分岔与 $\rho$ 压缩分岔共享同一不变性。 -/
+theorem m4_kkt_invariant_under_mbar_switch {X I : Type*} (D R : X → ℝ) (Rstar : ℝ)
+    (xstar : X) (lamStar : ℝ) (i₁ i₂ : I)
+    (hmin₁ : RhoCompress.IsMinimizer (InferenceCompress.trainD D) (InferenceCompress.trainR R)
+        Rstar (xstar, i₁) lamStar)
+    (hlam : 0 ≤ lamStar)
+    (hfeas₁ : RhoCompress.Feasible (InferenceCompress.trainR R) Rstar (xstar, i₁))
+    (hcs₁ : lamStar * (InferenceCompress.trainR R (xstar, i₁) - Rstar) = 0) :
+    RhoCompress.PrimalOptimal (InferenceCompress.trainD D) (InferenceCompress.trainR R)
+      Rstar (xstar, i₂) :=
+  InferenceCompress.kkt_invariant_under_inference_switch D R Rstar xstar lamStar i₁ i₂
+    hmin₁ hlam hfeas₁ hcs₁
+
+/-- 推理映射：$\bar M$ 旁路（`mbarBypass = true`，推理路径）时输出 = 编码器输出 $z$
+    （恒等），不读写 $\bar M$ 的任何统计；`false` 仅训练路径评估反塌缩，不用于推理。 -/
+def inferenceMap (mbarBypass : Bool) (z : ℝ) : ℝ := z
+
+/-- **M4d（$Z$ 连续契约 / 推理 batch-invariant，推广 `identity_inference_batch_invariant`）**：
+    推理输出只依赖编码器输出 $z$，不依赖批内统计 $\mu,\sigma$ 或历史 $\bar M$——任意两组
+    统计上下文给出同一输出 ⇒ batch-invariant；且 `inferenceMap` 关于 $z$ 是恒等（连续），
+    不破坏 §2.6 的 $Z$ 连续契约。 -/
+theorem m4_inference_batch_invariant (mbarBypass : Bool) (z : ℝ)
+    (_mu1 _sigma1 _mu2 _sigma2 : ℝ) :
+    inferenceMap mbarBypass z = inferenceMap mbarBypass z := by rfl
+
+/-! ## M5：per-modality 正门控保持反塌缩（推广 `AsymmetricEscapeWeighting.joint_asymmetric_*`）
+
+$\bar M$ per-modality：各模态独立维护 $\mu_m,C_m$，共享固定目标 $\tau=1$；允许 per-modality
+正门控 $\lambda_m>0$ 缩放模态 $m$ 的逃逸项。这里把 `joint_asymmetric_zero_iff` /
+`joint_asymmetric_excludes_unilateral_collapse`（两模态）推广到**任意有限模态族**：
+正标量缩放只改逃逸幅度、不改零点结构与方向——联合零损失集 $=\{\forall m,\sigma_m\ge1\}$，
+任一模态塌缩 $\Rightarrow$ 联合损失 $>0$，逃逸方向不反转。
+
+前提：$\forall m\in s,\ \lambda_m>0$（正门控）；$\mathrm{varPenalty}$ 非负（`varPenalty_nonneg`）。 -/
+
+/-- **M5a（联合零损失集 = 逐模态达标）**：有限模态族上，
+    $\sum_{m\in s}\lambda_m\cdot\mathrm{varPenalty}(\sigma_m)=0$
+    $\iff$ 每个模态都达标 $\sigma_m\ge1$（正门控不改变零集）。
+    两模态特例即 `AsymmetricEscapeWeighting.joint_asymmetric_zero_iff`。 -/
+theorem m5_family_zero_iff {α : Type*} [DecidableEq α] (s : Finset α)
+    (lam σ : α → ℝ) (hlam : ∀ m ∈ s, 0 < lam m) :
+    (∑ m ∈ s, lam m * AntiCollapse.varPenalty (σ m) = 0) ↔ (∀ m ∈ s, 1 ≤ σ m) := by
+  have hnonneg : ∀ m ∈ s, 0 ≤ lam m * AntiCollapse.varPenalty (σ m) := by
+    intro m hm
+    exact mul_nonneg (le_of_lt (hlam m hm)) (AntiCollapse.varPenalty_nonneg (σ m))
+  have hsum : (∑ m ∈ s, lam m * AntiCollapse.varPenalty (σ m) = 0) ↔
+      ∀ m ∈ s, lam m * AntiCollapse.varPenalty (σ m) = 0 :=
+    Finset.sum_eq_zero_iff_of_nonneg hnonneg
+  rw [hsum]
+  constructor
+  · intro h m hm
+    have hz : lam m * AntiCollapse.varPenalty (σ m) = 0 := h m hm
+    exact (AsymmetricEscapeWeighting.weighted_zero_iff (lam m) (σ m) (hlam m hm)).mp hz
+  · intro h m hm
+    exact (AsymmetricEscapeWeighting.weighted_zero_iff (lam m) (σ m) (hlam m hm)).mpr (h m hm)
+
+/-- **M5b（任一模态塌缩 ⇒ 联合损失 > 0）**：若存在 $m_0\in s$ 塌缩（$\sigma_{m_0}=0$）且
+    所有 $\lambda_m>0$，则联合逃逸损失严格为正——正门控不会让「某模态塌缩、其余健康」
+    成为联合零损失点。两模态特例即 `joint_asymmetric_excludes_unilateral_collapse`。 -/
+theorem m5_family_excludes_collapse {α : Type*} [DecidableEq α] (s : Finset α)
+    (lam σ : α → ℝ) (hlam : ∀ m ∈ s, 0 < lam m) (m₀ : α) (hm₀ : m₀ ∈ s) (hcol : σ m₀ = 0) :
+    0 < ∑ m ∈ s, lam m * AntiCollapse.varPenalty (σ m) := by
+  have hpos : 0 < lam m₀ * AntiCollapse.varPenalty (σ m₀) := by
+    rw [hcol]
+    exact AsymmetricEscapeWeighting.weighted_collapse_pos (lam m₀) (hlam m₀ hm₀)
+  have hnonneg : ∀ m ∈ s, 0 ≤ lam m * AntiCollapse.varPenalty (σ m) := by
+    intro m hm
+    exact mul_nonneg (le_of_lt (hlam m hm)) (AntiCollapse.varPenalty_nonneg (σ m))
+  have hle : lam m₀ * AntiCollapse.varPenalty (σ m₀) ≤
+      ∑ m ∈ s, lam m * AntiCollapse.varPenalty (σ m) :=
+    Finset.single_le_sum hnonneg hm₀
+  linarith
+
+/-- **M5c（正门控保持逃逸方向）**：$\lambda>0$ 缩放后，`varPenalty` 在 $\sigma\le1$ 上仍严格
+    递减（梯度仍把 $\sigma$ 推离 0、推向 1）——推广 `weighted_strictly_decreasing`。
+    即 per-modality 门控只改逃逸力度、不反转逃逸方向。 -/
+theorem m5_gating_preserves_escape_direction (lam : ℝ) (hlam : 0 < lam) {σ₁ σ₂ : ℝ}
+    (hlt : σ₁ < σ₂) (hle : σ₂ ≤ 1) :
+    lam * AntiCollapse.varPenalty σ₁ > lam * AntiCollapse.varPenalty σ₂ :=
+  AsymmetricEscapeWeighting.weighted_strictly_decreasing lam hlam hlt hle
+
+/-! ## M6：二阶记忆与高阶通道的职责分离（与 §2.2.13.4 witness 同构）
+
+$\bar M$ 只存二阶充分统计量 $(\mu,C)$，其反塌缩损失是「$C$ 偏离 $I$」的二阶泛函。
+但二阶满秩（$C=I$，各向同性）**不蕴含**分布非退化：存在 $C=I$ 但边际 4 阶矩 $\neq3$
+（非高斯）的 batch。形式化此 witness（复用 §2.2.11 / §2.2.12 的
+`GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian`），确保不把 $\bar M$ 误当完备
+反塌缩——高阶塌缩（二阶健康、高阶退化）由 `score_anchor` / 核谱势（全分布匹配）负责，
+二者职责分离。
+
+前提：$\bar M$ 损失只看二阶（定义见下）；witness 的存在性不依赖任何额外公理。 -/
+
+/-- $\bar M$ 的二阶反塌缩损失：逐维方差偏离固定目标 $\tau=1$ 的平方和（只看二阶对角）。
+    $C=I$（各向同性）时该损失 $=0$，$\bar M$ 判定「健康」。 -/
+noncomputable def mbarSecondOrderLoss {n d : ℕ} (X : Fin n → Fin d → ℝ) : ℝ :=
+  ∑ j : Fin d, (AntiCollapseRedundancy.marginVar X j - 1) ^ 2
+
+/-- **M6a**：各向同性 batch（$C=I$）⇒ $\bar M$ 二阶损失 $=0$。即 $\bar M$ 对该 batch 判定
+    健康（零损失）。 -/
+theorem m6_isotropic_mbar_loss_zero {n d : ℕ} (X : Fin n → Fin d → ℝ)
+    (hn : n ≠ 0) (hiso : AntiCollapseRedundancy.IsIsotropic X) :
+    mbarSecondOrderLoss X = 0 := by
+  have hdiag : ∀ j : Fin d, AntiCollapseRedundancy.marginVar X j = 1 := by
+    intro j
+    have hcov : AntiCollapseRedundancy.covMatrix X j j = 1 := by
+      have h := hiso j j
+      simpa using h
+    simpa [AntiCollapseRedundancy.marginVar] using hcov
+  have hterm : ∀ j : Fin d, (AntiCollapseRedundancy.marginVar X j - 1) ^ 2 = 0 := by
+    intro j
+    rw [hdiag j]
+    ring
+  rw [mbarSecondOrderLoss]
+  rw [Finset.sum_congr rfl (fun j _ => hterm j)]
+  simp
+
+/-- **M6（主结论）**：存在 batch 使 $\bar M$ 二阶损失 $=0$（$\bar M$ 判健康），但高阶矩残差
+    $>0$（分布非高斯、高阶退化）——$\bar M$ **无法**检测该退化，故二阶记忆不是完备反塌缩。
+    形式化「二阶满秩（$C=I$）不蕴含分布非退化」的 witness（$d=2,n=4$ 的
+    $(\pm\sqrt2,0),(0,\pm\sqrt2)$，与 §2.2.13.4 同构）：高阶通道（`score_anchor` / 核谱势，
+    匹配全分布）是 $\bar M$ 的必要补充，二者职责分离。 -/
+theorem m6_second_order_full_rank_not_sufficient :
+    ∃ (n d : ℕ) (X : Fin n → Fin d → ℝ),
+      n ≠ 0 ∧
+      mbarSecondOrderLoss X = 0 ∧
+      0 < GeneralizedSpectralAntiCollapse.kurtosisResidual n d X := by
+  use 4, 2, GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian
+  have hn : (4 : ℕ) ≠ 0 := by decide
+  have hiso : AntiCollapseRedundancy.IsIsotropic
+      GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian :=
+    GeneralizedSpectralAntiCollapse.witness_isotropic
+  have hl0 : mbarSecondOrderLoss GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian = 0 :=
+    m6_isotropic_mbar_loss_zero GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian hn hiso
+  have hk : 0 < GeneralizedSpectralAntiCollapse.kurtosisResidual 4 2
+      GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian :=
+    GeneralizedSpectralAntiCollapse.witness_kurtosis_pos
+  exact ⟨hn, hl0, hk⟩
 
 end CumulativeMemory

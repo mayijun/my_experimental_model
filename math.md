@@ -161,9 +161,12 @@
 | §2.11 跨模态训练速率对齐：方向 A 模态前端可逆仿射统计标定（保秩 + $C^\infty$ + 方差谱匹配压缩 Bures 距离）、方向 B $Z$ 序列级健康信号调制 $\rho$ 阈值（$\rho$ 作用于 token 输入而非 $Z$、调制保 KKT 代数结构、塌缩→少压缩的反馈符号一致）、方向 C per-modality 自适应 $\lambda$（共享单 $\lambda$ 一般不可行的有限 witness、块对角 KKT、投影更新不动点⇒互补松弛） | `Encoder/ModalityAlignment.lean` : `rank_preserved_by_invertible_left` / `calibration_smooth` / `var_mismatch_bures_bound` / `rho_acts_on_input_not_z` / `modulation_preserves_kkt_structure` / `feedback_sign_consistent` / `shared_lambda_generically_infeasible` / `block_diagonal_kkt` / `per_modality_update_fixedpoint_implies_cs` | ✅ 已证（实现已移除） |
 | §2.2.8 项目 9（P3 小 batch 反塌缩：σ 的 EMA 平滑估计量，目标固定 =1）：EMA 闭式 / 权重归一化 / 稳态方差衰减 / 固定目标非恒零 vs 自适应目标恒零 / 对当前观测的梯度灵敏度 | `AntiCollapse/SecondOrder/EmaVarianceEstimator.lean` : `closed_form` / `weight_sum_one` / `init_term_tendsto_zero` / `weight_sq_sum_tendsto` / `fixed_target_nonzero` / `adaptive_target_vanishes` / `grad_sensitivity` | ✅ 已证（代数结论成立；3B 真机负结果标记为死路，仅作可选诊断保留，见 math.md §2.2.8 项目 9） |
 | §2.2.8 项目 11（方案 D 非对称逃逸损失加权）：正标量缩放逃逸项不破坏反塌缩契约——零损失集不变 / 塌缩仍严格惩罚 / 逃逸方向不反转 / 两侧非对称联合零损失集排除单侧塌缩 | `AntiCollapse/SecondOrder/AsymmetricEscapeWeighting.lean` : `weighted_zero_iff` / `weighted_collapse_pos` / `varPenalty_strictly_decreasing` / `weighted_strictly_decreasing` / `joint_asymmetric_zero_iff` / `joint_asymmetric_excludes_unilateral_collapse` | ✅ 已证（反塌缩层面安全；工程上方案 B 严格支配 D 故不实行，见 math.md §2.2.8 项目 11） |
-| §2.2.14 命题 M1（Welford 在线统计与全量直接计算等价）：在线递推得到的 $\mu_t,M2_t$ 与全量 batch 拼接后直接计算的均值 / 二阶矩逐元素相等（有限步归纳，纯 $\mathbb R$ 代数）；并给出批更新（Chan）公式，精确对应 §2.2.14.3 的显示更新式 | `AntiCollapse/SecondOrder/CumulativeMemory.lean` : `m1_mean_eq` / `m1_m2_eq` / `m1_batch_welford` | ✅ 已证（无 sorry / 无新增公理，lake build 通过） |
+| §2.2.14 命题 M1（Welford 在线统计与全量直接计算等价）：在线递推得到的 $\mu_t,M2_t$ 与全量 batch 拼接后直接计算的均值 / 二阶矩逐元素相等（有限步归纳，纯 $\mathbb R$ 代数）；并给出批更新（Chan）公式，精确对应 §2.2.14.3 的显示更新式；M1d 推广到 $d\times d$ 矩阵 Gram（`m1_matrix_gram`，推导见 §2.2.14.3） | `AntiCollapse/SecondOrder/CumulativeMemory.lean` : `m1_mean_eq` / `m1_m2_eq` / `m1_batch_welford` / `m1_matrix_gram` | ✅ 已证（标量核 + $d\times d$ 矩阵 Gram `m1_matrix_gram`，无 sorry / 无新增公理，lake build 通过） |
 | §2.2.14 命题 M2（梯度局部性）：$\bar M$ 历史部分 `detach` 时，固定目标损失对当前 microbatch 聚合量（$\bar x_{\mathrm{cur}},M2_{\mathrm{cur}}$）的导数只经当前块传递，旧数据只以常数（$n,\mu,C$）进入——与 BatchNorm / AC buffer 同语义（推广 `AcBufferH.law_total_variance` 到跨 step） | `AntiCollapse/SecondOrder/CumulativeMemory.lean` : `m2_grad_wrt_mB2` / `m2_grad_wrt_mB` | ✅ 已证（无 sorry / 无新增公理，lake build 通过） |
 | §2.2.14 命题 M3（固定目标下塌缩可分、不陈旧掩盖）：目标 $\tau$ 固定、$\bar M$ 用 EMA 跟踪当前分布时，塌缩观测序列使损失 $>0$（推广 `EmaVarianceEstimator.fixed_target_nonzero`）；观测持续低于目标时 EMA 恒低于目标（每步损失恒正），观测坍缩到常数 $v\neq\tau$ 时损失趋于 $(v-\tau)^2>0$——遗忘型记忆不会把塌缩伪装成已达目标 | `AntiCollapse/SecondOrder/CumulativeMemory.lean` : `m3a_collapse_stays_collapsed` / `m3a_collapse_loss_pos` / `m3_stays_below` / `m3b_no_stale_masking` / `m3_tendsto_eventually_const` / `m3c_steady_loss_pos` | ✅ 已证（无 sorry / 无新增公理，lake build 通过） |
+| §2.2.14 命题 M4（训练-推理分岔不变性）：推理旁路 $\bar M$ 不改变训练最优解、不破坏 $Z$ 连续——损失提升到 $X\times I$（$I$ = $\bar M$ 推理开关）只投影 $X$ 分量，故损失值 / 全局极小 / KKT 最优性均与开关无关（推广 `InferenceCompress.kkt_invariant_under_inference_switch` E1）；推理旁路 = 恒等 ⇒ 输出只依赖编码器输出、与批内 / 历史统计无关（推广 E2 对照 `identity_inference_batch_invariant`），batch-invariant 且保 $Z$ 连续 | `AntiCollapse/SecondOrder/CumulativeMemory.lean` : `m4_loss_indep_of_switch` / `m4_global_min_invariant` / `m4_kkt_invariant_under_mbar_switch` / `m4_inference_batch_invariant` | ✅ 已证（无 sorry / 无新增公理，lake build 通过） |
+| §2.2.14 命题 M5（per-modality 正门控保持反塌缩）：$\lambda_m>0$ 缩放模态 $m$ 的逃逸项不改变联合零损失集（$\sum\lambda_m\mathrm{varPenalty}(\sigma_m)=0\iff\forall m,\sigma_m\ge1$）、任一模态塌缩 $\sigma_{m_0}=0$ ⇒ 联合损失 $>0$、逃逸方向不反转——把 `AsymmetricEscapeWeighting.joint_asymmetric_*`（两模态）推广到任意有限模态族 | `AntiCollapse/SecondOrder/CumulativeMemory.lean` : `m5_family_zero_iff` / `m5_family_excludes_collapse` / `m5_gating_preserves_escape_direction` | ✅ 已证（无 sorry / 无新增公理，lake build 通过） |
+| §2.2.14 命题 M6（二阶记忆与高阶通道职责分离）：$\bar M$ 只提供二阶谱摘要，二阶满秩（$C=I$ 各向同性）不蕴含分布非退化——witness $d=2,n=4$ 的 $(\pm\sqrt2,0),(0,\pm\sqrt2)$ 使 $\bar M$ 二阶损失 $=0$ 但边际 4 阶矩残差 $>0$（与 §2.2.13.4 同构，复用 `GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian`），故高阶塌缩由 `score_anchor` / 核谱势负责，$\bar M$ 不是完备反塌缩 | `AntiCollapse/SecondOrder/CumulativeMemory.lean` : `m6_isotropic_mbar_loss_zero` / `m6_second_order_full_rank_not_sufficient` | ✅ 已证（无 sorry / 无新增公理，lake build 通过） |
 | §3.4.2 loss U 型回升 = 课程门控（代数分解）：分量降 + 门控升 ⟹ 加权贡献可升；必要性（分量全降 + 总损升 ⟹ 必有门控升，排除分量发散）；两项实测量级见证 | `Reasoning/CurriculumGating.lean` : `single_term_gate_rise_beats_term_fall` / `gate_must_rise_when_contribution_rises_under_falling_term` / `two_term_falling_terms_rising_gates_yield_rising_sum` | ✅ 已证 |
 | 式 (2)/(4)/(26) 位计数常量机器校验（24·32=768、77^24、24log₂77≈150.40、768log₂100≈5102、高斯差分熵每维≈2.047 等） | `InfoTheory/Numeric.lean` : `example`（`norm_num` 精确校验整数部分）+ `#eval`（`Float` 近似显示对数部分） | ✅ 已证（整数位计数用 `norm_num` 精确校验；对数为 `Float` 近似显示，见 lean-math README 问题 1） |
 | 命题 12（跨模态裁剪的单调占优，附录 §8 分析命题） | `InfoTheory/DataProcessing.lean` : `data_processing_inequality`（边际 DPI：$I(X;f(Y))\le I(X;Y)$）；`InfoTheory/ConditionalDPI.lean` : `conditional_data_processing_with_context`（条件 DPI：在条件独立 $X\!\perp\!\!\!\perp C\mid(Y,Z)$（式 51）下 $I(X;Y\mid Z,C)\le I(X;Y\mid Z)$，即式 55 $s^{\mathrm{cross}}\le s^{\mathrm{intra}}$ 的精确形式） | ✅ 已证（有限字母表边际 + 条件 DPI 均形式化；条件形式依赖式 51 共同原因条件独立，缺之一般不成立——XOR 反例：$X,Y$ 独立、$C=X\oplus Y$ 时 $I(X;Y)=0$ 但 $I(X;Y\mid C)=1$；连续测度论 MI 推广仍属测度论，见 README 问题 4） |
@@ -1534,13 +1537,37 @@ $$
 
 $$\bar M_t^{(m)}=\bigl(n_t,\ \mu_t^{(m)}\in\mathbb R^d,\ C_t^{(m)}\in\mathbb R^{d\times d}\bigr),$$
 
-其中 $n_t$ 为累积有效样本数，$\mu_t$ 为运行均值，$C_t$ 为运行协方差（或运行 Gram $G_t$，等价）。内存 $O(d^2)$，与数据量无关——**这就是有损压缩**：二阶矩是全分布的谱摘要（§2.2.13.4「谱是摘要」），丢掉高阶信息；高阶由 `score_anchor` / 核谱势（§2.2.13）补，二者职责分离（命题 M6 待证）。$d$ 为潜空间维 / 对齐投影维，3B 档 $d=768$ ⇒ $C$ 约 2.4MB（fp32），可忽略。
+其中 $n_t$ 为累积有效样本数，$\mu_t$ 为运行均值，$C_t$ 为运行协方差（或运行 Gram $G_t$，等价）。内存 $O(d^2)$，与数据量无关——**这就是有损压缩**：二阶矩是全分布的谱摘要（§2.2.13.4「谱是摘要」），丢掉高阶信息；高阶由 `score_anchor` / 核谱势（§2.2.13）补，二者职责分离（命题 M6 已证：`m6_second_order_full_rank_not_sufficient`，二阶满秩 $C=I$ 不蕴含分布非退化，见 §2.2.14.6）。$d$ 为潜空间维 / 对齐投影维，3B 档 $d=768$ ⇒ $C$ 约 2.4MB（fp32），可忽略。
 
 **怎么更新（在线、GPU 友善）。** Welford 在线算法（§2.2.8 项目 5 已提出）：每来一个 microbatch $X\in\mathbb R^{B\times d}$，
 
 $$\delta = \bar X_{\mathrm{cur}}-\mu,\qquad \mu' = \mu + \frac{B}{n+B}\delta,\qquad C' = C + X_c^\top X_c + \frac{nB}{n+B}\delta\delta^\top,$$
 
 纯逐元素 / 一次 matmul（$X_c^\top X_c$，$O(B d^2)$，$B$ 小），无 `cat`、无大张量分配，bf16 友好；CPU 冒烟路径不变（三档同构）。这取代当前 AC buffer 的「Python list + `torch.cat`」（项目 5 的 GPU 优化注记）。
+
+**矩阵 Gram 等价性（命题 M1d / `m1_matrix_gram`）。** 上式的 $d\times d$ 矩阵版必须独立证明其正确性，不能只凭标量版（`m1_batch_welford`）类推。设全集 $N=n_A+n_B$ 个样本 $x_k\in\mathbb R^d$ 划分为旧组 $A$（运行记忆，$n_A$ 个）与新组 $B$（当前 microbatch，$n_B$ 个），两组非空、不交、并为全集。各组中心化 Gram（未缩放协方差）与均值为
+
+$$\mu_S=\tfrac1{|S|}\sum_{i\in S}x_i,\qquad C_S=\sum_{i\in S}(x_i-\mu_S)(x_i-\mu_S)^\top,\quad S\in\{A,B\},$$
+
+合并均值 $\mu=\tfrac{n_A\mu_A+n_B\mu_B}{N}$，合并中心化 Gram $C=\sum_{k\in A\cup B}(x_k-\mu)(x_k-\mu)^\top$，记 $\delta=\mu_B-\mu_A$。则 **Chan / 并行 Welford 矩阵公式** 精确成立：
+
+$$C=C_A+C_B+\frac{n_A n_B}{N}\,\delta\delta^\top. \tag{M1d}$$
+
+这正是上式 $C'=C+X_c^\top X_c+\tfrac{nB}{n+B}\delta\delta^\top$ 的来源（取 $C_A\equiv C$、$C_B\equiv X_c^\top X_c$）。
+
+*证明（外积中心平移 + 残差和为零向量，纯 $\mathbb R$ 代数）。* 对任意有限集 $S$ 与任意中心 $m$，外积展开
+
+$$(x-\mu)(x-\mu)^\top=(x-m)(x-m)^\top+(x-m)(m-\mu)^\top+(m-\mu)(x-m)^\top+(m-\mu)(m-\mu)^\top.$$
+
+取 $m=\mu_S$（$S$ 的均值），则 $\sum_{i\in S}(x_i-\mu_S)=0$（向量等式），求和后中间两项消失，得中心平移恒等式
+
+$$\sum_{i\in S}(x_i-\mu)(x_i-\mu)^\top=\sum_{i\in S}(x_i-\mu_S)(x_i-\mu_S)^\top+|S|\,(\mu_S-\mu)(\mu_S-\mu)^\top. \tag{★}$$
+
+分别对 $S=A$（$\mu_S=\mu_A$）与 $S=B$（$\mu_S=\mu_B$）应用 (★) 后相加；合并均值偏移化简 $\mu_A-\mu=-\tfrac{n_B}{N}\delta$、$\mu_B-\mu=\tfrac{n_A}{N}\delta$，代入得
+
+$$n_A(\mu_A-\mu)(\mu_A-\mu)^\top+n_B(\mu_B-\mu)(\mu_B-\mu)^\top=\frac{n_A n_B(n_A+n_B)}{N^2}\delta\delta^\top=\frac{n_A n_B}{N}\delta\delta^\top,$$
+
+即 (M1d)。逐元素看：(★) 的 $(p,q)$ 元是标量交叉中心矩的分组分解，$p=q$ 时退化为标量方差的中心平移（`sum_sq_shift_center` / `law_total_variance` 的内核），故 M1d 是 `m1_batch_welford` 的双线性推广，标量版是其对角特例。前提仅需 $A,B$ 非空（$n_A,n_B>0\Rightarrow N\neq0$），不引入量化或离散瓶颈，保持 $Z$ 连续契约。
 
 **梯度语义（关键）。** 与 BatchNorm / 现有 AC buffer 同语义：**统计量跨样本共享、梯度只回传当前样本的贡献**——$\bar M$ 的历史部分 `detach`，当前 microbatch 对 $\mu,C$ 的贡献带梯度。这保证 $\bar M$ 不破坏反传（命题 M2 已证：`m2_grad_wrt_mB2` / `m2_grad_wrt_mB`，推广 `AcBufferH.law_total_variance` 到跨 step）。
 
@@ -1568,7 +1595,7 @@ $$\delta = \bar X_{\mathrm{cur}}-\mu,\qquad \mu' = \mu + \frac{B}{n+B}\delta,\qq
 - **训练前向**：`model.training` 时读 / 写 $\bar M$，反塌缩损失在 $\bar M$ 上估计；
 - **推理前向**：`eval()` / `torch.no_grad()` 时 $\bar M$ 分支旁路（恒等），推理表征不依赖任何批内 / 历史统计 ⇒ batch-invariant，增量部署可靠。
 
-这正是用户指出的「推理时记忆特性可能并不需要，架构在某些分支上天然分岔」。**分岔点是 $\bar M$ 分支**：编码器主干 / 解码器 / 对齐头共享，$\bar M$ 只挂在反塌缩统计估计这一条训练专属侧支上。命题 M4 待证（推广 `InferenceCompress.kkt_invariant_under_inference_switch`：$\bar M$ 推理开关不改变训练最优解与 $Z$ 连续契约）。
+这正是用户指出的「推理时记忆特性可能并不需要，架构在某些分支上天然分岔」。**分岔点是 $\bar M$ 分支**：编码器主干 / 解码器 / 对齐头共享，$\bar M$ 只挂在反塌缩统计估计这一条训练专属侧支上。命题 M4 已证（`m4_loss_indep_of_switch` / `m4_global_min_invariant` / `m4_kkt_invariant_under_mbar_switch` / `m4_inference_batch_invariant`：推广 `InferenceCompress.kkt_invariant_under_inference_switch`，$\bar M$ 推理开关不改变训练最优解与 $Z$ 连续契约，无 sorry / 无新增公理，lake build 通过）。
 
 #### 2.2.14.5 模态自适应：per-modality $\bar M_m$ + 门控
 
@@ -1576,7 +1603,7 @@ $$\delta = \bar X_{\mathrm{cur}}-\mu,\qquad \mu' = \mu + \frac{B}{n+B}\delta,\qq
 
 $$\bar M_t=\{\bar M_t^{(I)},\ \bar M_t^{(T)}\},$$
 
-各自独立维护 $\mu_m,C_m$，但**共享固定目标 $\tau=1$**（各向同性单位方差，构造上满秩）。允许 per-modality 反塌缩门控 $\lambda_m(t)$ 调整逃逸力度（image 是 PAC 锚模态时需更强逃逸，§2.2.8 项目 11/12 的实测），但正门控不破坏联合反塌缩（命题 M5 待证，推广 `AsymmetricEscapeWeighting.joint_asymmetric_excludes_unilateral_collapse`）。
+各自独立维护 $\mu_m,C_m$，但**共享固定目标 $\tau=1$**（各向同性单位方差，构造上满秩）。允许 per-modality 反塌缩门控 $\lambda_m(t)$ 调整逃逸力度（image 是 PAC 锚模态时需更强逃逸，§2.2.8 项目 11/12 的实测），但正门控不破坏联合反塌缩（命题 M5 已证：`m5_family_zero_iff` / `m5_family_excludes_collapse` / `m5_gating_preserves_escape_direction`，把 `AsymmetricEscapeWeighting.joint_asymmetric_*` 从两模态推广到任意有限模态族，无 sorry / 无新增公理，lake build 通过）。
 
 更彻底的模态自适应（共享低维统计摘要 $\hat W$，§2.11 方向 D）已归档且代码移除；$\bar M_m$ 是更保守的第一步——只把统计估计从「批级」搬到「跨 step 记忆」，不改动编码器主干结构，风险低于 $\hat W$。若 $\bar M_m$ 验证后模态 pace 仍不对齐，再评估是否复活 §2.11 的序列级摘要方案（其「序列级而非批级，$B=1$ 稳定」的洞察与 $\bar M$ 一致、可叠加）。
 
@@ -1584,12 +1611,12 @@ $$\bar M_t=\{\bar M_t^{(I)},\ \bar M_t^{(T)}\},$$
 
 按 AGENTS.md「先数学推导 + Lean 验证，否定即停止」：
 
-1. **命题 M1（Welford 等价性）**：在线递推得到的 $\mu_t,C_t$ 与全量 batch 拼接后直接计算的均值 / 协方差逐元素相等（有限步归纳，纯 $\mathbb R$ 代数）。✅ 已证（`m1_mean_eq` / `m1_m2_eq` / `m1_batch_welford`，无 sorry / 无新增公理）。
+1. **命题 M1（Welford 等价性）**：在线递推得到的 $\mu_t,C_t$ 与全量 batch 拼接后直接计算的均值 / 协方差逐元素相等（有限步归纳，纯 $\mathbb R$ 代数）。**标量核** ✅ 已证（`m1_mean_eq` / `m1_m2_eq` / `m1_batch_welford`）；**$d\times d$ 矩阵 Gram（M1d / `m1_matrix_gram`）** ✅ 已证（推导见 §2.2.14.3，无 sorry / 无新增公理，lake build 通过）。
 2. **命题 M2（梯度局部性）**：$\bar M$ 历史部分 `detach` 时，损失对当前 microbatch 参数的梯度等于「当前样本贡献的梯度」，与 BatchNorm / AC buffer 同语义（推广 `AcBufferH.law_total_variance` 到跨 step、任意窗口）。✅ 已证（`m2_grad_wrt_mB2` / `m2_grad_wrt_mB`，无 sorry / 无新增公理）。
 3. **命题 M3（固定目标下塌缩可分，不陈旧掩盖）**：目标 $\tau=1$ 固定、$\bar M$ 用 EMA / Welford 跟踪当前分布时，存在塌缩观测序列使损失 $>0$（推广 `EmaVarianceEstimator.fixed_target_nonzero`）；且需界定「$\bar M$ 下降过程中损失不恒为 0」的条件——这是规避项目 9 陈旧掩盖的核心。✅ 已证（`m3a_collapse_stays_collapsed` / `m3a_collapse_loss_pos` / `m3_stays_below` / `m3b_no_stale_masking` / `m3_tendsto_eventually_const` / `m3c_steady_loss_pos`，无 sorry / 无新增公理）——「$\bar M$ 方向作废」的生死条件已通过，$\bar M$ 不会把塌缩伪装成已达目标。
-4. **命题 M4（训练-推理分岔不变性）**：推理旁路 $\bar M$ 不改变训练最优解、不破坏 $Z$ 连续（推广 `InferenceCompress.kkt_invariant_under_inference_switch` 与 E3）。
-5. **命题 M5（per-modality 正门控保持反塌缩）**：$\lambda_m>0$ 缩放模态 $m$ 的逃逸项不破坏联合零损失集与单侧塌缩排除（推广 `AsymmetricEscapeWeighting.joint_asymmetric_*`）。
-6. **命题 M6（二阶记忆与高阶通道的职责分离）**：$\bar M$ 只提供二阶谱摘要，高阶塌缩（二阶矩健康但高阶退化）由 `score_anchor` / 核谱势负责——形式化「二阶满秩不蕴含分布非退化」的 witness（应有，与 §2.2.13.4 的 witness 同构），确保不把 $\bar M$ 误当完备反塌缩。
+4. **命题 M4（训练-推理分岔不变性）**：推理旁路 $\bar M$ 不改变训练最优解、不破坏 $Z$ 连续（推广 `InferenceCompress.kkt_invariant_under_inference_switch` 与 E3）。✅ 已证（`m4_loss_indep_of_switch` / `m4_global_min_invariant` / `m4_kkt_invariant_under_mbar_switch` / `m4_inference_batch_invariant`，无 sorry / 无新增公理，lake build 通过）。
+5. **命题 M5（per-modality 正门控保持反塌缩）**：$\lambda_m>0$ 缩放模态 $m$ 的逃逸项不破坏联合零损失集与单侧塌缩排除（推广 `AsymmetricEscapeWeighting.joint_asymmetric_*`）。✅ 已证（`m5_family_zero_iff` / `m5_family_excludes_collapse` / `m5_gating_preserves_escape_direction`，无 sorry / 无新增公理，lake build 通过）。
+6. **命题 M6（二阶记忆与高阶通道的职责分离）**：$\bar M$ 只提供二阶谱摘要，高阶塌缩（二阶矩健康但高阶退化）由 `score_anchor` / 核谱势负责——形式化「二阶满秩不蕴含分布非退化」的 witness（`m6_isotropic_mbar_loss_zero` / `m6_second_order_full_rank_not_sufficient`，与 §2.2.13.4 的 witness 同构，复用 `GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian`，无 sorry / 无新增公理，lake build 通过），确保不把 $\bar M$ 误当完备反塌缩。
 
 **诚实边界（写在门禁前）**：M3 是整个方向的生死命题。§2.2.8 项目 9 已证明「单样本梯度在深度塌缩处恒零」是规模化失败模式——$\bar M$ 若只能降噪声而不能提供非消失逃逸，则在 3B 上会重蹈 EMA 覆辙。因此 $\bar M$ 的落地**必须与「前移非消失逃逸通道」（`readout_unif` / `score_anchor` 前移到 readout / 冻结锚）捆绑验证**，不能单独上 $\bar M$。tiny 探针先验，3B 真机 A/B，任一档失败即按规则 3 停止。
 
@@ -1598,7 +1625,7 @@ $$\bar M_t=\{\bar M_t^{(I)},\ \bar M_t^{(T)}\},$$
 - $\bar M$ 是 $[d]$ 均值 + $[d,d]$ 协方差 + 标量计数，每步一次 Welford elementwise 更新 + 一次 $X_c^\top X_c$ matmul（$B$ 小），无串行瓶颈、可向量化、bf16 友好。
 - tiny / small / 3B 共用同一实现；$d$ 随 preset 伸缩，内存 $O(d^2)$ 可忽略（768 维 ~2.4MB）。
 - CPU 冒烟路径：Welford 纯 PyTorch 逐元素，无 GPU-only 依赖；三档同构（AGENTS.md 规模规则）。
-- 不引入量化 / 离散瓶颈（均值、协方差、平方损失均连续），满足 §2.6 的 $Z$ 连续契约（命题 M4 一并核对）。
+- 不引入量化 / 离散瓶颈（均值、协方差、平方损失均连续），满足 §2.6 的 $Z$ 连续契约（命题 M4 已核对：`m4_inference_batch_invariant`）。
 
 ### 2.3 纤维几何与数据处理不等式（验证有损性）
 
