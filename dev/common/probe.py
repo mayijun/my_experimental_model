@@ -73,8 +73,8 @@ def reset_ac_buffers(model):
 def _embed_eval(model, eval_img, eval_txt, pad_id):
     model.eval()
     with torch.no_grad():
-        ic, _ = model.image_online(eval_img, rho_active=False)
-        tc, _ = model.text_online(eval_txt, rho_active=False, pad_id=pad_id)
+        ic, _ = model.image_online(eval_img)
+        tc, _ = model.text_online(eval_txt, pad_id=pad_id)
         ri = model.embed(ic)
         rt = model.embed(tc)
     model.train()

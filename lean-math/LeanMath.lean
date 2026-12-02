@@ -10,6 +10,7 @@ import LeanMath.InfoTheory.InfoTheory
 import LeanMath.InfoTheory.Numeric
 import LeanMath.InfoTheory.Lossy
 import LeanMath.InfoTheory.DataProcessing
+import LeanMath.InfoTheory.ConditionalDPI
 
 -- 反塌缩：二阶族
 import LeanMath.AntiCollapse.SecondOrder.AntiCollapse

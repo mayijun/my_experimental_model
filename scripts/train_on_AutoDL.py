@@ -665,27 +665,6 @@ def run_train(args, manifest_path, ckpt, logdir):
         # —— 归一化解耦（§2.2.8.2 路径 b）：默认开启以验证 align_gauss 低位锁死修复 ——
         "--align-normalize", str(args.align_normalize),
     ]
-    if args.rho:
-        # token 层 ρ 压缩（§2.6 / §3.4.2 先写后压）：--rho 开启，课程 S1 冻结 ρ 记忆、S2 解冻。
-        # rho_eps_z / rho_rate_weight 未显式指定时不传 → 由 model/config.py 默认值接管（单一事实源）；
-        # 显式传入则覆盖 config 默认，保留调参能力。
-        argv += [
-            "--rho-compress",
-            "--rho-head-dim", str(args.rho_head_dim),
-            "--rho-beta", str(args.rho_beta),
-            "--rho-eps", str(args.rho_eps),
-            "--rho-eps-keep", str(args.rho_eps_keep),
-            "--rho-b-a", str(args.rho_b_a),
-            "--rho-b-c", str(args.rho_b_c),
-            "--rho-b-min", str(args.rho_b_min),
-            "--rho-b-max", str(args.rho_b_max),
-        ]
-        if args.rho_eps_z is not None:
-            argv += ["--rho-eps-z", str(args.rho_eps_z)]
-        if args.rho_rate_weight is not None:
-            argv += ["--rho-rate-weight", str(args.rho_rate_weight)]
-        if args.rho_eps_keep_modal is not None:
-            argv += ["--rho-eps-keep-modal", str(args.rho_eps_keep_modal)]
     # —— EBReg 反塌缩（§2.2.9）：均匀性 + score 头，未显式指定时不传 → config 默认接管（单一事实源）——
     if args.uniformity_weight is not None:
         argv += ["--uniformity-weight", str(args.uniformity_weight)]
@@ -703,21 +682,7 @@ def run_train(args, manifest_path, ckpt, logdir):
         argv += ["--score-sigma-max", str(args.score_sigma_max)]
     if args.score_anchor_sigma is not None:
         argv += ["--score-anchor-sigma", str(args.score_anchor_sigma)]
-    # —— §2.11 A/B/C/D：转发非 None 覆盖项到 train.py（None ⇒ 用 config 默认 = 全关）——
     for _k, _v in [
-        ("--calib-enabled", args.calib_enabled),
-        ("--calib-var-weight", args.calib_var_weight),
-        ("--rho-health-enabled", args.rho_health_enabled),
-        ("--rho-health-kappa", args.rho_health_kappa),
-        ("--rho-health-s0", args.rho_health_s0),
-        ("--rho-health-ema", args.rho_health_ema),
-        ("--rho-rate-weight-i", args.rho_rate_weight_i),
-        ("--rho-rate-weight-t", args.rho_rate_weight_t),
-        ("--rho-rate-adaptive", args.rho_rate_adaptive),
-        ("--rho-rate-lr", args.rho_rate_lr),
-        ("--rho-rate-target-i", args.rho_rate_target_i),
-        ("--rho-rate-target-t", args.rho_rate_target_t),
-        ("--summary-align-weight", args.summary_align_weight),
         ("--align-ema-weight", args.align_ema_weight),
         ("--align-ema-alpha", args.align_ema_alpha),
     ]:
@@ -822,22 +787,6 @@ def parse_args():
                    help="显式指定 COCO Captions 目录（含 train-*.parquet）；默认自动发现 /root/datasets/COCO_captions 等")
     p.add_argument("--no-coco", action="store_true", help="manifest 不加入 COCO")
     p.add_argument("--coco-weight", type=float, default=1.0, help="COCO 在混合 manifest 中的采样权重")
-    # —— token 层 ρ 压缩（§2.6 / §3.4.2 先写后压）：--rho 开启；课程 S1 冻结 ρ 记忆、S2 解冻 + 码率 warmup ——
-    p.add_argument("--rho", action="store_true", help="开启 token 层 ρ 压缩（先写后压课程）")
-    p.add_argument("--rho-head-dim", type=int, default=64, help="ρ 记忆 M 的 k/v 维度（冻结，O(D²) 显存）")
-    p.add_argument("--rho-beta", type=float, default=0.1, help="delta rule 写入率")
-    p.add_argument("--rho-eps", type=float, default=0.0, help="绝对阈值（0 禁用，改相对阈值）")
-    p.add_argument("--rho-eps-z", type=float, default=None,
-                   help="相对阈值 z-score：ε_ρ=批内均值+z·σ（不指定则用 config 默认 0.5）")
-    p.add_argument("--rho-eps-keep", type=float, default=0.02, help="ε 强制采样比例（防自我强化退化）")
-    p.add_argument("--rho-eps-keep-modal", type=float, default=None,
-                   help="§8.6 式 57 模态层保留下界 ε_m（不指定则用 config 默认 0 关闭；>0 防整模态被裁）")
-    p.add_argument("--rho-b-a", type=float, default=1.0, help="b_t surprisal 系数 a")
-    p.add_argument("--rho-b-c", type=float, default=0.5, help="b_t 条件熵代理系数 c")
-    p.add_argument("--rho-b-min", type=float, default=0.0, help="b_t clamp 下界")
-    p.add_argument("--rho-b-max", type=float, default=4.0, help="b_t clamp 上界")
-    p.add_argument("--rho-rate-weight", type=float, default=None,
-                   help="码率正则权重 λ（R+λD，不指定则用 config 默认 0.1）")
     # —— EBReg 反塌缩（§2.2.9）：均匀性损失 + score 头，默认 config 已启用，此处可选覆盖 ——
     p.add_argument("--uniformity-weight", type=float, default=None,
                    help="Wang-Isola 均匀性损失权重（不指定则用 config 默认 0.1）")
@@ -855,21 +804,6 @@ def parse_args():
                    help="DSM 噪声尺度上界（不指定则用 config 默认 1.0）")
     p.add_argument("--score-anchor-sigma", type=float, default=None,
                    help="score 锚平滑评估尺度（不指定则用 config 默认 0.1）")
-    # —— math.md §2.11 跨模态训练速率对齐：方向 A/B/C/D（默认 None = 不转发 = config 默认全关）——
-    _b = lambda s: s.lower() in ("1", "true", "yes")
-    p.add_argument("--calib-enabled", type=_b, default=None)
-    p.add_argument("--calib-var-weight", type=float, default=None)
-    p.add_argument("--rho-health-enabled", type=_b, default=None)
-    p.add_argument("--rho-health-kappa", type=float, default=None)
-    p.add_argument("--rho-health-s0", type=float, default=None)
-    p.add_argument("--rho-health-ema", type=float, default=None)
-    p.add_argument("--rho-rate-weight-i", type=float, default=None)
-    p.add_argument("--rho-rate-weight-t", type=float, default=None)
-    p.add_argument("--rho-rate-adaptive", type=_b, default=None)
-    p.add_argument("--rho-rate-lr", type=float, default=None)
-    p.add_argument("--rho-rate-target-i", type=float, default=None)
-    p.add_argument("--rho-rate-target-t", type=float, default=None)
-    p.add_argument("--summary-align-weight", type=float, default=None)
     # 命题 9/P3：EMA 平滑方差估计量反塌缩（目标固定=1），默认 0 关闭；
     # 小 batch 瞬时方差在 σ≈0 处逃逸梯度消失（math.md §2.2.8）时开启，跨 step 平滑保住梯度
     p.add_argument("--align-ema-weight", type=float, default=None)

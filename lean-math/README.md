@@ -23,6 +23,8 @@
 | `LeanMath/InfoTheory/InfoTheory.lean` | 互信息/条件熵定义、链式法则（式 (15)）、确定性信道 **I(Z;T)=H(T)**（式 (3)） |
 | `LeanMath/InfoTheory/Numeric.lean` | 位计数常量的 `norm_num` 精确校验与 `Float` 近似 |
 | `LeanMath/InfoTheory/Lossy.lean` | 命题 1/2/10 的**离散核心**：鸽笼原理下的有损性（`card β < card α ⟹ 非单射`）、碰撞 ⟹ 解码器不可逆、非单射 ⟹ 反馈创新非零 |
+| `LeanMath/InfoTheory/DataProcessing.lean` | 式 (5) / 命题 12 边际版：**数据处理不等式** `I(X;f(Y))\le I(X;Y)$（有限确定信道，`data_processing_inequality`）；互信息非负 `I(X;Y)\ge0`、`I(X;Y)\le H(X)/H(Y)`、条件熵粗化 `H(X|Y)\le H(X|f(Y))`（$-x\log x$ 凹性 + Jensen）；纯代数，无测度论 |
+| `LeanMath/InfoTheory/ConditionalDPI.lean` | 命题 12 精确版（§8.4 式 55）：**条件数据处理不等式**——在条件独立 $X\!\perp\!\!\!\perp C\mid(Y,Z)$（式 51）下 $I(X;Y\mid Z,C)\le I(X;Y\mid Z)$（`conditional_data_processing_with_context`，3 变量版 `conditional_data_processing`）；给出 XOR 反例说明条件独立前提不可省（$X,Y$ 独立、$C=X\oplus Y$ 时 $I(X;Y)=0<I(X;Y\mid C)=1$）；有限字母表，连续测度论 MI 仍属问题 4 |
 
 ### `LeanMath/AntiCollapse/SecondOrder/` — 二阶反塌缩族（§2.2.4 / §2.2.8 / §2.2.9）
 
@@ -84,6 +86,8 @@
 | `LeanMath/Reasoning/Curriculum.lean` | §3.4.2 平稳性门控的多阶段课程：仿射回归最优解追踪目标（引理 1）、目标漂移 ⟹ 最优解非 Cauchy 不收敛（定理 1）、实例化到 Ψ 改端 / Flow / ρ 记忆、阶段适定性链 S1→S2→S3→S4（定理 5） |
 | `LeanMath/Reasoning/StreamingFeedback.lean` | §3.6 / §5 流式反馈（滚动不动点重规划）：算子迭代半路收到新指令/反馈 → 创新修正状态 → 以修正态为新初值重规划目标不动点；命题 A 任意切换序列一致有界（共享收缩上界 ρ 下轨迹锁在 |z₀|+B/(1-ρ) 球内，不发散）、命题 B dwell-time 精度界（残差 ≤ ρᴺ·2M，给定 ε 存在驻留步数 N）；仅覆盖对角仿射骨架，非线性一致收缩切换有界性为 prose 边界 |
 | `LeanMath/Reasoning/LiquidTransient.lean` | §3.16 液态时间常数：把 LNN / CfC 连续时间 LTC ODE 经指数欧拉离散化为逐时变系数仿射递推 $Z^{(t+1)}=\alpha_t Z^{(t)}+\beta_t$；形式化连续→离散 $\lambda=1-e^{-\Delta t/\tau}\in(0,1)$、变系数闭式（推广 §3.12，恒定 $M$ 为特例）、逐点上界 ⇒ 前缀积→0（变系数仍收敛，无需恒定 $\alpha$）、逐点下界 ⇒ 单步单射（反单步塌缩）、液态映射 Lipschitz 常数 $=(1-\lambda)+\lambda L_f$ 及严格收缩、液态瞬态段 ∘ 恒定 $M$ 渐近段复合仍收缩；标注状态依赖 $\lambda_t(Z)$ 破坏 PSCO 结合律扫描的死胡同 |
+| `LeanMath/Reasoning/SpectralSandwich.lean` | §3.7.3：**谱夹层严格强于谱半径收缩** $\rho<1$（`sandwich_strictly_stronger_than_rho_lt_one`，需 `[Nonempty ι]`）：夹层 $\delta\le a_i\le1-\gamma$（$\delta>0$）⟹ 迭代 $\to0$（`contracting_implies_iterates_tendsto_zero`），但存在 $\rho(A)<1$ 却不满足夹层的有限 witness（`exists_contracting_not_sandwich`，负特征值 / 过小收缩被夹层排除）；澄清 §3.7.1 与 §3.7.3 条件不可混用 |
+| `LeanMath/Reasoning/CellBanach.lean` | §3.15.5：**胞内 Banach 不动点**——胞不变迭代 + 各分支在各自胞内严格收缩 ⟹ 每个收缩分支在其胞内有唯一不动点（`cell_fixedPoint_of_continuous_sel`，及 `cell_fixedPoint` 纯度量版），补全 `DiscreteOperator.lean` 遗留的胞内版本 prose 声明 |
 
 ### `LeanMath/Decoder/` — 阶段三·解码 / 生成（§4.1.7）
 
@@ -704,16 +708,13 @@ $$H(Z_\delta) - Ld\log_2\frac{1}{\delta} \;\xrightarrow{\delta\to 0}\; h(Z).$$
 对连续 $Z$，$h(Z\mid T)$ 可为负，所以"正条件熵"的直觉必须落在**量化后**的
 $H(Z_\delta\mid T)$ 上，而非 $h(Z\mid T)$。这是文档中 $H$ 与 $h$ 的记号切换点，建议显式标注。
 
-### 问题 4（未形式化的部分，作为已知标准结果标注）
+### 问题 4（未形式化的部分：连续测度论；有限离散核心已补全）
 
-以下内容在本形式化中**未机械化**，但已核实为教科书标准结果，特此说明而非留空：
+以下**连续 / 测度论**内容在本形式化中未机械化（mathlib 暂无相关库），作为已知标准结果标注；**有限离散核心已补全**：
 
-- 式 (5) 数据处理不等式 $I(Z_\delta;T)\le I(Z;T)$：需 KL 散度的单调性/对数求和不等式。
-  注意：式 (6) 的结论其实只用到更弱的 $I(Z_\delta;T)\le H(T)$（由 $I(X;Y)=H(Y)-H(Y\mid X)\le H(Y)$），
-  而该弱式等价于条件熵非负，可由 $-x\log x$ 的凹性（超加性）直接得到——本目录 `LeanMath/InfoTheory/Entropy.lean`
-  已具备这一凹性，可进一步补证。
-- 式 (8)–(12) 率失真理论、式 (7) MMSE 下界：连续源/测度论与微分熵的范畴，mathlib 暂无
-  相关库，未展开。
+- ✅ **式 (5) 数据处理不等式** $I(Z_\delta;T)\le I(Z;T)$（有限确定信道）：已由 `LeanMath/InfoTheory/DataProcessing.lean` 的 `data_processing_inequality` 形式化（经条件熵粗化 $H(X\mid Y)\le H(X\mid f(Y))$，由 $-x\log x$ 凹性 + Jensen）；弱式 $I(Z_\delta;T)\le H(T)$ 同文件已证（互信息非负 / 不超过边际熵）。
+- ✅ **命题 12 的条件数据处理不等式**（§8.4 式 55，$s^{\mathrm{cross}}\le s^{\mathrm{intra}}$）：已由 `LeanMath/InfoTheory/ConditionalDPI.lean` 的 `conditional_data_processing_with_context` 形式化——在条件独立 $X_m\!\perp\!\!\!\perp X_{m'}\mid W$（式 51，目标 $Y$ 决定共同原因 $W$）下 $I(X;Y\mid Z,C)\le I(X;Y\mid Z)$。**该条件独立前提不可省**：XOR 反例（$X,Y$ 独立、$C=X\oplus Y$）中 $I(X;Y)=0$ 但 $I(X;Y\mid C)=1$，即一般情形下条件集扩大反而增大互信息；同文件给出此反例。math.md §1.0 对照表命题 12 行、§8.4 状态注记、§3.11 horizon 显著性互信息版均已同步。
+- ⚠️ **式 (8)–(12) 率失真理论、式 (7) MMSE 下界、连续实值潜变量的互信息**：连续源 / 测度论与微分熵的范畴，mathlib 暂无相关库，未展开；命题 3 / 命题 12 的连续推广仍属此列。
 
 ### 问题 5（命题 1 的「任意精细分辨率」过强，且双向措辞需收紧）
 
@@ -747,6 +748,8 @@ $\rho=\max_i|\tilde a_{h,i}|$ 且全部为正 ⟹ $\rho=\max_i\tilde a_{h,i}$）
 「对角矩阵」前提：对非对角/非对称 $\tilde A_h$，$\rho<1$ 与逐维夹层是两个**不同强度**的
 条件，谱夹层更严（额外排除负特征值与过小收缩）。建议在 §3.7.3 明确：谱夹层是「收缩条件 +
 禁止一步塌缩（$\delta$ 下界）」的**并集约束**，而非 $\rho<1$ 的等价重写。
+
+（已由 `LeanMath/Reasoning/SpectralSandwich.lean` 的 `sandwich_strictly_stronger_than_rho_lt_one` 形式化验证：谱夹层严格强于 $\rho<1$——夹层 ⟹ 迭代趋于 0（`contracting_implies_iterates_tendsto_zero`），且存在 $\rho(A)<1$ 但不满足夹层的有限 witness（`exists_contracting_not_sandwich`）。math.md §1.0 对照表 §3.7.3 行已标 ✅。）
 
 ### 问题 7（命题 7 / 8 / 9 是设计/诊断断言，非可形式化定理）
 
@@ -938,12 +941,12 @@ $H(T)=I(T;Y)+H(T\mid Y)$——指向以下效率方向：
 
 形式化与未形式化的边界在 math.md §3.4.2 与 §1.0 对照表中如实标注（定理 1–5 与三实例化是已证结论；阈值 / 比例 / 方差 / 等价性均标为〔设计断言〕），不把设计断言伪装成定理。
 
-### 问题 15（§3.15 离散算子：算子族此前隐含「全连续」；胞内 Banach 为 prose 声明，未形式化）
+### 问题 15（§3.15 离散算子：算子族此前隐含「全连续」；胞内 Banach 已形式化补全）
 
 `LeanMath/Reasoning/DiscreteOperator.lean` 把「离散算子」消歧为三种并机械化了核心分界（定理 A–E），但暴露 / 保留两处文档与形式化边界：
 
 1. **此前算子族隐含「全连续」**：§3.9 把 $\Omega$ 定义为 $Z\to Z$ 的自映射幺半群（式 30，本身允许不连续映射），但 §3.7.1 / §3.10 围绕「收缩 $\rho<1$ ⇒ 全局 Banach 不动点」的论述实际只覆盖**连续**算子（`LipschitzWith.continuous` 的前提）。Kind 2 模式开关在决策边界不连续 ⇒ 不是 Lipschitz ⇒ 不进入该收敛保证（定理 E 的逆否）。math.md §3.15.5 已把这点作为**已知边界**显式标注：硬开关属于 $\Omega$ 的 $L_3$ 扩展，不享有 $L_2$ 收缩子族的全局不动点；胞内收缩 + 胞不变时才存在胞内不动点。
-2. **胞内 Banach 未形式化**：「胞不变 + 各分支各自收缩 ⇒ 每个收缩分支在其胞内有唯一不动点」只在 math.md §3.15.5 以 prose 声明，`LeanMath/Reasoning/DiscreteOperator.lean` 未给出胞内版本的 Lean 证明（需定义「胞」与「胞不变迭代」，机械化成本高于收益，暂作为设计 / 分析断言）。§1.0 对照表中该行如实标为 `⚠️ prose 声明，未 Lean 形式化`。
+2. ~~**胞内 Banach 未形式化**~~ **已形式化**：「胞不变 + 各分支各自收缩 ⇒ 每个收缩分支在其胞内有唯一不动点」原在 math.md §3.15.5 以 prose 声明，现由 `LeanMath/Reasoning/CellBanach.lean` 的 `cell_fixedPoint_of_continuous_sel`（及纯度量版 `cell_fixedPoint`）给出胞内版本 Lean 证明（定义「胞」与「胞不变迭代」，连续选择 + 各分支胞内严格收缩 ⟹ 胞内唯一不动点）。§1.0 对照表中该行已标 ✅。
 
 ### 问题 16（§2.11 跨模态对齐：B 的闭环动力学收敛 / $\hat W$ 充分性 / 步长选择为设计断言，未形式化）
 

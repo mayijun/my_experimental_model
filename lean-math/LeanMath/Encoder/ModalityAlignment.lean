@@ -3,6 +3,10 @@ import LeanMath.Encoder.RhoCompress
 
 /-! # 跨模态训练速率对齐：编码器侧的统计同空间改造（math.md §2.11 方向 A / B / C）
 
+⚠️ 实现已移除（ARCHIVED）：本文件形式化的方向 A/B/C（模态标定 / 健康调制 / per-modality 自适应码率）
+   对应的 Python 实现已于重构前从 model/ 与 training/ 整体删除（见 math.md §2.11「实现状态·已移除」标注）。
+   证明保留为归档数学，供未来设计参考；不参与当前代码的正确性验证。
+
 对应 math.md §2.11 的核心命题。纯实线性代数 / 初等分析，不依赖测度论。
 三个命名空间：
 - `ModalityCalibration`：方向 A — 模态前端可逆仿射标定（保秩 ⇒ 不塌缩、光滑 ⇒ 保 Z 连续、

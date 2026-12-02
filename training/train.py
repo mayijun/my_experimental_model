@@ -63,11 +63,10 @@ def _unwrap(model):
 
 
 def build_param_groups(model, lr):
-    """PAC 分层 lr（§3.4「分层 lr（软锚定）」）+ ρ 记忆独立分组（§3.4.2 先写后压）。
+    """PAC 分层 lr（§3.4「分层 lr（软锚定）」）。
 
     锚编码器低 lr、新编码器/新解码器高 lr（~3×）、Z/共享层基准 lr；
-    ρ 记忆（rho_compressor 的 k_proj/v_proj）单列一组，S1 冻结（lr=0）、S2 解冻，
-    由 apply_rho_schedule 按课程阶段门控。解码器是模态专属解释器（§4.2(a)），
+    解码器是模态专属解释器（§4.2(a)），
     新模态接入时其解码器应与新编码器同档高 lr；锚解码器仍归 shared（S2 起 ×0.1 防漂移）。
     """
     cfg = model.cfg
@@ -77,13 +76,6 @@ def build_param_groups(model, lr):
     shared_ids = set()
     if model.shared_online is not None:
         shared_ids = {id(p) for p in model.shared_online.parameters()}
-    # ρ 记忆参数（在线编码器的 rho_compressor，若启用）：从锚/新组剥离，独立成组供课程门控。
-    rho_params = []
-    for enc in (model.image_online, model.text_online):
-        rc = getattr(enc, "rho_compressor", None)
-        if rc is not None:
-            rho_params.extend(rc.parameters())
-    rho_ids = {id(p) for p in rho_params}
     # 方案 B（§3.4）：读出头 attn_pool.query 独立成组、给高 lr，加速其学到非平凡 token 加权。
     # query 只做读出加权、不产生 Z，剥离它不改变损失景观与锚定不动点（见 math.md 项目 12）。
     # 默认 scale=1.0 不剥离（query 留在原组），严格向后兼容。
@@ -97,10 +89,10 @@ def build_param_groups(model, lr):
                 readout_params.append(p)
                 readout_ids.add(id(p))
     anchor_params = [p for p in anchor_enc.parameters()
-                     if id(p) not in shared_ids and id(p) not in rho_ids
+                     if id(p) not in shared_ids
                      and id(p) not in readout_ids]
     new_params = [p for p in new_enc.parameters()
-                  if id(p) not in shared_ids and id(p) not in rho_ids
+                  if id(p) not in shared_ids
                   and id(p) not in readout_ids]
     new_dec_params = list(new_dec.parameters())
     anchor_ids = {id(p) for p in anchor_params}
@@ -109,7 +101,7 @@ def build_param_groups(model, lr):
     rest = [
         p for p in model.parameters()
         if id(p) not in anchor_ids and id(p) not in new_ids
-        and id(p) not in new_dec_ids and id(p) not in rho_ids
+        and id(p) not in new_dec_ids
         and id(p) not in readout_ids
     ]
     groups = [
@@ -123,8 +115,6 @@ def build_param_groups(model, lr):
     if readout_params:
         groups.append({"name": "readout", "params": readout_params,
                        "lr": lr * readout_scale, "base_lr": lr * readout_scale})
-    if rho_params:
-        groups.append({"name": "rho_memory", "params": rho_params, "lr": lr, "base_lr": lr})
     return groups
 
 
@@ -137,23 +127,6 @@ def apply_pac_schedule(optimizer, step, total_steps, cfg):
     for g in optimizer.param_groups:
         name = g.get("name", "")
         g["lr"] = g["base_lr"] * (z_scale if name == "shared" else 1.0)
-
-
-def apply_rho_schedule(optimizer, step, total_steps, cfg):
-    """§3.4.2 先写后压：S1 冻结 ρ 记忆（lr=0），S2 起解冻（lr=base_lr）。
-
-    ρ 记忆（rho_compressor）追踪前端特征 v，上游未平稳时训练它无稳定不动点
-    （Curriculum.rho_memory_convergence_requires_stationary_input），故 S1 门控 lr=0；
-    与 forward 层的 rho_active（S1 不丢 token、不产生码率信号）配合，实现「先写后压」。
-    curriculum_enabled=False 时旁路（lr 保持 base_lr，等价旧行为）。
-    """
-    if not cfg.curriculum_enabled:
-        return
-    t = step / max(1, total_steps)
-    rho_active = t >= cfg.curriculum_rho_start
-    for g in optimizer.param_groups:
-        if g.get("name") == "rho_memory":
-            g["lr"] = g["base_lr"] if rho_active else 0.0
 
 
 def build_optimizer(params, lr, optim):
@@ -344,7 +317,6 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         )
         optimizer.step()
         apply_pac_schedule(optimizer, step, steps, cfg)
-        apply_rho_schedule(optimizer, step, steps, cfg)
         update_target(raw, cfg.ema_decay)
         step_time = time.time() - t0
 
@@ -523,19 +495,6 @@ def main():
     parser.add_argument("--image-frontend", choices=["patch", "siglip2"], default=None)
     parser.add_argument("--siglip2-model", type=str, default=None)
     parser.add_argument("--freeze-vision", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
-    # token 层 ρ 残差压缩 + 比特门控 b_t（§2.6，默认关闭，开启后按相对阈值丢冗余）
-    parser.add_argument("--rho-compress", action="store_true", default=None)
-    parser.add_argument("--rho-head-dim", type=int, default=None)
-    parser.add_argument("--rho-beta", type=float, default=None)
-    parser.add_argument("--rho-eps", type=float, default=None)       # 绝对阈值（0 禁用，改相对阈值 --rho-eps-z）
-    parser.add_argument("--rho-eps-z", type=float, default=None)     # 相对阈值 z-score：ε_ρ = 批内均值 + z·σ
-    parser.add_argument("--rho-eps-keep", type=float, default=None)  # ε 强制采样比例（防自我强化退化）
-    parser.add_argument("--rho-eps-keep-modal", type=float, default=None)  # §8.6 式 57 模态层保留下界 ε_m（0=关闭，防整模态被裁）
-    parser.add_argument("--rho-b-a", type=float, default=None)       # b_t surprisal 系数 a
-    parser.add_argument("--rho-b-c", type=float, default=None)       # b_t 条件熵代理系数 c
-    parser.add_argument("--rho-b-min", type=float, default=None)     # b_t clamp 下界
-    parser.add_argument("--rho-b-max", type=float, default=None)     # b_t clamp 上界
-    parser.add_argument("--rho-rate-weight", type=float, default=None)  # 码率正则权重 λ（R+λD）
     # 训练
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--batch-size", type=int, default=32)
@@ -638,28 +597,6 @@ def main():
                         help="健康断言平均的 batch 数（降低小 batch 统计噪声）")
     parser.add_argument("--health-expect-collapse", action="store_true",
                         help="反转健康断言语义（负向测试：确认关闭反塌缩后确实塌缩）")
-    # —— math.md §2.11 跨模态训练速率对齐：方向 A/B/C/D（默认全 None = 用 config 默认 = 旧行为，向后兼容）——
-    _b = lambda s: s.lower() in ("1", "true", "yes")
-    parser.add_argument("--calib-enabled", type=_b, default=None,
-                        help="方向 A：模态前端可逆仿射标定（传 1 开）")
-    parser.add_argument("--calib-var-weight", type=float, default=None,
-                        help="方向 A：标定后方差谱匹配到共享 σ̄ 的权重")
-    parser.add_argument("--rho-health-enabled", type=_b, default=None,
-                        help="方向 B：Z 健康标量 s_m 调制 ρ 阈值（传 1 开）")
-    parser.add_argument("--rho-health-kappa", type=float, default=None, help="方向 B：调制增益 κ")
-    parser.add_argument("--rho-health-s0", type=float, default=None, help="方向 B：健康阈值 s0")
-    parser.add_argument("--rho-health-ema", type=float, default=None, help="方向 B：s_m EMA 系数")
-    parser.add_argument("--rho-rate-weight-i", type=float, default=None,
-                        help="方向 C：图像码率权重 λ_I（-1=回退共享 rho-rate-weight）")
-    parser.add_argument("--rho-rate-weight-t", type=float, default=None,
-                        help="方向 C：文本码率权重 λ_T（-1=回退共享）")
-    parser.add_argument("--rho-rate-adaptive", type=_b, default=None,
-                        help="方向 C：自适应投影超梯度上升 λ_m（传 1 开）")
-    parser.add_argument("--rho-rate-lr", type=float, default=None, help="方向 C：自适应步长 η")
-    parser.add_argument("--rho-rate-target-i", type=float, default=None, help="方向 C：图像目标码率 R*_I")
-    parser.add_argument("--rho-rate-target-t", type=float, default=None, help="方向 C：文本目标码率 R*_T")
-    parser.add_argument("--summary-align-weight", type=float, default=None,
-                        help="方向 D：共享摘要 Ŵ 跨模态方差谱对齐权重")
     # 数据源：synthetic（内置合成图文对，离线） / real（HF datasets 真实图文对）
     parser.add_argument("--data", choices=["synthetic", "real"], default="synthetic")
     # 文本 tokenizer：llada（现成词表，内置 mask id，见 math.md §2.2.7） / char（字符级，离线冒烟）
@@ -714,18 +651,6 @@ def main():
         image_frontend=args.image_frontend,
         siglip2_model=args.siglip2_model,
         freeze_vision=args.freeze_vision,
-        rho_compress=args.rho_compress,
-        rho_head_dim=args.rho_head_dim,
-        rho_beta=args.rho_beta,
-        rho_eps=args.rho_eps,
-        rho_eps_z=args.rho_eps_z,
-        rho_eps_keep=args.rho_eps_keep,
-        rho_eps_keep_modal=args.rho_eps_keep_modal,
-        rho_b_a=args.rho_b_a,
-        rho_b_c=args.rho_b_c,
-        rho_b_min=args.rho_b_min,
-        rho_b_max=args.rho_b_max,
-        rho_rate_weight=args.rho_rate_weight,
         alignment_method=args.alignment_method,
         align_normalize=args.align_normalize,
         anchor_frozen=args.anchor_frozen,
@@ -785,24 +710,12 @@ def main():
         curriculum_enabled=args.curriculum_enabled,
         curriculum_psi_reg_scale=args.curriculum_psi_reg_scale,
         flow_in_pretrain=args.flow_in_pretrain,
-        # §2.11 A/B/C/D（None ⇒ build_config 保留 dataclass 默认 = 全关，向后兼容）
-        calib_enabled=args.calib_enabled,
-        calib_var_weight=args.calib_var_weight,
-        rho_health_enabled=args.rho_health_enabled,
-        rho_health_kappa=args.rho_health_kappa,
-        rho_health_s0=args.rho_health_s0,
-        rho_health_ema=args.rho_health_ema,
-        rho_rate_weight_i=args.rho_rate_weight_i,
-        rho_rate_weight_t=args.rho_rate_weight_t,
-        rho_rate_adaptive=args.rho_rate_adaptive,
-        rho_rate_lr=args.rho_rate_lr,
-        rho_rate_target_i=args.rho_rate_target_i,
-        rho_rate_target_t=args.rho_rate_target_t,
-        summary_align_weight=args.summary_align_weight,
     )
     if resume_blob is not None:
         # resume：cfg 以 checkpoint 为准，忽略本次 CLI 覆盖项（保证权重形状一致）。
-        cfg = MJEPAConfig(**resume_blob["cfg"])
+        # 过滤掉已删除/未知字段（如历史 ckpt 中的压缩配置 rho_*），兼容旧 ckpt resume。
+        _known_cfg = set(MJEPAConfig.__dataclass_fields__.keys())
+        cfg = MJEPAConfig(**{k: v for k, v in resume_blob["cfg"].items() if k in _known_cfg})
         # 命题 D 修复：纯损失标量不影响权重形状，resume 时显式重覆盖（旧 ckpt 的 cfg 里这些字段=0）。
         if args.psi_pooled_var_weight is not None:
             cfg.psi_pooled_var_weight = args.psi_pooled_var_weight
@@ -822,7 +735,7 @@ def main():
               f"| d={cfg.dim} d_hidden={cfg.width} "
           f"depth={cfg.depth} heads={cfg.heads} backbone={cfg.backbone} "
           f"frontend={cfg.image_frontend} image={cfg.image_size} patch={cfg.patch_size} "
-          f"latent_len={cfg.text_len} rho_compress={cfg.rho_compress} "
+          f"latent_len={cfg.text_len} "
           f"align={cfg.alignment_method} cross_mask={cfg.cross_mask} pac={cfg.pac_enabled} "
           f"psi={cfg.psi_enabled}")
 

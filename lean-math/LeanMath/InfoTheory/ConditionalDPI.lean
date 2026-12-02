@@ -47,14 +47,15 @@ lemma fiberMerge_proj_right {α β γ : Type*} [Fintype α] [Fintype β] [Fintyp
     fiberMerge (Prod.fst : (β × γ) → β) p = (fun q : α × β => ∑ c : γ, p (q.1, (q.2, c))) := by
   funext q
   dsimp only [fiberMerge]
-  have h : ∑ b : β, ∑ c : γ, (if b = q.2 then p (q.1, (b, c)) else 0) =
-      ∑ c : γ, p (q.1, (q.2, c)) := by
-    rw [Finset.sum_eq_single q.2]
-    · simp
-    · intro b' _ hne; simp [hne]
-    · simp
-  rw [← Finset.univ_product_univ, Finset.sum_product]
-  simpa using h
+  calc
+    (∑ b : β × γ, if Prod.fst b = q.2 then p (q.1, b) else 0)
+      = ∑ b : β, ∑ c : γ, (if b = q.2 then p (q.1, (b, c)) else 0) := by
+        rw [← Finset.univ_product_univ, Finset.sum_product] <;> rfl
+    _ = ∑ c : γ, p (q.1, (q.2, c)) := by
+        rw [Finset.sum_eq_single q.2]
+        · simp
+        · intro b' _ hne; simp [hne]
+        · simp
 
 /-- 消去右侧坐标使条件熵不降：`H(X | Y, C) ≤ H(X | Y)`。 -/
 lemma condEntropyYX_sum_out_right {α β γ : Type*} [Fintype α] [Fintype β] [Fintype γ]
@@ -210,16 +211,18 @@ lemma marg4_XZC_sum_one (p : α → β → γ → δ → ℝ)
       ∑ a : α, ∑ zd : γ × δ, marg4_XZC p (a, zd) := by
     rw [← Finset.univ_product_univ, Finset.sum_product] <;> rfl
   have h2 : ∑ a : α, ∑ zd : γ × δ, marg4_XZC p (a, zd) =
-      ∑ a : α, ∑ z : γ, ∑ c : δ, ∑ b : β, p a b z c := by
-    apply Finset.sum_congr rfl
-    intro a _
-    rw [← Finset.univ_product_univ, Finset.sum_product] <;> rfl
-  have h3 : ∑ a : α, ∑ z : γ, ∑ c : δ, ∑ b : β, p a b z c =
       ∑ a : α, ∑ b : β, ∑ z : γ, ∑ c : δ, p a b z c := by
     apply Finset.sum_congr rfl
     intro a _
-    rw [Finset.sum_comm, Finset.sum_comm]
-  rw [h1, h2, h3, hsum]
+    have ha : ∑ zd : γ × δ, marg4_XZC p (a, zd) = ∑ b : β, ∑ zd : γ × δ, p a b zd.1 zd.2 := by
+      dsimp only [marg4_XZC]
+      rw [Finset.sum_comm]
+    have hb : ∑ b : β, ∑ zd : γ × δ, p a b zd.1 zd.2 = ∑ b : β, ∑ z : γ, ∑ c : δ, p a b z c := by
+      apply Finset.sum_congr rfl
+      intro b _
+      rw [← Finset.univ_product_univ, Finset.sum_product] <;> rfl
+    rw [ha, hb]
+  rw [h1, h2, hsum]
 
 /-- `marg4_XZ` 与 `marg4_XZC` 消去 `C` 后的分布仅差求和顺序。 -/
 lemma marg4_XZ_eq_sum_out_C (p : α → β → γ → δ → ℝ) :
@@ -234,8 +237,8 @@ lemma hXZC_le_hXZ (p : α → β → γ → δ → ℝ)
     (hsum : ∑ a, ∑ b, ∑ z, ∑ c, p a b z c = 1) :
     hXZC p ≤ hXZ p := by
   have h := condEntropyYX_sum_out_right (marg4_XZC p) (marg4_XZC_nonneg p hp0) (marg4_XZC_sum_one p hp0 hsum)
-  rw [marg4_XZ_eq_sum_out_C p]
-  exact h
+  rw [← marg4_XZ_eq_sum_out_C p] at h
+  simpa [hXZC, hXZ] using h
 
 /-- `marg4_XYZ` 恰好是 `full4` 消去 `C`。 -/
 lemma marg4_XYZ_eq_sum_out_C (p : α → β → γ → δ → ℝ) :
@@ -249,8 +252,8 @@ lemma hXYZC_le_hXYZ (p : α → β → γ → δ → ℝ)
     (hsum : ∑ a, ∑ b, ∑ z, ∑ c, p a b z c = 1) :
     hXYZC p ≤ hXYZ p := by
   have h := condEntropyYX_sum_out_right (full4 p) (full4_nonneg p hp0) (full4_sum_one p hp0 hsum)
-  rw [marg4_XYZ_eq_sum_out_C p]
-  exact h
+  rw [← marg4_XYZ_eq_sum_out_C p] at h
+  simpa [hXYZC, hXYZ] using h
 
 /-- 链式法则：`I(X;Y|Z) − I(X;Y|Z,C) = I(X;C|Z) − I(X;C|Y,Z)`。纯代数。 -/
 lemma cond4_chain_rule (p : α → β → γ → δ → ℝ) :

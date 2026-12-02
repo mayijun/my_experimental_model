@@ -8,11 +8,8 @@ ea.Reload()
 tags = set(ea.Tags().get("scalars", []))
 
 want = ["train/loss", "train/z_std_img", "train/z_std_txt",
-        "train/health_s_img", "train/health_s_txt",
         "train/token_rank", "train/align", "train/align_gauss",
-        "train/align_ema_var", "train/rate", "train/rate_i", "train/rate_t",
-        "train/calib_align", "train/summary_align",
-        "train/lambda_rate_i", "train/lambda_rate_t", "train/grad_norm"]
+        "train/align_ema_var", "train/grad_norm"]
 
 data = {}
 for t in want:

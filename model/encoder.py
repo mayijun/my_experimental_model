@@ -11,7 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from .psco import associative_scan, associative_scan_mat
+from .psco import associative_scan
 
 
 def _ckpt(fn, *args, enabled, training):
@@ -222,170 +222,6 @@ def build_backbone(backbone, dim, heads, depth, mlp_ratio=4.0, attn_layers=2, gr
     return TransformerEncoder(dim, heads, depth, mlp_ratio, grad_checkpoint, residual_scale)
 
 
-class LinearMemory(nn.Module):
-    """delta rule 线性记忆（§2.6 创新编码的记忆 M）。
-
-    更新：M_t = M_{t-1} + β (v_t − M_{t-1} k_t) k_tᵀ；
-    冗余度 ρ_t = ‖v_t − M_{t-1} k_t‖²（写入前用旧记忆 M_{t-1} 预测 v_t）。
-    ρ≈0 表示该 token 已被记忆吸收、可丢；ρ 大表示不可预测、必须留。
-
-    D（head_dim）是冻结的单头记忆宽度，不随主干 hidden_dim 缩放（§2.6 GPU 并行）；
-    大型模型扩展靠加 head（多份独立 M），而非放大 D——放大 D 是 O(D²) 显存平方增长。
-
-    更新用矩阵仿射并行扫描（O(log L) 深度，精度优先路径）：M_t = M_{t-1} A_t + B_t，
-    复用 psco.associative_scan_mat。显存 O(B·L·D²)，D=64 冻结下可接受；
-    显存优先路径（DeltaNet chunked / WY 低秩，O(B·L·D)）仅记录不实现，D 需放大时再启用。
-    """
-
-    def __init__(self, dim, head_dim=64, beta=0.1):
-        super().__init__()
-        self.k_proj = nn.Linear(dim, head_dim, bias=False)
-        self.v_proj = nn.Linear(dim, head_dim, bias=False)
-        self.beta = beta
-
-    def forward(self, x):
-        # x: [B, L, dim] -> rho: [B, L]
-        k = F.normalize(self.k_proj(x), dim=-1)  # 归一化 k，保证 β‖k‖² 落稳定区间（β<2 收敛）
-        v = self.v_proj(x)
-        B, L, D = k.shape
-
-        # delta rule 矩阵仿射：M_t = M_{t-1} A_t + B_t，
-        #   A_t = I − β k_t k_tᵀ（对称满秩、对所有行共享），B_t = β v_t k_tᵀ（秩 1）。
-        kk = k.unsqueeze(-1) @ k.unsqueeze(-2)                      # [B, L, D, D]
-        A = torch.eye(D, device=x.device, dtype=x.dtype) - self.beta * kk
-        Bm = self.beta * v.unsqueeze(-1) @ k.unsqueeze(-2)          # [B, L, D, D]
-
-        # 矩阵仿射并行扫描（O(log L) 深度）：M_prefix[t] = M_{t+1}（含第 t+1 步写入）。
-        A_seq = A.transpose(0, 1).contiguous()                      # [L, B, D, D]
-        B_seq = Bm.transpose(0, 1).contiguous()
-        _, M_prefix, _ = associative_scan_mat(A_seq, B_seq)
-
-        # ρ_t = ‖v_t − M_{t-1} k_t‖²，M_{t-1} = M_prefix 左移一位（首位补零 = M_0 = 0）。
-        M_prev = torch.cat([torch.zeros_like(M_prefix[:1]), M_prefix[:-1]], dim=0)
-        y = torch.einsum("lbij,lbj->lbi", M_prev, k.transpose(0, 1))  # M_{t-1} k_t, [L, B, D]
-        rho = (v.transpose(0, 1) - y).pow(2).sum(-1).transpose(0, 1)  # [B, L]
-        return rho
-
-
-class CalibrationLayer(nn.Module):
-    """§2.11.1 方向 A：模态前端可逆仿射标定 C_m: u ↦ A_m u + b_m。
-
-    A_m = diag(a_{m,1},…,a_{m,H})，a_{m,j} = softplus(raw_j) + eps > 0（严格正定对角 ⇒ 可逆，
-    命题 A1：rank(A_m X) = rank(X)，标定本身不可能是塌缩因）。b_m 可学习偏置。
-    仿射映射处处 C^∞（命题 A2，保 Z 连续契约，不引入量化瓶颈）。逐特征 broadcast 乘法，
-    零额外访存、GPU/CPU 同构，tiny→大规模三档共用（§2.11.5）。
-    """
-
-    def __init__(self, dim, eps=1e-4):
-        super().__init__()
-        # softplus(0)=ln2≈0.69，起步 a≈0.7；训练中调整到使两模态方差谱对齐到 σ̄。
-        self.raw_scale = nn.Parameter(torch.zeros(dim))
-        self.bias = nn.Parameter(torch.zeros(dim))
-        self.eps = eps
-
-    def forward(self, x):
-        scale = F.softplus(self.raw_scale) + self.eps   # [H]，严格 > 0
-        return x * scale + self.bias
-
-
-class RhoCompressor(nn.Module):
-    """token 层 ρ 残差压缩（§2.6）：按冗余度 ρ 丢冗余、mask 填充保 L，附带比特门控 b_t。
-
-    keep_t = (ρ_t > ε_ρ) ∨ sink(t) ∨ force(t)，ε_ρ 用**相对阈值**（批内均值 + z·σ）：
-    ρ 的绝对量级随初始化/head_dim/beta 变化，绝对阈值无法先验标定。
-
-    b_t = clamp(a·(ρ−μ)/σ + c·ρ/μ, b_min, b_max)（§2.6 式 665）：
-      - surprisal (ρ−μ)/σ 代理 log(1/p(ρ))（ρ 偏离批内典型的标准化程度）；
-      - H(x|rest) 用 ρ/μ 代理（预测误差 ≥ 条件熵，§2.6「测差值、别估熵」，无 next-token LM）。
-
-    每个模态一个实例（私有 M）；多模态接入即新增一个实例，接口天然扩展。
-    """
-
-    def __init__(self, dim, head_dim=64, beta=0.1, eps_rho=0.0, eps_z=0.0,
-                 eps_keep=0.02, b_a=1.0, b_c=0.5, b_min=0.0, b_max=4.0,
-                 eps_keep_modal=0.0, kappa=0.0, s0=0.5):
-        super().__init__()
-        self.memory = LinearMemory(dim, head_dim, beta)
-        self.eps_rho = eps_rho    # 绝对阈值（0 禁用）
-        self.eps_z = eps_z        # 相对阈值 z-score
-        self.eps_keep = eps_keep  # ε 强制采样比例（token 级）
-        self.eps_keep_modal = eps_keep_modal  # §8.6 式 57 模态级保留下界 ε_m（0=关闭）
-        self.b_a = b_a
-        self.b_c = b_c
-        self.b_min = b_min
-        self.b_max = b_max
-        # §2.11.2 方向 B：Z 健康标量调制阈值的增益 κ 与健康阈值 s0（κ=0 = 旧行为，向后兼容）
-        self.kappa = kappa
-        self.s0 = s0
-
-    def forward(self, x, mask_token, active=True, health_s=None):
-        # x: [B, L, dim]; mask_token: [1, 1, dim] 或 [1, dim]
-        # 返回 (x_tilde, keep [B,L] bool, rho [B,L], b_t [B,L])
-        # active=False（§3.4.2 先写后压的 S1）：ρ 压缩休眠——不丢 token、不产生码率信号，
-        # 让主干 Z 先稳定；S2 起 active=True 才「压」（丢冗余 + 码率 warmup）。
-        if not active:
-            B, L, _ = x.shape
-            keep = torch.ones(B, L, dtype=torch.bool, device=x.device)
-            zeros = torch.zeros(B, L, device=x.device, dtype=x.dtype)
-            return x, keep, zeros, zeros
-        rho = self.memory(x)               # [B, L]
-
-        # —— 批内统计：ρ 经验分布的代理（无 next-token LM，用 ρ 自身做熵代理）——
-        mu = rho.mean()
-        sigma = rho.std().clamp_min(1e-6)
-
-        # —— 比特门控 b_t（§2.6 式 665）：码率信号「留几比特」——
-        surprisal = (rho - mu) / sigma       # 代理 log 1/p(ρ)
-        h_proxy = rho / (mu + 1e-6)          # 代理 H(x|rest)：ρ 相对背景倍数
-        b_t = torch.clamp(self.b_a * surprisal + self.b_c * h_proxy, self.b_min, self.b_max)
-
-        # —— keep_t：相对阈值（ρ 绝对量级不可先验，须用批内相对阈值）——
-        eps_rho = mu + self.eps_z * sigma
-        if self.eps_rho > 0:                 # 绝对阈值作为下限
-            eps_rho = torch.clamp_min(eps_rho, self.eps_rho)
-        # §2.11.2 方向 B：用滞后 Z 健康标量 s_m 调制阈值（κ=0 或 health_s=None = 旧行为）。
-        # 塌缩 (s_m<s0) ⇒ g=max(0,s0−s)>0 ⇒ 阈值下降 ⇒ keep 更易 ⇒ 保留更多携带变异的 token
-        # ⇒ s_m 回升（自限负反馈）；命题 B3 证反馈符号一致。keep 关于 ε 单调不增（命题 B2），
-        # 率失真 KKT 结构不变。ρ 仍只作用于 input token，Z 值域不变（命题 B1）。
-        if health_s is not None and self.kappa > 0:
-            g = torch.clamp(self.s0 - health_s, min=0.0)
-            eps_rho = eps_rho - self.kappa * g
-        keep = rho > eps_rho                # 冗余度大 = 不可预测 = 保留
-        keep[:, 0] = True                   # sink 保护：位置 0 不丢
-        if self.training and self.eps_keep > 0:
-            drop = ~keep
-            force = drop & (torch.rand_like(rho) < self.eps_keep)
-            keep = keep | force
-        if self.eps_keep_modal > 0:  # §8.6 式 57：模态层保留下界（防整模态被裁 → 模态饥饿）
-            keep = self._enforce_modal_keep(keep)
-        x_tilde = torch.where(keep.unsqueeze(-1), x, mask_token)
-        return x_tilde, keep, rho, b_t
-
-    def _enforce_modal_keep(self, keep):
-        """§8.6 式 57 模态级保留下界：keep.mean() < ε_m 时从 drop 中随机补足到 ε_m。
-
-        与 token 级 eps_keep（drop 内 ε 比例强制保留）不同，这里是**全模态 keep_ratio 的硬下界**：
-        跨模态 ρ 若把某模态信息判为「恒被其它模态覆盖」而整体裁掉，该模态前端梯度→0 → 编码器塌缩，
-        到推理时覆盖模态被遮挡即单点失效。补足到 ε_m 给「暂时冗余但结构必需」的通道留一条梯度通路。
-        """
-        cur = keep.float().mean()
-        if cur >= self.eps_keep_modal:
-            return keep
-        drop = ~keep
-        n_drop = int(drop.sum().item())
-        if n_drop == 0:
-            return keep
-        total = keep.numel()
-        n_need = int(math.ceil((self.eps_keep_modal - cur) * total))
-        n_need = min(n_need, n_drop)
-        if n_need <= 0:
-            return keep
-        drop_idx = drop.nonzero(as_tuple=False)            # [n_drop, 2]
-        perm = torch.randperm(n_drop, device=keep.device)[:n_need]
-        keep[drop_idx[perm, 0], drop_idx[perm, 1]] = True
-        return keep
-
-
 class SigLIP2Frontend(nn.Module):
     """LLaDA-V 视觉前端：冻结的 SigLIP-2 视觉编码器 + 可训练 MLP 投影（§2.2.7）。
 
@@ -439,12 +275,8 @@ class ImageEncoder(nn.Module):
     def __init__(self, image_size, patch_size, channels, dim, heads, depth,
                  mlp_ratio=4.0, hidden_dim=0, backbone="hybrid", attn_layers=2,
                  image_frontend="patch", siglip2_model="google/siglip2-base-patch16-224",
-                 freeze_vision=True, rho_compress=False, rho_head_dim=64,
-                 rho_beta=0.1, rho_eps=0.0, rho_eps_z=0.0, rho_eps_keep=0.02,
-                 rho_b_a=1.0, rho_b_c=0.5, rho_b_min=0.0, rho_b_max=4.0,
-                 rho_eps_keep_modal=0.0, grad_checkpoint=False, shared_encoder=None,
-                 readout_pool="mean", calib_enabled=False,
-                 rho_kappa=0.0, rho_s0=0.5):
+                 freeze_vision=True, grad_checkpoint=False, shared_encoder=None,
+                 readout_pool="mean"):
         super().__init__()
         hidden_dim = hidden_dim or dim
         self.frontend = image_frontend
@@ -471,34 +303,15 @@ class ImageEncoder(nn.Module):
         self.head = nn.Linear(hidden_dim, dim) if hidden_dim != dim else nn.Identity()
         # 读出池化（§2.2.8.1.2 命题 A）：attn 用可学习 query + SDPA 替代均值池化，恢复读出方差。
         self.attn_pool = AttnPool(dim) if readout_pool == "attn" else None
-        # token 层 ρ 压缩（§2.6）：私有记忆 M，图像模态一份。
-        self.rho_compressor = (
-            RhoCompressor(hidden_dim, rho_head_dim, rho_beta, rho_eps, rho_eps_z,
-                          rho_eps_keep, rho_b_a, rho_b_c, rho_b_min, rho_b_max,
-                          rho_eps_keep_modal, kappa=rho_kappa, s0=rho_s0)
-            if rho_compress else None
-        )
-        self.last_keep = None  # 供测试/可视化读取最近一次的 ρ 判据
-        self.last_rho = None
-        self.last_b = None     # 最近一次比特门控 b_t（码率信号）
         self.last_pooled = None  # 命题 D（§2.2.8.1.4）：最近一次归一化前 pooled [B,d]，供逃逸损失前移
-        # §2.11.1 方向 A：ρ 前模态专属可逆仿射标定（保秩、保 Z 连续）
-        self.calib = CalibrationLayer(hidden_dim) if calib_enabled else None
-        self.last_calib = None  # 最近一次标定后 tokens [B,L,H]（保留计算图，供方差谱匹配损失）
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
         nn.init.trunc_normal_(self.mask_token, std=0.02)
 
-    def forward(self, x, mask=None, rho_active=False, health_s=None):
+    def forward(self, x, mask=None):
         if self.frontend == "siglip2":
             tokens = self.patch_embed(x)  # [B,N,d_hidden]
         else:
             tokens = self.patch_embed(x).flatten(2).transpose(1, 2)  # [B,N,d_hidden]
-        if self.calib is not None:  # §2.11.1 方向 A：ρ 前可逆仿射标定（保秩、保 Z 连续）
-            tokens = self.calib(tokens)
-        self.last_calib = tokens  # 供 losses 读取标定后序列级方差谱（保留计算图）
-        if self.rho_compressor is not None:  # 先写后压：干净 tokens 上算 ρ 丢冗余，mask 填充保 L
-            tokens, self.last_keep, self.last_rho, self.last_b = self.rho_compressor(
-                tokens, self.mask_token, active=rho_active, health_s=health_s)
         if mask is not None:  # mask: [B,N] bool，True 处替换为 mask_token。
             tokens = torch.where(mask.unsqueeze(-1), self.mask_token, tokens)
         # B″-2：无 CLS，主干输入即纯 token + 位置编码；readout = L2 归一化的池化读出。
@@ -524,12 +337,8 @@ class TextEncoder(nn.Module):
 
     def __init__(self, vocab_size, max_len, dim, heads, depth,
                  mlp_ratio=4.0, hidden_dim=0, backbone="hybrid", attn_layers=2,
-                 rho_compress=False, rho_head_dim=64, rho_beta=0.1,
-                 rho_eps=0.0, rho_eps_z=0.0, rho_eps_keep=0.02,
-                 rho_b_a=1.0, rho_b_c=0.5, rho_b_min=0.0, rho_b_max=4.0,
-                 rho_eps_keep_modal=0.0, embed_factor=0, grad_checkpoint=False, shared_encoder=None,
-                 readout_pool="mean", calib_enabled=False,
-                 rho_kappa=0.0, rho_s0=0.5):
+                 embed_factor=0, grad_checkpoint=False, shared_encoder=None,
+                 readout_pool="mean"):
         super().__init__()
         hidden_dim = hidden_dim or dim
         # 词嵌入低秩分解（§2.2.7，ALBERT factorized embedding）：V×H → V×F + F×H。
@@ -543,7 +352,6 @@ class TextEncoder(nn.Module):
             self.embed_proj = None
         # B″-2（math.md §2.2.8.1）：移除 CLS，位置编码覆盖纯 token 序列（max_len）。
         self.pos_embed = nn.Parameter(torch.zeros(1, max_len, hidden_dim))
-        self.mask_embed = nn.Parameter(torch.zeros(1, 1, hidden_dim))  # ρ 压缩的 mask 填充
         self.encoder = (
             shared_encoder if shared_encoder is not None
             else build_backbone(backbone, hidden_dim, heads, depth, mlp_ratio, attn_layers, grad_checkpoint)
@@ -551,33 +359,13 @@ class TextEncoder(nn.Module):
         self.head = nn.Linear(hidden_dim, dim) if hidden_dim != dim else nn.Identity()
         # 读出池化（§2.2.8.1.2 命题 A）：attn 用可学习 query + SDPA 替代均值池化；pad 感知。
         self.attn_pool = AttnPool(dim) if readout_pool == "attn" else None
-        # token 层 ρ 压缩（§2.6）：私有记忆 M，文本模态一份。
-        self.rho_compressor = (
-            RhoCompressor(hidden_dim, rho_head_dim, rho_beta, rho_eps, rho_eps_z,
-                          rho_eps_keep, rho_b_a, rho_b_c, rho_b_min, rho_b_max,
-                          rho_eps_keep_modal, kappa=rho_kappa, s0=rho_s0)
-            if rho_compress else None
-        )
-        self.last_keep = None
-        self.last_rho = None
-        self.last_b = None
         self.last_pooled = None  # 命题 D（§2.2.8.1.4）：最近一次归一化前 pooled [B,d]，供逃逸损失前移
-        # §2.11.1 方向 A：ρ 前模态专属可逆仿射标定（保秩、保 Z 连续）
-        self.calib = CalibrationLayer(hidden_dim) if calib_enabled else None
-        self.last_calib = None  # 最近一次标定后 tokens [B,L,H]（保留计算图，供方差谱匹配损失）
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
-        nn.init.trunc_normal_(self.mask_embed, std=0.02)
 
-    def forward(self, ids, rho_active=False, pad_id=None, health_s=None):
+    def forward(self, ids, pad_id=None):
         x = self.embedding(ids)
         if self.embed_proj is not None:
             x = self.embed_proj(x)  # 低秩分解：F → H
-        if self.calib is not None:  # §2.11.1 方向 A：ρ 前可逆仿射标定（保秩、保 Z 连续）
-            x = self.calib(x)
-        self.last_calib = x  # 供 losses 读取标定后序列级方差谱（保留计算图）
-        if self.rho_compressor is not None:  # 先写后压：embedding 上算 ρ 丢冗余，mask 填充保 L
-            x, self.last_keep, self.last_rho, self.last_b = self.rho_compressor(
-                x, self.mask_embed, active=rho_active, health_s=health_s)
         # B″-2：无 CLS，主干输入即纯 token + 位置编码；readout = L2 归一化的（pad 感知）池化读出。
         # 命题 A（§2.2.8.1.2）：默认 mean-pool；readout_pool="attn" 时换可学习 query 注意力池化
         # （pad 感知：pad 位置经 attn_mask 屏蔽），恢复被 1/L 稀释的读出方差。

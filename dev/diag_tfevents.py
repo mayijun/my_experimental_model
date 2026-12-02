@@ -28,13 +28,11 @@ print(f"tags with data: {len(per_tag_last)}")
 
 key_tags = [
     "train/loss", "train/jepa", "train/recon_img", "train/recon_txt",
-    "train/align", "train/var", "train/cov", "train/rate", "train/rate_i",
-    "train/rate_t", "train/calib_align", "train/summary_align",
+    "train/align", "train/var", "train/cov",
     "train/align_gauss", "train/align_ema_var", "train/align_ema_v",
     "train/z_std_img", "train/z_std_txt", "train/pooled_std_img",
     "train/pooled_std_txt", "train/token_ipr_img", "train/token_ipr_txt",
-    "train/token_rank", "train/health_s_img", "train/health_s_txt",
-    "train/lambda_rate_i", "train/lambda_rate_t",
+    "train/token_rank",
     "train/grad_norm", "train/lr",
 ]
 print("\n=== key metrics (last value @ step) ===")

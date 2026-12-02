@@ -2,7 +2,7 @@
 
 > 潜空间是对世界规律的统一描述。图像、视频是「连续对连续」的高保真描述；**文字是同一潜空间的有损压缩——一份关于语义的摘要，而不是逐点重建。**
 
-当前实现：图像 + 文本两个模态，各自编码进同一个连续潜空间 $Z=\mathbb R^{L\times d}$，在 $Z$ 内做 JEPA 潜预测、跨模态对齐与双向解码。全程不量化 $Z$，有损只发生在 token 层的 ρ 压缩。
+当前实现：图像 + 文本两个模态，各自编码进同一个连续潜空间 $Z=\mathbb R^{L\times d}$，在 $Z$ 内做 JEPA 潜预测、跨模态对齐与双向解码。全程不量化 $Z$；token 层 ρ 压缩已于重构前整体移除（见 math.md §2.6 标注），当前为无损 token 管线。
 
 ---
 
@@ -24,7 +24,7 @@ data_prepare/    数据：语料 / 合成图文对 / 真实图文对 / tokenizer
   hf_datasets.py  HF datasets 流式图文对 + HF / LLaDA tokenizer
 model/           模型：编码器 → 共享潜空间 Z → 解码器
   config.py       MJEPAConfig / PRESETS / build_config
-  encoder.py      E^I、E^T；Transformer / SSM / hybrid 主干；SigLIP-2 前端；ρ 压缩
+  encoder.py      E^I、E^T；Transformer / SSM / hybrid 主干；SigLIP-2 前端（ρ 压缩已移除）
   representation.py  P_φ 潜预测器、交叉掩码预测器、目标编码器 EMA
   alignment.py    BYOL / DINO 对齐头
   decoder.py      R_I、g（共享双解码器）
@@ -50,7 +50,9 @@ evaluation/      评测
 
 ## 多模态架构：私有记忆 M + 共享主干 + 共享潜空间 Z
 
-每个模态走同一条「token 层 ρ 有损压缩 → 共享主干 → 共享潜空间 Z」管线（当前已接入图像、文本）：
+> **【实现已移除】** 下述「私有记忆 M + ρ 有损压缩」管线已于重构前从代码整体删除（见 math.md §2.6 / §2.11 标注），保留此处仅作历史归档；当前管线为「token → 共享主干 → 共享潜空间 Z」（无 M、无 ρ）。
+
+每个模态原本走同一条「token 层 ρ 有损压缩 → 共享主干 → 共享潜空间 Z」管线（曾接入图像、文本）：
 
 ```
 图像 x ─► M_图像(私有) ─► ρ ─► 丢/留 ─► x̃ ─► E(共享主干) ─┐
@@ -72,12 +74,12 @@ evaluation/      评测
 
 | 阶段 | 做什么 | 冻/训 | 目的 |
 |---|---|---|---|
-| S0 锚预训练 | 锚模态单模态 JEPA/重建 | 训 M + E + 解码器 | 建 Z 雏形、让 M 学会 ρ 判据 |
-| S1 增量对齐 | 逐个模态接入 | 冻 Z/E，训新前端+M+头 | 新模态挤进 Z，防灾难性遗忘 |
+| S0 锚预训练 | 锚模态单模态 JEPA/重建 | 训 E + 解码器 | 建 Z 雏形（原「训 M / 学 ρ 判据」随压缩已移除） |
+| S1 增量对齐 | 逐个模态接入 | 冻 Z/E，训新前端+头 | 新模态挤进 Z，防灾难性遗忘（原「训 M」随压缩已移除） |
 | S2 均衡软化 | 全模态联合 | 全放开，Z 低 lr | 均衡、纳新、防漂移 |
 | S3 收尾 | 微调 + 下游 | 全模态微调 | 收敛 |
 
-私有 M 需「先写后压」warmup：每模态接入先关 `rho_compress` 让主干学特征，再开让 M 学 ρ 判据。PAC 默认开启（`pac_enabled=True`），冒烟档可用 `--pac 0` 关闭。
+~~私有 M 需「先写后压」warmup~~（ρ 压缩已移除，无 M / 无 warmup）。PAC 默认开启（`pac_enabled=True`），冒烟档可用 `--pac 0` 关闭。
 
 ### 生成阶段（主训练 → Flow 阶段 → 自反馈，math.md §4.2(e)/§5）
 
@@ -98,7 +100,7 @@ evaluation/      评测
 - `--backbone transformer | mamba | hybrid`：短序列用注意力（SDPA，GPU 自动分派 FlashAttention），长序列切 SSM 或混合；`mamba` / `hybrid` 当前用内置对角 SSM（CPU 可跑），GPU 版 `mamba-ssm` 的接入方案见 [backbone-selection.md](backbone-selection.md)。
 - `PRESETS`：冒烟三档 `tiny` / `small` / `base`（CPU 可跑），中型 `0.3b` / `1b`，大规模 `3b` / `7b`；同一套模型定义与训练入口，只靠配置伸缩。
 - 图像前端 `--image-frontend patch | siglip2`：冒烟用单层卷积 patch，真实数据可用 SigLIP-2 + MLP（`hf` extra，冻结视觉塔）。
-- token 层 ρ 压缩（`--rho-compress`）默认关闭，开启后按相对阈值丢冗余并可选码率正则。
+- ~~token 层 ρ 压缩（`--rho-compress`）~~ 已于重构前移除（见 math.md §2.6 标注）。
 
 ---
 

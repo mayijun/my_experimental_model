@@ -27,44 +27,6 @@ class MJEPAConfig:
     image_frontend: str = "patch"
     siglip2_model: str = "google/siglip2-base-patch16-224"
     freeze_vision: bool = True  # 冻结 SigLIP-2 视觉编码器（LLaDA-V 默认冻结，只训 MLP 投影 + 主干）。
-    # token 层 ρ 残差压缩（§2.6 创新编码）：按冗余度 ρ=‖v−Mk‖² 丢冗余、mask 填充保 L。
-    # 每个模态一个私有记忆 M（接口预留多模态），冒烟默认关闭。
-    rho_compress: bool = False  # 是否启用 token 层 ρ 压缩。
-    rho_head_dim: int = 64      # 记忆 M 的 k/v 维度（冻结，不随 hidden_dim 缩放，§2.6）。
-    rho_beta: float = 0.1       # delta rule 写入率。
-    rho_eps: float = 0.0        # 绝对阈值（默认 0 禁用，改相对阈值 rho_eps_z）。
-    rho_eps_z: float = 0.5      # 相对阈值 z-score：ε_ρ = 批内均值 + z·σ（--rho-compress 开启时的默认行为；z=0.5 取自 math.md §2.6 建议扫描范围 {-0.5,0,0.5,1.0}，目标 keep∈[0.3,0.7]）。
-    rho_eps_keep: float = 0.02  # ε 强制采样比例（防「丢弃→学不到」自我强化退化）。
-    rho_eps_keep_modal: float = 0.0  # §8.6 式 57：每模态保留比例下界 ε_m（0=关闭；>0 时强制 keep.mean()≥ε_m，防「模态饥饿」整模态被裁）
-    # 比特门控 b_t = clamp(a·log(1/p(ρ)) + c·H(x|rest), b_min, b_max)（§2.6 式 665）
-    rho_b_a: float = 1.0        # surprisal 系数（ρ 的分布罕见度）。
-    rho_b_c: float = 0.5        # 条件熵代理系数（ρ 作 H 上界代理，§2.6「测差值别估熵」）。
-    rho_b_min: float = 0.0      # b_t clamp 下界。
-    rho_b_max: float = 4.0      # b_t clamp 上界。
-    rho_rate_weight: float = 0.1  # 码率正则权重 λ（§2.6 式 665，R+λD）；--rho-compress 开启时的默认值。课程 §3.4.2 在 t<curriculum_rho_start 时门控为 0，故默认权重不与「先写后压」冲突。
-
-    # —— §2.11 跨模态训练速率对齐：方向 A / B / C / D（默认全关 = 旧行为，向后兼容；Lean 已验证）——
-    # 方向 A（§2.11.1）：模态前端可逆仿射标定 C_m: u ↦ A_m u + b_m（A 对角正定 ⇒ 保秩，命题 A1/A2）
-    # + 序列级方差谱匹配到共享目标 σ̄（命题 A3 压缩两模态 Bures 距离）。A 是 B/C 的基础。
-    calib_enabled: bool = False        # 在 ρ 前插模态专属可逆仿射标定层
-    calib_var_weight: float = 0.0      # L_align-var = Σ_j [(σ̂_I,j−σ̄_j)² + (σ̂_T,j−σ̄_j)²] 权重；0=关闭
-    # 方向 B（§2.11.2）：Z 序列级健康标量 s_m 调制 ρ 阈值。澄清：ρ 只在 token 层有损，Z 从不丢弃；
-    # 这里用滞后 EMA 的 s_m 调制阈值 ε_ρ = μ + z·σ − κ·max(0, s0−s_m)，塌缩 ⇒ 少压缩（命题 B1/B2/B3）。
-    rho_health_enabled: bool = False   # 开关；关闭时 rho_health_kappa=0 也等价无调制（旧行为）
-    rho_health_kappa: float = 0.0      # 调制增益 κ_m；0=不调制（向后兼容）
-    rho_health_s0: float = 0.5         # 健康阈值 s0：s_m ≥ s0 不干预
-    rho_health_ema: float = 0.1        # s_m 的 EMA 系数（滞后反馈环；诚实边界：不保证收敛速率）
-    # 方向 C（§2.11.3）：per-modality 码率权重 λ_m。共享单 λ 一般无法同时命中两模态紧约束
-    # （命题 C1）；可分问题块对角 KKT（命题 C2）。−1 = 回退到共享 rho_rate_weight（向后兼容）。
-    rho_rate_weight_i: float = -1.0    # 图像码率权重 λ_I
-    rho_rate_weight_t: float = -1.0    # 文本码率权重 λ_T
-    rho_rate_adaptive: bool = False    # 自适应投影超梯度上升 λ_m ← max(0, λ_m + η_m(R_m − R*_m))（命题 C3）
-    rho_rate_lr: float = 0.01          # 自适应步长 η_m
-    rho_rate_target_i: float = 1.0     # 图像目标码率 R*_I
-    rho_rate_target_t: float = 0.5     # 文本目标码率 R*_T（文本失真地板更低，§2.4）
-    # 方向 D（§2.11.4）：共享序列级摘要 Ŵ_m = [μ_m; σ_m]（沿 L 聚合，B 稳健）为公共坐标；
-    # 跨模态 Ŵ 方差谱对齐 = "两模态在 Ŵ 边缘对齐"（命题 A3 在 z 空间的合拢）。0=关闭。
-    summary_align_weight: float = 0.0
     ema_decay: float = 0.99    # 目标编码器的 EMA 系数 μ。
     mask_ratio: float = 0.5    # JEPA 掩码比例。
     temperature: float = 0.07  # InfoNCE 温度。
@@ -214,7 +176,6 @@ class MJEPAConfig:
     curriculum_enabled: bool = True        # 总开关；False ⇒ 所有门控旁路（向后兼容）
     curriculum_s1_end: float = 0.45        # S1→S2 边界（归一化步数）：S1 只写/建 Z
     curriculum_s3_start: float = 0.55      # S3 起始（归一化步数）：Ψ 改端 L_consist/L_gen 从 0 拉起
-    curriculum_rho_start: float = 0.45     # 码率损失 warmup 结束点：t<该点时 rho_rate_weight 门控为 0
     flow_in_pretrain: bool = False         # 主预训是否计算 flow 损失；False ⇒ Flow 仅在冻结 E 的 train_flow_stage
     curriculum_psi_read_scale: float = 0.3 # S1/S2 期间 Ψ 读端「薄接口」（readout/stop）权重缩放（学拟合 Z 的头，先薄接入）
     curriculum_psi_reg_scale: float = 1.0  # S1/S2 期间 Ψ 纯正则（var/h_var/h_cov）权重缩放：固定阈值、目标不漂移、无需薄接入，给全权重

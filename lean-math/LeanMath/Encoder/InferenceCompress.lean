@@ -1,4 +1,7 @@
 /-
+⚠️ 实现已移除（ARCHIVED）：本文件形式化的推理路径压缩（§2.6.1）对应的 Python 实现已于重构前
+   从 model/ 整体删除（见 math.md §2.6 标注）。证明保留为归档数学，供未来设计参考。
+
 对应 math.md §2.6.1：推理路径关闭 ρ 压缩的数学契约。
 
 背景：当前 `model/encoder.py` 的 `VisionEncoder.forward` / `TextEncoder.forward` 把

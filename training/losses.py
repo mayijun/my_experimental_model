@@ -141,18 +141,6 @@ def gram_anchor_loss(z_student, z_teacher, max_tokens=0):
     return F.mse_loss(gs, gg)
 
 
-def rate_loss(b):
-    """码率正则（§2.6 式 665）：b_t 的均值 = 每 token 平均码率预算 R。
-
-    最小化 R 即「用更少比特装下同样信息」，与重建失真构成率失真权衡 R+λD；
-    梯度经 b_t → ρ → 记忆投影 (k_proj, v_proj) 回传，使记忆学得更会吸收冗余（ρ↓）。
-    b 为 None（未启用 ρ 压缩）时返回 None，由调用方置零。
-    """
-    if b is None:
-        return None
-    return b.mean()
-
-
 def info_nce(zi, zt, temperature):
     """对称 InfoNCE：图像 [CLS] 与文本 [CLS] 的软对齐。"""
     zi = F.normalize(zi, dim=-1)
@@ -268,11 +256,10 @@ def curriculum_gates(step, total_steps, cfg):
       - psi_change（L_consist/L_gen）：t<s3_start 时为 0（Z_tgt 未平稳，改端无稳定最优解）；
       - psi_read（readout/stop）：S1/S2 低权重 curriculum_psi_read_scale（学拟合 Z 的头，薄接口先接入）；
       - psi_reg（var/h_var/h_cov）：S1/S2 权重 curriculum_psi_reg_scale（纯正则、固定阈值、目标不漂移，无需薄接入）；
-      - rate：t<rho_start 时码率损失权重 0（前端/主干未平稳时 ρ 记忆不适定，warmup）；
       - anchor/new：PAC p_anchor 缩放锚/新模态损失权重（损失权重门控近似单模态投喂，见 README 问题 14）。
     """
     if not cfg.curriculum_enabled:
-        return dict(flow=1.0, psi_read=1.0, psi_reg=1.0, psi_change=1.0, rate=1.0,
+        return dict(flow=1.0, psi_read=1.0, psi_reg=1.0, psi_change=1.0,
                     anchor=1.0, new=1.0, score_anchor=1.0)
     if step is None or total_steps is None:
         t = 1.0  # 评估/缺步数：按已收敛处理，不门控
@@ -283,7 +270,6 @@ def curriculum_gates(step, total_steps, cfg):
     psi_read = cfg.curriculum_psi_read_scale if before_s3 else 1.0
     psi_reg = cfg.curriculum_psi_reg_scale if before_s3 else 1.0
     psi_change = 0.0 if before_s3 else cfg.curriculum_psi_change_scale
-    rate_gate = 0.0 if t < cfg.curriculum_rho_start else 1.0
     # score_anchor（EBReg encoder 反塌缩）依赖 DSM score 头预热 + Z 建立：score 头零初始化时
     # s=0，‖z+s‖² 会把 z 拉向 0（加剧塌缩），故 S1 阶段（先写/建 Z）门控为 0，S2 起启用。
     score_anchor_gate = 0.0 if t < cfg.curriculum_s1_end else 1.0
@@ -297,7 +283,7 @@ def curriculum_gates(step, total_steps, cfg):
     else:
         anchor_gate = new_gate = 1.0
     return dict(flow=flow_gate, psi_read=psi_read, psi_reg=psi_reg, psi_change=psi_change,
-                rate=rate_gate, anchor=anchor_gate, new=new_gate, score_anchor=score_anchor_gate)
+                anchor=anchor_gate, new=new_gate, score_anchor=score_anchor_gate)
 
 
 def align_weight_schedule(step, cfg):
@@ -399,58 +385,33 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     # —— 课程门控（§3.4.2）：上游 ε-平稳前下游目标权重置 0；curriculum_enabled=False 时全 1 ——
     gates = curriculum_gates(step, total_steps, cfg)
     anchor_is_img = cfg.anchor_modality == "image"
-    # §3.4.2 先写后压：S1（t<curriculum_rho_start）时 ρ 压缩休眠（不丢 token、不产生码率信号），
-    # S2 起激活（丢 token + 码率 warmup）。curriculum_enabled=False 时 gates["rate"]=1 → 恒激活（旧行为）。
-    rho_active = gates["rate"] > 0.0
-
-    # §2.11.2 方向 B：本步用「上一步 EMA 的 s_m」调制 ρ 阈值（滞后反馈，诚实处理循环依赖）。
-    # clone：buffer 在本步末尾会被 EMA 原地更新，读取副本避免 autograd 版本冲突；
-    # 且 health_s 是统计反馈信号（命题 B3），不参与 θ 反传，detach 正确。
-    hi = model.health_s_img.detach().clone() if cfg.rho_health_enabled else None
-    ht = model.health_s_txt.detach().clone() if cfg.rho_health_enabled else None
 
     # —— 编码（在线，干净 + 掩码）——
-    img_cls, img_tokens = model.image_online(img, rho_active=rho_active, health_s=hi)
-    txt_cls, txt_tokens = model.text_online(txt, rho_active=rho_active, pad_id=pad_id, health_s=ht)
+    img_cls, img_tokens = model.image_online(img)
+    txt_cls, txt_tokens = model.text_online(txt, pad_id=pad_id)
     # 命题 D 修复 1（§2.2.8.1.4）：捕获归一化前 pooled——必须在下方掩码 forward 覆盖
     # last_pooled 之前取，逃逸损失前移需 clean 输入的 pooled（保留计算图，不 detach）。
     img_pooled = model.image_online.last_pooled
     txt_pooled = model.text_online.last_pooled
-    # 码率信号 b_t（§2.6 式 665）：取自在线编码器干净输入，表示编码完整输入所需码率。
-    # 必须在掩码 forward（下面）覆盖 last_b 之前捕获。
-    img_b = model.image_online.last_b
-    txt_b = model.text_online.last_b
-    # §2.11.1 方向 A：捕获标定后 tokens（下方掩码 forward 会覆盖 last_calib），供方差谱匹配损失。
-    calib_img = getattr(model.image_online, "last_calib", None)
-    calib_txt = getattr(model.text_online, "last_calib", None)
-    # §2.11.2 方向 B：用本步干净 z 算 s_m = (1/d)Σ_j std_ℓ(z)，EMA 回写 buffer 供下一步调制。
-    # detach 切断 s_m→ρ 阈值的梯度环（命题 B3 诚实：反馈是统计通路，不参与 θ 反传）。
-    if cfg.rho_health_enabled:
-        with torch.no_grad():
-            s_img = img_tokens.detach().std(dim=1).mean()   # [B,L,d] → std over L → 标量
-            s_txt = txt_tokens.detach().std(dim=1).mean()
-            tau = cfg.rho_health_ema
-            model.health_s_img.mul_(1.0 - tau).add_(tau * s_img)
-            model.health_s_txt.mul_(1.0 - tau).add_(tau * s_txt)
 
     img_mask = (
         block_mask_patches(batch, cfg.n_patches, cfg.mask_ratio, device, cfg.block_mask_num)
         if cfg.block_mask else mask_patches(batch, cfg.n_patches, cfg.mask_ratio, device)
     )
     txt_masked = mask_text(txt, mask_id, cfg.mask_ratio, device)
-    _, img_ctx = model.image_online(img, mask=img_mask, rho_active=rho_active, health_s=hi)
-    _, txt_ctx = model.text_online(txt_masked, rho_active=rho_active, pad_id=pad_id, health_s=ht)
+    _, img_ctx = model.image_online(img, mask=img_mask)
+    _, txt_ctx = model.text_online(txt_masked, pad_id=pad_id)
 
     # —— 目标（EMA、无梯度）——
     with torch.no_grad():
-        _, img_tgt = model.image_target(img, rho_active=rho_active, health_s=hi)
-        _, txt_tgt = model.text_target(txt, rho_active=rho_active, pad_id=pad_id, health_s=ht)
+        _, img_tgt = model.image_target(img)
+        _, txt_tgt = model.text_target(txt, pad_id=pad_id)
         pool_img_tgt = img_tgt.mean(dim=1)
         pool_txt_tgt = txt_tgt.mean(dim=1)
         # 冻结锚点 f₀（§2.2.4(d)）：cls_readout 与 Gram-anchoring 的不漂移目标
         if getattr(model, "anchor_image", None) is not None:
-            _, img_anchor = model.anchor_image(img, rho_active=False)
-            _, txt_anchor = model.anchor_text(txt, rho_active=False, pad_id=pad_id)
+            _, img_anchor = model.anchor_image(img)
+            _, txt_anchor = model.anchor_text(txt, pad_id=pad_id)
         else:
             img_anchor, txt_anchor = img_tgt, txt_tgt
         pool_img_anchor = img_anchor.mean(dim=1)
@@ -565,34 +526,6 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     if cfg.alignment_method == "dinov3" and getattr(model, "anchor_image", None) is not None:
         gram_i = gram_anchor_loss(img_tokens, img_anchor, cfg.gram_max_tokens)
         gram_t = gram_anchor_loss(txt_tokens, txt_anchor, cfg.gram_max_tokens)
-    # §2.11.3 方向 C：码率拆为 per-modality（命题 C1：共享单 λ 一般无法同时命中两模态紧约束）。
-    rate = torch.zeros((), device=device)
-    rate_i = torch.zeros((), device=device)
-    rate_t = torch.zeros((), device=device)
-    if cfg.rho_compress and img_b is not None and txt_b is not None:
-        rate_i = img_b.mean()
-        rate_t = txt_b.mean()
-        rate = 0.5 * (rate_i + rate_t)   # 聚合保留供诊断/旧 parts 键
-
-    # §2.11.1 方向 A：两模态标定后方差谱匹配到共享几何均值 σ̄（命题 A3 压缩 Bures 距离）。
-    # σ̂^(m)_j = std_ℓ([C_m(u_m)]_{:,j}) 沿序列 L 取，B 稳健（L≫d，单样本满秩可估）。
-    calib_align = torch.zeros((), device=device)
-    if cfg.calib_enabled and cfg.calib_var_weight > 0 and calib_img is not None and calib_txt is not None:
-        si = calib_img.std(dim=1).mean(0)          # [H]
-        st = calib_txt.std(dim=1).mean(0)          # [H]
-        sbar = torch.sqrt(si.detach() * st.detach() + 1e-8)   # σ̄ 共享目标（detach 稳定训练）
-        calib_align = ((si - sbar) ** 2).mean() + ((st - sbar) ** 2).mean()
-
-    # §2.11.4 方向 D：共享摘要 Ŵ_m = [μ_m; σ_m] 的跨模态方差谱对齐（两模态在 Ŵ 边缘对齐）。
-    # 这里取 Ŵ 的 σ 分量（沿 L 聚合，B 稳健），目标 = 两模态几何均值（detach）；使 img/txt 的
-    # z 空间方差谱互相靠拢，是 A 在 z 空间的合拢。默认 0 关闭，开启时才产生训练信号。
-    summary_align = torch.zeros((), device=device)
-    if cfg.summary_align_weight > 0:
-        wi = img_tokens.std(dim=1).mean(0)
-        wt = txt_tokens.std(dim=1).mean(0)
-        wbar = torch.sqrt(wi.detach() * wt.detach() + 1e-8)
-        summary_align = ((wi - wbar) ** 2).mean() + ((wt - wbar) ** 2).mean()
-
     # —— 交叉掩码（§3.2 式 18）：本模态剩余 + 其他模态联合预测被掩部分，防模态坍缩 ——
     cross_pred_i = torch.zeros((), device=device)
     cross_pred_t = torch.zeros((), device=device)
@@ -603,8 +536,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         )
         cm_img_mask = mask_patches(batch, cfg.n_patches, cm_ratio, device)
         cm_txt_masked = mask_text(txt, mask_id, cm_ratio, device)
-        _, cm_img_ctx = model.image_online(img, mask=cm_img_mask, rho_active=rho_active, health_s=hi)
-        _, cm_txt_ctx = model.text_online(cm_txt_masked, rho_active=rho_active, pad_id=pad_id, health_s=ht)
+        _, cm_img_ctx = model.image_online(img, mask=cm_img_mask)
+        _, cm_txt_ctx = model.text_online(cm_txt_masked, pad_id=pad_id)
         cm_pred_img, cm_pred_txt = model.cross_mask_predictor(cm_img_ctx, cm_txt_ctx)
         cross_pred_i = cosine_loss(cm_pred_img, img_tgt)
         cross_pred_t = cosine_loss(cm_pred_txt, txt_tgt)
@@ -700,17 +633,6 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     model._ac_buf_tok_i = tok_buf_i + [img_tok_flat.detach()]
     model._ac_buf_tok_t = tok_buf_t + [txt_tok_flat.detach()]
 
-    # §2.11.3 方向 C：解析 per-modality 码率权重 λ_m（自适应从 buffer 读；否则静态 cfg，
-    # −1 回退共享 rho_rate_weight 保持向后兼容）。
-    if cfg.rho_rate_adaptive:
-        # λ_m 是拉格朗日乘子：θ 步内固定，由末尾的对偶上升单独更新 ⇒ detach 不进 θ 梯度图。
-        # clone 与 health_s 同理：末尾 .add_().clamp_() 会改 buffer 版本，图里必须用独立副本。
-        lam_i = model.lambda_rate_i.detach().clone()
-        lam_t = model.lambda_rate_t.detach().clone()
-    else:
-        lam_i = cfg.rho_rate_weight_i if cfg.rho_rate_weight_i >= 0 else cfg.rho_rate_weight
-        lam_t = cfg.rho_rate_weight_t if cfg.rho_rate_weight_t >= 0 else cfg.rho_rate_weight
-
     # —— 组装总损失：PAC 模态门控（mscale）× 课程阶段门控（gates）——
     total = (
         cfg.jepa_weight * mscale(jepa_i, jepa_t)
@@ -728,9 +650,6 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + cfg.pair_readout_align_weight * pair_readout_align
         + cfg.gram_anchor_weight * mscale(gram_i, gram_t)
         + cfg.cls_readout_weight * mscale(cls_readout_i, cls_readout_t)
-        + lam_i * rate_i * gates["rate"] + lam_t * rate_t * gates["rate"]
-        + cfg.calib_var_weight * calib_align
-        + cfg.summary_align_weight * summary_align
         + cfg.cross_mask_weight * mscale(cross_pred_i, cross_pred_t)
         + cfg.psi_readout_weight * mscale(psi_readout_i, psi_readout_t) * gates["psi_read"]
         + cfg.psi_stop_weight * mscale(psi_stop_i, psi_stop_t) * gates["psi_read"]
@@ -751,9 +670,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     parts = {
         "jepa": jepa_i + jepa_t, "recon_img": recon_img_self, "recon_txt": recon_txt_self,
         "cross_img": recon_img_cross, "cross_txt": recon_txt_cross,
-        "align": align, "var": var_i + var_t, "cov": cov_i + cov_t, "rate": rate,
-        "rate_i": rate_i, "rate_t": rate_t,
-        "calib_align": calib_align, "summary_align": summary_align,
+        "align": align, "var": var_i + var_t, "cov": cov_i + cov_t,
         "align_var": align_var, "align_cov": align_cov,
         "align_gauss": align_gauss, "align_ema_var": align_ema_var, "align_unif": align_unif,
         "readout_unif": readout_unif,
@@ -781,26 +698,10 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
 
     # —— 诊断统计（不参与反传，仅 TensorBoard 观测；验证 math.md 核心命题是否成立）——
     stats = {}
-    # 1) ρ 压缩实际保留率：验证「压缩率随记忆容量自动平衡」是否发生。
-    #    rate 下降但 keep_ratio 不变 ⇒ 码率正则在空转（记忆没学会吸收冗余）。
-    if cfg.rho_compress:
-        ik = getattr(model.image_online, "last_keep", None)
-        tk = getattr(model.text_online, "last_keep", None)
-        if ik is not None:
-            stats["keep_ratio_img"] = ik.float().mean().detach()
-        if tk is not None:
-            stats["keep_ratio_txt"] = tk.float().mean().detach()
-    # 2) 潜空间健康度：var loss 只惩罚 std<1，这里记录实际 std 与均值幅度，
+    # 1) 潜空间健康度：var loss 只惩罚 std<1，这里记录实际 std 与均值幅度，
     #    第一时间发现维度塌缩（std→0）或均值漂移（|mean| 塌到 0），不等 loss 发散。
     stats["z_std_img"] = img_tokens.detach().std(dim=(0, 1)).mean()
     stats["z_std_txt"] = txt_tokens.detach().std(dim=(0, 1)).mean()
-    # §2.11 诊断：B 的滞后健康标量 s_m、C 的自适应 λ_m（TensorBoard 观测反馈环是否按预期工作）。
-    if cfg.rho_health_enabled:
-        stats["health_s_img"] = model.health_s_img.detach()
-        stats["health_s_txt"] = model.health_s_txt.detach()
-    if cfg.rho_rate_adaptive:
-        stats["lambda_rate_i"] = model.lambda_rate_i.detach()
-        stats["lambda_rate_t"] = model.lambda_rate_t.detach()
     stats["z_mean_img"] = img_tokens.detach().abs().mean()
     stats["z_mean_txt"] = txt_tokens.detach().abs().mean()
     # 3) 跨模态对齐强度（非 loss）：proj 空间配对余弦均值，直观判断软对齐是否收敛。
@@ -850,19 +751,5 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         stats["token_ipr_txt"] = token_rank_t.detach()
         stats["token_ipr_img_raw_b2"] = token_rank_loss(img_tokens.detach())
         stats["token_ipr_txt_raw_b2"] = token_rank_loss(txt_tokens.detach())
-
-    # §2.11.3 命题 C3：自适应投影超梯度上升 λ_m ← max(0, λ_m + η_m(R_m − R*_m))。
-    # 用本步的 R_m 更新，下一步生效（一步滞后对偶上升；与 B 的滞后反馈同构，稳定）。
-    # 仅在 rho 激活（gates["rate"]>0）时更新：S1 休眠期 RhoCompressor 返回 b_t=0 占位
-    # （encoder.py active=False 分支），并非真实码率；若据此更新会把 (0−R*)<0 的假信号
-    # 灌进对偶上升，λ 每步 −η·R* 单调被夹到 0，S2 开门后 C 失效。门控后 S1 冻结 λ 于初值，
-    # S2 起才对真实 R_m 做上升——使代码与命题 C3（R_m 为真实码率）的前提一致。
-    if (cfg.rho_rate_adaptive and cfg.rho_compress
-            and img_b is not None and txt_b is not None
-            and gates["rate"] > 0.0):
-        with torch.no_grad():
-            eta = cfg.rho_rate_lr
-            model.lambda_rate_i.add_(eta * (rate_i.detach() - cfg.rho_rate_target_i)).clamp_(min=0)
-            model.lambda_rate_t.add_(eta * (rate_t.detach() - cfg.rho_rate_target_t)).clamp_(min=0)
 
     return total, parts, stats
