@@ -2,7 +2,7 @@
 
 > **范围**：解码器 $D\in\{R_I,g\}$，把共享潜变量 $Z\in\mathbb R^{L\times d}$ 渲回各模态（图像 $R_I$ / 文本 $g$）。与 [backbone-selection.md](backbone-selection.md)（编码主干选型）平行，本文只做「选型 + 备选方案记录」，不改代码。
 >
-> 契约基线（不可违背）：[math.md](math.md) §2.6「$Z$ 全程连续、不量化」、§4.2(c)「确定性编码器下 ELBO 不成立（不加 VAE KL）」、§4.2(a)「读出头线性打分、不 weight tying」、三档同构可伸缩。
+> 契约基线（不可违背）：[math.md](../math.md) §2.6「$Z$ 全程连续、不量化」、§4.2(c)「确定性编码器下 ELBO 不成立（不加 VAE KL）」、§4.2(a)「读出头线性打分、不 weight tying」、三档同构可伸缩。
 
 ## 1. 现状
 

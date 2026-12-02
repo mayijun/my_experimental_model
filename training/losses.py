@@ -765,6 +765,17 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
 
     # —— 诊断统计（不参与反传，仅 TensorBoard 观测；验证 math.md 核心命题是否成立）——
     stats = {}
+    # 0) 课程门控系数（§3.4.2）：直接观测各目标是否被按预期门控——S1/S2 时
+    #    psi_change=0、主预训 flow=0、score_anchor 在 score_anchor_start 前为 0。
+    #    此前只能从乘 gate 后的损失曲线间接推断，gate 自身不可见，课程 bug 难定位。
+    stats["gate_flow"] = float(gates["flow"])
+    stats["gate_psi_read"] = float(gates["psi_read"])
+    stats["gate_psi_reg"] = float(gates["psi_reg"])
+    stats["gate_psi_change"] = float(gates["psi_change"])
+    stats["gate_score_anchor"] = float(gates["score_anchor"])
+    if cfg.pac_enabled:
+        stats["gate_anchor"] = float(gates["anchor"])
+        stats["gate_new"] = float(gates["new"])
     # 1) 潜空间健康度：var loss 只惩罚 std<1，这里记录实际 std 与均值幅度，
     #    第一时间发现维度塌缩（std→0）或均值漂移（|mean| 塌到 0），不等 loss 发散。
     stats["z_std_img"] = img_tokens.detach().std(dim=(0, 1)).mean()
@@ -822,5 +833,16 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         stats["token_ipr_txt"] = token_rank_t.detach()
         stats["token_ipr_img_raw_b2"] = token_rank_loss(img_tokens.detach())
         stats["token_ipr_txt_raw_b2"] = token_rank_loss(txt_tokens.detach())
+
+    # 7) 累积记忆 M̄ 健康诊断（§2.2.14.11 Adapt-M5）：def_m=slow 方差赤字（塌缩→大）、
+    #    Δ_m=fast−slow 漂移（塌缩 onset→负）。逐 (modality, space) 记录，冷启动无数据时跳过。
+    if hasattr(model, "memory_bank"):
+        for mod in ("image", "text"):
+            for space in ("token", "h", "align", "pooled"):
+                diag = model.memory_bank.health_diagnostics(mod, space)
+                if diag is not None:
+                    def_m, delta_m = diag
+                    stats[f"mbar_def_{mod}_{space}"] = float(def_m)
+                    stats[f"mbar_delta_{mod}_{space}"] = float(delta_m)
 
     return total, parts, stats

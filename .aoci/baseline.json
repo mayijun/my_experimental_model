@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-23T03:17:17Z",
-  "updated_at": "2026-12-02T11:17:56Z",
+  "updated_at": "2026-12-02T11:44:49Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -41,9 +41,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "e7b3bc5456063491170653d4b9b3ca9c0a6e990c463d7f40b350134ff56b7380",
-      "size": 66087,
-      "normalized_sha256": "e7b3bc5456063491170653d4b9b3ca9c0a6e990c463d7f40b350134ff56b7380"
+      "sha256": "6df97cc97a98da91142ed0c0dbedd609f141ded86b0bb6de9cedff19fc770ef0",
+      "size": 66119,
+      "normalized_sha256": "6df97cc97a98da91142ed0c0dbedd609f141ded86b0bb6de9cedff19fc770ef0"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -320,6 +320,24 @@
       "sha256": "4e378f7adbc8a5ad265c21b53a5d74c63e27996362fa43fd8b4fcddf1be24552",
       "size": 6004,
       "normalized_sha256": "4e378f7adbc8a5ad265c21b53a5d74c63e27996362fa43fd8b4fcddf1be24552"
+    },
+    "docs/backbone-selection.md": {
+      "role": "index",
+      "sha256": "fc85ff258ade1ea1c89d7d26c5616533a3c09e17f5fa4ed0cdb398df6fea3c70",
+      "size": 14665,
+      "normalized_sha256": "fc85ff258ade1ea1c89d7d26c5616533a3c09e17f5fa4ed0cdb398df6fea3c70"
+    },
+    "docs/decoder-selection.md": {
+      "role": "index",
+      "sha256": "8175771da3f8164f3fa857a1ff77b3e2de1a9ab7c819cc5d9cd9e9e7ed82fe93",
+      "size": 2848,
+      "normalized_sha256": "8175771da3f8164f3fa857a1ff77b3e2de1a9ab7c819cc5d9cd9e9e7ed82fe93"
+    },
+    "docs/streaming-feedback-archive.md": {
+      "role": "index",
+      "sha256": "b706fd952418f9bceec297a2e6953e4170e57e5b56dff247938b992c7477bee4",
+      "size": 6402,
+      "normalized_sha256": "b706fd952418f9bceec297a2e6953e4170e57e5b56dff247938b992c7477bee4"
     },
     "download_full.py": {
       "role": "index",

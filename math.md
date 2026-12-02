@@ -20,7 +20,7 @@
 | $D_{\mathrm{KL}}(p\,\|\,q)$ | KL 散度（相对熵）$=\sum_x p_x\log_2\frac{p_x}{q_x}$（离散），$\int p\log_2\frac p q$（连续） | §3.5/§4/§5；$p\ll q$ 时有限，否则 $+\infty$ |
 | $\mu$ | EMA 衰减系数 | `ema_decay=0.99`，[config.py](file:///home/simon-ma/JEPA/model/config.py) 的 `MJEPAConfig` |
 | $L$ | 潜序列长度（硬对齐要求两模态同长） | `text_len = n_patches = (image_size/patch_size)^2`，随规模伸缩；冒烟 tiny/small 为 16 |
-| $d$ | 潜空间维度 | `dim`，随规模伸缩；冒烟 tiny=64/small=128，大规模按 §2.2.7 的 $r=8$ 解耦 |
+| $d$ | 潜空间维度 | `dim`，随规模伸缩；冒烟 tiny=64/small=128，大规模按 §2.2.7 的 $r=4$ 解耦（冲生成，代码 `PRESETS` 采用；$r\in[4,16]$ 可调） |
 | $\mathcal{V}$ | 输出词表 | 冒烟用字符级 `CharTokenizer`（[synthetic.py](file:///home/simon-ma/JEPA/data_prepare/synthetic.py)）；大模型接现成 tokenizer（LLaDA 等，见 §2.2.7） |
 | $z_0, z_1, z_t$ | 噪声、干净潜变量、时刻 $t$ 插值 | `noise`, `target`, `z_t` |
 | $u_t$ | 真实速度场 | `velocity_target` |
@@ -188,7 +188,7 @@
 
 ## 1. 架构总览：端到端四阶段流水线
 
-先明确整篇文档论证的是什么：一个把「多模态输入 → 共享世界表征 → 表征内对齐与推理 → 多模态输出 → 自反馈修正」串成闭环的世界模型，本文当前只实现并验证其中的**文本通道**。
+先明确整篇文档论证的是什么：一个把「多模态输入 → 共享世界表征 → 表征内对齐与推理 → 多模态输出 → 自反馈修正」串成闭环的世界模型，本文当前已实现并验证其中的**图像 + 文本**两个模态通道（视频 / 语音 / 机器人等通道为规划，见 plan P6/P7）。
 
 四个阶段：
 
@@ -278,16 +278,16 @@ flowchart TB
 1. 对图像/文本施加掩码得到上下文（图像换 `mask_token`、文本换 `mask_id`），在线编码器给出上下文表示 $c$，目标编码器（`no_grad`）给出干净目标表示 $z_y$；
 2. 模态各自的预测器 $\hat z=P_\phi(c)$，用 $1-\cos(\hat z,z_y)$ 训练；
 3. 解码器重建本模态输入（图像 MSE、文本交叉熵），并做跨模态硬对齐双向重建（文本 token 重建图像、图像 token 重建文本）；
-4. InfoNCE 软对齐图像/文本 `[CLS]`，方差正则防维度塌缩，总损失
-$$\mathcal L_1=\mathcal L_{\text{JEPA}}+\mathcal L_{\text{recon}}+0.5\,\mathcal L_{\text{cross}}+0.1\,\mathcal L_{\text{align}}+0.1\,\mathcal L_{\text{var}}.$$
+4. 软对齐图像/文本 `[CLS]`（默认 DINOv3 + Gram-anchoring，可选 BYOL/DINO/InfoNCE，见 §3.4），方差正则防维度塌缩。基础目标为
+$$\mathcal L_1^{\text{base}}=\mathcal L_{\text{JEPA}}+\mathcal L_{\text{recon}}+0.5\,\mathcal L_{\text{cross}}+0.1\,\mathcal L_{\text{align}}+0.1\,\mathcal L_{\text{var}}.$$
 
-其中 $\mathcal L_{\text{cross}}$ 是硬对齐双向重建（图像与文本穿过同一 $Z$），$\mathcal L_{\text{align}}$ 是 InfoNCE 软对齐；权重对应 [config.py](file:///home/simon-ma/JEPA/model/config.py) 的 `cross_weight=0.5`、`align_weight=0.1`、`var_weight=0.1`。
+其中 $\mathcal L_{\text{cross}}$ 是硬对齐双向重建（图像与文本穿过同一 $Z$）；完整训练损失在此基础上叠加反塌缩（gauss / uniformity / gram-anchor / cls-readout / score-anchor 等，§2.2.8）、交叉掩码（§3.2）、算子 $\Psi_h$（§3.7.3）、Flow 与 score（§4.1 / §2.2.9）等项，全部权重见 [config.py](file:///home/simon-ma/JEPA/model/config.py) 的 `MJEPAConfig`，并由四阶段课程门控（§3.4.2）调度。
 
 阶段二 · 对齐与推理（跨模态统一 + 表征空间内计算，概念，见 §3）：
 
 1. 各模态编码器 $E^I, E^V, E_\theta$ 把输入压进同一 $Z$；
 2. 硬对齐要求 $\hat T=g(E^I(I))\approx T$、$\hat I=R_I(p_\phi(Z\mid T))\approx I$（两条路径穿过同一 $Z$）；
-3. 跨模态交叉掩码防止某模态坍缩；本脚本只实现文本通道，$E^I, E^V$ 未实现；
+3. 跨模态交叉掩码防止某模态坍缩（§3.2，已实现 `CrossMaskPredictor`）；图像与文本通道已落地，视频 $E^V$ / 语音 $E^A$ / 机器人通道为规划（plan P6/P7）；
 4. 主干 $H$ 从输入 $x$ 自推断隐含模式状态 $h=H(x)\in\mathcal H$，同时承载描述/推理倾向与变换内容；
 5. 状态变换 $Z'=\Psi_h(Z)$ 全程在 $Z$ 内闭环；闭环观测器再加 $K e_t$ 修正；
 6. token 化 $g$ 降级为可选的可解释性出口，非推理必经环节。
@@ -597,7 +597,7 @@ $$\mathcal{L}_{\text{JEPA}}^{(\cos,\mathbf G)} = \mathbb{E}\left[1 - \frac{\hat 
 3. **业界 VAE 潜空间压缩比**（latent:hidden）集中在 $1:4$–$1:16$，$1:8$ 是居中、可等比例放大的安全默认；
 4. **拉回度量秩约束**（§4.2(a)+§2.2.6）：$\mathrm{rank}(\mathbf G)\le\min(|V|,d)$，在现成多模态词表 $|V|\approx 15\text{万}$ 下 $d\ll |V|$，$\mathbf G$ 满秩、方案 (a)/(c) 不再受词表约束。
 
-主干 $d_{\text{hidden}}$ 按业界成熟经验（GPT-3/LLaMA 同构）随参数量增长，潜空间 $d$ 按 $r=8$ 等比例缩放：
+主干 $d_{\text{hidden}}$ 按业界成熟经验（GPT-3/LLaMA 同构）随参数量增长，潜空间 $d$ 按 $r=4$（冲生成，见 (b) 比例约定）等比例缩放：
 
 | 规模 | 参数量 | 主干 $d_{\text{hidden}}$ | 层数 $n$ | 潜空间 $d$ | 词表 |
 |---|---|---|---|---|---|
@@ -646,9 +646,9 @@ class LLaDATokenizer:
 
 接入点：`TextEncoder` 的 `nn.Embedding(vocab_size, dim)` 用 `vocab_size=len(tokenizer)`（约 12.6 万），`mask_text` 用 `tokenizer.mask_id` 替换被掩位置；`encode/decode` 与 `CharTokenizer` 完全同构，`train.py` 的 `tokenizer.pad_id/mask_id/vocab_size` 路径无需改动。
 
-**词表扩展对比例的影响**：$d:d_{\text{hidden}}=1:8$ 的比例与 $|V|$ 大小无关（只要 $|V|\gg d$）。词表从字符级（合成语料）→ 12.6 万的实际影响只有两处：(i) embedding 层参数量 $|V|\times d_{\text{hidden}}$（7B 档约 $12.6\text{万}\times4096\approx5.2\text{亿}$，占 ~7.4%，需计入参数量预算或对 embedding 层单独处理）；(ii) 拉回度量秩上界从字符级放宽到 $\min(|V|,d)=d$，方案 (a)/(c) 不再受词表约束。
+**词表扩展对比例的影响**：$d:d_{\text{hidden}}=1:4$ 的比例与 $|V|$ 大小无关（只要 $|V|\gg d$）。词表从字符级（合成语料）→ 12.6 万的实际影响只有两处：(i) embedding 层参数量 $|V|\times d_{\text{hidden}}$（7B 档约 $12.6\text{万}\times4096\approx5.2\text{亿}$，占 ~7.4%，需计入参数量预算或对 embedding 层单独处理）；(ii) 拉回度量秩上界从字符级放宽到 $\min(|V|,d)=d$，方案 (a)/(c) 不再受词表约束。
 
-**结论（3B–7B）**：主干 $d_{\text{hidden}}=3072$（3B）/ $4096$（7B），潜空间 $d=384$（3B）/ $512$（7B），即 $r=8$ 等比例缩放，词表用 LLaDA 现成 tokenizer（内置 mask id）。潜空间 $d$ 的最终值仍须按 §2.2.6 的实验判据实测（$I(Z;Y)$ 饱和点 + $\widehat{\mathrm{Var}}(Z\mid T)$），比例 $r$ 可在 $[4,16]$ 内据实调整。
+**结论（3B–7B）**：主干 $d_{\text{hidden}}=3072$（3B）/ $4096$（7B），潜空间 $d=768$（3B）/ $1024$（7B），即 $r=4$ 等比例缩放（冲生成，与 [config.py](file:///home/simon-ma/JEPA/model/config.py) `PRESETS` 一致），词表用 LLaDA 现成 tokenizer（内置 mask id）。潜空间 $d$ 的最终值仍须按 §2.2.6 的实验判据实测（$I(Z;Y)$ 饱和点 + $\widehat{\mathrm{Var}}(Z\mid T)$），比例 $r$ 可在 $[4,16]$ 内据实调整（纯表征阶段可回到 $r=8$）。
 
 #### 2.2.8 防塌缩机制整合（三层总表 + 缺口与改进方向）
 
@@ -2530,7 +2530,7 @@ $$
 
 1. **$Z$ 保持连续、不引入语义量化瓶颈**：$z_t=S_t q_t$ 是线性态的线性读出，全程 $\mathbb R^d$ 连续值；不施加 FSQ/VQ/RVQ（同 §2.6 接口契约）。数值精度量化（FP8/FP4）只降位宽、不改语义，且可分层（同 §2.6）。✅
 2. **反塌缩**：(CARO-4) 不动点 $S^*=(1-a)^{-1}b$ **输入依赖**——不同 $b$ 得不同 $S^*$（`no_collapse`），不会坍缩到单一状态；谱夹层 $a\in(\delta,1-\gamma)$ 封死 $a\to0$ 一步塌缩（同 §3.7.3 五道防线第 1 条）。✅
-3. **$d:d_{\text{hidden}}=1:8$**：CARO 表征读出维 $d$ 与主干 $d_{\text{hidden}}$ 维持 §2.2.7 / §2.8 的 $r=8$ 不变；键/值维 $D=64$ 冻结不随 $d$ 缩放（同 §2.6 记忆维度扩展策略）。✅
+3. **$d:d_{\text{hidden}}=1:4$**：CARO 表征读出维 $d$ 与主干 $d_{\text{hidden}}$ 维持 §2.2.7 的比例 $r=4$ 不变（代码 `PRESETS` 采用，可调 $[4,16]$）；键/值维 $D=64$ 冻结不随 $d$ 缩放（同 §2.6 记忆维度扩展策略）。✅
 4. **通路 / 关系分离（§4.5）**：CARO 的状态更新（关系建模，$O(n)$）与通路映射（逐位置读出投影，$O(1)$ 深度）仍分离——读出 $z_t=S_t q_t$ 是关系聚合，其后的读出头 / 量化是逐位置通路，互不混淆。关系从 $O(n^2)$ 降到 $O(n)$，通路仍 $O(L)$ 独立，符合 §4.5 的分离原则。✅
 5. **与 §3 对齐推理的衔接**：CARO 折叠的是「编码 → 落入 Z」这一段的表征获取；§3 的硬对齐（§3.1）、交叉掩码（§3.2）、PAC（§3.4）在 $Z$ 之上仍照常进行——CARO 产出连续 $Z$，不改变 §3 的契约，只是把 $Z$ 的生产者从「$E$ 重聚合」换成「同一状态读出」。✅
 
@@ -2558,7 +2558,7 @@ $$
 
 #### 2.10.1 定义
 
-记序列长 $L$、主干隐藏维 $d_h$、潜空间维 $d$（$d:d_h=1:8$，见 §2.2.7）。令 $e=\mathrm{embed}(x)+\mathrm{pos}\in\mathbb R^{L\times d_h}$ 为前端嵌入（含位置编码），单块参数数为 $p$。
+记序列长 $L$、主干隐藏维 $d_h$、潜空间维 $d$（$d:d_h=1:4$，见 §2.2.7）。令 $e=\mathrm{embed}(x)+\mathrm{pos}\in\mathbb R^{L\times d_h}$ 为前端嵌入（含位置编码），单块参数数为 $p$。
 
 **前馈基线**（§2.2 现状）：$N$ 个互不共享的块 $B_i$（参数 $\theta_i$，$|\theta_i|=p$）串接，最后线性头投影到 $Z$：
 
@@ -2660,7 +2660,7 @@ $$
 
 1. **$Z$ 保持连续、不引入语义量化瓶颈**：$Z=W_{\mathrm{out}}h^{(T)}$ 是连续态的线性读出，全程 $\mathbb R^d$ 连续值；不施加 FSQ/VQ/RVQ（同 §2.6 / §2.9.5 接口契约）。数值精度量化（FP8/FP4）只降位宽不改语义。✅
 2. **反塌缩**：输入注入（LE-2）使不动点 $h^*=(I-M)^{-1}Me$ **输入依赖**——$M$ 单射时不同输入 $e_1\neq e_2\Rightarrow$ 不同不动点（`mrLoop_no_input_collapse`），不会坍缩到与输入无关的单一状态；谱夹层封死 $M\to0$ 一步塌缩（同 §3.7.3 五道防线第 1 条）。✅
-3. **$d:d_{\text{hidden}}=1:8$**：回环块隐藏维 $d_h$、读出头 $W_{\mathrm{out}}:d_h\to d$ 维持 §2.2.7 的 $r=8$ 不变；循环只改层间参数组织，不改维度比例。✅
+3. **$d:d_{\text{hidden}}=1:4$**：回环块隐藏维 $d_h$、读出头 $W_{\mathrm{out}}:d_h\to d$ 维持 §2.2.7 的比例 $r=4$ 不变；循环只改层间参数组织，不改维度比例。✅
 4. **通路 / 关系分离（§4.5）**：回环迭代是**关系聚合**（对上下文反复重组），读出 $W_{\mathrm{out}}$ 是逐位置**通路**映射，二者仍分离；关系从「$N$ 个不同块的复合」变为「同一块的 $T$ 次复合」，通路仍 $O(L)$ 独立。✅
 5. **与 §3 对齐推理的衔接**：回环只替换 $Z$ 的**生产者**（从 $N$ 层前馈换成单层 $T$ 迭代），产出的仍是连续 $Z$；§3.1 硬对齐、§3.2 交叉掩码、§3.4 PAC 在 $Z$ 之上照常进行，契约不变。✅
 6. **与 §3.7.1 的正交性**：§3.7.1 循环 $Z$ 上的推理算子 $\Psi_h$（输入依赖、$h$ 自推断）；本节循环输入$\to Z$ 的编码器主干（样本内权重固定）。二者可叠加且不冲突：$E_{\text{loop}}$ 产 $Z$，$\Psi_h$ 在 $Z$ 上推理。✅
@@ -3610,7 +3610,7 @@ $g_{\text{change}}\to0$ 时 $\Psi_h\to\mathrm{id}$（$L_0$，描述/重建端，
 
 #### 3.10.1 定义
 
-记 $Z\in\mathbb R^{L\times d}$（$d:d_{\text{hidden}}=1:8$ 不变，§2.2.7）、单算子参数数 $p_\Psi$、隐含模式网 $H$ 参数数 $p_h$。
+记 $Z\in\mathbb R^{L\times d}$（$d:d_{\text{hidden}}=1:4$ 不变，§2.2.7）、单算子参数数 $p_\Psi$、隐含模式网 $H$ 参数数 $p_h$。
 
 **展开基线**（§3.5 / §3.7 现状）：$Z$ 内推理是 $N$ 个可相异的算子实例复合（每步 $h^{(i)}$ 自推断，算子参数也可随步独立）；解码端 Euler 是 $N$ 次独立速度场求值：
 
@@ -3720,7 +3720,7 @@ $$
 
 1. **$Z$ 保持连续、不引入语义量化瓶颈**：回环迭代全程在 $\mathbb R^{L\times d}$ 连续值上进行（LZR-2/3），不施加 FSQ/VQ/RVQ（同 §2.6 / §2.9.5 / §2.10.6 契约 1）。✅
 2. **反塌缩**：① 输入侧由 $E$（§2.2.4）守住；② 算子侧由模式分离 `fixedPoint_diff_b_diff_fp`（不同指令 $\Rightarrow$ 不同结论不动点）+ 读出头锚定（$\mathcal L_{\text{readout}}$，§3.7.3 防线 2）+ 方差正则（防线 3）+ 谱夹层（防线 1，封死 $\tilde A_h\to0$ 一步塌缩）共同守住；③ `expanding_diverges` 反向说明收缩约束本身封死了「算子膨胀后失稳」这一塌缩路径。✅
-3. **$d:d_{\text{hidden}}=1:8$**：回环只改 $Z$ 内计算的参数组织，不改维度比例；读出头 $r:Z\to$ 输出与算子隐藏维仍按 §2.2.7。✅
+3. **$d:d_{\text{hidden}}=1:4$**：回环只改 $Z$ 内计算的参数组织，不改维度比例；读出头 $r:Z\to$ 输出与算子隐藏维仍按 §2.2.7。✅
 4. **通路 / 关系分离（§4.5）**：回环迭代是关系聚合（对 $Z$ 反复重组），读出 $r$ 是逐位置通路映射，二者仍分离；关系从「$N$ 个相异算子复合」变为「同算子族的 $T$ 次复合」，通路仍 $O(L)$ 独立。✅
 5. **与 §3 对齐推理的衔接**：回环只替换 $Z$ 内**计算**的组织方式（$N$ 步展开 $\to$ $T$ 步共享迭代），产出的仍是连续 $Z$；§3.1 硬对齐、§3.2 交叉掩码、§3.4 PAC、§3.8 统一预测框架在 $Z$ 之上照常进行，契约不变。✅
 6. **与 §2.10 / §3.7.3 的正交性**：§2.10 循环编码器（输入 $\to Z$），本节循环推理算子（$Z\to Z$），§3.7.3 PSCO 是本节的并行扫描实现——三者可叠加：$E_{\text{loop}}$ 产 $Z$，$\Psi_{\text{loop}}$（PSCO 加速）在 $Z$ 上推理，互不冲突。本节给 PSCO 补上 §2.10 级别的收益 / 代价形式化，不替代它。✅

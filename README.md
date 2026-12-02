@@ -72,8 +72,8 @@ lean-math/       math.md 核心命题的 Lean 4 形式化验证（lake build 通
 | 文档 | 内容 |
 |---|---|
 | [`math.md`](math.md) | **数学基础**：符号表与源码映射（§0）、Lean 对照（§1.0）、架构总览（§1）、编码（§2）、对齐与推理（§3）、解码（§4）、自反馈修正（§5）、实验推论（§6）、跨模态 ρ 附录（§8） |
-| [`backbone-selection.md`](backbone-selection.md) | 编码主干选型（transformer / mamba / hybrid）与三档规模代价 |
-| [`decoder-selection.md`](decoder-selection.md) | 解码器选型 |
+| [`docs/backbone-selection.md`](docs/backbone-selection.md) | 编码主干选型（transformer / mamba / hybrid）与三档规模代价 |
+| [`docs/decoder-selection.md`](docs/decoder-selection.md) | 解码器选型 |
 | [`lean-math/`](lean-math/README.md) | math.md 核心命题的 Lean 4 形式化验证（对照表见 math.md §1.0） |
 
 ---
@@ -145,7 +145,7 @@ lean-math/       math.md 核心命题的 Lean 4 形式化验证（lake build 通
 
 ## 主干与规模
 
-- **`--backbone transformer | mamba | hybrid`**（默认 `hybrid`）：短序列用注意力（SDPA，GPU 自动分派 FlashAttention），长序列切 SSM 或混合；`mamba` / `hybrid` 用内置对角 SSM（CPU 可跑），GPU 版 `mamba-ssm` 接入方案见 [backbone-selection.md](backbone-selection.md)。`hybrid` 前 `attn_layers` 层为注意力、其余为 SSM。
+- **`--backbone transformer | mamba | hybrid`**（默认 `hybrid`）：短序列用注意力（SDPA，GPU 自动分派 FlashAttention），长序列切 SSM 或混合；`mamba` / `hybrid` 用内置对角 SSM（CPU 可跑），GPU 版 `mamba-ssm` 接入方案见 [docs/backbone-selection.md](docs/backbone-selection.md)。`hybrid` 前 `attn_layers` 层为注意力、其余为 SSM。
 - **`PRESETS`**：同一套模型定义与训练入口，只靠配置伸缩（`build_config` 默认 `0.3b`）。潜空间 $d$ 与主干宽度 $d_{\text{hidden}}$ 解耦，规模化档取 $r = d_{\text{hidden}}/d = 4$（冲生成，math.md §2.2.7 允许 $r\in[4,16]$）；冒烟档 tiny/small 绑定 $d=d_{\text{hidden}}$（字符级词表硬约束）。
 
 | 预设 | image/patch | $d_{\text{hidden}}$ | $d$ | depth | heads | $L$（=patch 数） | share_trunk | Flow |
@@ -247,16 +247,16 @@ python scripts/train_on_AutoDL.py --steps 20000 --batch-size 2
 
 ## 与 math.md 的偏差核对
 
-重写过程中逐条核对了代码与 `math.md`，发现以下 **math.md 相对当前代码的漂移**（代码是当前事实，math.md 对应段落待同步，非数学推导错误）：
+重写与同步过程中逐条核对了代码与 `math.md`。以下三处历史漂移**已在本次同步修正**（均为事实性描述过时，非数学推导错误）：
 
-1. **§1 架构总览（L191 / L290）仍写「本脚本只实现文本通道，$E^I,E^V$ 未实现」**——但当前代码（[jepa.py](model/jepa.py)、[losses.py](training/losses.py)）已是完整的图像 + 文本双模态（双编码器、双解码器、跨模态对齐、交叉掩码、条件 Flow）。该描述已过时。
-2. **§0 符号表（L23）与 §2.2.7 结论（L651）写大规模取 $r=8$（3B 的 $d=384$、7B 的 $d=512$）**——但代码 `PRESETS` 实际取 $r=4$（3B 的 $d=768$、7B 的 $d=1024$）。注意 math.md §2.2.7 正文（L593）本就说明「冲生成时从默认 $r=8$ 收紧到下限 $r=4$」，代码遵循的是正文；是 §0 与结论段未同步。
-3. **§1(a) 的总损失公式（L282）是早期简化版**（只含 JEPA / recon / cross / align / var 五项）——当前 `forward_losses` 还含 gauss / uniformity / readout_unif / gram_anchor / cls_readout / psi 全套 / flow / score 等项，权重见 `model/config.py`。公式段未反映现配置。
+1. **§1 架构总览（L191 / L290）**：原写「本脚本只实现文本通道，$E^I,E^V$ 未实现」→ 已改为「已实现图像 + 文本两个模态通道，视频 / 语音 / 机器人为规划」，与代码（[jepa.py](model/jepa.py)、[losses.py](training/losses.py)）一致。
+2. **§0 符号表（L23）与 §2.2.7（L600 / L649 / L651 结论）**：原断言大规模取 $r=8$（3B 的 $d=384$、7B 的 $d=512$）→ 已统一为 $r=4$（3B 的 $d=768$、7B 的 $d=1024$），与代码 `PRESETS` 及 §2.2.7 正文（L593「冲生成取 $r=4$」）一致；引用 §2.2.7 比例的规划节（§2.9 CARO / §2.10 / §3.10）也已同步更新。**有意保留**的 $r=8$ 仅两处：§2.2.7 把它作为「居中默认 / 纯表征阶段可选」，§2.8 用它作保守下界论证规模不变性（均已声明 $r\in[4,16]$ 可调）。
+3. **§1(a) 总损失公式（L282）**：原为早期五项简化版 → 已标注为基础目标 $\mathcal L_1^{\text{base}}$，并补注完整训练损失还含反塌缩 / 交叉掩码 / 算子 $\Psi_h$ / Flow / score 等项（权重见 `model/config.py`，由四阶段课程门控调度）；软对齐默认从 InfoNCE 更正为 DINOv3 + Gram-anchoring。
 
-**已确认一致、无偏差**：$\rho$ 压缩 / 私有 $M$ 移除（README、math.md §2.6 标注「实现已移除」、代码三者一致）；$\Psi_h$ / $v_\psi$ / $P_\phi$ / 双编码器等符号的源码映射（§0 符号表）与代码一致；四阶段课程偏序与 `Curriculum.lean` 定理 5 一致。
+**经核对、始终一致**：$\rho$ 压缩 / 私有 $M$ 移除（README、math.md §2.6 标注「实现已移除」、代码三者一致）；$\Psi_h$ / $v_\psi$ / $P_\phi$ / 双编码器等符号的源码映射（§0 符号表）与代码一致；四阶段课程偏序与 `Curriculum.lean` 定理 5 一致。
 
 ---
 
 ## 一句话总结
 
-`math.md` 讲「为什么 + 推导」，`lean-math/` 把核心命题机器验证，`backbone-selection.md` / `decoder-selection.md` 讲选型；`model/` 是模型本体（编码器 / 表征层 $Z$ / 算子 $\Psi_h$ / 速度场 $v_\psi$ / 解码器 / 累积记忆 $\bar M$），`training/` + `inference/` + `evaluation/` 是训练、推理与评测，`data_prepare/` 负责语料，`scripts/train_on_AutoDL.py` 集中 AutoDL 环境适配。
+`math.md` 讲「为什么 + 推导」，`lean-math/` 把核心命题机器验证，`docs/backbone-selection.md` / `docs/decoder-selection.md` 讲选型；`model/` 是模型本体（编码器 / 表征层 $Z$ / 算子 $\Psi_h$ / 速度场 $v_\psi$ / 解码器 / 累积记忆 $\bar M$），`training/` + `inference/` + `evaluation/` 是训练、推理与评测，`data_prepare/` 负责语料，`scripts/train_on_AutoDL.py` 集中 AutoDL 环境适配。

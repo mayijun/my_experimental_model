@@ -10,7 +10,7 @@
 
 用户提出：流式处理本质上是一种反馈模式——当算子往某个不动点收敛的 flow 半路上，收到新的指令或反馈，基于当前算子所在位置，重算一次新的不动点和到达它所需的 flow，就是流式计算。
 
-经数学形式化，这个定义立得住，且精确对应 [math.md](math.md) §3.6 闭环观测器 + §5 自反馈的「**反馈注入点提前到算子迭代中途**」。本质是 $Z$ 空间上的滚动时域控制（receding-horizon MPC）。
+经数学形式化，这个定义立得住，且精确对应 [math.md](../math.md) §3.6 闭环观测器 + §5 自反馈的「**反馈注入点提前到算子迭代中途**」。本质是 $Z$ 空间上的滚动时域控制（receding-horizon MPC）。
 
 **关键区分**：流式发生在 **§3 推理算子的迭代流**（Flow B：$Z^{(k+1)}=\Psi_h(Z^{(k)})\to Z^*$）上，而非 §4 解码生成流（Flow A：Flow Matching 去噪 $z_1$）。二者是不同数学对象。
 
@@ -47,9 +47,9 @@ $$|z_n|\le |z_0|+\frac{B}{1-\rho}\qquad\forall n\in\mathbb N.$$
 
 | 产物 | 位置 | 状态 |
 |---|---|---|
-| 数学推导 + 契约核对 + 边界 | [math.md §3.16](math.md) | ✅ 已写入 |
-| Lean 形式化（命题 A/B，无 sorry） | [lean-math/LeanMath/StreamingFeedback.lean](lean-math/LeanMath/StreamingFeedback.lean) | ✅ 已创建 |
-| 主入口注册 | [lean-math/LeanMath.lean](lean-math/LeanMath.lean) | ✅ 已 import |
+| 数学推导 + 契约核对 + 边界 | [math.md §3.16](../math.md) | ✅ 已写入 |
+| Lean 形式化（命题 A/B，无 sorry） | [lean-math/LeanMath/StreamingFeedback.lean](../lean-math/LeanMath/StreamingFeedback.lean) | ✅ 已创建 |
+| 主入口注册 | [lean-math/LeanMath.lean](../lean-math/LeanMath.lean) | ✅ 已 import |
 | 构建验证 | `cd lean-math && lake build` | ✅ 通过（0 errors，18310 jobs） |
 
 **StreamingFeedback.lean 中的定理**：
@@ -64,11 +64,11 @@ $$|z_n|\le |z_0|+\frac{B}{1-\rho}\qquad\forall n\in\mathbb N.$$
 
 ## 4. 未实现项（暂停原因：用户决定暂不实现）
 
-当前代码 `PsiLayer.forward`（[model/operator.py](model/operator.py)）是**开环一次性到不动点**：
+当前代码 `PsiLayer.forward`（[model/operator.py](../model/operator.py)）是**开环一次性到不动点**：
 
 - $h=H(z)$ 只在入口推断一次，迭代中途不刷新；
 - 渐近段用并行扫描（O(log N)）一次算出 $Z^*$，**中间态 $Z^{(k)}$ 不暴露、不可被打断**；
-- 没有观测器增益 $K$、没有反馈注入点（§3.6 标注 plan P8 未实现，§5 自反馈在 [inference/run.py](inference/run.py) 里无路径）。
+- 没有观测器增益 $K$、没有反馈注入点（§3.6 标注 plan P8 未实现，§5 自反馈在 [inference/run.py](../inference/run.py) 里无路径）。
 
 因此「算子 flow 半路收到反馈 → 重算不动点」目前无法在代码层触发。
 
@@ -76,7 +76,7 @@ $$|z_n|\le |z_0|+\frac{B}{1-\rho}\qquad\forall n\in\mathbb N.$$
 
 ## 5. 未来重启入口（恢复时从这里继续）
 
-要落地流式反馈，按以下阶段推进（每阶段对照 [math.md](math.md) 验证，先 CPU tiny 档）：
+要落地流式反馈，按以下阶段推进（每阶段对照 [math.md](../math.md) 验证，先 CPU tiny 档）：
 
 ### 阶段 1 · 数学冒烟（不改模型结构契约）
 
@@ -100,14 +100,14 @@ $$|z_n|\le |z_0|+\frac{B}{1-\rho}\qquad\forall n\in\mathbb N.$$
 ### 前置条件 / 注意事项
 
 - 恢复时先重新跑 `cd lean-math && lake build` 确认 Lean 证明仍通过；
-- 任何模型结构改动（阶段 2 起）必须先对照 [math.md](math.md) §2/§3 说明对应公式与前提是否仍满足（AGENTS.md 规则）；
+- 任何模型结构改动（阶段 2 起）必须先对照 [math.md](../math.md) §2/§3 说明对应公式与前提是否仍满足（AGENTS.md 规则）；
 - 非线性残差 $r_h(Z)$ 的一致收缩有界性是当前未形式化边界，阶段 1 冒烟若要覆盖非线性瞬态段，需先补 Lean 证明。
 
 ---
 
 ## 6. 恢复速查
 
-- 数学依据：[math.md §3.16](math.md)
-- Lean 证明：[lean-math/LeanMath/StreamingFeedback.lean](lean-math/LeanMath/StreamingFeedback.lean)
-- 算子现状：[model/operator.py](model/operator.py) `PsiLayer.forward`（开环，需加可中断接口）
+- 数学依据：[math.md §3.16](../math.md)
+- Lean 证明：[lean-math/LeanMath/StreamingFeedback.lean](../lean-math/LeanMath/StreamingFeedback.lean)
+- 算子现状：[model/operator.py](../model/operator.py) `PsiLayer.forward`（开环，需加可中断接口）
 - 构建命令：`cd lean-math && lake build`
