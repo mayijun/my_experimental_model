@@ -443,7 +443,7 @@ mask 不是数学必然，但去掉它需要给出同样「迫使全对全关系
 
 结论：「预测性」（从部分观测推断完整语义）是架构的硬要求，mask 是当前满足它的最优实现；未来若出现更强的「关系建模信号」可替换 mask，但那是换训练目标、不是动架构。
 
-**多位置同时掩码的利弊与掩码分布选型。** 当前实现是逐位置独立 Bernoulli 掩码（[losses.py](file:///home/simon-ma/JEPA/training/losses.py#L14-L18) 的 `mask_text` / `mask_patches`：`torch.rand(...) < ratio`），一次前向即同时遮掉约 `ratio` 比例的位置——这正是 JEPA 相对自回归并行预测的核心优势。
+**多位置同时掩码的利弊与掩码分布选型。** 当前实现是逐位置独立 Bernoulli 掩码（[losses.py](file:///home/simon-ma/JEPA/training/losses.py#L14-L18) 的 `mask_text` / `mask_patches`：`torch.rand(...) < ratio`），一次前向即同时遮掉约 `ratio` 比例的位置——这正是 JEPA 相对自回归并行预测的核心优势。文本侧 `mask_text`（[losses.py](file:///home/simon-ma/JEPA/training/losses.py#L80-L92)）与推理侧 `predict_masked_text`（[run.py](file:///home/simon-ma/JEPA/inference/run.py#L105-L121)）口径一致，均排除 `pad_id` 位、只掩内容 token：pad 被掩再预测只会在 cosine_loss 里产生无意义误差、浪费梯度（不进 M̄ 故不直接致塌缩，但属特殊 token 处理口径一致性要求）。
 
 利：(i) 并行预测、串行深度 $O(1)$，GPU 友好（§4.3）；(ii) 同时预测多个被掩位置，强迫全对全关系建模（§4.5 目的）；(iii) 每步产生多个位置的预测梯度，样本效率高。
 

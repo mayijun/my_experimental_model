@@ -77,10 +77,18 @@ def block_mask_patches(batch, n_patches, ratio, device, num_blocks=4):
     return mask
 
 
-def mask_text(ids, mask_id, ratio, device):
-    """随机把一部分字符替换为 mask_id。"""
+def mask_text(ids, mask_id, ratio, device, pad_id=None):
+    """随机把一部分**内容** token 替换为 mask_id；pad 位不掩。
+
+    pad_id 给定时排除 pad（与推理侧 `predict_masked_text` 口径一致）：pad 不是内容，
+    被掩再预测只会在 cosine_loss 里产生无意义误差、浪费梯度。pad_id=None 时退化为
+    旧行为（兼容未传 pad_id 的调用方）。
+    """
     out = ids.clone()
-    out[torch.rand(ids.shape, device=device) < ratio] = mask_id
+    m = torch.rand(ids.shape, device=device) < ratio
+    if pad_id is not None:
+        m = m & (ids != pad_id)
+    out[m] = mask_id
     return out
 
 
@@ -451,7 +459,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         block_mask_patches(batch, cfg.n_patches, cfg.mask_ratio, device, cfg.block_mask_num)
         if cfg.block_mask else mask_patches(batch, cfg.n_patches, cfg.mask_ratio, device)
     )
-    txt_masked = mask_text(txt, mask_id, cfg.mask_ratio, device)
+    txt_masked = mask_text(txt, mask_id, cfg.mask_ratio, device, pad_id=pad_id)
     _, img_ctx = model.image_online(img, mask=img_mask)
     _, txt_ctx = model.text_online(txt_masked, pad_id=pad_id)
 
@@ -612,7 +620,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             step, total_steps, cfg.cross_mask_ratio_start, cfg.cross_mask_ratio_end
         )
         cm_img_mask = mask_patches(batch, cfg.n_patches, cm_ratio, device)
-        cm_txt_masked = mask_text(txt, mask_id, cm_ratio, device)
+        cm_txt_masked = mask_text(txt, mask_id, cm_ratio, device, pad_id=pad_id)
         _, cm_img_ctx = model.image_online(img, mask=cm_img_mask)
         _, cm_txt_ctx = model.text_online(cm_txt_masked, pad_id=pad_id)
         cm_pred_img, cm_pred_txt = model.cross_mask_predictor(cm_img_ctx, cm_txt_ctx)

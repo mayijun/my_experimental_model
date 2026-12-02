@@ -20,12 +20,12 @@ from training.losses import cosine_loss, mask_patches, mask_text
 
 
 @torch.no_grad()
-def cross_mask_loss(model, img, txt, mask_id, ratio=0.5, collapse_text=False):
+def cross_mask_loss(model, img, txt, mask_id, ratio=0.5, collapse_text=False, pad_id=None):
     """计算交叉掩码损失；collapse_text=True 时把文本上下文替换为常数（模拟坍缩）。"""
     batch = img.size(0)
     device = img.device
     img_mask = mask_patches(batch, model.cfg.n_patches, ratio, device)
-    txt_masked = mask_text(txt, mask_id, ratio, device)
+    txt_masked = mask_text(txt, mask_id, ratio, device, pad_id=pad_id)
     _, img_ctx = model.image_online(img, mask=img_mask)
     _, txt_ctx = model.text_online(txt_masked)
     if collapse_text:
@@ -52,6 +52,7 @@ def main():
         args.dataset_size, cfg.image_size, cfg.text_len, seed=args.seed
     )
     mask_id = tokenizer.mask_id
+    pad_id = tokenizer.pad_id
     batch_fn = synthetic_batch_fn(images, caption_ids, args.batch_size, device)
     img, txt = batch_fn()
 
@@ -60,8 +61,8 @@ def main():
 
     assert model.cross_mask_predictor is not None, "交叉掩码未启用（cross_mask=True 应为真）"
 
-    normal = cross_mask_loss(model, img, txt, mask_id, collapse_text=False)
-    collapsed = cross_mask_loss(model, img, txt, mask_id, collapse_text=True)
+    normal = cross_mask_loss(model, img, txt, mask_id, collapse_text=False, pad_id=pad_id)
+    collapsed = cross_mask_loss(model, img, txt, mask_id, collapse_text=True, pad_id=pad_id)
 
     ratio = collapsed / (normal + 1e-8)
     print(f"交叉掩码损失 | 正常文本: {normal:.4f} | 坍缩文本(常数): {collapsed:.4f} "
