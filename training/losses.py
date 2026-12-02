@@ -91,7 +91,10 @@ def cosine_loss(a, b):
 
 def variance_loss(z):
     """VICReg 方差约束：惩罚标准差 < 1 的维度，抑制特征维度塌缩。"""
-    std = z.reshape(-1, z.size(-1)).std(dim=0, unbiased=False)
+    x = z.reshape(-1, z.size(-1)).float()  # fp32 提升小方差下的数值稳定性（bf16 下 std 易失真）
+    var = x.var(dim=0, unbiased=False)
+    # eps 防止某维度恰好零方差时 sqrt(0) 反向导数 +inf → 梯度 NaN（初始化塌缩维度常见）。
+    std = (var + 1e-6).sqrt().to(z.dtype)
     return F.relu(1.0 - std).mean()
 
 

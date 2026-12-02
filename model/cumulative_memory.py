@@ -77,7 +77,9 @@ def _ema_merge(ne, mue, Ce, nb, mub, Cb, alpha):
 def var_from_moments(n, C):
     """VICReg 方差约束：mean_j relu(1 − σ_j)，σ_j² = C_jj / n（population，匹配旧 .std(unbiased=False)）。"""
     var = C.diagonal() / n.clamp_min(torch.tensor(1.0, device=n.device, dtype=n.dtype))
-    std = var.clamp_min(0.0).sqrt()
+    # eps 防止某维度跨 batch 恰好零方差时 sqrt(0) 反向导数 +inf → 梯度爆炸/NaN（h 空间塌缩初始化时常见）。
+    # 不改变前向语义：var≥1 时无影响；var≈0 时 std≈√ε→0，relu(1−std)≈1，与原值一致，仅把反向导数截断到 1/(2√ε)。
+    std = (var.clamp_min(0.0) + 1e-6).sqrt()
     return torch.nn.functional.relu(1.0 - std).mean()
 
 
