@@ -167,6 +167,10 @@
 | §2.2.14 命题 M4（训练-推理分岔不变性）：推理旁路 $\bar M$ 不改变训练最优解、不破坏 $Z$ 连续——损失提升到 $X\times I$（$I$ = $\bar M$ 推理开关）只投影 $X$ 分量，故损失值 / 全局极小 / KKT 最优性均与开关无关（推广 `InferenceCompress.kkt_invariant_under_inference_switch` E1）；推理旁路 = 恒等 ⇒ 输出只依赖编码器输出、与批内 / 历史统计无关（推广 E2 对照 `identity_inference_batch_invariant`），batch-invariant 且保 $Z$ 连续 | `AntiCollapse/SecondOrder/CumulativeMemory.lean` : `m4_loss_indep_of_switch` / `m4_global_min_invariant` / `m4_kkt_invariant_under_mbar_switch` / `m4_inference_batch_invariant` | ✅ 已证（无 sorry / 无新增公理，lake build 通过） |
 | §2.2.14 命题 M5（per-modality 正门控保持反塌缩）：$\lambda_m>0$ 缩放模态 $m$ 的逃逸项不改变联合零损失集（$\sum\lambda_m\mathrm{varPenalty}(\sigma_m)=0\iff\forall m,\sigma_m\ge1$）、任一模态塌缩 $\sigma_{m_0}=0$ ⇒ 联合损失 $>0$、逃逸方向不反转——把 `AsymmetricEscapeWeighting.joint_asymmetric_*`（两模态）推广到任意有限模态族 | `AntiCollapse/SecondOrder/CumulativeMemory.lean` : `m5_family_zero_iff` / `m5_family_excludes_collapse` / `m5_gating_preserves_escape_direction` | ✅ 已证（无 sorry / 无新增公理，lake build 通过） |
 | §2.2.14 命题 M6（二阶记忆与高阶通道职责分离）：$\bar M$ 只提供二阶谱摘要，二阶满秩（$C=I$ 各向同性）不蕴含分布非退化——witness $d=2,n=4$ 的 $(\pm\sqrt2,0),(0,\pm\sqrt2)$ 使 $\bar M$ 二阶损失 $=0$ 但边际 4 阶矩残差 $>0$（与 §2.2.13.4 同构，复用 `GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian`），故高阶塌缩由 `score_anchor` / 核谱势负责，$\bar M$ 不是完备反塌缩 | `AntiCollapse/SecondOrder/CumulativeMemory.lean` : `m6_isotropic_mbar_loss_zero` / `m6_second_order_full_rank_not_sufficient` | ✅ 已证（无 sorry / 无新增公理，lake build 通过） |
+| §2.2.14 命题 DS（双时间常数分离的数学根基）：$\bar M$ 取 fast/slow 两路 EMA（$\alpha_f>\alpha_s$）检测漂移——阶跃响应闭式 $v_\alpha(t)=b+(1-\alpha)^{t-N}(a-b)$；快慢差 $\Delta(t)=(a-b)((1-\alpha_f)^{t-N}-(1-\alpha_s)^{t-N})$，塌缩方向 $b<a$ 时严格负、观测最终常值时 $\Delta\to0$；检测速度对 $\alpha$ 严格递增而稳态噪声增益对 $\alpha$ 严格递增，故不存在单一 $\alpha$ 同时最优，两时间常数必要（推导见 §2.2.14.3；不替代 M3） | `AntiCollapse/SecondOrder/DualTimeScale.lean` : `step_ema_closed_form` / `dual_scale_step_diff` / `dual_scale_collapse_diff_neg` / `dual_scale_no_drift_tendsto_zero` / `detection_decreasing_in_alpha` / `noise_gain_strictly_increasing` / `exists_separated_alphas` | ✅ 已证（无 sorry / 无新增公理，lake build 通过） |
+| §2.2.14.8 方向 A（边际高阶在线累积量，补 M6 缺口）：Pébay 在线递推把 Welford 等价推广到边际三阶 / 四阶中心矩并支持批组合（Chan），$\bar M$ 可携带边际偏度 / 峰度；M6 witness 上二阶损失 $=0$ 但边际四阶残差 $>0$ ⇒ 叠加高阶项后联合损失 $>0$，且非负项族保 M3/M5 的零集与严格正契约 | `AntiCollapse/SecondOrder/CumulativeMemory.lean` : `a1_m3_eq` / `a1_m4_eq` / `a2_m3_batch_welford` / `a2_m4_batch_welford` / `a3_higher_loss_closes_m6_gap` / `a3_joint_loss_pos_on_witness` / `a4_family_zero_iff` / `a4_family_pos_if_one_pos` | ✅ 已证（无 sorry / 无新增公理，lake build 通过） |
+| §2.2.14.8 方向 C（多尺度时间常数记忆，$\bar M$ 增强）：一组 $\alpha_k$ 尺度各自维护二阶统计，逐尺度实例化 M3/M5——无陈旧掩盖、联合损失保零集契约、跨尺度不互相掩盖（fast 塌缩不被 slow 健康掩盖为零）；双时间常数的数学根基见上一行 DS（§2.2.14.3） | `AntiCollapse/SecondOrder/CumulativeMemory.lean` : `c1_multi_scale_no_stale_masking` / `c2_multiscale_loss_zero_iff` / `c2_multiscale_excludes_collapse` / `c3_cross_scale_no_masking` | ✅ 已证（无 sorry / 无新增公理，lake build 通过） |
+| §2.2.14.8 方向 D（条件化 / 混合记忆，$K$ 模式软路由）：softmax 软路由保 $Z$ 连续（凸组合 / softmax / 路由输出均连续，无量化瓶颈）；M5 推广到稀疏非负权重（被分配的塌缩模式仍检出，零权重模式不贡献）；$\sum w_k=1$ ⇒ 无全零退化分配 | `AntiCollapse/SecondOrder/CumulativeMemory.lean` : `d1_convex_combo_continuous` / `d1_softmax_weights_continuous` / `d1_soft_routing_preserves_z_continuity` / `d2_mixture_zero_iff` / `d2_mixture_detects_collapse` / `d2_mixture_excludes_assigned_collapse` / `d3_no_all_zero_assignment` | ✅ 已证（无 sorry / 无新增公理，lake build 通过） |
 | §3.4.2 loss U 型回升 = 课程门控（代数分解）：分量降 + 门控升 ⟹ 加权贡献可升；必要性（分量全降 + 总损升 ⟹ 必有门控升，排除分量发散）；两项实测量级见证 | `Reasoning/CurriculumGating.lean` : `single_term_gate_rise_beats_term_fall` / `gate_must_rise_when_contribution_rises_under_falling_term` / `two_term_falling_terms_rising_gates_yield_rising_sum` | ✅ 已证 |
 | 式 (2)/(4)/(26) 位计数常量机器校验（24·32=768、77^24、24log₂77≈150.40、768log₂100≈5102、高斯差分熵每维≈2.047 等） | `InfoTheory/Numeric.lean` : `example`（`norm_num` 精确校验整数部分）+ `#eval`（`Float` 近似显示对数部分） | ✅ 已证（整数位计数用 `norm_num` 精确校验；对数为 `Float` 近似显示，见 lean-math README 问题 1） |
 | 命题 12（跨模态裁剪的单调占优，附录 §8 分析命题） | `InfoTheory/DataProcessing.lean` : `data_processing_inequality`（边际 DPI：$I(X;f(Y))\le I(X;Y)$）；`InfoTheory/ConditionalDPI.lean` : `conditional_data_processing_with_context`（条件 DPI：在条件独立 $X\!\perp\!\!\!\perp C\mid(Y,Z)$（式 51）下 $I(X;Y\mid Z,C)\le I(X;Y\mid Z)$，即式 55 $s^{\mathrm{cross}}\le s^{\mathrm{intra}}$ 的精确形式） | ✅ 已证（有限字母表边际 + 条件 DPI 均形式化；条件形式依赖式 51 共同原因条件独立，缺之一般不成立——XOR 反例：$X,Y$ 独立、$C=X\oplus Y$ 时 $I(X;Y)=0$ 但 $I(X;Y\mid C)=1$；连续测度论 MI 推广仍属测度论，见 README 问题 4） |
@@ -1578,6 +1582,42 @@ $$n_A(\mu_A-\mu)(\mu_A-\mu)^\top+n_B(\mu_B-\mu)(\mu_B-\mu)^\top=\frac{n_A n_B(n_
 
 但二者都会**随模型塌缩而下降**（记忆跟踪当前分布），所以慢记忆不能单独充当健康锚——必须叠加**固定外部锚**（$f_0$ / $\mathcal N(0,I)$），目标 $\tau=1$ 固定，**绝不做自适应目标**（§2.2.8 项目 8 死路：$\sigma^*=\mathrm{EMA}(\sigma)$ 恒零）。$\bar M$ 只负责「降低估计噪声、补回满秩」，逃逸力来自固定目标 + 非消失梯度项（`align_var` relu hinge / `readout_unif` / `score_anchor` / 冻结锚）。
 
+##### 双时间常数分离的数学根基（命题 DS，已 Lean 形式化）
+
+长短期分层不是经验旋钮，而是**两个目标对 $\alpha$ 的偏好严格相反的帕累托解耦**。设 $0<\alpha_s<\alpha_f\leq 1$（慢 / 快），记 $r_f=1-\alpha_f$、$r_s=1-\alpha_s$，则 $0\leq r_f<r_s<1$。两个 EMA 同初值、同观测，仅系数不同。
+
+**阶跃响应闭式（DS 引理）。** 观测在 $t<N$ 恒为 $a$、$t\geq N$ 恒为 $b$，两 EMA 初值均为 $a$（已跟踪旧分布到稳态）。对 $t\geq N$ 归纳得
+
+$$v_\alpha(t)=b+(1-\alpha)^{t-N}(a-b). \tag{DS-step}$$
+
+（$t=N$ 取 $a$；递推 $v_\alpha(t+1)=\alpha b+(1-\alpha)v_\alpha(t)$，代入化简用 $1-(1-\alpha)=\alpha$。）这是 `m3_tendsto_eventually_const` 的有限步精确补全：不仅极限趋 $b$，而且收敛速度由 $(1-\alpha)^{t-N}$ 显式给出。
+
+**DS-1（漂移可分性 / `dual_scale_step_diff`）。** 快慢 EMA 的差
+
+$$\Delta(t):=v_f(t)-v_s(t)=(a-b)\bigl(r_f^{\,t-N}-r_s^{\,t-N}\bigr). \tag{DS-1}$$
+
+幂 $k\mapsto r^k$ 在 $r\geq 0$ 上严格递增，$k=t-N\geq 1$ 时 $r_f^k<r_s^k$，故：
+
+- 塌缩 $b<a$（$a-b>0$）：$\Delta(t)<0$ 对所有 $t>N$ **严格**成立，$\Delta(N)=0$；
+- 回升 $b>a$：$\Delta(t)>0$。
+
+即 $\Delta=v_f-v_s$ 是**分布漂移方向的实时自参照信号**：快记忆已跟随、慢记忆未跟上，差值符号指示漂移方向与强度；$t=N$ 恰为 0 标记漂移起点。单一 EMA 无此自参照差信号——这正是双常数的信息增益。
+
+**DS-2（无漂移时收敛一致 / `dual_scale_no_drift_tendsto_zero`）。** 若观测最终恒为 $c$，则 $v_f(t),v_s(t)\to c$（各由 `m3_tendsto_eventually_const`），故 $\Delta(t)\to 0$。平稳期漂移信号自动消失，不产生虚假报警；与 DS-1 合起来即「有漂移则分离、无漂移则趋同」，精确刻画双记忆的工作区间。
+
+**DS-3（双常数的必要性：响应速度 vs 平滑性不可兼得）。** 两个目标对 $\alpha$ 单调方向相反：
+
+1. **检测速度**（`detection_monotone_in_alpha`）：阶跃 $a\to b$（$b<a$），任意固定偏移 $k\geq 1$，由 (DS-step) $v_\alpha(N+k)=b+r^k(a-b)$ 对 $r$ 严格递增、$r$ 对 $\alpha$ 严格递减，故 $v_\alpha(N+k)$ 对 $\alpha$ **严格递减**——$\alpha$ 越大下降越快，检测越及时。
+2. **平滑性**（`impulse_response_monotone_in_alpha`）：在稳态 $b$ 上叠加单步脉冲 $x_N=b+\delta$（$\delta>0$，模拟单 microbatch 噪声尖峰），其余为 $b$、初值 $b$。残余
+
+$$v_\alpha(N+k)-b=\alpha\delta\,r^{k-1}\quad(k\geq 1), \tag{DS-impulse}$$
+
+峰值（$k=1$）为 $\alpha\delta$，对 $\alpha$ **严格递增**——$\alpha$ 越大对单 batch 噪声的响应越大，越不平滑。
+
+检测速度偏好大 $\alpha$，平滑性偏好小 $\alpha$，二者对 $\alpha$ 的偏好**严格相反**。故对任意单一 $\alpha_0\in(0,1)$，取 $\alpha_f>\alpha_0$ 检测严格更快、取 $\alpha_s<\alpha_0$ 平滑性严格更好（`no_single_alpha_optimizes_both`）——**不存在同时最优的单一 $\alpha$**。$\bar M_{\mathrm{fast}}$ 负责检测塌缩触发逃逸、$\bar M_{\mathrm{slow}}$ 负责稳定参考抗单 batch 噪声，正是这一权衡的帕累托解耦。
+
+**与 M3 的关系（不替代）。** DS 解释「为何要两个时间常数」，M3 保证「两个都随模型下降时仍不被陈旧掩盖」（因目标 $\tau$ 固定）。二者叠加固定外部锚才构成完整反塌缩；DS 不替代 M3，也不把 $\bar M_{\mathrm{slow}}$ 误当健康锚。前提 $\alpha_s,\alpha_f\in(0,1]$ 不引入量化 / 离散瓶颈，保持 $Z$ 连续契约；GPU 上两个 EMA 并行 elementwise，无额外串行代价，三档同构。
+
 **不重复已证死路（显式规避清单）。**
 
 | 死路 | 根因 | $\bar M$ 如何规避 |
@@ -1617,6 +1657,7 @@ $$\bar M_t=\{\bar M_t^{(I)},\ \bar M_t^{(T)}\},$$
 4. **命题 M4（训练-推理分岔不变性）**：推理旁路 $\bar M$ 不改变训练最优解、不破坏 $Z$ 连续（推广 `InferenceCompress.kkt_invariant_under_inference_switch` 与 E3）。✅ 已证（`m4_loss_indep_of_switch` / `m4_global_min_invariant` / `m4_kkt_invariant_under_mbar_switch` / `m4_inference_batch_invariant`，无 sorry / 无新增公理，lake build 通过）。
 5. **命题 M5（per-modality 正门控保持反塌缩）**：$\lambda_m>0$ 缩放模态 $m$ 的逃逸项不破坏联合零损失集与单侧塌缩排除（推广 `AsymmetricEscapeWeighting.joint_asymmetric_*`）。✅ 已证（`m5_family_zero_iff` / `m5_family_excludes_collapse` / `m5_gating_preserves_escape_direction`，无 sorry / 无新增公理，lake build 通过）。
 6. **命题 M6（二阶记忆与高阶通道的职责分离）**：$\bar M$ 只提供二阶谱摘要，高阶塌缩（二阶矩健康但高阶退化）由 `score_anchor` / 核谱势负责——形式化「二阶满秩不蕴含分布非退化」的 witness（`m6_isotropic_mbar_loss_zero` / `m6_second_order_full_rank_not_sufficient`，与 §2.2.13.4 的 witness 同构，复用 `GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian`，无 sorry / 无新增公理，lake build 通过），确保不把 $\bar M$ 误当完备反塌缩。
+7. **命题 DS（双时间常数分离的数学根基）**：$\bar M$ 取 fast/slow 两路 EMA（$\alpha_f>\alpha_s$）检测漂移，其必要性与行为须可形式化——阶跃响应闭式 $v_\alpha(t)=b+(1-\alpha)^{t-N}(a-b)$（`step_ema_closed_form`）；快慢差 $\Delta(t)=(a-b)\bigl((1-\alpha_f)^{t-N}-(1-\alpha_s)^{t-N}\bigr)$，塌缩方向 $b<a$ 时 $\Delta(t)<0$ 严格（`dual_scale_step_diff` / `dual_scale_collapse_diff_neg`）；观测最终常值时 $\Delta\to0$，不产生永久漂移误报（`dual_scale_no_drift_tendsto_zero`）；检测速度对 $\alpha$ 严格递增、稳态噪声增益对 $\alpha$ 严格递增，故不存在单一 $\alpha$ 同时最优——两时间常数必要（`detection_decreasing_in_alpha` / `noise_gain_strictly_increasing` / `exists_separated_alphas`；推导见 §2.2.14.3）。✅ 已证（[`AntiCollapse/SecondOrder/DualTimeScale.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/DualTimeScale.lean)，无 sorry / 无新增公理，lake build 通过）；DS 不替代 M3：DS 解释「为何要两个常数」，M3 保证「两路下降时仍不被陈旧掩盖」。
 
 **诚实边界（写在门禁前）**：M3 是整个方向的生死命题。§2.2.8 项目 9 已证明「单样本梯度在深度塌缩处恒零」是规模化失败模式——$\bar M$ 若只能降噪声而不能提供非消失逃逸，则在 3B 上会重蹈 EMA 覆辙。因此 $\bar M$ 的落地**必须与「前移非消失逃逸通道」（`readout_unif` / `score_anchor` 前移到 readout / 冻结锚）捆绑验证**，不能单独上 $\bar M$。tiny 探针先验，3B 真机 A/B，任一档失败即按规则 3 停止。
 
@@ -1626,6 +1667,107 @@ $$\bar M_t=\{\bar M_t^{(I)},\ \bar M_t^{(T)}\},$$
 - tiny / small / 3B 共用同一实现；$d$ 随 preset 伸缩，内存 $O(d^2)$ 可忽略（768 维 ~2.4MB）。
 - CPU 冒烟路径：Welford 纯 PyTorch 逐元素，无 GPU-only 依赖；三档同构（AGENTS.md 规模规则）。
 - 不引入量化 / 离散瓶颈（均值、协方差、平方损失均连续），满足 §2.6 的 $Z$ 连续契约（命题 M4 已核对：`m4_inference_batch_invariant`）。
+
+#### 2.2.14.8 替代训练记忆压缩方向的推理验证（A / C / D）
+
+> **【实现状态 · 未实现，方向门禁】** 本节是 M1–M6 之后对「训练记忆压缩是否有别的设计方向」的**推理验证**：先用数学推导 + Lean 形式化验证 A / C / D 三个方向是否成立、是否满足仓库契约（AGENTS.md「先数学推导 + Lean 验证，否定即停止」），再决定是否落地。**不含任何代码改动**。方向 E（MoCo 式 target 表征队列）预期重蹈项目 9「陈旧掩盖」死路，已排除（见 §2.2.14.2 规避清单与下文 E 说明），不进入 Lean。
+>
+> **状态**：推导完成，Lean 形式化见 [`AntiCollapse/SecondOrder/CumulativeMemory.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/CumulativeMemory.lean)（同文件 namespace `CumulativeMemory`，在 M1–M6 之后追加）。✅ 已证（无 sorry / 无新增公理，lake build 全绿）。
+
+M6（`m6_second_order_full_rank_not_sufficient`）刚证：二阶满秩 $C=I$ 不蕴含分布非退化——$\bar M$ 的二阶摘要有缺口。本节验证三个不破坏仓库契约（$Z$ 连续、小 batch 友善、GPU 友善、反塌缩可证）的替代 / 增强方向。
+
+**共同前提（每条命题均核对）**：
+- **$Z$ 连续**（§2.6 契约 / 命题 1）：不引入量化、离散码本或硬路由；所有统计量与损失关于 $z$ 连续。
+- **小 batch 友善**：在线递推每步 $O(d)$，$B=1/2$ 可跑，不依赖大 batch 统计量。
+- **反塌缩可证**：损失非负、零集明确、单侧塌缩检出；不重蹈项目 9 陈旧掩盖。
+- **GPU 友善**：逐元素 / 向量化，走 SDPA / elementwise，无串行瓶颈。
+- **三档同构**：同一套定义靠 config 伸缩（tiny / small / 0.3B–7B）。
+
+---
+
+##### 方向 A：边际高阶在线累积量（补 M6 缺口）
+
+把 Welford 在线等价从二阶矩推广到三阶 / 四阶**边际**中心矩（Pébay 2008 在线累积量公式），使 $\bar M$ 能携带边际偏度 / 峰度信息，直接闭合 M6 暴露的「$C=I$ 但高阶退化」缺口。
+
+**为什么只做边际**：满三阶累积量张量 $O(d^3)$，$d=768$ 时 ≈ 450MB（fp32），违反显存 / 规模契约；故 A 只存**边际**三阶 / 四阶矩（每维标量，$O(d)$），放弃跨维三阶结构。这是诚实的信息边界，在 math.md 显式标注，不假装完备。
+
+设观测序列 $x:\mathbb N\to\mathbb R$（标量核，逐维独立）。直接（全量）矩：
+$$M3_n^{\mathrm{dir}}=\sum_{k<n}(x_k-\bar x_n)^3,\qquad M4_n^{\mathrm{dir}}=\sum_{k<n}(x_k-\bar x_n)^4,\qquad \bar x_n=\tfrac1n\sum_{k<n}x_k.$$
+
+在线（Pébay 单样本）递推（$N=n+1$，$\delta=x_n-\mu_n$）：
+$$\mu_{n+1}=\mu_n+\delta/N,\tag{A-μ}$$
+$$M3_{n+1}=M3_n-\frac{3\delta}{N}M2_n+\frac{\delta^3\,n(n-1)}{N^2},\tag{A-M3}$$
+$$M4_{n+1}=M4_n-\frac{4\delta}{N}M3_n+\frac{6\delta^2}{N^2}M2_n+\frac{\delta^4\,n(n^2-n+1)}{N^3}.\tag{A-M4}$$
+
+**命题 A1（在线高阶矩 = 全量直接计算）**：Pébay 递推得到的 $M3_n,M4_n$ 与全量直接计算逐元素相等（有限步归纳，纯 $\mathbb R$ 代数，推广 `m1_m2_eq`）。核心是把 `sum_sq_shift_center` 推广到三次 / 四次幂的中心平移恒等式。Lean：`a1_m3_eq` / `a1_m4_eq`（+ 引理 `sum_cube_shift_center` / `sum_fourth_shift_center`）。
+
+**前提**：仅需 $n\ge 0$；$n=0$ 时实除法 $0/0=0$ 与递推初值一致（同 M1）。不量化、保 $Z$ 连续；$B=1$ 每步 $O(d)$，GPU 逐元素。
+
+**命题 A2（批组合 / Chan 公式推广到高阶）**：把全集分成旧组 $s_1$（运行记忆）与新组 $s_2$（当前 microbatch，$B=2$ 也精确），合并未缩放中心矩可用块间均值差 $\delta=\mu_1-\mu_2$ 与各自 $M2/M3/M4$ 精确表达（Pébay 并行公式），推广 `m1_batch_welford` / `m1_bilinear_law_total`。这是「跨 step 累积记忆精确合并一个 microbatch」的根基——增量训练时不必逐样本推进。Lean：`a2_m3_batch_welford` / `a2_m4_batch_welford`（+ `m3On` / `m4On` 定义）。
+
+$M3$ 合并：$M3=M3_1+M3_2+\frac{3\delta}{N}(c_2 M2_1-c_1 M2_2)+\frac{\delta^3 c_1 c_2(c_2-c_1)}{N^2}$，$N=c_1+c_2$。
+$M4$ 合并：$M4=M4_1+M4_2+\frac{4\delta}{N}(c_2 M3_1-c_1 M3_2)+\frac{6\delta^2}{N^2}(c_2^2 M2_1+c_1^2 M2_2)+\frac{\delta^4 c_1 c_2(c_1^2-c_1 c_2+c_2^2)}{N^3}$。
+
+**命题 A3（高阶损失闭合 M6 缺口）**：定义边际高阶损失 `higherOrderLoss` $=\sum_j(m4_j-3)^2$（即 `GeneralizedSpectralAntiCollapse.kurtosisResidual`，边际四阶矩对高斯目标 3 的残差平方和）。在 M6 的 witness（$d=2,n=4$ 的 $(\pm\sqrt2,0),(0,\pm\sqrt2)$）上，二阶损失 `mbarSecondOrderLoss` $=0$（`m6_isotropic_mbar_loss_zero`）但高阶残差 $>0$（`witness_kurtosis_pos`）⇒ 叠加高阶项后联合损失 $>0$，而二阶单独为 0——**A 方向确能检测 M6 witness 暴露的退化**。Lean：`a3_higher_loss_closes_m6_gap` / `a3_joint_loss_pos_on_witness`。
+
+**命题 A4（不破坏 M3 / M5 契约）**：高阶损失非负（平方和，`kurtosisResidual_nonneg`）、零集 $=\{\forall j,\,m4_j=3\}$。作为 M5 有限族中的一项加入：有限个非负项之和 $=0\iff$ 每项 $=0$（`a4_family_zero_iff`，`Finset.sum_eq_zero_iff_of_nonneg`）；任一项严格正 ⇒ 和严格正（`a4_family_pos_if_one_pos`，`single_le_sum`）。故叠加高阶项**只加强**检测，不改变二阶项已有的联合零集与单侧塌缩检出（M3 / M5 逐字成立）。
+
+**诚实边界（A）**：边际高阶矩只约束每维边际形状，不约束跨维联合分布（copula）；仍可能存在「边际高阶健康、跨维高阶退化」的塌缩，由核谱势 / `score_anchor`（全分布匹配）负责——与 M6 的职责分离一致，A 只是把 $\bar M$ 的表达力从二阶提到边际高阶，不宣称完备。
+
+---
+
+##### 方向 C：多尺度时间常数记忆（$\bar M$ 的自然增强）
+
+$\bar M$ 已有 fast / slow 双 EMA（§2.2.14.3）。C 把它推广成**尺度空间**：一组 $\alpha_k\in[0,1]$（如 $\{0.5,0.1,0.01,0.001\}$），每尺度独立维护 $(\mu_k,C_k)$，跨尺度一致性作塌缩检测器。C **不替代** $\bar M$，是其增强；每尺度仍是二阶，故不解决 M6（A 才解决）。
+
+**命题 C1（逐尺度无陈旧掩盖）**：对任意尺度 $\alpha_k\in[0,1]$，该尺度的 EMA 估计满足 M3——观测持续低于目标时 EMA 恒低于目标（每步损失恒正），塌缩不被陈旧高值掩盖。直接实例化 `m3b_no_stale_masking` / `m3c_steady_loss_pos` 于每个 $\alpha_k$：M3 对 $\alpha$ 是参数化的，逐尺度成立。Lean：`c1_multi_scale_no_stale_masking`。
+
+**命题 C2（多尺度联合损失保契约）**：多尺度损失 $\sum_{k\in s}w_k\cdot\mathrm{varPenalty}(\sigma_k)$，$w_k>0$，其联合零集 $=\{\forall k,\sigma_k\ge 1\}$，任一尺度塌缩 $\sigma_{k_0}=0$ ⇒ 联合损失 $>0$。即 `m5_family_zero_iff` / `m5_family_excludes_collapse` 把索引类型从「模态」换成「尺度」——零新增代数。Lean：`c2_multiscale_loss_zero_iff` / `c2_multiscale_excludes_collapse`。
+
+**命题 C3（跨尺度不互相掩盖）**：若 fast 尺度塌缩（$\sigma_f=0$）而 slow 尺度健康（$\sigma_s\ge 1$），则 fast 项 $w_f\cdot\mathrm{varPenalty}(0)>0$ ⇒ 联合损失 $>0$（`c2_multiscale_excludes_collapse` 实例化）。即 slow 尺度健康**不能**把 fast 尺度的塌缩掩盖为联合零损失——多尺度不会互相掩盖。Lean：`c3_cross_scale_no_masking`。
+
+**前提**：全是 M3 / M5 的实例化，新代数极少；每尺度独立在线（$B=1$ 可跑），多份统计线性开销，GPU 向量化；无量化，保 $Z$ 连续。**新增参数 0**（只多存几份 $(\mu,C)$），是四个方向里置信度最高、代价最小的。
+
+---
+
+##### 方向 D：条件化 / 混合记忆（$K$ 模式，软路由）
+
+单一全局 $\mu_m$ 对非平稳 / 多域数据会糊。D 维护 $K$ 个记忆「模式」$\{\mu_k,C_k\}_{k=1}^K$，每样本经**软路由**（注意力权重，保连续）分配到模式，记忆输出为模式统计的凸组合。
+
+**关键约束**：必须**软**路由（权重 $\in[0,1]$、和为 1），保 $Z$ 连续；**硬**路由（argmax 离散选择）会破坏连续性 ⇒ 违反命题 1 / §2.6 ⇒ 禁止。
+
+**命题 D1（软路由保 $Z$ 连续）**：路由权重由 softmax 给出（关于输入连续、取值在概率单纯形），记忆输出 $\mathrm{memOut}(z)=\sum_k w_k(z)\cdot\mu_k$ 是连续函数的有限凸组合 ⇒ 连续，不引入量化 / 离散瓶颈，保 §2.6 的 $Z$ 连续契约（推广 M4 的「旁路 = 恒等连续」到「凸组合连续」）。Lean：`d1_convex_combo_continuous`（有限凸组合保连续）、`d1_softmax_weights_continuous`（softmax 连续）、`d1_soft_routing_preserves_z_continuity`（复合）。
+
+**命题 D2（混合损失检出塌缩，稀疏分配下不失效）**：混合损失 $\sum_{k\in s}w_k\cdot\ell_k$，$w_k\ge 0$（允许零权重，即某模式本步未被分配）。若塌缩模式 $k_0$ 获正权重 $w_{k_0}>0$ 且 $\ell_{k_0}>0$，则混合损失 $>0$；联合零集 $=\{\forall k\in s,\,w_k\ell_k=0\}$（零权重模式的塌缩不贡献，正确反映「未使用」）。这是 M5 的**温和推广**：M5 要求所有 $w_k>0$，D2 只要求非负（允许稀疏），检出条件是「被分配的塌缩模式」。Lean：`d2_mixture_zero_iff` / `d2_mixture_excludes_assigned_collapse`（实例化到 $\ell_k=\mathrm{varPenalty}(\sigma_k)$）。
+
+**命题 D3（无全零退化分配）**：$\sum_k w_k=1$ ⇒ 至少一个模式获正权重（若全 $\le 0$ 则和 $\le 0\neq 1$，矛盾），混合物始终有有效记忆，不出现「所有模式权重为 0」的退化。Lean：`d3_no_all_zero_assignment`。
+
+**前提**：$Z$ 连续（软路由）✅；小 batch（每模式可能稀疏，D2 处理零权重）✅；GPU（softmax + 凸组合，融合进 attention）✅。
+
+**诚实边界（D）**：模式稀疏性 / 负迁移（某模式长期不被更新而陈旧）是经验问题；Lean 只覆盖代数契约（保连续、检出被分配的塌缩、无退化分配），与 §2.11 D 的诚实边界同构。模式数 $K$、路由温度为超参，靠 tiny 冒烟 + 真机 A/B 选定。
+
+---
+
+##### 方向 E（已排除，不进入 Lean）：MoCo 式 target 表征队列
+
+存 target 编码器历史表征的 FIFO 队列用于统计估计。但仓库已把「存原始投影张量」列为项目 9 死路（陈旧掩盖）：target 是 online 的动量副本（慢更新），塌缩时 target 也会塌缩（只是慢），队列迟早填满塌缩样本 ⇒ 统计趋于塌缩态 ⇒ 损失被掩盖为 0。E 与项目 9 同根因，按 AGENTS.md「否定结论即停止」**不实施、不形式化**。留此说明以备未来若引入固定锚 / 外部参考（使队列统计不随模型塌缩）时重新评估。
+
+##### 门禁汇总（落地前必须全绿）
+
+| 方向 | 命题 | Lean 定理 | 状态 |
+|---|---|---|---|
+| A | A1 在线高阶矩等价 | `a1_m3_eq` / `a1_m4_eq` | ✅ 已证 |
+| A | A2 批组合（Chan→高阶） | `a2_m3_batch_welford` / `a2_m4_batch_welford` | ✅ 已证 |
+| A | A3 闭合 M6 缺口 | `a3_higher_loss_closes_m6_gap` / `a3_joint_loss_pos_on_witness` | ✅ 已证 |
+| A | A4 保 M3/M5 契约 | `a4_family_zero_iff` / `a4_family_pos_if_one_pos` | ✅ 已证 |
+| C | C1 逐尺度无陈旧掩盖 | `c1_multi_scale_no_stale_masking` | ✅ 已证 |
+| C | C2 多尺度联合损失保契约 | `c2_multiscale_loss_zero_iff` / `c2_multiscale_excludes_collapse` | ✅ 已证 |
+| C | C3 跨尺度不掩盖 | `c3_cross_scale_no_masking` | ✅ 已证 |
+| D | D1 软路由保 Z 连续 | `d1_convex_combo_continuous` / `d1_softmax_weights_continuous` / `d1_soft_routing_preserves_z_continuity` | ✅ 已证 |
+| D | D2 稀疏权重检出塌缩 | `d2_mixture_zero_iff` / `d2_mixture_excludes_assigned_collapse` | ✅ 已证 |
+| D | D3 无退化分配 | `d3_no_all_zero_assignment` | ✅ 已证 |
+
+任一行 Lean 否定 ⇒ 该方向按规则 3 停止，不进入实现。
 
 ### 2.3 纤维几何与数据处理不等式（验证有损性）
 

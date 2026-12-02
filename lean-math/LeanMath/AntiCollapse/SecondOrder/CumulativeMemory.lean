@@ -749,4 +749,639 @@ theorem m6_second_order_full_rank_not_sufficient :
     GeneralizedSpectralAntiCollapse.witness_kurtosis_pos
   exact ⟨hn, hl0, hk⟩
 
+/-! ## A：边际高阶在线累积量（补 M6 缺口）—— math.md §2.2.14.8 方向 A
+
+把 Welford 在线等价（M1）从二阶矩推广到三阶 / 四阶**边际**中心矩（Pébay 2008 在线
+累积量公式），使 $\bar M$ 能携带边际偏度 / 峰度，闭合 M6 暴露的「$C=I$ 但高阶退化」缺口。
+只做边际（$O(d)$），不做满三阶张量（$O(d^3)$ 不可行，见 math.md 诚实边界）。
+
+  - **A1**：在线递推 `m3_w` / `m4_w` 与全量直接计算 `m3_direct` / `m4_direct` 逐元素相等
+    （有限步归纳，纯 $\mathbb R$ 代数，推广 `m1_m2_eq`）；核心是 `sum_sq_shift_center`
+    到三次 / 四次幂的中心平移恒等式 `sum_cube_shift_center` / `sum_fourth_shift_center`。
+  - **A2**：批组合（Chan → 高阶）`a2_m3_batch_welford` / `a2_m4_batch_welford`，两块精确
+    合并（Pébay 并行公式），推广 `m1_batch_welford` / `m1_bilinear_law_total`。
+  - **A3**：高阶损失 `higherOrderLoss` 在 M6 witness 上严格正（二阶损失 = 0），闭合缺口。
+  - **A4**：高阶损失非负，作为 M5 有限族一项加入只加强检测（`a4_family_*` 通用引理）。
+-/
+
+/-- 直接（全量）三阶中心矩 $M3 = \sum (x_k - \bar x)^3$（未缩放）。 -/
+noncomputable def m3_direct (x : ℕ → ℝ) (n : ℕ) : ℝ :=
+  ∑ k ∈ range n, (x k - mean_direct x n) ^ 3
+
+/-- 直接（全量）四阶中心矩 $M4 = \sum (x_k - \bar x)^4$（未缩放）。 -/
+noncomputable def m4_direct (x : ℕ → ℝ) (n : ℕ) : ℝ :=
+  ∑ k ∈ range n, (x k - mean_direct x n) ^ 4
+
+/-- 三次幂的中心平移恒等式：把 $\sum(f_i-m')^3$ 中心从 $m$ 移到 $m'$
+    （推广 `sum_sq_shift_center`，A1 归纳的核心）。 -/
+lemma sum_cube_shift_center {α : Type _} [DecidableEq α] (s : Finset α) (f : α → ℝ) (m m' : ℝ) :
+    ∑ i ∈ s, (f i - m') ^ 3
+    = ∑ i ∈ s, (f i - m) ^ 3 + (s.card : ℝ) * (m - m') ^ 3
+      + 3 * (m - m') * ∑ i ∈ s, (f i - m) ^ 2
+      + 3 * (m - m') ^ 2 * ∑ i ∈ s, (f i - m) := by
+  have h : ∀ i ∈ s, (f i - m') ^ 3
+      = (f i - m) ^ 3 + (m - m') ^ 3
+        + 3 * ((f i - m) ^ 2 * (m - m'))
+        + 3 * ((f i - m) * (m - m') ^ 2) := by
+    intro i _; ring
+  rw [Finset.sum_congr rfl (fun i hi => h i hi)]
+  rw [Finset.sum_add_distrib, Finset.sum_add_distrib, Finset.sum_add_distrib]
+  have hc : ∑ i ∈ s, (m - m') ^ 3 = (s.card : ℝ) * (m - m') ^ 3 := by
+    rw [Finset.sum_const, nsmul_eq_mul]
+  have h1 : ∑ i ∈ s, 3 * ((f i - m) ^ 2 * (m - m'))
+      = 3 * (m - m') * ∑ i ∈ s, (f i - m) ^ 2 := by
+    have : ∑ i ∈ s, 3 * ((f i - m) ^ 2 * (m - m'))
+        = ∑ i ∈ s, (3 * (m - m')) * (f i - m) ^ 2 := by
+      apply Finset.sum_congr rfl; intro i _; ring
+    rw [this, ← Finset.mul_sum]
+  have h2 : ∑ i ∈ s, 3 * ((f i - m) * (m - m') ^ 2)
+      = 3 * (m - m') ^ 2 * ∑ i ∈ s, (f i - m) := by
+    have : ∑ i ∈ s, 3 * ((f i - m) * (m - m') ^ 2)
+        = ∑ i ∈ s, (3 * (m - m') ^ 2) * (f i - m) := by
+      apply Finset.sum_congr rfl; intro i _; ring
+    rw [this, ← Finset.mul_sum]
+  rw [hc, h1, h2] <;> ring
+
+/-- 四次幂的中心平移恒等式（推广 `sum_sq_shift_center` 到四次，A1 / A2 的核心）。 -/
+lemma sum_fourth_shift_center {α : Type _} [DecidableEq α] (s : Finset α) (f : α → ℝ) (m m' : ℝ) :
+    ∑ i ∈ s, (f i - m') ^ 4
+    = ∑ i ∈ s, (f i - m) ^ 4 + (s.card : ℝ) * (m - m') ^ 4
+      + 4 * (m - m') * ∑ i ∈ s, (f i - m) ^ 3
+      + 6 * (m - m') ^ 2 * ∑ i ∈ s, (f i - m) ^ 2
+      + 4 * (m - m') ^ 3 * ∑ i ∈ s, (f i - m) := by
+  have h : ∀ i ∈ s, (f i - m') ^ 4
+      = (f i - m) ^ 4 + (m - m') ^ 4
+        + 4 * ((f i - m) ^ 3 * (m - m'))
+        + 6 * ((f i - m) ^ 2 * (m - m') ^ 2)
+        + 4 * ((f i - m) * (m - m') ^ 3) := by
+    intro i _; ring
+  rw [Finset.sum_congr rfl (fun i hi => h i hi)]
+  rw [Finset.sum_add_distrib, Finset.sum_add_distrib, Finset.sum_add_distrib, Finset.sum_add_distrib]
+  have hc : ∑ i ∈ s, (m - m') ^ 4 = (s.card : ℝ) * (m - m') ^ 4 := by
+    rw [Finset.sum_const, nsmul_eq_mul]
+  have h1 : ∑ i ∈ s, 4 * ((f i - m) ^ 3 * (m - m'))
+      = 4 * (m - m') * ∑ i ∈ s, (f i - m) ^ 3 := by
+    have : ∑ i ∈ s, 4 * ((f i - m) ^ 3 * (m - m'))
+        = ∑ i ∈ s, (4 * (m - m')) * (f i - m) ^ 3 := by
+      apply Finset.sum_congr rfl; intro i _; ring
+    rw [this, ← Finset.mul_sum]
+  have h2 : ∑ i ∈ s, 6 * ((f i - m) ^ 2 * (m - m') ^ 2)
+      = 6 * (m - m') ^ 2 * ∑ i ∈ s, (f i - m) ^ 2 := by
+    have : ∑ i ∈ s, 6 * ((f i - m) ^ 2 * (m - m') ^ 2)
+        = ∑ i ∈ s, (6 * (m - m') ^ 2) * (f i - m) ^ 2 := by
+      apply Finset.sum_congr rfl; intro i _; ring
+    rw [this, ← Finset.mul_sum]
+  have h3 : ∑ i ∈ s, 4 * ((f i - m) * (m - m') ^ 3)
+      = 4 * (m - m') ^ 3 * ∑ i ∈ s, (f i - m) := by
+    have : ∑ i ∈ s, 4 * ((f i - m) * (m - m') ^ 3)
+        = ∑ i ∈ s, (4 * (m - m') ^ 3) * (f i - m) := by
+      apply Finset.sum_congr rfl; intro i _; ring
+    rw [this, ← Finset.mul_sum]
+  rw [hc, h1, h2, h3] <;> ring
+
+/-- Pébay 在线三阶矩递推：`M3(n+1) = M3(n) − (3δ/N)·M2(n) + δ³·n(n−1)/N²`，
+    `N = n+1`，`δ = x_n − μ_n`（推广 `m2_w`）。 -/
+noncomputable def m3_w (x : ℕ → ℝ) : ℕ → ℝ
+  | 0 => 0
+  | n + 1 => m3_w x n - (3 * (x n - mu_w x n) / ((n + 1 : ℕ) : ℝ)) * m2_w x n
+             + (x n - mu_w x n) ^ 3 * (n : ℝ) * ((n : ℝ) - 1) / (((n + 1 : ℕ) : ℝ) ^ 2)
+
+/-- Pébay 在线四阶矩递推：
+    `M4(n+1) = M4(n) − (4δ/N)·M3(n) + (6δ²/N²)·M2(n) + δ⁴·n(n²−n+1)/N³`。 -/
+noncomputable def m4_w (x : ℕ → ℝ) : ℕ → ℝ
+  | 0 => 0
+  | n + 1 => m4_w x n - (4 * (x n - mu_w x n) / ((n + 1 : ℕ) : ℝ)) * m3_w x n
+             + (6 * (x n - mu_w x n) ^ 2 / (((n + 1 : ℕ) : ℝ) ^ 2)) * m2_w x n
+             + (x n - mu_w x n) ^ 4 * (n : ℝ) * ((n : ℝ) ^ 2 - (n : ℝ) + 1)
+               / (((n + 1 : ℕ) : ℝ) ^ 3)
+
+/-- **A1a（在线三阶矩 = 全量三阶矩）**：Pébay 递推的 M3 与直接计算相等
+    （对 n 归纳，推广 `m1_m2_eq`）。 -/
+theorem a1_m3_eq (x : ℕ → ℝ) (n : ℕ) : m3_w x n = m3_direct x n := by
+  induction n with
+  | zero => simp [m3_w, m3_direct, mean_direct]
+  | succ n ih =>
+    set μ := mean_direct x n with hμ
+    set μ' := mean_direct x (n + 1) with hμ'
+    set N : ℝ := ((n + 1 : ℕ) : ℝ) with hN
+    have hN1 : N ≠ 0 := by positivity
+    have hcast : N = (n : ℝ) + 1 := by rw [hN]; norm_cast
+    have h_mean_step : μ' = μ + (x n - μ) / N := by
+      have h₁ : μ' = mu_w x (n + 1) := by rw [hμ', m1_mean_eq x (n + 1)]
+      have h₂ : μ = mu_w x n := by rw [hμ, m1_mean_eq x n]
+      rw [h₁, h₂, mu_w] <;> ring
+    set δ : ℝ := x n - μ with hδ
+    have hmu1 : mu_w x (n + 1) = μ' := by rw [m1_mean_eq x (n + 1)]
+    have hmu : mu_w x n = μ := by rw [m1_mean_eq x n]
+    have hm2 : m2_w x n = m2_direct x n := m1_m2_eq x n
+    have hcard : (Finset.card (Finset.range n) : ℝ) = (n : ℝ) := by
+      rw [Finset.card_range]
+    have hpos : (n : ℝ) + 1 ≠ 0 := by positivity
+    have h_res : ∑ k ∈ range n, (x k - μ) = 0 := by simpa [hμ] using residual_range_zero x n
+    have hm3_def : ∑ k ∈ range n, (x k - μ) ^ 3 = m3_direct x n := by
+      unfold m3_direct; rw [hμ]
+    have hm2_def : ∑ k ∈ range n, (x k - μ) ^ 2 = m2_direct x n := by
+      unfold m2_direct; rw [hμ]
+    have h_shift : ∑ k ∈ range n, (x k - μ') ^ 3
+        = m3_direct x n + (n : ℝ) * (μ - μ') ^ 3 + 3 * (μ - μ') * (m2_direct x n) := by
+      rw [sum_cube_shift_center (range n) x μ μ', h_res, hm3_def, hm2_def]
+      simp only [hcard]
+      ring
+    have hμdiff : μ - μ' = -δ / N := by rw [h_mean_step, hδ]; ring
+    have hxndiff : x n - μ' = δ * (n : ℝ) / N := by
+      have : x n - μ' = δ - δ / N := by rw [h_mean_step, hδ]; ring
+      rw [this, hcast]; field_simp [hN1] <;> ring
+    have h_id : (n : ℝ) * (μ - μ') ^ 3 + 3 * (μ - μ') * (m2_direct x n) + (x n - μ') ^ 3
+        = -(3 * δ / N) * (m2_direct x n) + δ ^ 3 * (n : ℝ) * ((n : ℝ) - 1) / N ^ 2 := by
+      rw [hμdiff, hxndiff]
+      simp only [hcast]
+      field_simp [hpos]
+      ring
+    have h_sum_succ : m3_direct x (n + 1)
+        = ∑ k ∈ range n, (x k - μ') ^ 3 + (x n - μ') ^ 3 := by
+      rw [m3_direct, hμ', Finset.sum_range_succ] <;> ring
+    calc
+      m3_w x (n + 1)
+        = m3_w x n - (3 * (x n - mu_w x n) / N) * m2_w x n
+            + (x n - mu_w x n) ^ 3 * (n : ℝ) * ((n : ℝ) - 1) / N ^ 2 := by rw [m3_w]
+      _ = m3_direct x n - (3 * δ / N) * (m2_direct x n)
+            + δ ^ 3 * (n : ℝ) * ((n : ℝ) - 1) / N ^ 2 := by rw [ih, hmu, hm2, hδ]
+      _ = m3_direct x n + ((n : ℝ) * (μ - μ') ^ 3 + 3 * (μ - μ') * (m2_direct x n) + (x n - μ') ^ 3) := by
+            linarith [h_id]
+      _ = ∑ k ∈ range n, (x k - μ') ^ 3 + (x n - μ') ^ 3 := by linarith [h_shift]
+      _ = m3_direct x (n + 1) := h_sum_succ.symm
+
+/-- **A1b（在线四阶矩 = 全量四阶矩）**：Pébay 递推的 M4 与直接计算相等
+    （对 n 归纳，M3 由已证的 `a1_m3_eq` 提供，M2 由 `m1_m2_eq` 提供）。 -/
+theorem a1_m4_eq (x : ℕ → ℝ) (n : ℕ) : m4_w x n = m4_direct x n := by
+  induction n with
+  | zero => simp [m4_w, m4_direct, mean_direct]
+  | succ n ih =>
+    set μ := mean_direct x n with hμ
+    set μ' := mean_direct x (n + 1) with hμ'
+    set N : ℝ := ((n + 1 : ℕ) : ℝ) with hN
+    have hN1 : N ≠ 0 := by positivity
+    have hcast : N = (n : ℝ) + 1 := by rw [hN]; norm_cast
+    have h_mean_step : μ' = μ + (x n - μ) / N := by
+      have h₁ : μ' = mu_w x (n + 1) := by rw [hμ', m1_mean_eq x (n + 1)]
+      have h₂ : μ = mu_w x n := by rw [hμ, m1_mean_eq x n]
+      rw [h₁, h₂, mu_w] <;> ring
+    set δ : ℝ := x n - μ with hδ
+    have hmu1 : mu_w x (n + 1) = μ' := by rw [m1_mean_eq x (n + 1)]
+    have hmu : mu_w x n = μ := by rw [m1_mean_eq x n]
+    have hm2 : m2_w x n = m2_direct x n := m1_m2_eq x n
+    have hm3 : m3_w x n = m3_direct x n := a1_m3_eq x n
+    have hcard : (Finset.card (Finset.range n) : ℝ) = (n : ℝ) := by
+      rw [Finset.card_range]
+    have hpos : (n : ℝ) + 1 ≠ 0 := by positivity
+    have h_res : ∑ k ∈ range n, (x k - μ) = 0 := by simpa [hμ] using residual_range_zero x n
+    have hm4_def : ∑ k ∈ range n, (x k - μ) ^ 4 = m4_direct x n := by
+      unfold m4_direct; rw [hμ]
+    have hm3_def : ∑ k ∈ range n, (x k - μ) ^ 3 = m3_direct x n := by
+      unfold m3_direct; rw [hμ]
+    have hm2_def : ∑ k ∈ range n, (x k - μ) ^ 2 = m2_direct x n := by
+      unfold m2_direct; rw [hμ]
+    have h_shift : ∑ k ∈ range n, (x k - μ') ^ 4
+        = m4_direct x n + (n : ℝ) * (μ - μ') ^ 4
+          + 4 * (μ - μ') * (m3_direct x n) + 6 * (μ - μ') ^ 2 * (m2_direct x n) := by
+      rw [sum_fourth_shift_center (range n) x μ μ', h_res, hm4_def, hm3_def, hm2_def]
+      simp only [hcard]
+      ring
+    have hμdiff : μ - μ' = -δ / N := by rw [h_mean_step, hδ]; ring
+    have hxndiff : x n - μ' = δ * (n : ℝ) / N := by
+      have : x n - μ' = δ - δ / N := by rw [h_mean_step, hδ]; ring
+      rw [this, hcast]; field_simp [hN1] <;> ring
+    have h_id : (n : ℝ) * (μ - μ') ^ 4 + 4 * (μ - μ') * (m3_direct x n)
+          + 6 * (μ - μ') ^ 2 * (m2_direct x n) + (x n - μ') ^ 4
+        = -(4 * δ / N) * (m3_direct x n)
+          + (6 * δ ^ 2 / N ^ 2) * (m2_direct x n)
+          + δ ^ 4 * (n : ℝ) * ((n : ℝ) ^ 2 - (n : ℝ) + 1) / N ^ 3 := by
+      rw [hμdiff, hxndiff]
+      simp only [hcast]
+      field_simp [hpos]
+      ring
+    have h_sum_succ : m4_direct x (n + 1)
+        = ∑ k ∈ range n, (x k - μ') ^ 4 + (x n - μ') ^ 4 := by
+      rw [m4_direct, hμ', Finset.sum_range_succ] <;> ring
+    calc
+      m4_w x (n + 1)
+        = m4_w x n - (4 * (x n - mu_w x n) / N) * m3_w x n
+            + (6 * (x n - mu_w x n) ^ 2 / N ^ 2) * m2_w x n
+            + (x n - mu_w x n) ^ 4 * (n : ℝ) * ((n : ℝ) ^ 2 - (n : ℝ) + 1) / N ^ 3 := by rw [m4_w]
+      _ = m4_direct x n - (4 * δ / N) * (m3_direct x n)
+            + (6 * δ ^ 2 / N ^ 2) * (m2_direct x n)
+            + δ ^ 4 * (n : ℝ) * ((n : ℝ) ^ 2 - (n : ℝ) + 1) / N ^ 3 := by
+            rw [ih, hmu, hm3, hm2, hδ]
+      _ = m4_direct x n + ((n : ℝ) * (μ - μ') ^ 4 + 4 * (μ - μ') * (m3_direct x n)
+            + 6 * (μ - μ') ^ 2 * (m2_direct x n) + (x n - μ') ^ 4) := by linarith [h_id]
+      _ = ∑ k ∈ range n, (x k - μ') ^ 4 + (x n - μ') ^ 4 := by linarith [h_shift]
+      _ = m4_direct x (n + 1) := h_sum_succ.symm
+
+/-! ### A2：批组合（Chan / Pébay 并行）推广到三阶 / 四阶矩
+
+对应 math.md §2.2.14.8 (A2)：把全集分成旧组 s₁（运行记忆）与新组 s₂（当前 microbatch，
+$B=2$ 也精确），合并未缩放中心矩可用块间均值差与各自 M2/M3/M4 精确表达——跨 step 累积
+记忆精确合并一个 microbatch 的根基（推广 `m1_batch_welford` / `m1_bilinear_law_total`）。 -/
+
+/-- 任意有限集 s 上的未缩放三阶中心矩 $M3(s) = \sum_{i\in s}(x_i - \bar x_s)^3$。 -/
+noncomputable def m3On {n : ℕ} (s : Finset (Fin n)) (x : Fin n → ℝ) : ℝ :=
+  ∑ i ∈ s, (x i - AcBufferH.meanOn s x) ^ 3
+
+/-- 任意有限集 s 上的未缩放四阶中心矩 $M4(s) = \sum_{i\in s}(x_i - \bar x_s)^4$。 -/
+noncomputable def m4On {n : ℕ} (s : Finset (Fin n)) (x : Fin n → ℝ) : ℝ :=
+  ∑ i ∈ s, (x i - AcBufferH.meanOn s x) ^ 4
+
+/-- **A2a（两块合并的三阶矩 = Pébay 并行公式）**：s₁, s₂ 划分 `Fin n` 且均非空，
+    $M3 = M3_1 + M3_2 + \frac{3\delta}{N}(c_2 M2_1 - c_1 M2_2) + \frac{\delta^3 c_1 c_2(c_2-c_1)}{N^2}$，
+    $\delta = \bar x_1 - \bar x_2$，$N = c_1 + c_2$。推广 `m1_batch_welford`。 -/
+theorem a2_m3_batch_welford {n : ℕ} (x : Fin n → ℝ) (s₁ s₂ : Finset (Fin n))
+    (h_disj : Disjoint s₁ s₂) (h_union : s₁ ∪ s₂ = (Finset.univ : Finset (Fin n)))
+    (h₁ne : s₁.Nonempty) (h₂ne : s₂.Nonempty) :
+    m3On (Finset.univ : Finset (Fin n)) x
+    = m3On s₁ x + m3On s₂ x
+      + (3 * (AcBufferH.meanOn s₁ x - AcBufferH.meanOn s₂ x) / (n : ℝ))
+        * ((s₂.card : ℝ) * m2On s₁ x - (s₁.card : ℝ) * m2On s₂ x)
+      + (AcBufferH.meanOn s₁ x - AcBufferH.meanOn s₂ x) ^ 3
+        * (s₁.card : ℝ) * (s₂.card : ℝ) * ((s₂.card : ℝ) - (s₁.card : ℝ))
+        / (n : ℝ) ^ 2 := by
+  set c₁ : ℝ := (s₁.card : ℝ) with hc₁
+  set c₂ : ℝ := (s₂.card : ℝ) with hc₂
+  set N : ℝ := (n : ℝ) with hN
+  set δ : ℝ := AcBufferH.meanOn s₁ x - AcBufferH.meanOn s₂ x with hδ
+  set m₁ := AcBufferH.meanOn s₁ x with hm₁
+  set m₂ := AcBufferH.meanOn s₂ x with hm₂
+  set m := AcBufferH.meanOn (Finset.univ : Finset (Fin n)) x with hm
+  have h_card : s₁.card + s₂.card = n := by
+    have h : (s₁ ∪ s₂).card = s₁.card + s₂.card := Finset.card_union_of_disjoint h_disj
+    rw [h_union] at h; simpa [Finset.card_univ] using h.symm
+  have hN_eq : N = c₁ + c₂ := by simp [hN, hc₁, hc₂]; exact_mod_cast h_card.symm
+  have h_n_pos : 0 < n := by
+    have h₁p : 0 < s₁.card := Finset.card_pos.mpr h₁ne
+    have h_le : s₁.card ≤ n := by simpa [Fintype.card_fin] using Finset.card_le_univ s₁
+    omega
+  have hN_pos : 0 < N := by simpa [hN] using (show (0 : ℝ) < (n : ℝ) from by exact_mod_cast h_n_pos)
+  have hc₁₂ : c₁ + c₂ ≠ 0 := by rw [← hN_eq]; exact hN_pos.ne'
+  have hm_eq : m = (c₁ * m₁ + c₂ * m₂) / N := by
+    have h_sum : ∑ i ∈ (Finset.univ : Finset (Fin n)), x i = ∑ i ∈ s₁, x i + ∑ i ∈ s₂, x i := by
+      rw [← h_union, Finset.sum_union h_disj]
+    rw [hm, AcBufferH.meanOn, h_sum, AcBufferH.sum_eq_card_mul_mean s₁ x h₁ne,
+        AcBufferH.sum_eq_card_mul_mean s₂ x h₂ne, AcBufferH.univ_card_eq_n]
+  have h_block₁ : ∑ i ∈ s₁, (x i - m) ^ 3
+      = m3On s₁ x + c₁ * (m₁ - m) ^ 3 + 3 * (m₁ - m) * m2On s₁ x := by
+    have hm3 : ∑ i ∈ s₁, (x i - m₁) ^ 3 = m3On s₁ x := by unfold m3On; rw [hm₁]
+    have hm2 : ∑ i ∈ s₁, (x i - m₁) ^ 2 = m2On s₁ x := by unfold m2On; rw [hm₁]
+    have h_res : ∑ i ∈ s₁, (x i - m₁) = 0 := by simpa [hm₁] using AcBufferH.residual_sum_zero s₁ x h₁ne
+    rw [sum_cube_shift_center s₁ x m₁ m, h_res, hm3, hm2] <;> ring
+  have h_block₂ : ∑ i ∈ s₂, (x i - m) ^ 3
+      = m3On s₂ x + c₂ * (m₂ - m) ^ 3 + 3 * (m₂ - m) * m2On s₂ x := by
+    have hm3 : ∑ i ∈ s₂, (x i - m₂) ^ 3 = m3On s₂ x := by unfold m3On; rw [hm₂]
+    have hm2 : ∑ i ∈ s₂, (x i - m₂) ^ 2 = m2On s₂ x := by unfold m2On; rw [hm₂]
+    have h_res : ∑ i ∈ s₂, (x i - m₂) = 0 := by simpa [hm₂] using AcBufferH.residual_sum_zero s₂ x h₂ne
+    rw [sum_cube_shift_center s₂ x m₂ m, h_res, hm3, hm2] <;> ring
+  have h_sum_union : ∑ i ∈ (Finset.univ : Finset (Fin n)), (x i - m) ^ 3
+      = ∑ i ∈ s₁, (x i - m) ^ 3 + ∑ i ∈ s₂, (x i - m) ^ 3 := by
+    rw [← h_union, Finset.sum_union h_disj]
+  have h_between : c₁ * (m₁ - m) ^ 3 + c₂ * (m₂ - m) ^ 3
+      + 3 * (m₁ - m) * m2On s₁ x + 3 * (m₂ - m) * m2On s₂ x
+      = (3 * δ / N) * (c₂ * m2On s₁ x - c₁ * m2On s₂ x)
+        + δ ^ 3 * c₁ * c₂ * (c₂ - c₁) / N ^ 2 := by
+    rw [hm_eq, hδ, hm₁, hm₂, hN_eq]
+    field_simp [hc₁₂] <;> ring
+  have h_main : ∑ i ∈ (Finset.univ : Finset (Fin n)), (x i - m) ^ 3
+      = m3On s₁ x + m3On s₂ x
+        + (3 * δ / N) * (c₂ * m2On s₁ x - c₁ * m2On s₂ x)
+        + δ ^ 3 * c₁ * c₂ * (c₂ - c₁) / N ^ 2 := by
+    calc
+      ∑ i ∈ (Finset.univ : Finset (Fin n)), (x i - m) ^ 3
+        = ∑ i ∈ s₁, (x i - m) ^ 3 + ∑ i ∈ s₂, (x i - m) ^ 3 := h_sum_union
+      _ = (m3On s₁ x + c₁ * (m₁ - m) ^ 3 + 3 * (m₁ - m) * m2On s₁ x)
+            + (m3On s₂ x + c₂ * (m₂ - m) ^ 3 + 3 * (m₂ - m) * m2On s₂ x) := by rw [h_block₁, h_block₂]
+      _ = m3On s₁ x + m3On s₂ x
+            + (c₁ * (m₁ - m) ^ 3 + c₂ * (m₂ - m) ^ 3
+                + 3 * (m₁ - m) * m2On s₁ x + 3 * (m₂ - m) * m2On s₂ x) := by ring
+      _ = m3On s₁ x + m3On s₂ x
+            + ((3 * δ / N) * (c₂ * m2On s₁ x - c₁ * m2On s₂ x)
+                + δ ^ 3 * c₁ * c₂ * (c₂ - c₁) / N ^ 2) := by rw [h_between]
+      _ = m3On s₁ x + m3On s₂ x
+            + (3 * δ / N) * (c₂ * m2On s₁ x - c₁ * m2On s₂ x)
+            + δ ^ 3 * c₁ * c₂ * (c₂ - c₁) / N ^ 2 := by ring
+  simpa [m3On, hm, hδ, hc₁, hc₂, hN] using h_main
+
+/-- **A2b（两块合并的四阶矩 = Pébay 并行公式）**：
+    $M4 = M4_1 + M4_2 + \frac{4\delta}{N}(c_2 M3_1 - c_1 M3_2) + \frac{6\delta^2}{N^2}(c_2^2 M2_1 + c_1^2 M2_2)
+       + \frac{\delta^4 c_1 c_2(c_1^2 - c_1 c_2 + c_2^2)}{N^3}$。 -/
+theorem a2_m4_batch_welford {n : ℕ} (x : Fin n → ℝ) (s₁ s₂ : Finset (Fin n))
+    (h_disj : Disjoint s₁ s₂) (h_union : s₁ ∪ s₂ = (Finset.univ : Finset (Fin n)))
+    (h₁ne : s₁.Nonempty) (h₂ne : s₂.Nonempty) :
+    m4On (Finset.univ : Finset (Fin n)) x
+    = m4On s₁ x + m4On s₂ x
+      + (4 * (AcBufferH.meanOn s₁ x - AcBufferH.meanOn s₂ x) / (n : ℝ))
+        * ((s₂.card : ℝ) * m3On s₁ x - (s₁.card : ℝ) * m3On s₂ x)
+      + (6 * (AcBufferH.meanOn s₁ x - AcBufferH.meanOn s₂ x) ^ 2 / (n : ℝ) ^ 2)
+        * ((s₂.card : ℝ) ^ 2 * m2On s₁ x + (s₁.card : ℝ) ^ 2 * m2On s₂ x)
+      + (AcBufferH.meanOn s₁ x - AcBufferH.meanOn s₂ x) ^ 4
+        * (s₁.card : ℝ) * (s₂.card : ℝ)
+        * ((s₁.card : ℝ) ^ 2 - (s₁.card : ℝ) * (s₂.card : ℝ) + (s₂.card : ℝ) ^ 2)
+        / (n : ℝ) ^ 3 := by
+  set c₁ : ℝ := (s₁.card : ℝ) with hc₁
+  set c₂ : ℝ := (s₂.card : ℝ) with hc₂
+  set N : ℝ := (n : ℝ) with hN
+  set δ : ℝ := AcBufferH.meanOn s₁ x - AcBufferH.meanOn s₂ x with hδ
+  set m₁ := AcBufferH.meanOn s₁ x with hm₁
+  set m₂ := AcBufferH.meanOn s₂ x with hm₂
+  set m := AcBufferH.meanOn (Finset.univ : Finset (Fin n)) x with hm
+  have h_card : s₁.card + s₂.card = n := by
+    have h : (s₁ ∪ s₂).card = s₁.card + s₂.card := Finset.card_union_of_disjoint h_disj
+    rw [h_union] at h; simpa [Finset.card_univ] using h.symm
+  have hN_eq : N = c₁ + c₂ := by simp [hN, hc₁, hc₂]; exact_mod_cast h_card.symm
+  have h_n_pos : 0 < n := by
+    have h₁p : 0 < s₁.card := Finset.card_pos.mpr h₁ne
+    have h_le : s₁.card ≤ n := by simpa [Fintype.card_fin] using Finset.card_le_univ s₁
+    omega
+  have hN_pos : 0 < N := by simpa [hN] using (show (0 : ℝ) < (n : ℝ) from by exact_mod_cast h_n_pos)
+  have hc₁₂ : c₁ + c₂ ≠ 0 := by rw [← hN_eq]; exact hN_pos.ne'
+  have hm_eq : m = (c₁ * m₁ + c₂ * m₂) / N := by
+    have h_sum : ∑ i ∈ (Finset.univ : Finset (Fin n)), x i = ∑ i ∈ s₁, x i + ∑ i ∈ s₂, x i := by
+      rw [← h_union, Finset.sum_union h_disj]
+    rw [hm, AcBufferH.meanOn, h_sum, AcBufferH.sum_eq_card_mul_mean s₁ x h₁ne,
+        AcBufferH.sum_eq_card_mul_mean s₂ x h₂ne, AcBufferH.univ_card_eq_n]
+  have h_block₁ : ∑ i ∈ s₁, (x i - m) ^ 4
+      = m4On s₁ x + c₁ * (m₁ - m) ^ 4 + 4 * (m₁ - m) * m3On s₁ x
+        + 6 * (m₁ - m) ^ 2 * m2On s₁ x := by
+    have hm4 : ∑ i ∈ s₁, (x i - m₁) ^ 4 = m4On s₁ x := by unfold m4On; rw [hm₁]
+    have hm3 : ∑ i ∈ s₁, (x i - m₁) ^ 3 = m3On s₁ x := by unfold m3On; rw [hm₁]
+    have hm2 : ∑ i ∈ s₁, (x i - m₁) ^ 2 = m2On s₁ x := by unfold m2On; rw [hm₁]
+    have h_res : ∑ i ∈ s₁, (x i - m₁) = 0 := by simpa [hm₁] using AcBufferH.residual_sum_zero s₁ x h₁ne
+    rw [sum_fourth_shift_center s₁ x m₁ m, h_res, hm4, hm3, hm2] <;> ring
+  have h_block₂ : ∑ i ∈ s₂, (x i - m) ^ 4
+      = m4On s₂ x + c₂ * (m₂ - m) ^ 4 + 4 * (m₂ - m) * m3On s₂ x
+        + 6 * (m₂ - m) ^ 2 * m2On s₂ x := by
+    have hm4 : ∑ i ∈ s₂, (x i - m₂) ^ 4 = m4On s₂ x := by unfold m4On; rw [hm₂]
+    have hm3 : ∑ i ∈ s₂, (x i - m₂) ^ 3 = m3On s₂ x := by unfold m3On; rw [hm₂]
+    have hm2 : ∑ i ∈ s₂, (x i - m₂) ^ 2 = m2On s₂ x := by unfold m2On; rw [hm₂]
+    have h_res : ∑ i ∈ s₂, (x i - m₂) = 0 := by simpa [hm₂] using AcBufferH.residual_sum_zero s₂ x h₂ne
+    rw [sum_fourth_shift_center s₂ x m₂ m, h_res, hm4, hm3, hm2] <;> ring
+  have h_sum_union : ∑ i ∈ (Finset.univ : Finset (Fin n)), (x i - m) ^ 4
+      = ∑ i ∈ s₁, (x i - m) ^ 4 + ∑ i ∈ s₂, (x i - m) ^ 4 := by
+    rw [← h_union, Finset.sum_union h_disj]
+  have h_between : c₁ * (m₁ - m) ^ 4 + c₂ * (m₂ - m) ^ 4
+      + 4 * (m₁ - m) * m3On s₁ x + 4 * (m₂ - m) * m3On s₂ x
+      + 6 * (m₁ - m) ^ 2 * m2On s₁ x + 6 * (m₂ - m) ^ 2 * m2On s₂ x
+      = (4 * δ / N) * (c₂ * m3On s₁ x - c₁ * m3On s₂ x)
+        + (6 * δ ^ 2 / N ^ 2) * (c₂ ^ 2 * m2On s₁ x + c₁ ^ 2 * m2On s₂ x)
+        + δ ^ 4 * c₁ * c₂ * (c₁ ^ 2 - c₁ * c₂ + c₂ ^ 2) / N ^ 3 := by
+    rw [hm_eq, hδ, hm₁, hm₂, hN_eq]
+    field_simp [hc₁₂] <;> ring
+  have h_main : ∑ i ∈ (Finset.univ : Finset (Fin n)), (x i - m) ^ 4
+      = m4On s₁ x + m4On s₂ x
+        + (4 * δ / N) * (c₂ * m3On s₁ x - c₁ * m3On s₂ x)
+        + (6 * δ ^ 2 / N ^ 2) * (c₂ ^ 2 * m2On s₁ x + c₁ ^ 2 * m2On s₂ x)
+        + δ ^ 4 * c₁ * c₂ * (c₁ ^ 2 - c₁ * c₂ + c₂ ^ 2) / N ^ 3 := by
+    calc
+      ∑ i ∈ (Finset.univ : Finset (Fin n)), (x i - m) ^ 4
+        = ∑ i ∈ s₁, (x i - m) ^ 4 + ∑ i ∈ s₂, (x i - m) ^ 4 := h_sum_union
+      _ = (m4On s₁ x + c₁ * (m₁ - m) ^ 4 + 4 * (m₁ - m) * m3On s₁ x
+              + 6 * (m₁ - m) ^ 2 * m2On s₁ x)
+            + (m4On s₂ x + c₂ * (m₂ - m) ^ 4 + 4 * (m₂ - m) * m3On s₂ x
+              + 6 * (m₂ - m) ^ 2 * m2On s₂ x) := by rw [h_block₁, h_block₂]
+      _ = m4On s₁ x + m4On s₂ x
+            + (c₁ * (m₁ - m) ^ 4 + c₂ * (m₂ - m) ^ 4
+                + 4 * (m₁ - m) * m3On s₁ x + 4 * (m₂ - m) * m3On s₂ x
+                + 6 * (m₁ - m) ^ 2 * m2On s₁ x + 6 * (m₂ - m) ^ 2 * m2On s₂ x) := by ring
+      _ = m4On s₁ x + m4On s₂ x
+            + ((4 * δ / N) * (c₂ * m3On s₁ x - c₁ * m3On s₂ x)
+                + (6 * δ ^ 2 / N ^ 2) * (c₂ ^ 2 * m2On s₁ x + c₁ ^ 2 * m2On s₂ x)
+                + δ ^ 4 * c₁ * c₂ * (c₁ ^ 2 - c₁ * c₂ + c₂ ^ 2) / N ^ 3) := by rw [h_between]
+      _ = m4On s₁ x + m4On s₂ x
+            + (4 * δ / N) * (c₂ * m3On s₁ x - c₁ * m3On s₂ x)
+            + (6 * δ ^ 2 / N ^ 2) * (c₂ ^ 2 * m2On s₁ x + c₁ ^ 2 * m2On s₂ x)
+            + δ ^ 4 * c₁ * c₂ * (c₁ ^ 2 - c₁ * c₂ + c₂ ^ 2) / N ^ 3 := by ring
+  simpa [m4On, hm, hδ, hc₁, hc₂, hN] using h_main
+
+/-! ### A3 / A4：高阶损失闭合 M6 缺口 + 保持 M3/M5 契约 -/
+
+/-- 边际高阶损失：$\sum_j (m4_j - 3)^2$（= `kurtosisResidual`，边际四阶矩对高斯目标 3 的残差平方和）。 -/
+noncomputable def higherOrderLoss {n d : ℕ} (X : Fin n → Fin d → ℝ) : ℝ :=
+  GeneralizedSpectralAntiCollapse.kurtosisResidual n d X
+
+/-- **A3a（高阶损失闭合 M6 缺口）**：存在 batch 使 $\bar M$ 二阶损失 $=0$（判健康）但高阶损失
+    $>0$（检测到退化）——A 方向确能检测 M6 witness 暴露的「二阶健康、高阶退化」。 -/
+theorem a3_higher_loss_closes_m6_gap :
+    ∃ (n d : ℕ) (X : Fin n → Fin d → ℝ),
+      n ≠ 0 ∧ mbarSecondOrderLoss X = 0 ∧ 0 < higherOrderLoss X := by
+  use 4, 2, GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian
+  have hn : (4 : ℕ) ≠ 0 := by decide
+  have hiso : AntiCollapseRedundancy.IsIsotropic
+      GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian :=
+    GeneralizedSpectralAntiCollapse.witness_isotropic
+  have hl0 : mbarSecondOrderLoss GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian = 0 :=
+    m6_isotropic_mbar_loss_zero GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian hn hiso
+  have hk : 0 < higherOrderLoss GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian := by
+    simpa [higherOrderLoss] using GeneralizedSpectralAntiCollapse.witness_kurtosis_pos
+  exact ⟨hn, hl0, hk⟩
+
+/-- **A3b（叠加高阶项后联合损失在 witness 上 > 0）**：任意正权重 $w>0$，二阶 + 高阶联合损失
+    在 M6 witness 上严格正（二阶单独 = 0，高阶项提供逃逸信号）。 -/
+theorem a3_joint_loss_pos_on_witness (w : ℝ) (hw : 0 < w) :
+    0 < mbarSecondOrderLoss GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian
+        + w * higherOrderLoss GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian := by
+  have hn : (4 : ℕ) ≠ 0 := by decide
+  have hiso : AntiCollapseRedundancy.IsIsotropic
+      GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian :=
+    GeneralizedSpectralAntiCollapse.witness_isotropic
+  have hl0 : mbarSecondOrderLoss GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian = 0 :=
+    m6_isotropic_mbar_loss_zero GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian hn hiso
+  have hk : 0 < higherOrderLoss GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian := by
+    simpa [higherOrderLoss] using GeneralizedSpectralAntiCollapse.witness_kurtosis_pos
+  rw [hl0]
+  have hpos : 0 < w * higherOrderLoss GeneralizedSpectralAntiCollapse.witnessIsoNonGaussian :=
+    mul_pos hw hk
+  linarith
+
+/-- 高阶损失非负（平方和）——A4 把它作为 M5 有限族一项加入的前提。 -/
+theorem kurtosisResidual_nonneg {n d : ℕ} (X : Fin n → Fin d → ℝ) :
+    0 ≤ GeneralizedSpectralAntiCollapse.kurtosisResidual n d X := by
+  apply Finset.sum_nonneg
+  intro j _
+  exact sq_nonneg _
+
+/-- **A4a（通用：有限非负项之和 = 0 ⟺ 每项 = 0）**：`Finset.sum_eq_zero_iff_of_nonneg` 的具名包装，
+    叠加高阶损失后联合零集 = 各分量零集之交（二阶项 + 高阶项）。 -/
+theorem a4_family_zero_iff {α : Type*} [DecidableEq α] (s : Finset α) (f : α → ℝ)
+    (hnonneg : ∀ i ∈ s, 0 ≤ f i) :
+    (∑ i ∈ s, f i = 0) ↔ (∀ i ∈ s, f i = 0) :=
+  Finset.sum_eq_zero_iff_of_nonneg hnonneg
+
+/-- **A4b（通用：任一项严格正 ⇒ 有限非负和严格正）**：`single_le_sum` 的具名包装，
+    叠加高阶项后若某分量（二阶或高阶）严格正则联合损失严格正——只加强检测，不破坏 M3/M5。 -/
+theorem a4_family_pos_if_one_pos {α : Type*} [DecidableEq α] (s : Finset α) (f : α → ℝ)
+    (hnonneg : ∀ i ∈ s, 0 ≤ f i) (i₀ : α) (hi₀ : i₀ ∈ s) (hpos : 0 < f i₀) :
+    0 < ∑ i ∈ s, f i := by
+  have hle : f i₀ ≤ ∑ i ∈ s, f i := Finset.single_le_sum hnonneg hi₀
+  linarith
+
+/-! ## C：多尺度时间常数记忆 —— math.md §2.2.14.8 方向 C
+
+一组 $\alpha_k\in[0,1]$ 的尺度空间，每尺度独立维护 $(\mu_k,C_k)$。C 不替代 $\bar M$，是其
+增强（仍是二阶，不解决 M6，A 才解决）。全部命题是 M3 / M5 的实例化：M3 对 $\alpha$ 参数化
+⇒ 逐尺度无陈旧掩盖；M5 对索引类型泛化 ⇒ 把「模态」换成「尺度」即得多尺度联合契约。零新增代数。 -/
+
+/-- **C1（逐尺度无陈旧掩盖）**：对任意有限尺度族，每个 $\alpha_k\in[0,1]$ 的 EMA 估计都满足
+    M3——观测持续低于目标 $c<\tau$ 时每步损失恒正，塌缩不被陈旧高值掩盖。
+    证明 = 逐尺度实例化 `m3b_no_stale_masking`。 -/
+theorem c1_multi_scale_no_stale_masking {α : Type*} [DecidableEq α] (s : Finset α)
+    (αv : α → ℝ) (hα : ∀ k ∈ s, 0 ≤ αv k ∧ αv k ≤ 1)
+    (c τ : ℝ) (x : ℕ → ℝ) (hx : ∀ n, x n ≤ c) (v0 : α → ℝ)
+    (hv0 : ∀ k ∈ s, v0 k ≤ c) (hct : c < τ) :
+    ∀ k ∈ s, ∀ n : ℕ, (EmaVarianceEstimator.ema (αv k) x (v0 k) n - τ) ^ 2 > 0 := by
+  intro k hk n
+  have hα0 : 0 ≤ αv k := (hα k hk).1
+  have hα1 : αv k ≤ 1 := (hα k hk).2
+  exact m3b_no_stale_masking (αv k) c τ hα0 hα1 x hx (v0 k) (hv0 k hk) hct n
+
+/-- **C2a（多尺度联合损失零集 = 逐尺度达标）**：$\sum_k w_k\mathrm{varPenalty}(\sigma_k)=0$
+    $\iff\forall k,\sigma_k\ge 1$（$w_k>0$）。= `m5_family_zero_iff` 把索引类型换成「尺度」。 -/
+theorem c2_multiscale_loss_zero_iff {α : Type*} [DecidableEq α] (s : Finset α)
+    (w σ : α → ℝ) (hw : ∀ k ∈ s, 0 < w k) :
+    (∑ k ∈ s, w k * AntiCollapse.varPenalty (σ k) = 0) ↔ (∀ k ∈ s, 1 ≤ σ k) :=
+  m5_family_zero_iff s w σ hw
+
+/-- **C2b（任一尺度塌缩 ⇒ 多尺度联合损失 > 0）**：= `m5_family_excludes_collapse` 实例化。 -/
+theorem c2_multiscale_excludes_collapse {α : Type*} [DecidableEq α] (s : Finset α)
+    (w σ : α → ℝ) (hw : ∀ k ∈ s, 0 < w k) (k₀ : α) (hk₀ : k₀ ∈ s) (hcol : σ k₀ = 0) :
+    0 < ∑ k ∈ s, w k * AntiCollapse.varPenalty (σ k) :=
+  m5_family_excludes_collapse s w σ hw k₀ hk₀ hcol
+
+/-- **C3（跨尺度不互相掩盖）**：若 fast 尺度塌缩（$\sigma_f=0$）而 slow 尺度健康，fast 项仍
+    严格正 ⇒ 联合损失 > 0——slow 健康不能把 fast 塌缩掩盖为零。证明 = C2b 实例化（slow 状态
+    不出现在前提中，表明它无关紧要）。 -/
+theorem c3_cross_scale_no_masking {α : Type*} [DecidableEq α] (s : Finset α)
+    (w σ : α → ℝ) (hw : ∀ k ∈ s, 0 < w k) (k_fast : α)
+    (hkf : k_fast ∈ s) (hcol : σ k_fast = 0) :
+    0 < ∑ k ∈ s, w k * AntiCollapse.varPenalty (σ k) :=
+  c2_multiscale_excludes_collapse s w σ hw k_fast hkf hcol
+
+/-! ## D：条件化 / 混合记忆（$K$ 模式，软路由）—— math.md §2.2.14.8 方向 D
+
+维护 $K$ 个记忆模式，每样本经**软**路由（softmax，权重 $\in[0,1]$、和为 1）分配，记忆输出为
+模式统计的凸组合。硬路由（argmax）破坏 $Z$ 连续 ⇒ 禁止。D1 证软路由保 $Z$ 连续；D2 把 M5 推广
+到允许稀疏（非负）权重——被分配的塌缩模式仍检出；D3 证 $\sum w_k=1$ ⇒ 无全零退化分配。 -/
+
+/-- 有限和保连续：每一项 `f k` 连续 ⇒ 有限和 `∑ k ∈ s, f k z` 连续。
+    mathlib 4.36 中 `Finset.continuous_sum` 已移除，这里用 `Finset.induction` +
+    `Continuous.add` / `continuous_const` 自证，不依赖特定引理名。 -/
+lemma finset_sum_continuous {α X : Type*} [DecidableEq α] [TopologicalSpace X] (s : Finset α)
+    (f : α → (X → ℝ)) (h : ∀ k ∈ s, Continuous (f k)) :
+    Continuous (fun z : X => ∑ k ∈ s, f k z) := by
+  induction s using Finset.induction with
+  | empty => simpa using continuous_const
+  | @insert a s ha ih =>
+    have h' : ∀ k ∈ s, Continuous (f k) := fun k hk => h k (Finset.mem_insert_of_mem hk)
+    have hsum : (fun z : X => ∑ k ∈ insert a s, f k z) = (fun z : X => f a z + ∑ k ∈ s, f k z) := by
+      funext z; rw [Finset.sum_insert ha]
+    rw [hsum]
+    exact (h a (Finset.mem_insert_self a s)).add (ih h')
+
+/-- **D1a（有限凸组合保连续）**：每权重 $w_k$ 连续、系数 $c_k$ 为常数 ⇒ $\sum_k w_k(z)\,c_k$ 连续。
+    这是「软路由记忆输出保 $Z$ 连续」的代数内核（推广 M4 的恒等连续到凸组合连续）。 -/
+theorem d1_convex_combo_continuous {α : Type*} [Fintype α] [DecidableEq α]
+    (w : α → (ℝ → ℝ)) (hw : ∀ k, Continuous (w k)) (c : α → ℝ) :
+    Continuous (fun z : ℝ => ∑ k : α, w k z * c k) := by
+  have hterm : ∀ (k : α), Continuous (fun (z : ℝ) => w k z * c k) := by
+    intro k
+    have hc : Continuous (fun (_ : ℝ) => c k) := continuous_const
+    exact (hw k).mul hc
+  simpa using finset_sum_continuous (Finset.univ : Finset α)
+    (fun k z => w k z * c k) (by intro k _; exact hterm k)
+
+/-- softmax 路由权重：$w_k(z)=e^{z_k}/\sum_j e^{z_j}$，取值在概率单纯形。 -/
+noncomputable def softmaxWeights {α : Type*} [Fintype α] (z : α → ℝ) : α → ℝ :=
+  fun k => Real.exp (z k) / ∑ j : α, Real.exp (z j)
+
+/-- **D1b（softmax 连续）**：softmax 权重关于 logit 输入连续（分母恒正，因 $e^x>0$）。
+    设计中路由 logits 由编码器输出 $z$ 的连续函数给出 ⇒ 权重关于 $z$ 连续。 -/
+theorem d1_softmax_weights_continuous {α : Type*} [Fintype α] [DecidableEq α] [Nonempty α] :
+    Continuous (fun (z : α → ℝ) => softmaxWeights z) := by
+  have hcomp : ∀ (k : α), Continuous (fun (z : α → ℝ) => softmaxWeights z k) := by
+    intro k
+    have hexp : Continuous (fun (z : α → ℝ) => Real.exp (z k)) :=
+      Real.continuous_exp.comp (continuous_apply k)
+    have hexpj : ∀ (j : α), Continuous (fun (z : α → ℝ) => Real.exp (z j)) := by
+      intro j; exact Real.continuous_exp.comp (continuous_apply j)
+    have hden : Continuous (fun (z : α → ℝ) => ∑ j : α, Real.exp (z j)) := by
+      simpa using finset_sum_continuous (Finset.univ : Finset α)
+        (fun j (z : α → ℝ) => Real.exp (z j)) (by intro j _; exact hexpj j)
+    have hden_ne : ∀ (z : α → ℝ), (∑ j : α, Real.exp (z j)) ≠ 0 := by
+      intro z
+      have hpos : 0 < ∑ j : α, Real.exp (z j) :=
+        Finset.sum_pos (fun j _ => Real.exp_pos (z j)) (Finset.univ_nonempty)
+      exact hpos.ne'
+    convert hexp.div hden hden_ne using 1
+    · funext z
+      simp [softmaxWeights]
+  have h : Continuous (fun (z : α → ℝ) => softmaxWeights z) := continuous_pi hcomp
+  exact h
+
+/-- **D1c（软路由记忆输出保 $Z$ 连续）**：路由特征 $r(z)$ 连续、模式统计 $c_k$ 为常数 ⇒
+    记忆输出 $\mathrm{memOut}(z)=\sum_k \mathrm{softmax}(r(z))_k\,c_k$ 关于 $z$ 连续——
+    不引入量化 / 离散瓶颈，保 §2.6 的 $Z$ 连续契约。 -/
+theorem d1_soft_routing_preserves_z_continuity {α : Type*} [Fintype α] [DecidableEq α] [Nonempty α]
+    (r : ℝ → (α → ℝ)) (hr : Continuous r) (c : α → ℝ) :
+    Continuous (fun z : ℝ => ∑ k : α, softmaxWeights (r z) k * c k) := by
+  have hsm : Continuous (fun z : ℝ => softmaxWeights (r z)) :=
+    d1_softmax_weights_continuous.comp hr
+  have hterm : ∀ (k : α), Continuous (fun (z : ℝ) => softmaxWeights (r z) k * c k) := by
+    intro k
+    have hcomp : Continuous (fun z : ℝ => softmaxWeights (r z) k) :=
+      (continuous_apply k).comp hsm
+    have hc : Continuous (fun (_ : ℝ) => c k) := continuous_const
+    exact hcomp.mul hc
+  simpa using finset_sum_continuous (Finset.univ : Finset α)
+    (fun k z => softmaxWeights (r z) k * c k) (by intro k _; exact hterm k)
+
+/-- **D2a（混合损失联合零集，允许稀疏 / 非负权重）**：$\sum_k w_k\ell_k=0\iff\forall k,w_k\ell_k=0$
+    （$w_k\ge 0$）。零权重模式的塌缩不贡献（正确反映「未使用」），比 M5（要求全 $w_k>0$）更一般。 -/
+theorem d2_mixture_zero_iff {α : Type*} [DecidableEq α] (s : Finset α) (w loss : α → ℝ)
+    (hnonneg : ∀ k ∈ s, 0 ≤ w k * loss k) :
+    (∑ k ∈ s, w k * loss k = 0) ↔ (∀ k ∈ s, w k * loss k = 0) :=
+  Finset.sum_eq_zero_iff_of_nonneg hnonneg
+
+/-- **D2b（通用：被分配的正项 ⇒ 混合损失 > 0）**：若 $w_{k_0}\ell_{k_0}>0$ 且所有 $w_k\ell_k\ge 0$，
+    则混合损失严格正（复用 A4b）。 -/
+theorem d2_mixture_detects_collapse {α : Type*} [DecidableEq α] (s : Finset α) (w loss : α → ℝ)
+    (hnonneg : ∀ k ∈ s, 0 ≤ w k * loss k) (k₀ : α) (hk₀ : k₀ ∈ s)
+    (hpos : 0 < w k₀ * loss k₀) :
+    0 < ∑ k ∈ s, w k * loss k :=
+  a4_family_pos_if_one_pos s (fun k => w k * loss k) hnonneg k₀ hk₀ hpos
+
+/-- **D2c（混合损失检出被分配的塌缩模式）**：实例化到 $\ell_k=\mathrm{varPenalty}(\sigma_k)$：
+    若塌缩模式 $k_0$ 获正权重 $w_{k_0}>0$，则混合损失 > 0（稀疏分配下仍检出被使用的塌缩）。 -/
+theorem d2_mixture_excludes_assigned_collapse {α : Type*} [DecidableEq α] (s : Finset α)
+    (w σ : α → ℝ) (hnonneg : ∀ k ∈ s, 0 ≤ w k) (k₀ : α) (hk₀ : k₀ ∈ s)
+    (hwpos : 0 < w k₀) (hcol : σ k₀ = 0) :
+    0 < ∑ k ∈ s, w k * AntiCollapse.varPenalty (σ k) := by
+  have hpos : 0 < w k₀ * AntiCollapse.varPenalty (σ k₀) := by
+    rw [hcol]
+    exact AsymmetricEscapeWeighting.weighted_collapse_pos (w k₀) hwpos
+  have hallnonneg : ∀ k ∈ s, 0 ≤ w k * AntiCollapse.varPenalty (σ k) := by
+    intro k hk
+    exact mul_nonneg (hnonneg k hk) (AntiCollapse.varPenalty_nonneg (σ k))
+  exact d2_mixture_detects_collapse s w (fun k => AntiCollapse.varPenalty (σ k)) hallnonneg k₀ hk₀ hpos
+
+/-- **D3（无全零退化分配）**：$\sum_k w_k=1$ ⇒ 至少一个模式获正权重（若全 $\le 0$ 则和 $\le 0$，
+    与 $=1$ 矛盾）——混合物始终有有效记忆，不出现所有权重为 0 的退化。 -/
+theorem d3_no_all_zero_assignment {α : Type*} [DecidableEq α] (s : Finset α)
+    (w : α → ℝ) (hsum : ∑ k ∈ s, w k = 1) :
+    ∃ k₀ ∈ s, 0 < w k₀ := by
+  by_contra h
+  have hle : ∀ k ∈ s, w k ≤ 0 := by
+    intro k hk
+    have hnot : ¬ (0 < w k) := by
+      intro hpos
+      have hex : ∃ k₀ ∈ s, 0 < w k₀ := ⟨k, hk, hpos⟩
+      exact h hex
+    exact le_of_not_gt hnot
+  have hsumle : ∑ k ∈ s, w k ≤ 0 := Finset.sum_nonpos hle
+  linarith [hsum]
+
 end CumulativeMemory
