@@ -161,6 +161,9 @@
 | §2.11 跨模态训练速率对齐：方向 A 模态前端可逆仿射统计标定（保秩 + $C^\infty$ + 方差谱匹配压缩 Bures 距离）、方向 B $Z$ 序列级健康信号调制 $\rho$ 阈值（$\rho$ 作用于 token 输入而非 $Z$、调制保 KKT 代数结构、塌缩→少压缩的反馈符号一致）、方向 C per-modality 自适应 $\lambda$（共享单 $\lambda$ 一般不可行的有限 witness、块对角 KKT、投影更新不动点⇒互补松弛） | `Encoder/ModalityAlignment.lean` : `rank_preserved_by_invertible_left` / `calibration_smooth` / `var_mismatch_bures_bound` / `rho_acts_on_input_not_z` / `modulation_preserves_kkt_structure` / `feedback_sign_consistent` / `shared_lambda_generically_infeasible` / `block_diagonal_kkt` / `per_modality_update_fixedpoint_implies_cs` | ✅ 已证（实现已移除） |
 | §2.2.8 项目 9（P3 小 batch 反塌缩：σ 的 EMA 平滑估计量，目标固定 =1）：EMA 闭式 / 权重归一化 / 稳态方差衰减 / 固定目标非恒零 vs 自适应目标恒零 / 对当前观测的梯度灵敏度 | `AntiCollapse/SecondOrder/EmaVarianceEstimator.lean` : `closed_form` / `weight_sum_one` / `init_term_tendsto_zero` / `weight_sq_sum_tendsto` / `fixed_target_nonzero` / `adaptive_target_vanishes` / `grad_sensitivity` | ✅ 已证（代数结论成立；3B 真机负结果标记为死路，仅作可选诊断保留，见 math.md §2.2.8 项目 9） |
 | §2.2.8 项目 11（方案 D 非对称逃逸损失加权）：正标量缩放逃逸项不破坏反塌缩契约——零损失集不变 / 塌缩仍严格惩罚 / 逃逸方向不反转 / 两侧非对称联合零损失集排除单侧塌缩 | `AntiCollapse/SecondOrder/AsymmetricEscapeWeighting.lean` : `weighted_zero_iff` / `weighted_collapse_pos` / `varPenalty_strictly_decreasing` / `weighted_strictly_decreasing` / `joint_asymmetric_zero_iff` / `joint_asymmetric_excludes_unilateral_collapse` | ✅ 已证（反塌缩层面安全；工程上方案 B 严格支配 D 故不实行，见 math.md §2.2.8 项目 11） |
+| §2.2.14 命题 M1（Welford 在线统计与全量直接计算等价）：在线递推得到的 $\mu_t,M2_t$ 与全量 batch 拼接后直接计算的均值 / 二阶矩逐元素相等（有限步归纳，纯 $\mathbb R$ 代数）；并给出批更新（Chan）公式，精确对应 §2.2.14.3 的显示更新式 | `AntiCollapse/SecondOrder/CumulativeMemory.lean` : `m1_mean_eq` / `m1_m2_eq` / `m1_batch_welford` | ✅ 已证（无 sorry / 无新增公理，lake build 通过） |
+| §2.2.14 命题 M2（梯度局部性）：$\bar M$ 历史部分 `detach` 时，固定目标损失对当前 microbatch 聚合量（$\bar x_{\mathrm{cur}},M2_{\mathrm{cur}}$）的导数只经当前块传递，旧数据只以常数（$n,\mu,C$）进入——与 BatchNorm / AC buffer 同语义（推广 `AcBufferH.law_total_variance` 到跨 step） | `AntiCollapse/SecondOrder/CumulativeMemory.lean` : `m2_grad_wrt_mB2` / `m2_grad_wrt_mB` | ✅ 已证（无 sorry / 无新增公理，lake build 通过） |
+| §2.2.14 命题 M3（固定目标下塌缩可分、不陈旧掩盖）：目标 $\tau$ 固定、$\bar M$ 用 EMA 跟踪当前分布时，塌缩观测序列使损失 $>0$（推广 `EmaVarianceEstimator.fixed_target_nonzero`）；观测持续低于目标时 EMA 恒低于目标（每步损失恒正），观测坍缩到常数 $v\neq\tau$ 时损失趋于 $(v-\tau)^2>0$——遗忘型记忆不会把塌缩伪装成已达目标 | `AntiCollapse/SecondOrder/CumulativeMemory.lean` : `m3a_collapse_stays_collapsed` / `m3a_collapse_loss_pos` / `m3_stays_below` / `m3b_no_stale_masking` / `m3_tendsto_eventually_const` / `m3c_steady_loss_pos` | ✅ 已证（无 sorry / 无新增公理，lake build 通过） |
 | §3.4.2 loss U 型回升 = 课程门控（代数分解）：分量降 + 门控升 ⟹ 加权贡献可升；必要性（分量全降 + 总损升 ⟹ 必有门控升，排除分量发散）；两项实测量级见证 | `Reasoning/CurriculumGating.lean` : `single_term_gate_rise_beats_term_fall` / `gate_must_rise_when_contribution_rises_under_falling_term` / `two_term_falling_terms_rising_gates_yield_rising_sum` | ✅ 已证 |
 | 式 (2)/(4)/(26) 位计数常量机器校验（24·32=768、77^24、24log₂77≈150.40、768log₂100≈5102、高斯差分熵每维≈2.047 等） | `InfoTheory/Numeric.lean` : `example`（`norm_num` 精确校验整数部分）+ `#eval`（`Float` 近似显示对数部分） | ✅ 已证（整数位计数用 `norm_num` 精确校验；对数为 `Float` 近似显示，见 lean-math README 问题 1） |
 | 命题 12（跨模态裁剪的单调占优，附录 §8 分析命题） | `InfoTheory/DataProcessing.lean` : `data_processing_inequality`（边际 DPI：$I(X;f(Y))\le I(X;Y)$）；`InfoTheory/ConditionalDPI.lean` : `conditional_data_processing_with_context`（条件 DPI：在条件独立 $X\!\perp\!\!\!\perp C\mid(Y,Z)$（式 51）下 $I(X;Y\mid Z,C)\le I(X;Y\mid Z)$，即式 55 $s^{\mathrm{cross}}\le s^{\mathrm{intra}}$ 的精确形式） | ✅ 已证（有限字母表边际 + 条件 DPI 均形式化；条件形式依赖式 51 共同原因条件独立，缺之一般不成立——XOR 反例：$X,Y$ 独立、$C=X\oplus Y$ 时 $I(X;Y)=0$ 但 $I(X;Y\mid C)=1$；连续测度论 MI 推广仍属测度论，见 README 问题 4） |
@@ -1472,6 +1475,131 @@ $$
 - **与核 MMD（§2.2.12）**：互补，不互推。MMD 是核 Gram 上的二次型，看核均值嵌入的距离（分布的**均值**摘要）；核谱势看中心化核 Gram 的**谱**（分布形状的**谱**摘要）。谱匹配 ≠ 均值匹配：存在均值相同但谱不同的分布，也可能反之——二者是全分布的两种不同摘要，可 config 切换或叠加，都保 $Z$ 连续。
 - **谱是摘要，不是全分布本身**：即使核为特征核，$K_c^k$ 的谱也只是分布的一个谱摘要（中心化 Gram 的谱），不等价于分布本身；「谱区分 witness」机器验证了它比二阶强，但「谱是否完备区分所有不同分布」不在本节范围内。
 
+### 2.2.14 小 batch 与增量学习：累积记忆 $\bar M$ 架构审计与方向
+
+> **【实现状态 · 未实现，方向文档】** 本节是审计 + 推导 + 设计门禁，**不含任何代码改动**。落地前每条命题必须先 Lean 形式化验证（见 §2.2.14.6 门禁清单），否定即按 AGENTS.md 规则 3 停止。§2.6.1 已把「学习路径的累积记忆 $\bar M$」标注为后续大改动；本节把那个 forward reference 落成具体方向。
+
+#### 2.2.14.0 问题陈述：为什么小 batch 是增量学习的硬约束
+
+增量式 / 累积式训练（在已有 checkpoint 上用新数据继续学，不重训）的本质特征是：**模型更新发生在小 batch 上**——显存或数据到达速率决定了每步只能见到 $B\in\{1,2,4\}$ 个样本，且不能靠堆大 batch 掩盖不稳定（AGENTS.md「小 batch 友善」硬约束）。
+
+小 batch 的困难不是「梯度噪声大」这一条，而是**模型更新所需的若干量，根本无法从单个小 batch 上可靠估计**——它们的真值是对**数据分布**的期望，需要跨样本 / 跨 step 累积。当前架构把这些量全部建立在「当前 microbatch 的批内统计」上（$B=2$ / `grad_accum` 窗口），这是历次训练小 batch 表现差的统一根因：**估计量本身秩亏或高噪声，导致损失景观在小 batch 下被扭曲，逃逸梯度方向被淹没，模型被锁进塌缩盆地。**
+
+本节先审计哪些结构对 batch 敏感（§2.2.14.1），再补全小 batch 无法独立估计的量清单（§2.2.14.2），最后给出累积记忆 $\bar M$ 的设计方向（§2.2.14.3–§2.2.14.5）与 Lean 门禁（§2.2.14.6）。
+
+#### 2.2.14.1 审计：当前架构中对 batch 大小敏感的结构
+
+按「统计量沿哪个维度聚合」分类。**批级（沿 $B$ 聚合）是重灾区**：$B=2$ 时秩亏 $\le 2\ll d$；**序列级（沿 $L$ 聚合）天然稳健**：$L\gg d$，单样本即满秩可估（§2.11.0 已指出）。
+
+| 结构 | 代码位置 | 聚合维度 | 小 batch 失效模式 |
+|---|---|---|---|
+| 方差正则 $\mathcal L_{\mathrm{var}}$ | [losses.py](file:///home/simon-ma/JEPA/training/losses.py) `variance_loss`（`var_weight` / `psi_var` / `psi_pooled_var`） | 批级（token 空间是 $B\!\cdot\!L$ 行，readout/align 空间仅 $B$ 行） | $B=2$ 逐维方差估计噪声 $\propto 1/B$；readout 空间仅 2 行，秩亏 |
+| 协方差去相关 $\mathcal L_{\mathrm{cov}}$ | [losses.py](file:///home/simon-ma/JEPA/training/losses.py) `covariance_loss`（`cov_weight` / `align_cov_weight` / `psi_h_cov` / `psi_pooled_cov`） | 批级 | $B=2$ 时居中协方差秩 $\le 2$，余 $d-2$ 维完全无约束 ⇒ 低秩塌缩不可见（§2.2.8 项目 9 已记录） |
+| 高斯分布正则 $\mathcal L_{\mathrm{gauss}}$ | [losses.py](file:///home/simon-ma/JEPA/training/losses.py) `gauss_penalty`（`align_gauss_weight`） | 批级 | 同 var；且 $\sigma\approx0$ 处逃逸梯度消失（`gaussPenalty_hasDerivAt_collapse`，§2.2.8 caveat） |
+| token 有效秩 IPR | [losses.py](file:///home/simon-ma/JEPA/training/losses.py) `token_rank_loss`（`token_rank_weight`） | 批级 $[B,B]$ Gram | $B=2$ 居中恒秩 1 ⇒ IPR≡1（零梯度，Lean `centered_two_gram_ipr_one`）；已用 AC buffer 在 $B_{\mathrm{eff}}$ 上估计（命题 D 修正） |
+| Wang-Isola 均匀性 $\mathcal L_{\mathrm{unif}}$ | [losses.py](file:///home/simon-ma/JEPA/training/losses.py) `uniformity_loss`（`uniformity_weight` / `readout_unif_weight`） | 批级两两 $O(B^2)$ | $B<2$ 退化为 0；$B=2$ 仅 1 对，方向拉不开。`readout_unif` 不拼 buffer 恰因两点非退化（命题 A 补） |
+| 对称 InfoNCE | [losses.py](file:///home/simon-ma/JEPA/training/losses.py) `info_nce`（`alignment_method=infonce`） | 批级 $[B,B]$ logits | $B=2$ 仅 1 个负样本，软对齐退化；已默认弃用（切 byol/dinov3） |
+| DINO centering | [alignment.py](file:///home/simon-ma/JEPA/model/alignment.py) `DINOHead.center`：`t.mean(dim=0)` + 动量 | 批级均值 | $B=2$ 均值噪声大；动量中心是已有的跨 step 累积（半记忆），但只存一阶矩 |
+| 有效 batch AC buffer | [jepa.py](file:///home/simon-ma/JEPA/model/jepa.py) `_ac_buf_i/_ac_buf_t/_ac_buf_h_*/_ac_buf_tok_*`；[train.py](file:///home/simon-ma/JEPA/training/train.py) `_reset_ac_buffer`（每 optimizer step 重置） | 单 accum 窗口内跨 microbatch | **半记忆**：把统计从 $B$ 扩到 $\mathrm{grad\_accum}\!\cdot\!B$，但每 step 清空——跨 step 信息被丢弃，正是「记忆被淹没 / 不持久」的现状 |
+| EMA 方差估计量 | [jepa.py](file:///home/simon-ma/JEPA/model/jepa.py) `_ema_var_buf_*`；[losses.py](file:///home/simon-ma/JEPA/training/losses.py) `align_ema_var` | 跨 step 持久（$[d]$ 向量） | **跨 step 记忆的雏形**，但 3B 真机失败（§2.2.8 项目 9）：深度塌缩处单样本梯度 $\partial\mathrm{var}/\partial x\propto(x-\bar x)\to0$，降噪声无法补偿零梯度盆地 |
+| 诊断统计 | [losses.py](file:///home/simon-ma/JEPA/training/losses.py) `stats`：`z_std` / `cross_cos_sim` / `readout_cos` 等 | 批级 | 不参与反传，仅观测噪声大；非塌缩根因，但误导诊断（`token_ipr_img_raw_b2` 钉 0.9996 是测量假象） |
+
+**非 batch 敏感（对照）**：
+- **DSM score 匹配** [flow.py](file:///home/simon-ma/JEPA/model/flow.py) `denoising_score_loss`：逐样本加噪回归 $-\varepsilon/\sigma$，目标是解析的（不依赖批统计），$B=1$ 也有效。这是「目标固定 = 解析」优于「目标 = 批统计」的活例子。
+- **score_anchor** [flow.py](file:///home/simon-ma/JEPA/model/flow.py) `score_anchor_loss`：把 $Z$ 推向固定 $\mathcal N(0,I)$（score $=-z$ 是解析锚），不依赖批统计、塌缩处逃逸梯度非零（`collapse_score_anchor_pos_of_ne_zero`）。**这是当前最稳健的反塌缩通道**，但被课程门控在 S1 关闭（零初始化 score 头冷启动，§2.2.8 项目 4）。
+- **冻结锚 $f_0$** [jepa.py](file:///home/simon-ma/JEPA/model/jepa.py) `anchor_image/anchor_text`：`cls_readout` / `gram_anchor` 对照冻结初始化锚，固定外部参考，$B=1$ 也有效。
+- **谱夹层** [psco.py](file:///home/simon-ma/JEPA/model/psco.py) `make_contractive_a`：逐样本对角系数，无批统计。
+
+> **审计结论**：当前对小 batch 的补救（AC buffer / EMA var / centering 动量）都是**局部、单统计量、跨 step 不持久或持久但失效**的补丁。缺一个统一的、跨 step 持久的、覆盖所有批级统计量的累积记忆 $\bar M$。
+
+#### 2.2.14.2 补充：小 batch 无法独立估计的量清单（模型更新所需的"方向"）
+
+用户指出梯度方向与反塌缩方向无法从单 batch 评估；补全完整清单（每项 = 一个需要 $\bar M$ 或固定外部锚的量）：
+
+1. **真实梯度方向** $\nabla_\theta\mathcal L$：per-microbatch 梯度是高方差无偏估计。AdamW 的一阶 / 二阶矩已是一种**优化器层面的跨 step 累积记忆**（只存梯度的矩，不存数据），降低参数更新噪声——但它只作用于梯度，**不修正损失目标本身的统计估计偏差**（见下 3–6）。
+2. **反塌缩的「健康参考方向」**：判断「是否塌缩」需要对照**数据分布的真实展布**，而非当前 batch 的展布——当前 batch 会随模型一起塌缩 ⇒ 参考方向消失（§2.2.8 项目 9「陈旧掩盖」的反面：不是历史掩盖当前，而是当前自身塌缩）。需固定外部锚（$f_0$ / $\mathcal N(0,I)$ / 长期慢记忆 $M_{\mathrm{slow}}$）。
+3. **逐维二阶矩** $\sigma_j^2$（方差 / gauss）：$B=2$ 估计噪声 $\propto 1/B$，且深度塌缩处单样本梯度消失（9.5 边界）。
+4. **协方差谱 / 样本 Gram 谱**（cov / IPR / GSP / 核谱势）：$B=2$ 秩亏 $\le2$，余维无约束；需跨 step 累积 Gram 才能满秩（$n\gg d$）。
+5. **对比损失的负样本 / 两两对集合**（uniformity / InfoNCE）：$B(B-1)$ 对；$B=2$ 仅 1 对。需一个**表征队列 / bank** 提供更多对（MoCo 式），但 bank 必须保多样（见 §2.2.14.3 死路规避）。
+6. **批均值 / centering**（DINO 中心）：$B=2$ 均值噪声大；需跨 step 动量均值（已有雏形，需纳入统一 $\bar M$）。
+7. **分布匹配目标**（MMD / score / 核谱势）：估计「当前分布」需足够样本，目标分布最好是解析固定的（$\mathcal N(0,I)$）而非学习的。
+8. **跨模态统计量级对齐**（§2.11 动机）：小 batch 下两模态各自的统计都不可靠，无法比较「谁更健康」；需 per-modality 的 $\bar M_m$ 在同一固定目标下各自评估。
+9. **模态收敛 pace 的趋势诊断**：单 batch 看不出收敛 / 塌缩趋势；需跨 step 的稳定滑动统计（现有 TensorBoard `_ema` 曲线是观测层，需进入损失层）。
+
+> 其中 1（Adam 矩）、6（DINO 中心动量）、9（TB 观测 EMA）已是**分散的记忆雏形**；$\bar M$ 的任务是把 2–8 统一到一个跨 step 持久、有损压缩、训练-推理分岔、per-modality 的记忆层。
+
+#### 2.2.14.3 累积记忆 $\bar M$：设计方向
+
+**存什么（有损压缩）。** 不存原始表征张量（会陈旧掩盖，§2.2.8 项目 9 死路），只存**充分统计量**：
+
+$$\bar M_t^{(m)}=\bigl(n_t,\ \mu_t^{(m)}\in\mathbb R^d,\ C_t^{(m)}\in\mathbb R^{d\times d}\bigr),$$
+
+其中 $n_t$ 为累积有效样本数，$\mu_t$ 为运行均值，$C_t$ 为运行协方差（或运行 Gram $G_t$，等价）。内存 $O(d^2)$，与数据量无关——**这就是有损压缩**：二阶矩是全分布的谱摘要（§2.2.13.4「谱是摘要」），丢掉高阶信息；高阶由 `score_anchor` / 核谱势（§2.2.13）补，二者职责分离（命题 M6 待证）。$d$ 为潜空间维 / 对齐投影维，3B 档 $d=768$ ⇒ $C$ 约 2.4MB（fp32），可忽略。
+
+**怎么更新（在线、GPU 友善）。** Welford 在线算法（§2.2.8 项目 5 已提出）：每来一个 microbatch $X\in\mathbb R^{B\times d}$，
+
+$$\delta = \bar X_{\mathrm{cur}}-\mu,\qquad \mu' = \mu + \frac{B}{n+B}\delta,\qquad C' = C + X_c^\top X_c + \frac{nB}{n+B}\delta\delta^\top,$$
+
+纯逐元素 / 一次 matmul（$X_c^\top X_c$，$O(B d^2)$，$B$ 小），无 `cat`、无大张量分配，bf16 友好；CPU 冒烟路径不变（三档同构）。这取代当前 AC buffer 的「Python list + `torch.cat`」（项目 5 的 GPU 优化注记）。
+
+**梯度语义（关键）。** 与 BatchNorm / 现有 AC buffer 同语义：**统计量跨样本共享、梯度只回传当前样本的贡献**——$\bar M$ 的历史部分 `detach`，当前 microbatch 对 $\mu,C$ 的贡献带梯度。这保证 $\bar M$ 不破坏反传（命题 M2 已证：`m2_grad_wrt_mB2` / `m2_grad_wrt_mB`，推广 `AcBufferH.law_total_variance` 到跨 step）。
+
+**长短期分层（双时间常数）。** 单一 $\bar M$ 会在「及时发现塌缩」（要快）与「抗单 batch 噪声」（要慢）之间矛盾。维护两份：
+
+- $\bar M_{\mathrm{fast}}^{(m)}$：$\alpha_{\mathrm{fast}}$ 大（如 0.2），跟踪当前分布，用于及时检测塌缩触发逃逸；
+- $\bar M_{\mathrm{slow}}^{(m)}$：$\alpha_{\mathrm{slow}}$ 小（如 0.01），稳定参考，抗噪声。
+
+但二者都会**随模型塌缩而下降**（记忆跟踪当前分布），所以慢记忆不能单独充当健康锚——必须叠加**固定外部锚**（$f_0$ / $\mathcal N(0,I)$），目标 $\tau=1$ 固定，**绝不做自适应目标**（§2.2.8 项目 8 死路：$\sigma^*=\mathrm{EMA}(\sigma)$ 恒零）。$\bar M$ 只负责「降低估计噪声、补回满秩」，逃逸力来自固定目标 + 非消失梯度项（`align_var` relu hinge / `readout_unif` / `score_anchor` / 冻结锚）。
+
+**不重复已证死路（显式规避清单）。**
+
+| 死路 | 根因 | $\bar M$ 如何规避 |
+|---|---|---|
+| 持久环形 AC buffer（项目 9） | detach 历史投影渐塌缩态，拼接后统计「看起来健康」，逃逸不触发（陈旧掩盖） | 不存历史原始张量，只存充分统计量 + **固定目标** $\tau=1$；塌缩时 $\bar M$ 下降但损失 $(\bar M-\tau)^2$ 上升触发逃逸（命题 M3 已证：`m3b_no_stale_masking` / `m3c_steady_loss_pos`——下降过程中损失不被掩盖为 0） |
+| 自适应目标 $\sigma^*=\mathrm{EMA}(\sigma)$（项目 8） | 目标跟踪当前 ⇒ 损失恒 0、处处导数 0 | 目标固定 $\tau=1$，EMA 只作用于**估计量**（§2.2.8 项目 9 已做的区分） |
+| EMA 方差 3B 失败（项目 9） | 深度塌缩处单样本梯度 $\partial\mathrm{var}/\partial x\to0$ | $\bar M$ 降噪声不解决零梯度盆地；**逃逸必须来自非消失项**（`readout_unif` 两点严格下降 / `score_anchor` / 冻结锚），$\bar M$ 只增强 `cov` / `gauss` 的估计可靠性，不替代逃逸（同 9.5 边界声明） |
+| 冻结参考集 frozenref（项目 10） | 参考集取自 fresh-init 塌缩态，拉当前向塌缩 | 健康锚用**解析固定目标** $\mathcal N(0,I)$（`score_anchor`）或已验证有效的冻结锚 $f_0$（`cls_readout`/`gram_anchor`），不用未训练模型的输出 |
+| 增大 batch 当唯一解 | AGENTS.md 小 batch 规则禁止 | $\bar M$ 是「小 batch 下的统计等价」，不是「换大 batch」 |
+
+#### 2.2.14.4 训练-推理分岔：$\bar M$ 只在训练路径激活
+
+§2.6.1 命题 E1/E2 已证：推理路径关闭有损压缩可使推理 batch-invariant。同一原则推广到 $\bar M$：
+
+- **训练前向**：`model.training` 时读 / 写 $\bar M$，反塌缩损失在 $\bar M$ 上估计；
+- **推理前向**：`eval()` / `torch.no_grad()` 时 $\bar M$ 分支旁路（恒等），推理表征不依赖任何批内 / 历史统计 ⇒ batch-invariant，增量部署可靠。
+
+这正是用户指出的「推理时记忆特性可能并不需要，架构在某些分支上天然分岔」。**分岔点是 $\bar M$ 分支**：编码器主干 / 解码器 / 对齐头共享，$\bar M$ 只挂在反塌缩统计估计这一条训练专属侧支上。命题 M4 待证（推广 `InferenceCompress.kkt_invariant_under_inference_switch`：$\bar M$ 推理开关不改变训练最优解与 $Z$ 连续契约）。
+
+#### 2.2.14.5 模态自适应：per-modality $\bar M_m$ + 门控
+
+历次训练已观察到 text 与 image 的收敛 / 反塌缩特性完全不同（§2.4 率失真地板不对称：文本 $D^\star>0$、图像可近无损；§2.11 前端信噪比差几个数量级；§2.2.8 项目 11 实测 image query 不动而 text 已转完）。因此 $\bar M$ 必须 **per-modality**：
+
+$$\bar M_t=\{\bar M_t^{(I)},\ \bar M_t^{(T)}\},$$
+
+各自独立维护 $\mu_m,C_m$，但**共享固定目标 $\tau=1$**（各向同性单位方差，构造上满秩）。允许 per-modality 反塌缩门控 $\lambda_m(t)$ 调整逃逸力度（image 是 PAC 锚模态时需更强逃逸，§2.2.8 项目 11/12 的实测），但正门控不破坏联合反塌缩（命题 M5 待证，推广 `AsymmetricEscapeWeighting.joint_asymmetric_excludes_unilateral_collapse`）。
+
+更彻底的模态自适应（共享低维统计摘要 $\hat W$，§2.11 方向 D）已归档且代码移除；$\bar M_m$ 是更保守的第一步——只把统计估计从「批级」搬到「跨 step 记忆」，不改动编码器主干结构，风险低于 $\hat W$。若 $\bar M_m$ 验证后模态 pace 仍不对齐，再评估是否复活 §2.11 的序列级摘要方案（其「序列级而非批级，$B=1$ 稳定」的洞察与 $\bar M$ 一致、可叠加）。
+
+#### 2.2.14.6 Lean 形式化门禁（落地前必须通过，缺一不可）
+
+按 AGENTS.md「先数学推导 + Lean 验证，否定即停止」：
+
+1. **命题 M1（Welford 等价性）**：在线递推得到的 $\mu_t,C_t$ 与全量 batch 拼接后直接计算的均值 / 协方差逐元素相等（有限步归纳，纯 $\mathbb R$ 代数）。✅ 已证（`m1_mean_eq` / `m1_m2_eq` / `m1_batch_welford`，无 sorry / 无新增公理）。
+2. **命题 M2（梯度局部性）**：$\bar M$ 历史部分 `detach` 时，损失对当前 microbatch 参数的梯度等于「当前样本贡献的梯度」，与 BatchNorm / AC buffer 同语义（推广 `AcBufferH.law_total_variance` 到跨 step、任意窗口）。✅ 已证（`m2_grad_wrt_mB2` / `m2_grad_wrt_mB`，无 sorry / 无新增公理）。
+3. **命题 M3（固定目标下塌缩可分，不陈旧掩盖）**：目标 $\tau=1$ 固定、$\bar M$ 用 EMA / Welford 跟踪当前分布时，存在塌缩观测序列使损失 $>0$（推广 `EmaVarianceEstimator.fixed_target_nonzero`）；且需界定「$\bar M$ 下降过程中损失不恒为 0」的条件——这是规避项目 9 陈旧掩盖的核心。✅ 已证（`m3a_collapse_stays_collapsed` / `m3a_collapse_loss_pos` / `m3_stays_below` / `m3b_no_stale_masking` / `m3_tendsto_eventually_const` / `m3c_steady_loss_pos`，无 sorry / 无新增公理）——「$\bar M$ 方向作废」的生死条件已通过，$\bar M$ 不会把塌缩伪装成已达目标。
+4. **命题 M4（训练-推理分岔不变性）**：推理旁路 $\bar M$ 不改变训练最优解、不破坏 $Z$ 连续（推广 `InferenceCompress.kkt_invariant_under_inference_switch` 与 E3）。
+5. **命题 M5（per-modality 正门控保持反塌缩）**：$\lambda_m>0$ 缩放模态 $m$ 的逃逸项不破坏联合零损失集与单侧塌缩排除（推广 `AsymmetricEscapeWeighting.joint_asymmetric_*`）。
+6. **命题 M6（二阶记忆与高阶通道的职责分离）**：$\bar M$ 只提供二阶谱摘要，高阶塌缩（二阶矩健康但高阶退化）由 `score_anchor` / 核谱势负责——形式化「二阶满秩不蕴含分布非退化」的 witness（应有，与 §2.2.13.4 的 witness 同构），确保不把 $\bar M$ 误当完备反塌缩。
+
+**诚实边界（写在门禁前）**：M3 是整个方向的生死命题。§2.2.8 项目 9 已证明「单样本梯度在深度塌缩处恒零」是规模化失败模式——$\bar M$ 若只能降噪声而不能提供非消失逃逸，则在 3B 上会重蹈 EMA 覆辙。因此 $\bar M$ 的落地**必须与「前移非消失逃逸通道」（`readout_unif` / `score_anchor` 前移到 readout / 冻结锚）捆绑验证**，不能单独上 $\bar M$。tiny 探针先验，3B 真机 A/B，任一档失败即按规则 3 停止。
+
+#### 2.2.14.7 GPU 友善与三档同构
+
+- $\bar M$ 是 $[d]$ 均值 + $[d,d]$ 协方差 + 标量计数，每步一次 Welford elementwise 更新 + 一次 $X_c^\top X_c$ matmul（$B$ 小），无串行瓶颈、可向量化、bf16 友好。
+- tiny / small / 3B 共用同一实现；$d$ 随 preset 伸缩，内存 $O(d^2)$ 可忽略（768 维 ~2.4MB）。
+- CPU 冒烟路径：Welford 纯 PyTorch 逐元素，无 GPU-only 依赖；三档同构（AGENTS.md 规模规则）。
+- 不引入量化 / 离散瓶颈（均值、协方差、平方损失均连续），满足 §2.6 的 $Z$ 连续契约（命题 M4 一并核对）。
+
 ### 2.3 纤维几何与数据处理不等式（验证有损性）
 
 **(a) 离散码率的硬上界。**
@@ -1773,7 +1901,7 @@ $$\mu=\mathrm{mean}_t\rho_t,\quad \sigma=\mathrm{std}_t\rho_t,\quad \epsilon=\mu
 
 ##### 与增量学习的关系
 
-本节是「小 batch 支持」的必要第一步：推理表征 batch-invariant 是增量式评估与部署的前提。但它**不解决**训练侧的小 batch 统计噪声（VICReg var/cov、IPR、DINO centering 等仍依赖批内统计）——那是学习路径累积记忆 M̄ 的职责（前文讨论），属后续改动。本节只确保：即使训练侧还在用批内统计，**推理输出不再被批内统计污染**。
+本节是「小 batch 支持」的必要第一步：推理表征 batch-invariant 是增量式评估与部署的前提。但它**不解决**训练侧的小 batch 统计噪声（VICReg var/cov、IPR、DINO centering 等仍依赖批内统计）——那是学习路径累积记忆 $\bar M$ 的职责（审计、设计方向与 Lean 门禁见 **§2.2.14**）。本节只确保：即使训练侧还在用批内统计，**推理输出不再被批内统计污染**。
 
 ### 2.7 视觉通道 $R_I$ 与马赛克同构（plan P2）
 
@@ -2457,11 +2585,13 @@ p_m(t)=\tfrac{1-p_{\text{anchor}}(t)}{K-1}. \tag{21}$$
 1. **`pac_anchor_prob` 仅写日志、不门控批次。** [`training/train.py`](file:///home/simon-ma/JEPA/training/train.py) 计算 $p_{\text{anchor}}(t)$ 后只用于 `writer.add_scalar("pac/p_anchor", ...)` 与打印字符串；训练循环每步恒以 `img, txt = batch_fn()` 取两模态同时前向，锚概率从未决定当步训练哪个模态——S0/S1 的「锚先建 $Z$」在实现中是名义的。
 2. **全部损失从第 1 步同时激活，无阶段门控。** [`training/losses.py:forward_losses`](file:///home/simon-ma/JEPA/training/losses.py) 把 JEPA、4 项重建、软对齐、方差、码率、交叉掩码、$\Psi$ 算子 5 项（readout/var/stop/consist/gen）、Flow×2 共 13 项加权求和，无按阶段启用；$\Psi$ 改端（`psi_consist`/`psi_gen`）从第 1 步就对着尚未收敛的目标编码器输出 $Z_{\text{tgt}}$ 回归。
 3. **Flow 在主预训与独立阶段双重训练。** `flow_enabled` 时主预训 `forward_losses` 计算并累加 `flow`/`flow_cond` 损失（此时目标编码器 EMA 每步更新、仍在漂移），而 [`train.py:train_flow_stage`](file:///home/simon-ma/JEPA/training/train.py) 又在冻结 $E$ 后单独训 $v_\psi$——同一回归目标被训练两次，且主预训段目标非平稳（适定性问题，见下）。
-4. **`rho_compress` 是静态开关，「先写后压」非调度跃迁。** [`model/config.py`](file:///home/simon-ma/JEPA/model/config.py) 中 `rho_compress` 默认 `False`，是一次性布尔配置，无法在训练中按「特征空间成型后开启」自动切换；本节描述的 warmup 需手工改配置重启。
+4. **【已移除】** ~~`rho_compress` 是静态开关，「先写后压」非调度跃迁。~~ 压缩子系统已整体删除（见 §2.6），`rho_compress` 配置不复存在，此条不再适用。
 5. **共享主干与 PAC 非对称假设冲突。** 中型档默认 `share_trunk=True`（`model/config.py` PRESETS），图文共享同一条产生 $Z$ 的主干；PAC「冻结已有 $Z$ / 锚编码器低 lr 新编码器高 lr」假设锚与新模态各有独立 $Z$ 生产者，共享主干下 $Z$ 的生产者是同一个，只有薄前端接口私有——「冻结 $Z$」在共享主干下退化为「已有薄接口低 lr、新薄接口高 lr」。
 6. **检索/评测嵌入头与训练头曾不一致（已修复）。** 检索评测原用 `model.proj`（仅 InfoNCE 路径训练），默认 `byol` 下该头不被训练 → 检索恒随机；现已统一为 `model.embed`（[jepa.py](file:///home/simon-ma/JEPA/model/jepa.py)），byol/dino 用对齐投影器输出 $g_\theta(\texttt{CLS})$，与训练侧反塌缩正则（§2.2.4(c)）共用同一表征，训练与评测口径一致。
 
 #### 3.4.2 平稳性门控的多阶段课程（Stationarity-Gated Curriculum）
+
+> **【实现状态 · 部分已移除】** 本节定理 5 的抽象结论（上游 $\varepsilon$-平稳是下游适定的必要条件）与实例 1（$\Psi$ 改端）、实例 2（Flow）仍成立，继续支撑当前 S3/S4 阶段；但**实例 3（$\rho$ 记忆 $M$ / S2 压）已随压缩子系统整体移除**（见 §2.6 标注），当前阶段链退化为 S1→S3→S4。下文表格 S2 行及 $\rho$ 相关描述保留为历史归档，当前代码无对应实现。
 
 上述偏离的共性是：把**依赖「上游表征已平稳」的回归目标**与上游表征的训练同时进行。这在优化适定性上有问题——可由一条初等引理统一刻画，已 Lean 形式化（见 [`lean-math/LeanMath/Reasoning/Curriculum.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/Reasoning/Curriculum.lean)，命名空间 `Curriculum`，`lake build` 通过、无 sorry/axiom）：
 
@@ -2475,7 +2605,7 @@ p_m(t)=\tfrac{1-p_{\text{anchor}}(t)}{K-1}. \tag{21}$$
 
 - **$\Psi$ 改端（$L_{\text{consist}}$ / $L_{\text{gen}}$）。** $\Psi_h$ 的仿射骨架 $z\mapsto a\odot z+b$（[`model/operator.py`](file:///home/simon-ma/JEPA/model/operator.py)，对应 §3.7.3），固定 $a$ 与输入 $z$ 时最优偏移 $b^*=z_{\text{tgt}}-a\odot z$。`Curriculum.psi_change_side_tracks_target` 证 $\|b^*_2-b^*_1\|=\|z_{\text{tgt},2}-z_{\text{tgt},1}\|$：改端最优解随目标编码器输出 $z_{\text{tgt}}$ 同步漂移。故 **$z_{\text{tgt}}$ 非平稳时 $L_{\text{consist}}$/$L_{\text{gen}}$ 无稳定最优解**（`Curriculum.psi_change_not_cauchy_of_target_drifts`）。注意 $\Psi$ **读端**（$L_{\text{stop}}$/$L_{\text{readout}}$/$L_{\text{var}}$）锚定 $\Psi(Z_{\text{clean}})\approx Z_{\text{clean}}$，目标是 $Z$ 自身（只需 $Z$ 非退化，由方差正则保证），不受此影响——可从早期低权重启用。
 - **Flow 速度场 $v_\psi$。** 回归目标是 $z_1-z_0$（$z_1=E_\xi(x)$ 为目标编码器输出，$z_0$ 为噪声）。`Curriculum.flow_target_tracks_encoder` 证固定 $z_0$ 时目标漂移 $=\|z_{1,2}-z_{1,1}\|$：$E$ 未冻结时 $v_\psi$ 无稳定最优解（`Curriculum.flow_target_drifts_of_encoder_drifts`）。故 **Flow 应在主训练结束、$E$ 冻结后单独训练（`train_flow_stage`），主预训不应累加 flow 损失**。
-- **$\rho$ 记忆 $M$。** $M^*=\arg\min\|Mk-v\|$ 追踪前端输出 $v$（`Curriculum.rho_memory_tracks_feature`）；结合 `AssociativeMemory` 的 delta-rule 不动点（收敛要求 $(k,v)$ 平稳，见 `AssocMem.iterAff_error` / `AssocMem.real_pow_tendsto_zero`），前端/主干非平稳时 $M$ 追逐移动目标、$\rho$ 判据无意义（`Curriculum.rho_memory_convergence_requires_stationary_input`）。故 **「先写后压」：特征空间 $\varepsilon$-平稳后再开 `rho_compress`**。
+- ~~**$\rho$ 记忆 $M$。**~~ **【已移除】** 本项即实例 3（`Curriculum.rho_memory_tracks_feature` / `rho_memory_convergence_requires_stationary_input`），对应的 `AssociativeMemory` / `RhoCompressor` 已随压缩子系统删除（见 §2.6），「先写后压」不再适用；保留为历史归档。定理 5 的抽象结论不受影响。
 
 > **定理 5（阶段适定性链，`Curriculum.stage_chain_well_posedness` / `Curriculum.four_stage_chain_nonstationary_breaks_downstream`）。** 阶段偏序 S1→S2→S3→S4 中，后一阶段的回归目标是前一阶段输出的函数；由定理 1，**上游 $\varepsilon$-平稳是下游适定的必要条件**——任一上游非平稳，所有下游目标均无稳定最优解。
 
@@ -2484,7 +2614,7 @@ p_m(t)=\tfrac{1-p_{\text{anchor}}(t)}{K-1}. \tag{21}$$
 | 阶段 | 步数比例 | 启用损失（相对主损失） | 模态采样 | $\rho$ 状态 | Flow 状态 | EMA / 冻结策略 | 依据 |
 |---|---|---|---|---|---|---|---|
 | **S1 写 / 建 $Z$** | 0–45% | JEPA + 自重建×2 + 交叉重建×2（硬对齐）+ 软对齐 + 方差 + $\Psi$ 读端（$L_{\text{stop}}$/$L_{\text{readout}}$/$L_{\text{var}}$，×0.3 低权重） | 锚薄接口先接入，$p_{\text{anchor}}$ 1→0.5 缓降（**实际门控**） | 关 | 主预训关 | EMA $\mu=0.99$ 正常更新，目标编码器随在线收敛 | 定理 1：此时仅需 $Z$ 非退化（方差正则），不需 $Z_{\text{tgt}}$ 平稳 |
-| **S2 压 / $\rho$** | 45–75% | S1 全部 + 码率（开启 $\rho$） | $p_{\text{anchor}}\to 1/K$ 均衡 | **开**（特征已 $\varepsilon$-平稳） | 主预训关 | EMA 继续 | `Curriculum.rho_memory_tracks_feature`：$v$ 平稳后 $M$ 才有意义 |
+| ~~**S2 压 / $\rho$**~~ | 45–75% | ~~S1 全部 + 码率（开启 $\rho$）~~ | $p_{\text{anchor}}\to 1/K$ 均衡 | ~~**开**~~（**已移除**：压缩子系统删除，见 §2.6） | 主预训关 | EMA 继续 | ~~`Curriculum.rho_memory_tracks_feature`：$v$ 平稳后 $M$ 才有意义~~（实例 3 已移除） |
 | **S3 推理 / $\Psi$ 改端** | 55–100% | S2 全部 + $\Psi$ 改端（$L_{\text{consist}}$/$L_{\text{gen}}$，×1.0） | 均衡 | 开 | 主预训关 | EMA 趋近冻结（$\mu\to 0.999$），$Z_{\text{tgt}}$ 近 $\varepsilon$-平稳 | `Curriculum.psi_change_not_cauchy_of_target_drifts`：$Z_{\text{tgt}}$ 平稳后改端才适定（与 S2 重叠，因二者都需平稳 $Z$ 可联训） |
 | **S4 生成 / Flow** | 主训练结束后（独立 `train_flow_stage`） | 仅 flow + flow_cond | 均衡 | 开 | **开** | **冻结 $E_\xi$ 与 $E_\theta$**，只训 $v_\psi$ | `Curriculum.flow_target_drifts_of_encoder_drifts`：$E$ 冻结后 $v_\psi$ 才适定 |
 

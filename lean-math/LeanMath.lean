@@ -23,6 +23,7 @@ import LeanMath.AntiCollapse.SecondOrder.CovarianceReg
 import LeanMath.AntiCollapse.SecondOrder.Uniformity
 import LeanMath.AntiCollapse.SecondOrder.LowVarianceEquilibrium
 import LeanMath.AntiCollapse.SecondOrder.EmaVarianceEstimator
+import LeanMath.AntiCollapse.SecondOrder.CumulativeMemory
 import LeanMath.AntiCollapse.SecondOrder.AsymmetricEscapeWeighting
 
 -- 反塌缩：谱势族推广
