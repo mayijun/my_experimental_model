@@ -42,6 +42,7 @@ import LeanMath.Encoder.AssociativeMemory
 import LeanMath.Encoder.LoopedEncoder
 import LeanMath.Encoder.RhoCompress
 import LeanMath.Encoder.ModalityAlignment
+import LeanMath.Encoder.InferenceCompress
 
 -- 阶段二·对齐与推理 / 算子谱系
 import LeanMath.Reasoning.Affine
@@ -51,6 +52,7 @@ import LeanMath.Reasoning.Semigroup
 import LeanMath.Reasoning.LoopedZReasoner
 import LeanMath.Reasoning.DiscreteOperator
 import LeanMath.Reasoning.TemporalHierarchy
+import LeanMath.Reasoning.LiquidTransient
 import LeanMath.Reasoning.Curriculum
 import LeanMath.Reasoning.CurriculumGating
 import LeanMath.Reasoning.StreamingFeedback

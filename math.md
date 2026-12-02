@@ -139,8 +139,16 @@
 | §3.15 定理 E：Lipschitz（含收缩）必连续 ⇒ 硬开关不连续 ⇒ 非 Lipschitz ⇒ 非全局收缩 | `Reasoning/DiscreteOperator.lean` : `lipschitz_implies_continuous` / `discontinuous_not_lipschitz` | ✅ 已证 |
 | §3.15 见证：`hardSwitch` 像无限（非瓶颈）但在 0 处不连续（Kind 2 活例子） | `Reasoning/DiscreteOperator.lean` : `hardSwitch_not_finite_image` / `hardSwitch_not_continuous` | ✅ 已证 |
 | §3.15 胞内 Banach 不动点（胞不变 + 各分支收缩 ⇒ 胞内唯一不动点） | — | ⚠️ prose 声明，未 Lean 形式化（边界诚实标注） |
+| §3.16 命题 0：LTC ODE 离散化 $\lambda=1-e^{-\Delta t/\tau}\in(0,1)$（连续→离散桥接，液态系数自动落谱夹层内） | `Reasoning/LiquidTransient.lean` : `liquidFactor_in_unit_interval` / `contractionCoeff_in_unit_interval` | ✅ 已证 |
+| §3.16 命题 1：变系数仿射递推闭式（推广 §3.12，恒定 $M$ 为特例） | `Reasoning/LiquidTransient.lean` : `iterateVary_eq_closedForm` / `varying_reduces_to_constant` | ✅ 已证 |
+| §3.16 命题 2：逐点上界 $0\le\alpha_t\le c<1$ ⇒ 前缀积 $\to 0$（变系数仍收敛，无需恒定 $\alpha$，对比 §3.11 `fast_decay`） | `Reasoning/LiquidTransient.lean` : `product_tendsto_zero_of_pointwise_upper_bound` | ✅ 已证 |
+| §3.16 命题 3：逐点下界 $\alpha_i\ge\delta>0$ ⇒ 单步单射（反单步塌缩，`make_contractive_a` 下界的逐时版） | `Reasoning/LiquidTransient.lean` : `liquidStep_injective_of_nonzero` / `nonzero_of_lower_bound` | ✅ 已证 |
+| §3.16 命题 4：液态映射 $F(z)=(1-\lambda)z+\lambda f(z)$ Lipschitz 常数 $=(1-\lambda)+\lambda L_f$；$\lambda>0\land L_f<1$ ⇒ 严格收缩 | `Reasoning/LiquidTransient.lean` : `liquid_map_lipschitz` / `liquid_map_strictly_contracting` | ✅ 已证 |
+| §3.16 命题 5：液态瞬态段 $\circ$ 恒定 $M$ 渐近段仍收缩（复用 `Contractive.contraction_comp_contracting`） | `Reasoning/LiquidTransient.lean` : `transient_asymptotic_composition` | ✅ 已证 |
+| §3.16 状态依赖 $\lambda_t(Z)$ 破坏 PSCO 结合律扫描（退化为串行，无加速） | — | ⚠️ prose 死胡同标注，未 Lean 形式化（边界诚实） |
 | §3.6 / §5 流式反馈（滚动不动点重规划）：算子迭代 $Z^{(k+1)}=\Psi_h(Z^{(k)})$ 收缩到不动点，半路收到新指令/反馈 → 创新修正状态 → 以修正态为新初值重新迭代到新不动点；命题 A 任意切换序列一致有界（共享收缩上界 $\rho$ 下轨迹锁在 $|z_0|+B/(1-\rho)$ 球内，反馈疯狂打断也不发散）；命题 B dwell-time 精度界（残差 $\le \rho^N\!\cdot 2M$，给定 $\varepsilon$ 存在驻留步数 $N$ 落入目标不动点 $\varepsilon$-邻域）；仅覆盖对角仿射骨架，非线性一致收缩切换有界性为 prose 边界（诚实标注） | `Reasoning/StreamingFeedback.lean` : `switched_bounded` / `dwell_precision` / `exists_dwell` / `iterAff_residual` | ✅ 已证 |
 | §2.6 token 层 $\rho$ 残差压缩与自适应码率：$\rho=\|v-p\|^2$ 非负 / $\rho=0\Leftrightarrow$ 重建 / 正交能量分解；keep 与平均码率 $R$ 关于 $z$/$\rho$ 单调；KKT 充分性 + 对偶超梯度 + 投影更新不动点 $\Rightarrow$ 互补松弛（自适应 $\lambda$ 命中率失真最优的代数根基） | `Encoder/RhoCompress.lean` : `rho_zero_iff` / `rho_pythagorean` / `keep_antitone_in_z` / `b_monotone_in_rho` / `meanRate_monotone_in_rho` / `kkt_sufficient` / `dual_supergradient` / `update_fixedpoint_implies_cs` | ✅ 已证 |
+| §2.6.1 推理路径关闭 $\rho$ 压缩：E1 训练—推理路径解耦（决策空间扩为 $X\times I$，$D/R$ 只投影 $X$ 分量 ⟹ 率失真 KKT 最优性与推理开关 $i$ 无关，推理默认关闭不改变训练最优解与命题 B2/B3 适用性）；E2 有损推理 keep 判定依赖批内 $\mu,\sigma$，存在 witness（$z=1/2$、$\rho_0=3$：batch $[3,3]$ 丢弃、$[3,0]$ 保留）使同一样本输出翻转 ⟹ 有损推理非 batch-invariant；恒等推理（关闭）输出等于输入、与批内统计无关 ⟹ 关闭消除该依赖。是「小 batch 推理可靠」的必要第一步 | `Encoder/InferenceCompress.lean` : `kkt_invariant_under_inference_switch` / `lossy_inference_batch_dependent` / `identity_inference_batch_invariant` | ✅ 已证 |
 | §4.1.7 retraction-based RFM 的 GPU 友好近似：retraction 公理（$R_z(0)=z$、$dR_z(0)=\mathrm{id}$）$\Rightarrow$ 一阶一致 $R(v)=z+v+o(\|v\|)$；低秩度量 $\operatorname{rank}(J^\top J)\le\min(|\mathcal V|,d)$；线性软投影 $R_z(v)=z+P_zv$ 导数恰为 $P_z$、在像空间上恒等、$P=\mathrm{id}$ 时退化为欧氏 retraction | `Decoder/Retraction.lean` : `first_order_consistency` / `rank_pullbackMetric_le_min` / `linearProjectionRetraction_fderiv` / `linearProjection_idOnImage` / `linearProjectionRetraction_eq_euclidean_of_id` | ✅ 已证 |
 | §2.2.8.1.2 命题 A（注意力池化读出方差保持）：位置不相关 regime 下池化方差分解 $\sum_{l,m}\alpha_l\alpha_m C_{lm}$、仅对角 $\sum_l\alpha_l^2 v_l$、mean-pool 仅达 $\frac1L\max$（最坏 $\frac1{L^2}$）、attn 可达 $\max$；softmax 光滑保 $Z$ 连续 | `AntiCollapse/ReadoutCollapse/AttentionPooling.lean` : `poolVar_decomposition` / `poolVar_uncorrelated` / `poolVar_mean` / `poolVar_le_max` / `meanPool_le_over_L` / `singlePos_dilution` | ✅ 已证 |
 | §2.2.8 命题 B（AC buffer 扩展到 $h$）：合并补回组间项 $\ge0$（per-microbatch 漏掉的信号）、样本方差有界差分（每样本杠杆 $O(1/n)$）$\Rightarrow$ 有效 batch 越大逃逸梯度越稳；必要不充分，须与命题 A 配对 | `AntiCollapse/ReadoutCollapse/AcBufferH.lean` : `law_total_variance` / `pooled_recovers_between` / `variance_bounded_difference` / `variance_stability_bound` | ✅ 已证 |
@@ -1701,6 +1709,58 @@ $$\min_{x}\ D(x)\quad \text{s.t.}\quad R(x)\le R^*,\qquad \mathcal L(x,\lambda)=
 
 这正是 §2.8「薄接口 + 厚共享主干」的实例：物理翻译层与私有 $M$ 是「薄」的（模态特化），主干 $E$ 与潜空间 $Z$ 是「厚」的（全模态共享）。新模态接入 = 薄前端 + 私有 $M$ + 头，纯增量，共享主干与潜空间不动；接入顺序与锚定策略见 §3.4 的 PAC。
 
+#### 2.6.1 推理路径关闭 $\rho$ 压缩：训练—推理解耦与 batch 无关性
+
+**改动**。把编码器前向的 `rho_active` 默认值从 `True` 改为 `False`（[`model/encoder.py`](file:///home/simon-ma/JEPA/model/encoder.py) `VisionEncoder.forward` L491、`TextEncoder.forward` L571）。效果：
+- **推理 / 评估入口**（不显式传 `rho_active`）→ 默认 `False` → `RhoCompressor` 走恒等分支（[L326–330](file:///home/simon-ma/JEPA/model/encoder.py#L326-L330)：返回原始 `x`、`keep` 全 `True`、`rho=b_t=0`），不丢 token、不产生码率信号、不用批内统计。
+- **训练路径不受影响**：训练由 curriculum 显式传值（[`training/train.py` L153](file:///home/simon-ma/JEPA/training/train.py#L153) `rho_active = t >= curriculum_rho_start`、[`training/losses.py` L404](file:///home/simon-ma/JEPA/training/losses.py#L404) `gates["rate"] > 0`），S1 关闭、S2+ 开启，行为完全不变。
+- 现有 `dev/` 诊断脚本已全部显式传 `rho_active=False`（评估时关），说明实践中推理本就该关；默认 `True` 是历史遗留，导致**任何不显式传参的生产推理入口都会走批内统计压缩**。
+
+这是把前文讨论的「有损压缩路径（推理）与增量记忆 / 学习路径解耦」落到最小第一步：先让推理路径不再做有损压缩。学习路径的累积记忆（M̄）是后续更大改动，本节只固化「推理默认关」的数学契约。
+
+##### 命题 E1（训练—推理路径解耦：推理开关不改变训练率失真最优性）
+
+训练损失 $\mathcal{L}$ 的计算图只经过**训练前向**（显式传 `rho_active`，由 curriculum 决定开/关）；推理前向（默认 `rho_active=False`）不参与 $\mathcal{L}$、不反传梯度。把决策空间从训练参数空间 $X$ 扩大为 $X\times I$（$I$ 为推理开关，取 `{off, on}` 或更一般的推理映射参数），失真 $D$ 与码率 $R$ 只投影到 $X$ 分量、不依赖 $I$：
+
+$$D(x,i)=D(x),\qquad R(x,i)=R(x).$$
+
+**结论**：率失真 KKT 充分性（`RhoCompress.kkt_sufficient`）与推理开关 $i$ 无关——若 $(x^*,i_1)$ 满足 KKT，则对任意 $i_2$，$(x^*,i_2)$ 也满足且同为原始最优。因此推理默认关闭不改变训练最优解 $x^*$、不改变命题 B2（阈值调制保 KKT 结构）与 B3（反馈符号一致）在学习路径的适用性。
+
+**证明**（Lean：`InferenceCompress.kkt_invariant_under_inference_switch`，无 `sorry`）。`IsMinimizer` 展开为 $\forall p\in X\times I,\ L(x^*,i_1)\le L(p)$，而 $L(x^*,i_1)=D(x^*)+\lambda(R(x^*)-R^*)=L(x^*,i_2)$，故该条件等价于以 $(x^*,i_2)$ 为极小元；可行性 $R(x^*,i_2)=R(x^*)\le R^*$ 与互补松弛 $\lambda(R(x^*)-R^*)=0$ 同样不依赖 $i_2$；由 `kkt_sufficient` 得 `PrimalOptimal` 在 $(x^*,i_2)$ 成立。$\square$
+
+> 计算图层面的论证（prose，非 Lean）：推理前向在 `torch.no_grad()` / `eval()` 下执行，不构建反传图，$\nabla_\theta\mathcal{L}$ 中不存在经推理映射的项；故梯度、参数更新、收敛性均与推理默认值无关。E1 是这一事实在率失真 KKT 代数上的精确化。
+
+##### 命题 E2（有损推理引入批内统计依赖 ⇒ 推理必须关闭压缩）
+
+有损推理的 keep 判定依赖**批内**统计（[`encoder.py` L334–335](file:///home/simon-ma/JEPA/model/encoder.py#L334-L335)、[L343](file:///home/simon-ma/JEPA/model/encoder.py#L343)、[L353](file:///home/simon-ma/JEPA/model/encoder.py#L353)）：
+
+$$\mu=\mathrm{mean}_t\rho_t,\quad \sigma=\mathrm{std}_t\rho_t,\quad \epsilon=\mu+z\sigma,\quad \mathrm{keep}_t=(\rho_t>\epsilon).$$
+
+**结论**：同一样本 $\rho_0$ 出现在不同 batch 中时，$\mu,\sigma$ 不同 ⟹ $\epsilon$ 不同 ⟹ keep 决策可翻转 ⟹ 推理输出 $\tilde x$ 依赖 batch 组成。这使推理表征不是 batch-invariant 的——同一输入在不同 batch 里得到不同表征，是小 batch 下推理不稳定的根因之一，也与「增量学习要求小 batch 推理可靠」直接冲突。
+
+**证明**（Lean：`InferenceCompress.lossy_inference_batch_dependent`，构造 witness，无 `sorry`）。取 $z=\tfrac12$、样本冗余度 $\rho_0=3$：
+- batch $\mathcal{B}_1=[3,3]$（另一样本同为 3）：$\mu_1=3,\ \sigma_1=0,\ \epsilon_1=3$，$\mathrm{keep}=(3>3)=\text{False}$ → **丢弃**。
+- batch $\mathcal{B}_2=[3,0]$（另一样本为 0）：$\mu_2=\tfrac32,\ \sigma_2=\tfrac32,\ \epsilon_2=\tfrac32+\tfrac12\cdot\tfrac32=\tfrac94$，$\mathrm{keep}=(3>\tfrac94)=\text{True}$ → **保留**。
+
+同一样本 $\rho_0=3$ 在 $\mathcal{B}_1$ 被丢、在 $\mathcal{B}_2$ 被留 ⟹ 有损推理输出随 batch 翻转。$\square$
+
+**对照**（Lean：`InferenceCompress.identity_inference_batch_invariant`）：关闭压缩后推理为恒等映射 $\tilde x=x$，输出等于输入、与 $\mu,\sigma$ 无关 ⟹ 任意两个 batch 给出相同表征。即关闭推理压缩**消除**了 E2 构造的 batch 依赖。
+
+> 诚实边界：E2 只证明「存在 batch 使输出翻转」，不量化翻转概率或对下游任务的影响幅度（后者需实验）。witness 用的是总体标准差（除以 $N$），与 `torch.std` 的贝塞尔修正（除以 $N-1$）在 $N\ge2$ 下仅差常数因子，不改变存在性结论（`norm_num` 已验证修正版同样翻转：$\mathcal{B}_2$ 修正 $\sigma=\sqrt{9/2}$，$\epsilon\approx2.56<3$ 仍 keep）。
+
+##### 命题 E3（关闭推理压缩不破坏 $Z$ 连续契约）
+
+`active=False` 时 `RhoCompressor` 返回恒等 `x`（[L326–330](file:///home/simon-ma/JEPA/model/encoder.py#L326-L330)）。恒等映射连续、非量化 ⟹：
+- $Z$ 全程连续（§2.6 接口契约）不受影响，反而比有损路径更简单（无 `torch.where` 分支）。
+- 不引入命题 1 的量化瓶颈（无有限码本）。
+- 反塌缩约束（命题 9 / P3，§2.2）作用于训练路径的表征，推理路径不参与其计算图（E1）⟹ 不受影响。
+
+> E3 为契约核对（prose），恒等映射的连续性是 mathlib 基本事实，未单独列为 Lean 定理（其代数内容已被 E1 的解耦覆盖）。
+
+##### 与增量学习的关系
+
+本节是「小 batch 支持」的必要第一步：推理表征 batch-invariant 是增量式评估与部署的前提。但它**不解决**训练侧的小 batch 统计噪声（VICReg var/cov、IPR、DINO centering 等仍依赖批内统计）——那是学习路径累积记忆 M̄ 的职责（前文讨论），属后续改动。本节只确保：即使训练侧还在用批内统计，**推理输出不再被批内统计污染**。
+
 ### 2.7 视觉通道 $R_I$ 与马赛克同构（plan P2）
 
 §2.3–2.5 只落地了文本通道 $T=g(Z)$。本节把视觉通道 $R_I$ 的最小实例——**马赛克**——补进来，说明它与文本通道在数学上同构，但损失机制不同。
@@ -2241,6 +2301,8 @@ A/B/C/D 已全部落地为默认全关、向后兼容的 config 开关（`model/
 $B$ 稳健性：$s_m$ 与 $\hat W$ 均沿序列维 $L$ 聚合（`std(dim=1)`），单样本满秩可估，绕开 readout 上 $B\le 2$ 的秩亏死路。三档同构：标定 O(H)、统计无新参数、λ 为标量，`torch.compile`+bf16 友好，无 GPU-only 依赖（§2.11.5）。
 
 > 与推导一致、无偏离：$\bar\sigma$ 选几何均值、B 用滞后 EMA、C 自适应默认关、D 仅二阶——均为 §2.11.1/2.11.2/2.11.4 明确允许的设计选择，未变更任何命题，故 Lean 证明仍全部有效。
+
+**正确性修正（实现 ↔ 命题 C3 前提对齐，无命题变更）**：命题 C3 的投影上升用的 $R_m$ 是**真实**码率。但课程 §3.4.2 的 S1 休眠期（$t<\text{curriculum\_rho\_start}$）`RhoCompressor` 走 `active=False` 分支，返回 $b_t=0$ 占位（`encoder.py`），并非真实码率。若据此更新 $\lambda$，会把 $(0-R_m^\star)<0$ 的假信号灌入对偶上升，使 $\lambda_m$ 在 S1 单调被夹到 $0$，S2 开门后 C 失效（实测：$\lambda_I$ 从 $0.2$ 在 step 20 即被夹到 $0$）。修正：`losses.py` 的 $\lambda$ 更新加门控 `gates["rate"]>0`，仅在 $\rho$ 激活、$R_m$ 为真实码率时上升；S1 冻结 $\lambda_m$ 于初值。这使代码满足命题 C3 的前提（$R_m$ 真实），不改变任何命题或证明，`dev/smoke_211_ABCD.py`（curriculum 旁路 ⇒ gate 恒 1）仍全绿。
 
 ---
 
@@ -3390,6 +3452,121 @@ $Z$ 空间的算子**支持离散变换**，前提是把「离散」理解为**�
 - 硬开关破坏全局收缩（定理 E），只在胞内继承 Banach 不动点——这是诚实边界。
 
 这与 §3.9 算子谱系一致：$\Omega$ 本就定义为 $Z\to Z$ 的自映射幺半群，模式开关是其（可能不连续的）子族，软松弛落在收缩子族内。离散 token 损失仍只发生在 token 层（命题 1），不回溯进 $Z$。
+
+---
+
+## 3.16 液态时间常数：把 LNN 连续时间动力学注入 Z 隐式时间轴的瞬态段
+
+> **【状态】** 仅数学推导 + Lean 形式化验证（[`lean-math/LeanMath/Reasoning/LiquidTransient.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/Reasoning/LiquidTransient.lean)），**未落地到模型代码**。落地需先过本门禁再实现；本节只回答「是否可行」。
+
+### 3.16.1 动机与问题
+
+LNN / CfC 的连续时间动力学由 LTC ODE 描述：
+
+$$\dot h = -\frac{1}{\tau}\big(h - g(h, x)\big), \qquad \tau > 0.$$
+
+其离散化（指数欧拉 / 精确半离散）给出逐时变系数的仿射递推：
+
+$$Z^{(t+1)} = Z^{(t)} + \lambda_t \odot \big(f(Z^{(t)}, x_t) - Z^{(t)}\big) = \alpha_t \cdot Z^{(t)} + \beta_t,$$
+
+其中液态保留因子 $\lambda_t = 1 - e^{-\Delta t/\tau_t}$、收缩系数 $\alpha_t = 1 - \lambda_t = e^{-\Delta t/\tau_t}$，偏移 $\beta_t = \lambda_t f(Z^{(t)}, x_t)$。
+
+§3.12 的 Z 隐式时间轴是「**恒定** $M$ + 变输入 $x_t$」：$Z^{(t)} = M^t Z^{(0)} + \sum_{i<t} M^{t-1-i} x_i$，依赖 $M$ 恒定才能用算子幂与几何级数闭式（`TemporalHierarchy.fast_decay` 等明确要求恒定 $a$）。液态时间常数把它推广为「**变算子** $M_t$ + 变输入 $b_t$」——每步收缩系数从恒定 $a_h$ 换成逐时 $\lambda_t$。
+
+**核心问题**（用户提出）：变系数下，谱夹层「$\lambda_t \in (\delta, 1-\gamma)$ **每步**成立」是否仍足以保证 (a) 收敛 + (b) 反塌缩？若成立，则液态动力学可安全叠加到 `PsiLayer` 的瞬态段，而不破坏 §3.7.3 的 PSCO 扫描收敛契约。
+
+### 3.16.2 连续 → 离散桥接：离散化自动落在 $(0,1)$
+
+**命题 0（离散化界）**：$\Delta t > 0,\ \tau > 0 \Rightarrow \lambda = 1 - e^{-\Delta t/\tau} \in (0, 1)$，等价地 $\alpha = e^{-\Delta t/\tau} \in (0, 1)$。
+
+即 LTC ODE 离散化后每步系数**天然**落在 $(0,1)$：下界 $\lambda > 0 \iff \alpha < 1$（保收敛）、上界 $\lambda < 1 \iff \alpha > 0$（防单步塌缩）。工程上再用 sigmoid 把 $\lambda$ 夹到 $[\gamma, 1-\delta]$ 取得**一致常数**（命题 2 / 3 所需）。这是「液态动力学不破坏谱夹层」的桥接，无需额外假设。
+
+Lean：`liquidFactor_in_unit_interval` / `contractionCoeff_in_unit_interval`。
+
+### 3.16.3 变系数递推闭式（推广 §3.12）
+
+**命题 1（变系数闭式）**：对任意序列 $M_t : V \to V$（线性）、$b_t \in V$，递推 $Z^{(t+1)} = M_t Z^{(t)} + b_t$ 的闭式为
+
+$$Z^{(t)} = \Big(\prod_{i<t} M_i\Big)\, Z^{(0)} + \sum_{i<t}\Big(\prod_{j=i+1}^{t-1} M_j\Big)\, b_i,$$
+
+其中空积 $= \mathrm{id}$（前缀有序积，最新在左）。
+
+这是 §3.12 `iterateSeq_eq_closedForm` 的**严格推广**：当 $M_t \equiv M$ 恒定时，前缀积退化为 $M^t$、卷积和退化为 $\sum_{i<t} M^{t-1-i} b_i$，即原定理（`varying_reduces_to_constant` 证明此退化，无重复证明）。
+
+**推论（扫描合法性）**：当 $\lambda_t$ 只依赖输入 $x_t$（**状态独立**）时，$(M_t, b_t)$ 是已知序列 ⇒ §3.7.3 仿射幺半群 `Aff` 的前缀扫描仍适用，$O(\log T)$ 并行深度保持。**状态依赖**的 $\lambda_t(Z^{(t)})$ 使 $M_t$ 依赖前步输出，破坏此性质（见 §3.16.6 死胡同）。
+
+Lean：`iterateVary_eq_closedForm` / `varying_reduces_to_constant`。
+
+### 3.16.4 逐点上界 ⇒ 前缀积 → 0（收敛方向 ✅）
+
+**命题 2（逐点上界保收敛）**：若每步 $0 \le \alpha_t \le c < 1$（谱夹层上界 $\alpha_t \le 1-\gamma$ 逐点成立，取一致常数 $c = 1-\gamma$），则齐次转移的前缀积
+
+$$\prod_{i<t} \alpha_i \longrightarrow 0 \quad (t \to \infty).$$
+
+关键：**无需 $\alpha_t$ 恒定**——逐点上界 $c < 1$ 已足够（对比 §3.11 `fast_decay` 需恒定 $a$）。这正面回答收敛方向：$\lambda_t \in (\delta, 1-\gamma)$ 每步成立 ⟹ 上界（$\alpha_t \le 1-\gamma < 1$）⟹ 齐次解衰减到 0。
+
+Lean：`product_tendsto_zero_of_pointwise_upper_bound`。
+
+### 3.16.5 逐点下界 ⇒ 单步单射（反塌缩方向 ✅）
+
+**命题 3（逐点下界保单步单射）**：对对角 / 逐元素液态单步映射 $(\mathrm{liquidStep}\,\alpha\,\beta\,z)_i = \alpha_i z_i + \beta_i$，若 $\forall i,\ \alpha_i \ge \delta > 0$（谱夹层下界逐点成立），则该步映射**单射**：不同输入 $z_1 \ne z_2$ 在一步内不会被映到同一点。
+
+这是 `make_contractive_a` 下界 $\delta$（防 $a \to 0$ 一步把所有 $Z$ 拉到 $b$）的逐时版本。逐点 $\delta > 0$ 已足够，无需恒定 $\alpha$。正面回答反塌缩（防单步塌缩）方向。
+
+Lean：`liquidStep_injective_of_nonzero` / `nonzero_of_lower_bound`。
+
+### 3.16.6 诚实边界：状态依赖 $\lambda_t(Z)$ 破坏结合律扫描（死胡同标注）
+
+**死胡同**：若 $\lambda_t$ 依赖当前状态 $Z^{(t)}$（液态网络的原始形态 $\tau(h, x)$ 即如此），则 $M_t$ 依赖前步输出。此时：
+
+1. **前缀扫描的「元固定」假设破裂**：PSCO `associative_scan` 要求复合元 $(a, b)$ 与状态无关（仅依赖位置 / 输入），才能并行归约；$M_t = M(Z^{(t)})$ 使每步的算子取决于尚未算出的输出，扫描退化为串行（与朴素展开同深度 $O(T)$），无加速收益。
+2. **闭式不再是前缀积形式**：命题 1 的归纳依赖 $M_t$ 对 $t$ 是已知序列；状态依赖时 $M_t$ 是 $Z^{(t)}$ 的函数，闭式坍塌为不可并行化的递推。
+3. **收敛 / 反塌缩命题仍成立但不可并行**：命题 2（上界 → 前缀积 → 0）与命题 3（下界 → 单射）对状态依赖系数**逐点**仍成立（证明只用到每步 $\alpha_t$ 的界，不要求其来源），但失去了 PSCO 的 $O(\log T)$ 并行性。
+
+**结论**：只有**输入依赖但状态独立**的 $\lambda_t(x_t)$ 是扫描兼容的安全形态。这与 `psco.py` 现有 `make_contractive_a`（位置 / 输入依赖、状态无关）完全同构，可直接复用。状态依赖液态动力学若要保留，必须局限在**串行瞬态段**（本来就是 $O(T)$ 串行），不能放进渐近段扫描——这正是「只改瞬态段」的代数根因。
+
+### 3.16.7 非线性 Lipschitz 界（残差 MLP 情形）
+
+瞬态段若带 `residual_mlp`，$f$ 是非线性的。用 Lipschitz 框架：
+
+**命题 4（液态映射 Lipschitz 常数）**：设 $f$ 是 $\mathrm{LipschitzWith}\ L_f$、$\lambda \in [0, 1]$，则
+
+$$F(z) = (1-\lambda)\,z + \lambda\,f(z)$$
+
+是 $\mathrm{LipschitzWith}\big((1-\lambda) + \lambda L_f\big)$。
+
+- 线性骨架（$f$ 为常值偏移，$L_f = 0$）：常数 $= 1-\lambda < 1$（$\lambda > 0$），与命题 2 上界一致；
+- 残差 MLP 情形：需 $f$ 自身收缩（$L_f < 1$，如谱归一化）才严格收缩。
+
+**命题 4b（严格收缩）**：$\lambda > 0$ 且 $L_f < 1 \Rightarrow (1-\lambda) + \lambda L_f < 1$。故 $m$ 步瞬态段复合仍严格收缩，可安全馈入恒定 $M$ 的渐近段扫描。
+
+Lean：`liquid_map_lipschitz` / `liquid_map_strictly_contracting`。
+
+### 3.16.8 混合架构良定：液态瞬态段 ∘ 恒定 $M$ 渐近段仍收缩
+
+**命题 5（混合复合）**：液态瞬态段 $T$（Lipschitz $K_t < 1$）后接恒定 $M$ 渐近段 $A$（Lipschitz $K_a < 1$），复合 $A \circ T$ 仍是严格收缩（常数 $K_t K_a < 1$）⇒ 整个 `PsiLayer` 的不动点收敛由两段各自继承。
+
+这直接实例化 `Contractive.contraction_comp_contracting`，说明把液态动力学**局限在瞬态段**不破坏 §3.7.3 渐近段的 PSCO 扫描与收敛契约。
+
+Lean：`transient_asymptotic_composition`。
+
+### 3.16.9 契约核对（对照 AGENTS 规则与 math.md 既有前提）
+
+1. **$Z$ 保持连续、不引入语义量化瓶颈**（§2.6 / AGENTS）：液态递推是 $Z \to Z$ 的连续仿射 / Lipschitz 映射（命题 0 / 4），值域始终是连续 $Z$，无量化。✅ 不违反。
+2. **反塌缩**（§2.9 / §2.10 / §3.10 / §3.15）：逐点下界 $\delta > 0$ ⇒ 单步单射（命题 3），不同输入不被一步映到同一点；谱夹层机制与 §3.14 `gate_preserves_lower_bound` 同构。✅ 不违反。
+3. **算子幺半群 $\Omega$ 复合封闭**（§3.9 式 30）：输入依赖液态系数 $(M_t, b_t)$ 是 `Aff` 元素，前缀扫描复合封闭（§3.7.3）；状态依赖情形不属于可扫描子族（§3.16.6）。✅ 不违反（在合法子族内）。
+4. **收缩 / 不动点收敛**（§3.7.1 $\rho < 1$，§3.7.3，§3.10）：逐点上界 $c < 1$ ⇒ 前缀积 → 0（命题 2）；液态瞬态段 + 渐近段复合仍收缩（命题 5）。✅ 不违反。
+5. **GPU 友善 / 三档伸缩**：液态因子 $\lambda_t$ 是逐元素 sigmoid，与 `psco.make_contractive_a` 同路径（逐元素 op，无新 kernel）；输入依赖时仍走 PSCO Hillis-Steele 扫描（FlashAttention 级并行）；仅瞬态段（默认 2 步）串行，是常数开销。三档共用同一实现，无 GPU-only 依赖。✅ 满足。
+
+### 3.16.10 结论与已排除方向（死胡同留档）
+
+**结论**：液态时间常数可以安全叠加到 `PsiLayer` 的**瞬态段**。变系数下，谱夹层「$\lambda_t \in (\delta, 1-\gamma)$ 每步成立」**足以**保证 (a) 收敛（命题 2，逐点上界 → 前缀积 → 0）和 (b) 反单步塌缩（命题 3，逐点下界 → 单射）。这是 §3.12 恒定-$M$ 闭式的严格推广（命题 1），且液态瞬态段与恒定-$M$ 渐近段的复合仍收缩（命题 5）。落地形态：$\lambda_t$ 取**输入依赖但状态独立**（扫描兼容），局限在瞬态段。
+
+**已排除的方向（死胡同，不再 pursue）**：
+
+- **液态动力学放进渐近段 PSCO 扫描**：状态依赖 $\lambda_t(Z)$ 破坏扫描结合律与闭式（§3.16.6），退化为串行，无加速；输入依赖虽可扫描但与现有恒定 $a_h$ 渐近段相比无新收益（渐近段本就是 $O(\log T)$）。
+- **用 CfC 替换编码器主干**：丧失现有 `transformers` 成熟主干的表达力与 kernel 成熟度，且 CfC 的连续时间求解器在 GPU 上无高效融合路径，违反「GPU 友善 / 三档伸缩」规则。
+- **用连续时间优化 PSCO 速度**：PSCO 的 cumprod 路径已是最简并行形式（Hillis-Steele），连续时间 ODE 求解（如欧拉 / RK）反而是串行多步，无速度收益；唯一潜在收益是内容自适应 stride，但需新 Lean 证明 + A/B，当前不做。
 
 ---
 

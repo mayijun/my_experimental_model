@@ -70,7 +70,7 @@
 | `LeanMath/Encoder/RhoCompress.lean` | §2.6 token 层 ρ 残差压缩与自适应码率控制：ρ 的几何（非负/零⇔重建/正交能量分解）、keep 与码率 R 关于 z/ρ 的单调性、率失真约束 min{D:R≤R*} 的拉格朗日 KKT 充分性、对偶超梯度方向、投影更新 λ←max(0,λ+η(R−R*)) 的不动点 ⟹ 互补松弛 |
 | `LeanMath/Encoder/ModalityAlignment.lean` | §2.11 跨模态训练速率对齐：方向 A 模态前端可逆仿射统计标定（保秩、$C^\infty$、方差谱匹配压缩 Bures 距离）；方向 B $Z$ 序列级健康信号调制 $\rho$ 阈值（$\rho$ 作用于 token 输入而非 $Z$、调制保 KKT 代数结构、反馈符号一致）；方向 C per-modality 自适应 $\lambda$（共享单 $\lambda$ 一般不可行的有限 witness、块对角 KKT、投影更新不动点⇒互补松弛）。复用 `RhoCompress` 的 KKT / 对偶超梯度定理 |
 
-### `LeanMath/Reasoning/` — 阶段二·对齐与推理 / 算子谱系（§3.4 / §3.7 / §3.9–§3.15）
+### `LeanMath/Reasoning/` — 阶段二·对齐与推理 / 算子谱系（§3.4 / §3.7 / §3.9–§3.16）
 
 | 文件 | 内容 |
 |------|------|
@@ -83,6 +83,7 @@
 | `LeanMath/Reasoning/TemporalHierarchy.lean` | §3.11–§3.14 时间分层与隐式时间轴：慢 / 快谱分离单调性、跨步幂加法性、跨步保收缩、不动点跨步不变性、序列输入注入递推闭式（$Z$ 隐式时间轴）、慢特征保护 / 快特征自反馈、ZHierarchy 逐维软门控（GPU 并行 + 保收缩 + 保谱夹层） |
 | `LeanMath/Reasoning/Curriculum.lean` | §3.4.2 平稳性门控的多阶段课程：仿射回归最优解追踪目标（引理 1）、目标漂移 ⟹ 最优解非 Cauchy 不收敛（定理 1）、实例化到 Ψ 改端 / Flow / ρ 记忆、阶段适定性链 S1→S2→S3→S4（定理 5） |
 | `LeanMath/Reasoning/StreamingFeedback.lean` | §3.6 / §5 流式反馈（滚动不动点重规划）：算子迭代半路收到新指令/反馈 → 创新修正状态 → 以修正态为新初值重规划目标不动点；命题 A 任意切换序列一致有界（共享收缩上界 ρ 下轨迹锁在 |z₀|+B/(1-ρ) 球内，不发散）、命题 B dwell-time 精度界（残差 ≤ ρᴺ·2M，给定 ε 存在驻留步数 N）；仅覆盖对角仿射骨架，非线性一致收缩切换有界性为 prose 边界 |
+| `LeanMath/Reasoning/LiquidTransient.lean` | §3.16 液态时间常数：把 LNN / CfC 连续时间 LTC ODE 经指数欧拉离散化为逐时变系数仿射递推 $Z^{(t+1)}=\alpha_t Z^{(t)}+\beta_t$；形式化连续→离散 $\lambda=1-e^{-\Delta t/\tau}\in(0,1)$、变系数闭式（推广 §3.12，恒定 $M$ 为特例）、逐点上界 ⇒ 前缀积→0（变系数仍收敛，无需恒定 $\alpha$）、逐点下界 ⇒ 单步单射（反单步塌缩）、液态映射 Lipschitz 常数 $=(1-\lambda)+\lambda L_f$ 及严格收缩、液态瞬态段 ∘ 恒定 $M$ 渐近段复合仍收缩；标注状态依赖 $\lambda_t(Z)$ 破坏 PSCO 结合律扫描的死胡同 |
 
 ### `LeanMath/Decoder/` — 阶段三·解码 / 生成（§4.1.7）
 
@@ -642,6 +643,22 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | (C3) per-modality 投影更新不动点 ⇒ 各模态互补松弛（复用 `RhoCompress.update_fixedpoint_implies_cs`） | `per_modality_update_fixedpoint_implies_cs` | §2.11.3 命题 C3 |
 
 **结论**：统一诊断是沿流水线四个决策活在不同统计空间（$\rho$ 在 64 维记忆投影、主干在 $H$ 维、反塌缩在 $d$ 维 token、对齐在 $B$ 行 readout，彼此无梯度通路）。方向 A 给模态前端可逆仿射标定（保秩不给丢弃自由度），方向 B 用 $Z$ 序列级健康标量 $s_m$ 调制 $\epsilon$ 形成塌缩→少压缩的自限负反馈，方向 C 让两模态各自持 $\lambda_m$ 超梯度上升。三者合拢为统一方案 D（共享低维序列级摘要 $\hat W$ 作公共坐标，$\rho$ keep / 反塌缩 / 分布匹配 / 码率预算统一从 $\hat W$ 读取）。诚实边界：B 的闭环动力学收敛性、$\hat W$ 充分性、$\kappa$ 与 $\lambda$ 步长选择均为设计断言，未形式化（见问题 16）；实现须 tiny CPU 冒烟后再上中型 GPU。完整推导见 math.md §2.11。
+
+### 32. 液态时间常数：把 LNN 连续时间动力学注入 Z 隐式时间轴瞬态段（§3.16）
+
+`LeanMath/Reasoning/LiquidTransient.lean`（命名空间 `LiquidTransient`，`import Mathlib` / `LeanMath.Reasoning.Affine` / `LeanMath.Reasoning.Contractive` / `LeanMath.Reasoning.TemporalHierarchy`）形式化「把 LNN / CfC 的连续时间 LTC ODE 离散化后叠加到 `PsiLayer` 瞬态段」的数学根基。核心问题（用户提出）：变系数递推 $Z^{(t+1)} = \alpha_t Z^{(t)} + \beta_t$（$\alpha_t = 1-\lambda_t = e^{-\Delta t/\tau_t}$）下，谱夹层「$\lambda_t \in (\delta, 1-\gamma)$ 每步成立」是否仍足以保收敛 + 反塌缩？纯代数 / 实数 / 范数，不依赖测度论（`lake build` 通过、无 `sorry` / 无新增公理）：
+
+| 断言 | 定理 | math.md |
+|------|------|---------|
+| 连续→离散桥接：$\Delta t>0,\tau>0 \Rightarrow \lambda=1-e^{-\Delta t/\tau}\in(0,1)$、$\alpha=e^{-\Delta t/\tau}\in(0,1)$（液态系数天然落谱夹层内） | `liquidFactor_in_unit_interval` / `contractionCoeff_in_unit_interval` | §3.16.2 命题 0 |
+| 变系数仿射递推闭式 $Z^{(t)}=(\prod_{i<t}M_i)Z^{(0)}+\sum_{i<t}(\prod_{j=i+1}^{t-1}M_j)b_i$（推广 §3.12；输入依赖但状态独立 ⇒ PSCO 前缀扫描仍 $O(\log T)$） | `iterateVary_eq_closedForm` | §3.16.3 命题 1 |
+| 恒定 $M$ 是变系数特例 ⇒ 新定理严格推广 `iterateSeq_eq_closedForm`（无重复证明） | `varying_reduces_to_constant` | §3.16.3 |
+| 逐点上界 $0\le\alpha_t\le c<1$ ⇒ 前缀积 $\to 0$（无需 $\alpha$ 恒定，对比 §3.11 `fast_decay` 需恒定 $a$） | `product_tendsto_zero_of_pointwise_upper_bound` | §3.16.4 命题 2 |
+| 逐点下界 $\alpha_i\ge\delta>0$ ⇒ 单步映射单射（反单步塌缩，`make_contractive_a` 下界的逐时版） | `liquidStep_injective_of_nonzero` / `nonzero_of_lower_bound` | §3.16.5 命题 3 |
+| 液态映射 $F(z)=(1-\lambda)z+\lambda f(z)$ Lipschitz 常数 $=(1-\lambda)+\lambda L_f$；$\lambda>0\land L_f<1$ ⇒ 严格收缩 | `liquid_map_lipschitz` / `liquid_map_strictly_contracting` | §3.16.7 命题 4 / 4b |
+| 液态瞬态段（收缩）∘ 恒定 $M$ 渐近段（收缩）仍收缩（复合常数 $K_tK_a<1$） | `transient_asymptotic_composition` | §3.16.8 命题 5 |
+
+**结论**：变系数下逐点谱夹层 $\lambda_t\in(\delta,1-\gamma)$ 足以保收敛（命题 2）与反单步塌缩（命题 3），是 §3.12 恒定-$M$ 闭式的严格推广（命题 1），且液态瞬态段与恒定-$M$ 渐近段复合仍收缩（命题 5）。**落地形态**：$\lambda_t$ 取输入依赖但状态独立（扫描兼容），局限在瞬态段。**诚实边界（死胡同留档）**：状态依赖 $\lambda_t(Z)$ 破坏 PSCO `associative_scan` 的「元固定」假设与命题 1 的前缀积闭式，退化为串行、无加速（§3.16.6），故不能放进渐近段；CfC 替换编码器主干、连续时间优化 PSCO 速度均已排除（§3.16.10）。仅数学推导 + Lean 验证，未落地模型代码。完整推导见 math.md §3.16。
 
 ## 数值校验结果
 

@@ -645,7 +645,7 @@ def run_train(args, manifest_path, ckpt, logdir):
     optim = "adamw8bit" if _bnb_ok() else "adafactor"
     argv = [
         "train_on_AutoDL",
-        "--preset", "3b",
+        "--preset", args.preset,
         "--image-size", "256", "--patch-size", "8",
         "--data", "real", "--tokenizer", "llada", "--data-config", str(manifest_path),
         "--backbone", "hybrid", "--share-trunk", "1", "--grad-checkpoint", "1",
@@ -718,6 +718,8 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--rho-rate-target-i", args.rho_rate_target_i),
         ("--rho-rate-target-t", args.rho_rate_target_t),
         ("--summary-align-weight", args.summary_align_weight),
+        ("--align-ema-weight", args.align_ema_weight),
+        ("--align-ema-alpha", args.align_ema_alpha),
     ]:
         if _v is not None:
             argv += [_k, str(_v)]
@@ -774,6 +776,8 @@ def parse_args():
     p.add_argument("--download-limit", type=int, default=0,
                    help="公网下载每个 split 的图片上限（仅调试用，0=全量）")
     p.add_argument("--holdout", type=int, default=20, help="无 val 目录时每类切出的评测张数")
+    p.add_argument("--preset", type=str, default="3b",
+                   help="模型预设（tiny/small/base/0.3b/1b/3b/7b；默认 3b）")
     p.add_argument("--steps", type=int, default=10000)
     p.add_argument("--flow-steps", type=int, default=1000)
     p.add_argument("--batch-size", type=int, default=4)
@@ -866,6 +870,10 @@ def parse_args():
     p.add_argument("--rho-rate-target-i", type=float, default=None)
     p.add_argument("--rho-rate-target-t", type=float, default=None)
     p.add_argument("--summary-align-weight", type=float, default=None)
+    # 命题 9/P3：EMA 平滑方差估计量反塌缩（目标固定=1），默认 0 关闭；
+    # 小 batch 瞬时方差在 σ≈0 处逃逸梯度消失（math.md §2.2.8）时开启，跨 step 平滑保住梯度
+    p.add_argument("--align-ema-weight", type=float, default=None)
+    p.add_argument("--align-ema-alpha", type=float, default=None)
     return p.parse_args()
 
 

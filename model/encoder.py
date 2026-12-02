@@ -488,7 +488,7 @@ class ImageEncoder(nn.Module):
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
         nn.init.trunc_normal_(self.mask_token, std=0.02)
 
-    def forward(self, x, mask=None, rho_active=True, health_s=None):
+    def forward(self, x, mask=None, rho_active=False, health_s=None):
         if self.frontend == "siglip2":
             tokens = self.patch_embed(x)  # [B,N,d_hidden]
         else:
@@ -568,7 +568,7 @@ class TextEncoder(nn.Module):
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
         nn.init.trunc_normal_(self.mask_embed, std=0.02)
 
-    def forward(self, ids, rho_active=True, pad_id=None, health_s=None):
+    def forward(self, ids, rho_active=False, pad_id=None, health_s=None):
         x = self.embedding(ids)
         if self.embed_proj is not None:
             x = self.embed_proj(x)  # 低秩分解：F → H

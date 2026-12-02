@@ -853,7 +853,13 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
 
     # §2.11.3 命题 C3：自适应投影超梯度上升 λ_m ← max(0, λ_m + η_m(R_m − R*_m))。
     # 用本步的 R_m 更新，下一步生效（一步滞后对偶上升；与 B 的滞后反馈同构，稳定）。
-    if cfg.rho_rate_adaptive and cfg.rho_compress and img_b is not None and txt_b is not None:
+    # 仅在 rho 激活（gates["rate"]>0）时更新：S1 休眠期 RhoCompressor 返回 b_t=0 占位
+    # （encoder.py active=False 分支），并非真实码率；若据此更新会把 (0−R*)<0 的假信号
+    # 灌进对偶上升，λ 每步 −η·R* 单调被夹到 0，S2 开门后 C 失效。门控后 S1 冻结 λ 于初值，
+    # S2 起才对真实 R_m 做上升——使代码与命题 C3（R_m 为真实码率）的前提一致。
+    if (cfg.rho_rate_adaptive and cfg.rho_compress
+            and img_b is not None and txt_b is not None
+            and gates["rate"] > 0.0):
         with torch.no_grad():
             eta = cfg.rho_rate_lr
             model.lambda_rate_i.add_(eta * (rate_i.detach() - cfg.rho_rate_target_i)).clamp_(min=0)

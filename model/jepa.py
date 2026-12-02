@@ -244,8 +244,11 @@ class MultimodalJEPA(nn.Module):
         if self.velocity is None:
             raise ValueError("Flow 阶段需要 flow_enabled=True（模型未启用速度场 v_ψ）。")
         with torch.no_grad():
-            _, img_tgt = self.image_target(img)
-            _, txt_tgt = self.text_target(txt)
+            # Flow 阶段是训练（冻结 E 训 v_ψ），采样目标 z_1 须与预训 S2+ 口径一致：
+            # 编码器前向 rho_active 默认 False（推理关闭，见 math.md §2.6.1 / InferenceCompress.lean），
+            # 此处显式传 True 保持训练行为不变，与推理路径解耦。
+            _, img_tgt = self.image_target(img, rho_active=True)
+            _, txt_tgt = self.text_target(txt, rho_active=True)
         flow = flow_loss(self.velocity, img_tgt) + flow_loss(self.velocity, txt_tgt)
         flow_cond = torch.zeros((), device=img_tgt.device)
         if self.cfg.flow_cond_enabled:
