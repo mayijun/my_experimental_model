@@ -350,7 +350,7 @@ def align_weight_schedule(step, cfg):
     return w * min(1.0, max(0.0, float(step) / float(ws)))
 
 
-def psi_losses(model, img_z, txt_z, img_ctx, txt_ctx, img_tgt, txt_tgt):
+def psi_losses(model, img_z, txt_z, img_ctx, txt_ctx, img_tgt, txt_tgt, txt_valid=None):
     """PSCO 算子（§3.7.3 + §3.7）损失：防塌缩五道 + 推理两目标。
 
     - readout（防线 2）：读出头锚定 Z* 重建输入 Z（塌成常数则重建不了）；
@@ -376,7 +376,9 @@ def psi_losses(model, img_z, txt_z, img_ctx, txt_ctx, img_tgt, txt_tgt):
     out["stop_t"] = (txt_star - txt_z).pow(2).mean()
     # §3.7.3 防线 4：h 信息量约束（VICReg 方差 + 协方差，防 h 塌缩为常数 → 算子退化为常值映射）
     h_i = model.psi_layer.infer_h(img_z)
-    h_t = model.psi_layer.infer_h(txt_z)
+    # 文本 h 空间：infer_h 池化排除 pad（pad_mask=txt_valid），与 token 空间 / TextEncoder
+    # pad 感知 readout 一致；避免短文本大量 pad 稀释 h 跨样本方差、制造虚假健康信号。
+    h_t = model.psi_layer.infer_h(txt_z, pad_mask=txt_valid)
     # 命题 B（§2.2.8 实现补强第 5 条）：h 的反塌缩统计跨 grad_accum microbatch 合并，从 M̄ 在
     # B_eff 上估计（A 类），替代旧 _ac_buf_h_* 拼接；梯度只回传当前 microbatch（M2），
     # 使 ψ_h_var/ψ_h_cov 的逃逸梯度在小 B 下也稳定（定理 B2：单样本杠杆 ~1/n）。
@@ -436,6 +438,10 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     # —— 编码（在线，干净 + 掩码）——
     img_cls, img_tokens = model.image_online(img)
     txt_cls, txt_tokens = model.text_online(txt, pad_id=pad_id)
+    # 文本有效位掩码：pad 不是内容 token，不进 M̄ 的 token/h 矩——否则短文本大量 pad 会用
+    # 同一 pad_id 的同质表征稀释矩估计，制造虚假健康信号、掩盖真实塌缩。与 TextEncoder 的
+    # pad 感知池化（encoder.py L373-379 / math.md §2.2.8.1）及 align/pooled 空间保持一致。
+    valid_t = (txt != pad_id)
     # 命题 D 修复 1（§2.2.8.1.4）：捕获归一化前 pooled——必须在下方掩码 forward 覆盖
     # last_pooled 之前取，逃逸损失前移需 clean 输入的 pooled（保留计算图，不 detach）。
     img_pooled = model.image_online.last_pooled
@@ -519,8 +525,13 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     # 当前 microbatch（M2）。方差管「每维度有足够方差」、协方差管「维度间不冗余」，合为完整 VICReg。
     n_tok_i, _, C_tok_i = model.memory_bank.observe(
         "image", "token", img_tokens.reshape(-1, img_tokens.size(-1)), training=model.training)
+    # 文本 token 空间：排除 pad 位（图像无 pad，天然全内容）；全 pad 极端情况兜底退化为全量。
+    flat_txt = txt_tokens.reshape(-1, txt_tokens.size(-1))
+    sel_t = valid_t.reshape(-1)
+    if sel_t.any():
+        flat_txt = flat_txt[sel_t]
     n_tok_t, _, C_tok_t = model.memory_bank.observe(
-        "text", "token", txt_tokens.reshape(-1, txt_tokens.size(-1)), training=model.training)
+        "text", "token", flat_txt, training=model.training)
     var_i = var_from_moments(n_tok_i, C_tok_i)
     var_t = var_from_moments(n_tok_t, C_tok_t)
     cov_i = cov_from_moments(n_tok_i, C_tok_i)
@@ -618,7 +629,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     psi_h_cov_i = psi_h_cov_t = torch.zeros((), device=device)
     psi_nontriv_i = psi_nontriv_t = torch.zeros((), device=device)
     if cfg.psi_enabled and model.psi_layer is not None:
-        p = psi_losses(model, img_tokens, txt_tokens, img_ctx, txt_ctx, img_tgt, txt_tgt)
+        p = psi_losses(model, img_tokens, txt_tokens, img_ctx, txt_ctx, img_tgt, txt_tgt,
+                       txt_valid=valid_t)
         psi_readout_i, psi_readout_t = p["readout_i"], p["readout_t"]
         psi_var_i, psi_var_t = p["var_i"], p["var_t"]
         psi_stop_i, psi_stop_t = p["stop_i"], p["stop_t"]

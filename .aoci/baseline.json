@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-23T03:17:17Z",
-  "updated_at": "2026-12-02T11:44:49Z",
+  "updated_at": "2026-12-02T13:17:48Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -41,9 +41,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "6df97cc97a98da91142ed0c0dbedd609f141ded86b0bb6de9cedff19fc770ef0",
-      "size": 66119,
-      "normalized_sha256": "6df97cc97a98da91142ed0c0dbedd609f141ded86b0bb6de9cedff19fc770ef0"
+      "sha256": "d91d56f331c5ae04c597339d45d007415d9d8c5cf46098f766e8df228a50b6a5",
+      "size": 66762,
+      "normalized_sha256": "d91d56f331c5ae04c597339d45d007415d9d8c5cf46098f766e8df228a50b6a5"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -389,9 +389,9 @@
     },
     "inference/run.py": {
       "role": "index",
-      "sha256": "d201c3fc1c9a8f08f5adeeb85c7116a2548b04f6b7e413e9ad7a1d11fab8e20c",
-      "size": 9308,
-      "normalized_sha256": "d201c3fc1c9a8f08f5adeeb85c7116a2548b04f6b7e413e9ad7a1d11fab8e20c"
+      "sha256": "26e88eedfa7354d1e06360b1b3501577967c9a19cc6a71c998abd43a9f1fce37",
+      "size": 13651,
+      "normalized_sha256": "26e88eedfa7354d1e06360b1b3501577967c9a19cc6a71c998abd43a9f1fce37"
     },
     "lean-math/LeanMath.lean": {
       "role": "index",
@@ -803,9 +803,9 @@
     },
     "math.md": {
       "role": "index",
-      "sha256": "d82820c7442bc017622ba3d3038ee2c988cb09ab65137eaa41a5ab7f3d62d3e5",
-      "size": 640534,
-      "normalized_sha256": "d82820c7442bc017622ba3d3038ee2c988cb09ab65137eaa41a5ab7f3d62d3e5"
+      "sha256": "0aeacde1b0c8b708cc514c1ee5f78bdcc0c683f16c6206ad5c09687e35a60539",
+      "size": 641735,
+      "normalized_sha256": "0aeacde1b0c8b708cc514c1ee5f78bdcc0c683f16c6206ad5c09687e35a60539"
     },
     "model/__init__.py": {
       "role": "index",
@@ -857,9 +857,9 @@
     },
     "model/operator.py": {
       "role": "index",
-      "sha256": "b00c9bbe1f63af3233bcff3ec0ccd80eb617eef1bdefd68975a8058f940536f0",
-      "size": 8847,
-      "normalized_sha256": "b00c9bbe1f63af3233bcff3ec0ccd80eb617eef1bdefd68975a8058f940536f0"
+      "sha256": "d86e64e407aeb594ef12a4a50261cf2367e1f9b5f1884e8e1161c494ccb796bb",
+      "size": 9404,
+      "normalized_sha256": "d86e64e407aeb594ef12a4a50261cf2367e1f9b5f1884e8e1161c494ccb796bb"
     },
     "model/psco.py": {
       "role": "index",
@@ -923,9 +923,9 @@
     },
     "training/losses.py": {
       "role": "index",
-      "sha256": "ae73593a7c8b949c6e3c34c16bd7bf3d3b54952198b0380c312a0253d0b46d52",
-      "size": 49245,
-      "normalized_sha256": "ae73593a7c8b949c6e3c34c16bd7bf3d3b54952198b0380c312a0253d0b46d52"
+      "sha256": "a04a54d528d24874abe12eb8868d90f222adf8977b5026c71430ba0817ac65d6",
+      "size": 51780,
+      "normalized_sha256": "a04a54d528d24874abe12eb8868d90f222adf8977b5026c71430ba0817ac65d6"
     },
     "training/train.py": {
       "role": "index",

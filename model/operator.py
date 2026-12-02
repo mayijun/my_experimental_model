@@ -68,13 +68,23 @@ class PsiLayer(nn.Module):
         # 读出头（防线 2）：锚定 Z* 保留输入信息（塌成常数则无法重建）
         self.readout = nn.Linear(dim, dim)
 
-    def infer_h(self, z):
+    def infer_h(self, z, pad_mask=None):
         """z: [B, L, d] → h: [B, d]（沿序列池化）。
 
         命题 A：默认均值池化；readout_pool="attn" 时用可学习 query 注意力池化，
         使 h 的跨样本方差不被 1/L（最坏 1/L²）稀释，防线 4 获得非零逃逸信号。
+
+        pad_mask: [B, L] bool，True=有效内容 token；文本侧给定时做 pad 感知均值池化
+        （与 TextEncoder 的 pad 感知 readout 一致，encoder.py L373-379 / math.md §2.2.8.1），
+        避免短文本大量 pad 把 h 的跨样本方差稀释到接近 0、制造 h 空间虚假健康信号。
         """
-        pooled = self.attn_pool(z) if self.attn_pool is not None else z.mean(dim=1)
+        if self.attn_pool is not None:
+            pooled = self.attn_pool(z, pad_mask=pad_mask)
+        elif pad_mask is not None:
+            v = pad_mask.unsqueeze(-1).to(z.dtype)
+            pooled = (z * v).sum(dim=1) / v.sum(dim=1).clamp_min(1.0)
+        else:
+            pooled = z.mean(dim=1)
         return self.h_proj(pooled)
 
     def linear_coeffs(self, h):

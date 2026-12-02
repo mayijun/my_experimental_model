@@ -13,6 +13,7 @@ import torch
 from data_prepare.synthetic import CharTokenizer
 from model import MJEPAConfig, MultimodalJEPA
 from model.flow import euler_sample, make_projection
+from training.losses import mask_patches, block_mask_patches
 
 
 @torch.no_grad()
@@ -72,6 +73,52 @@ def generate_image(model, n_samples, n_steps, solver="euler"):
     proj = make_projection(model.image_decoder.head.weight)
     z_1 = euler_sample(model.velocity, z_0, n_steps, projection=proj, solver=solver)
     return model.image_decoder(z_1)  # [n, C, H, W]
+
+
+@torch.no_grad()
+def predict_masked_image(model, image, mask_ratio, block_mask=False):
+    """JEPA 潜预测补全图像（math.md §2.2 / §3.2）：掩掉一部分 patch → 预测器补被掩位置 → 解码。
+
+    对齐训练侧 forward_losses（losses.py L437–495）：干净编码提供可见位置的真实表征，
+    掩码编码（被掩位置→mask_token 过主干）进预测器，被掩位置用预测替换。
+
+    推理不走 forward_losses、不调用 memory_bank.observe，故 M̄ 不写入、不被污染（M4）。
+    M̄ 只应观察「干净内容 token」的表征（见思考结论）；本函数满足此契约。
+
+    返回 (completed_image [B,C,H,W], mask [B,N] bool，True=被掩)。
+    """
+    cfg = model.cfg
+    device = image.device
+    B = image.size(0)
+    n_patches = (cfg.image_size // cfg.patch_size) ** 2
+    _, img_tokens = model.image_online(image)                       # [B,L,d] 干净（可见位真实表征）
+    mask = (block_mask_patches(B, n_patches, mask_ratio, device) if block_mask
+            else mask_patches(B, n_patches, mask_ratio, device))   # [B,N] bool
+    _, img_ctx = model.image_online(image, mask=mask)             # [B,L,d] 掩码上下文
+    img_pred = model.image_predictor(img_ctx)                      # [B,L,d] 预测全部位
+    # 被掩位置→预测；可见位置→保留干净编码（预测器在掩码上下文上对可见位的输出不可靠）
+    z_complete = torch.where(mask.unsqueeze(-1), img_pred, img_tokens)
+    return model.image_decoder(z_complete), mask
+
+
+@torch.no_grad()
+def predict_masked_text(model, ids, pad_id, mask_id, mask_ratio):
+    """JEPA 潜预测补全文本；返回 (completed_ids [B,L], mask [B,L] bool，True=被掩)。
+
+    pad 位置不参与掩码（保持 pad_id），避免把 padding 当作可预测内容引入噪声。
+    同 predict_masked_image：不触发 M̄ observe。
+    """
+    device = ids.device
+    B, L = ids.shape
+    _, txt_tokens = model.text_online(ids, pad_id=pad_id)          # [B,L,d] 干净
+    rand = torch.rand(B, L, device=device)
+    mask = (rand < mask_ratio) & (ids != pad_id)                   # pad 位不掩
+    txt_masked = ids.clone()
+    txt_masked[mask] = mask_id
+    _, txt_ctx = model.text_online(txt_masked, pad_id=pad_id)      # [B,L,d]
+    txt_pred = model.text_predictor(txt_ctx)                       # [B,L,d]
+    z_complete = torch.where(mask.unsqueeze(-1), txt_pred, txt_tokens)
+    return model.text_decoder(z_complete).argmax(-1), mask
 
 
 def load_checkpoint(path, device):
@@ -149,6 +196,10 @@ def main():
     parser.add_argument("--flow-steps", type=int, default=0)     # 采样步数；0 用 cfg.flow_steps
     parser.add_argument("--solver", type=str, default="euler", choices=("euler", "midpoint", "heun"))  # ODE 积分器（§4.1.4）
     parser.add_argument("--temperature", type=float, default=1.0)  # 文本生成温度；<=0 退化 argmax
+    parser.add_argument("--predict-masked-image", type=str, default="")   # 给定图像 .npy，JEPA mask 补全
+    parser.add_argument("--predict-masked-text", type=str, default="")    # 给定文本，JEPA mask 补全
+    parser.add_argument("--mask-ratio", type=float, default=0.0)  # 0→用 cfg.mask_ratio
+    parser.add_argument("--block-mask", action="store_true")      # I-JEPA 式块掩码（默认随机）
     parser.add_argument("--compile", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)  # None=auto：CUDA 自动开 torch.compile
     args = parser.parse_args()
 
@@ -199,6 +250,30 @@ def main():
             if args.out:
                 np.save(f"{args.out}_{i}.npy", arr)
                 print(f"已保存: {args.out}_{i}.npy")
+
+    mr = args.mask_ratio or cfg.mask_ratio
+    if args.predict_masked_image:
+        arr = np.load(args.predict_masked_image).astype(np.float32)
+        image = torch.from_numpy(arr).unsqueeze(0).to(device)
+        completed, mask = predict_masked_image(model, image, mr, block_mask=args.block_mask)
+        comp = completed[0].cpu().numpy()
+        print(f"图像 mask 补全: mask_ratio={mr:.2f} block={args.block_mask} "
+              f"掩去 {int(mask.sum().item())}/{mask.numel()} patch")
+        print(f"  原图 range [{arr.min():.2f},{arr.max():.2f}] → 补全 range [{comp.min():.2f},{comp.max():.2f}]")
+        if args.out:
+            np.save(args.out, comp)
+            print(f"已保存: {args.out}")
+
+    if args.predict_masked_text:
+        if tokenizer is None:
+            raise ValueError("该 checkpoint 未保存字符词表，无法补全文本。")
+        ids = torch.tensor([tokenizer.encode(args.predict_masked_text, cfg.text_len)], device=device)
+        completed, mask = predict_masked_text(
+            model, ids, tokenizer.pad_id, tokenizer.mask_id, mr)
+        comp = tokenizer.decode(completed[0].tolist())
+        print(f"文本 mask 补全: mask_ratio={mr:.2f} 掩去 {int(mask.sum().item())}/{mask.numel()} 字符")
+        print(f"  原文: {args.predict_masked_text!r}")
+        print(f"  补全: {comp!r}")
 
 
 if __name__ == "__main__":
