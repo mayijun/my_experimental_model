@@ -9,7 +9,7 @@
 证明按**功能 / 组件**分文件夹组织（与 math.md 的阶段结构对齐）；命名空间与定理名保持不变，仅移动文件位置。根模块 [`LeanMath.lean`](./LeanMath.lean) 分组导入全部证明，`lake build` 一键编译。
 
 - [`LeanMath/InfoTheory/`](./LeanMath/InfoTheory) · 信息论与率失真根基
-- [`LeanMath/AntiCollapse/`](./LeanMath/AntiCollapse) · 反塌缩机制全集，下分 `SecondOrder/`、`Spectral/`、`Kernel/`、`ReadoutCollapse/`
+- [`LeanMath/AntiCollapse/`](./LeanMath/AntiCollapse) · 反塌缩机制全集，下分 `SecondOrder/`、`Spectral/`、`Kernel/`、`ReadoutCollapse/`、`Temporal/`
 - [`LeanMath/Encoder/`](./LeanMath/Encoder) · 阶段一·编码结构
 - [`LeanMath/Reasoning/`](./LeanMath/Reasoning) · 阶段二·对齐与推理 / 算子谱系
 - [`LeanMath/Decoder/`](./LeanMath/Decoder) · 阶段三·解码 / 生成
@@ -62,6 +62,12 @@
 | `LeanMath/AntiCollapse/ReadoutCollapse/AcBufferH.lean` | §2.2.8 实现补强第 5 条 / §3.7.3 防线 4 **命题 B：AC buffer 扩展到 $h$ 的统计效率**：有限全方差公式（合并补回组间项 $\ge0$，per-microbatch 漏掉的信号）、样本方差有界差分（每样本杠杆 $2\delta/n=O(1/n)$）$\Rightarrow$ 有效 batch 越大逃逸梯度越稳；必要不充分，须与命题 A 配对；GPU 用 Welford 在线矩 |
 | `LeanMath/AntiCollapse/ReadoutCollapse/ReadoutRankCollapse.lean` | §2.2.8.1.3 **命题 C：共模低秩读出 / attn_pool 失效的对偶条件**：命题 A 的 $L\times/L^2\times$ 上界依赖位置不相关；图像实测落在对偶共模 regime $x_{b,l}=c_l y_b$ ⇒ 任意池化 = 公共信号标量缩放（方向与 $\alpha$ 无关）、$\mathrm{Cov}=c_l c_m\mathrm{Var}(y)\ne0$ 违反不相关前提、attn 增益由位置增益离散度决定而非 $L^2$（解释实测 fit 上界仅 1.83×）、纯幅度共模下 L2 归一化读出与 $\alpha$ 无关 ⇒ **mean 与 attn 产生完全相同的归一化读出**——瓶颈在编码器输出秩 1，不在池化选择 |
 | `LeanMath/AntiCollapse/ReadoutCollapse/EscapeLossFeasibility.lean` | §2.2.8.1.4 **命题 D：两个修复方案的可行性**：命题 C 定位根因（共模/秩 1）后，证明两条修复在共模吸引子处能产生非零逃逸梯度且保 $Z$ 连续——修复 1 把逃逸损失前移到归一化前（`poolVar>0` vs 归一化后 `=0`，`escape_loss_pre_norm_feasible`）；修复 2 对居中 token 施加样本有效秩 IPR 正则（谱 $\sum p_i^2=1\iff$ 秩$\le1$，共模 ⟹ Gram 外积 ⟹ `ipr=1`，`commonMode_gram_ipr_one`），最小化 IPR 直接打破「$c_l$ 均匀」根因 |
+
+### `LeanMath/AntiCollapse/Temporal/` — 时间维联合律反塌缩：time repulsion / slow-feature collapse barrier（§2.2.15）
+
+| 文件 | 内容 |
+|------|------|
+| `LeanMath/AntiCollapse/Temporal/TimeRepulsion.lean` | §2.2.15 **盲区审计**：现有反塌缩（var / gauss / cov / Bures / 谱势 / GSP / 核 MMD / 核谱势 / 累积记忆 $\bar M$）全部作用在**边缘** $p(Z)$ 或由边缘多重集决定的谱，无法排除 slow-feature collapse（$Z_{t+1}=Z_t$ 但边缘健康）。形式化帧间差分能量 $\mathcal L_{\mathrm{repel}}=\sum_t\|z_{t+1}-z_t\|^2$ 作为**时间维联合律** barrier（对应 H-JEPA 附录 L.6，无动作标签）：非负（`roughness_nonneg`）、零集 = 时间退化（`roughness_eq_zero_iff_const`）、含时变即严格正（`roughness_pos_of_variation`）、$\lambda<0$ 时含时变严格优于塌缩（`barrier_prefers_variation`）；**SFC-1** 有限 witness：边缘多重集相同但 $\mathcal L_{\mathrm{repel}}$ 不同（`witness_same_marginal_diff_roughness` / `witness_d1_diff_roughness`，witA/witB 闭式经 `norm_num`），以及批量盲区分离（每条样本时间恒定但交叉样本方差 >0 ⇒ 边缘正则判健康，`cross_sample_blind_spot`）——证「边缘（含核）不可区分但时间维可区分」；hinge 下界 $\sum\max(0,\tau-\|\Delta\|^2)$：退化 $\Rightarrow T\tau>0$ 检出（`hingeRoughness_pos_when_const`）、健康慢变 $\ge\tau\Rightarrow 0$ 不惩罚（`hingeRoughness_zero_above_threshold`，与 §3.13 慢特征保护兼容）、非负连续保 $Z$ 连续无量化瓶颈（`hingeRoughness_nonneg` / `hingeRoughnessFinD_continuous`）；小 batch 友善（`batchRoughness_zero_iff`，塌缩 floor 不随 batch 缩小）。纯 $\mathbb R$ 代数 / 有限 witness，无测度论 |
 
 ### `LeanMath/Encoder/` — 阶段一·编码结构（§2.6 / §2.9 / §2.10）
 
@@ -663,6 +669,25 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | 液态瞬态段（收缩）∘ 恒定 $M$ 渐近段（收缩）仍收缩（复合常数 $K_tK_a<1$） | `transient_asymptotic_composition` | §3.16.8 命题 5 |
 
 **结论**：变系数下逐点谱夹层 $\lambda_t\in(\delta,1-\gamma)$ 足以保收敛（命题 2）与反单步塌缩（命题 3），是 §3.12 恒定-$M$ 闭式的严格推广（命题 1），且液态瞬态段与恒定-$M$ 渐近段复合仍收缩（命题 5）。**落地形态**：$\lambda_t$ 取输入依赖但状态独立（扫描兼容），局限在瞬态段。**诚实边界（死胡同留档）**：状态依赖 $\lambda_t(Z)$ 破坏 PSCO `associative_scan` 的「元固定」假设与命题 1 的前缀积闭式，退化为串行、无加速（§3.16.6），故不能放进渐近段；CfC 替换编码器主干、连续时间优化 PSCO 速度均已排除（§3.16.10）。仅数学推导 + Lean 验证，未落地模型代码。完整推导见 math.md §3.16。
+
+### 33. slow-feature collapse 盲区与时间维 barrier：time repulsion（§2.2.15）
+
+`LeanMath/AntiCollapse/Temporal/TimeRepulsion.lean`（命名空间 `TimeRepulsion`，`import Mathlib`）形式化「现有边缘反塌缩体系的盲区：slow-feature collapse」，并给出**时间维联合律** barrier（H-JEPA 附录 L.6，无动作标签）。核心问题：var / gauss / cov / Bures / 谱势 / GSP / 核 MMD / 核谱势 / 累积记忆 $\bar M$ 全部只约束边缘 $p(Z)$ 或由边缘多重集决定的谱，无法排除 $Z_{t+1}=Z_t$（时间退化）但边缘健康的 slow-feature collapse。纯 $\mathbb R$ 代数 / 有限 witness，不依赖测度论（`lake build` 通过、无 `sorry` / 无新增公理）：
+
+| 断言 | 定理 | math.md |
+|------|------|---------|
+| $\mathcal L_{\mathrm{repel}}=\sum_t\|z_{t+1}-z_t\|^2$ 非负 | `roughness_nonneg` | §2.2.15.5 |
+| 零集刻画：$\mathcal L_{\mathrm{repel}}=0\iff \forall t,\ z_{t+1}=z_t$（时间退化） | `roughness_eq_zero_iff_const`（$d$ 维）；标量版 `roughness_d1_eq_scRoughness` | §2.2.15.3 / §2.2.15.5 |
+| 含时变（$\exists t,\ z_{t+1}\ne z_t$）⇒ $\mathcal L_{\mathrm{repel}}>0$ | `roughness_pos_of_variation` | §2.2.15.5 |
+| 屏障方向：$\lambda<0$ 时含时变表征严格优于时间常数（塌缩）表征 | `barrier_prefers_variation` | §2.2.15.5 |
+| **SFC-1**：边缘多重集相同但 $\mathcal L_{\mathrm{repel}}$ 不同（witA=[0,1,0]、witB=[0,0,1] ⇒ 边缘多重集相等、$\Delta$ 分别 =2 / =1）⇒ 仅依赖边缘多重集的损失（含核）无法区分时间退化 | `witA_roughness` / `witB_roughness` / `witA_marginal` / `witB_marginal` / `multiset_perm_eq` / `witness_same_marginal_diff_roughness` / `witness_d1_diff_roughness` | §2.2.15.4 |
+| **SFC-1 批量版**：每条样本时间恒定（分别取常数 0 / 1）⇒ 样本内 `scRoughness` =0 但交叉样本方差 =0.25>0 ⇒ 边缘正则判健康、时间维漏检（直接对应项目实测 regime） | `colSamples_each_roughness_zero` / `colSamples_cross_var_pos` / `cross_sample_blind_spot` | §2.2.15.4 |
+| hinge 下界 $\sum\max(0,\tau-\|\Delta\|^2)$：时间退化（$\|\Delta\|^2=0<\tau$）⇒ $T\tau>0$ 检出 | `hingeRoughness_pos_when_const` | §2.2.15.6 |
+| hinge：健康慢变 $\forall t,\ \|\Delta z_t\|^2\ge\tau$ ⇒ =0 不惩罚（与 §3.13 慢特征保护兼容，不 strip episode identity） | `hingeRoughness_zero_above_threshold` | §2.2.15.6 / §2.2.15.7 |
+| hinge 非负 + 关于 $z$ 连续（$\max(0,\cdot)$ 连续，无量化瓶颈）⇒ 保 §2.6 $Z$ 连续契约 | `hingeRoughness_nonneg` / `hingeRoughnessFinD_continuous` | §2.2.15.6 |
+| 小 batch 友善：批量 $\mathcal L_{\mathrm{repel}}$ 按序列分解，塌缩 floor 不随 batch 缩小（区别于 gauss / cov 的批协方差秩亏） | `batchRoughness_zero_iff` | §2.2.15.5 |
+
+**结论**：SFC-1 的有限 witness 精确刻画现有体系在**条件轴**上的盲区——与 §2.2.12（阶数轴：二阶不可区分但核 MMD 可区分）、§2.2.13（谱轴：二阶谱不可区分但核谱可区分）形成互补三联，本节补全第三轴（边缘含核不可区分但时间维可区分）。SFC-2 证明 time repulsion 是作用在**时间维联合律**上的有效 barrier，正交于全部边缘正则，必须与边缘正则叠加（单独使用任一方都有盲区）。hinge 变体把纯 $\mathcal L_{\mathrm{repel}}$（会惩罚健康慢变、与 §3.13 冲突）改造成只惩罚帧间差分**过小**的下界，与慢特征保护兼容且保 $Z$ 连续。**诚实边界**：只形式化了「区分方向」的代数核心，「时间退化 ⇒ $I(Z;Y)=0$」的信息论完备方向需测度论（同 README 问题 4，以 prose 记录，不夸大为已形式化）；hinge 最优 $\tau$、权重平衡、是否引入训练不稳定需实验验证（落地门禁 §2.2.15.10 步骤 3 / 4，未做 ⏳）；不替代跨模态对齐（§2.2.15.8）。仅数学推导 + Lean 验证，**未落地模型代码**。完整推导见 math.md §2.2.15。
 
 ## 数值校验结果
 

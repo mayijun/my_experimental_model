@@ -1,6 +1,6 @@
 /- 根模块：按功能/组件分组导入全部形式化证明。
    子目录对应 math.md 的阶段与组件：InfoTheory（信息论根基）、
-   AntiCollapse（反塌缩机制，下分 SecondOrder / Spectral / Kernel / ReadoutCollapse）、
+   AntiCollapse（反塌缩机制，下分 SecondOrder / Spectral / Kernel / ReadoutCollapse / Temporal）、
    Encoder（阶段一·编码）、Reasoning（阶段二·对齐与推理/算子谱系）、
    Decoder（阶段三·解码/生成）。scratch/ 下的实验文件不导入。 -/
 
@@ -24,6 +24,7 @@ import LeanMath.AntiCollapse.SecondOrder.Uniformity
 import LeanMath.AntiCollapse.SecondOrder.LowVarianceEquilibrium
 import LeanMath.AntiCollapse.SecondOrder.EmaVarianceEstimator
 import LeanMath.AntiCollapse.SecondOrder.CumulativeMemory
+import LeanMath.AntiCollapse.SecondOrder.AllOrdersMoment
 import LeanMath.AntiCollapse.SecondOrder.DualTimeScale
 import LeanMath.AntiCollapse.SecondOrder.AsymmetricEscapeWeighting
 
@@ -40,6 +41,9 @@ import LeanMath.AntiCollapse.ReadoutCollapse.AttentionPooling
 import LeanMath.AntiCollapse.ReadoutCollapse.AcBufferH
 import LeanMath.AntiCollapse.ReadoutCollapse.ReadoutRankCollapse
 import LeanMath.AntiCollapse.ReadoutCollapse.EscapeLossFeasibility
+
+-- 反塌缩：时间联合律（无标签屏障，H-JEPA 附录 L.6 time-repulsion）
+import LeanMath.AntiCollapse.Temporal.TimeRepulsion
 
 -- 阶段一·编码结构
 import LeanMath.Encoder.AssociativeMemory

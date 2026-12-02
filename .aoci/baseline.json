@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-23T03:17:17Z",
-  "updated_at": "2026-12-02T06:12:27Z",
+  "updated_at": "2026-12-02T08:30:06Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -41,9 +41,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "ef677d9b2a264d8d5d14ec0e7ec9556fd5bcded5af7aaa1826a86177a62fdc81",
-      "size": 60850,
-      "normalized_sha256": "ef677d9b2a264d8d5d14ec0e7ec9556fd5bcded5af7aaa1826a86177a62fdc81"
+      "sha256": "688a680e202fd5d30cce467afe684a6c458479029d7c451e98dfc0a831dcea37",
+      "size": 63117,
+      "normalized_sha256": "688a680e202fd5d30cce467afe684a6c458479029d7c451e98dfc0a831dcea37"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -377,9 +377,9 @@
     },
     "lean-math/LeanMath.lean": {
       "role": "index",
-      "sha256": "8bd1dfcf83fd31f1878650ca42520c169e6b83c3f2292020318bfa1dcc6ad1c0",
-      "size": 2879,
-      "normalized_sha256": "8bd1dfcf83fd31f1878650ca42520c169e6b83c3f2292020318bfa1dcc6ad1c0"
+      "sha256": "dfaca6c4625997af224452e50ee46149fa0f889962a5ce586ca8fb9fce697539",
+      "size": 2991,
+      "normalized_sha256": "dfaca6c4625997af224452e50ee46149fa0f889962a5ce586ca8fb9fce697539"
     },
     "lean-math/LeanMath/Affine.lean": {
       "role": "index",
@@ -423,6 +423,12 @@
       "size": 15902,
       "normalized_sha256": "5ed179336f16a9c588e86088e4d51b399803df61f870843d8963a8da61987ba4"
     },
+    "lean-math/LeanMath/AntiCollapse/SecondOrder/AllOrdersMoment.lean": {
+      "role": "index",
+      "sha256": "82ba59775a6846a3ecb3f4c8a06cda5cd97502223ec31526c4d67275783a4fbe",
+      "size": 12562,
+      "normalized_sha256": "82ba59775a6846a3ecb3f4c8a06cda5cd97502223ec31526c4d67275783a4fbe"
+    },
     "lean-math/LeanMath/AntiCollapse/SecondOrder/AntiCollapse.lean": {
       "role": "index",
       "sha256": "058a89535c8180e389983d36e9ba304ebb69ac2e53c2acb3f89d8c5613c9a726",
@@ -449,9 +455,15 @@
     },
     "lean-math/LeanMath/AntiCollapse/SecondOrder/CumulativeMemory.lean": {
       "role": "index",
-      "sha256": "74f99404dafe30f5947cc046e965e2815d589b8146830118a24385fad08356d9",
-      "size": 24114,
-      "normalized_sha256": "74f99404dafe30f5947cc046e965e2815d589b8146830118a24385fad08356d9"
+      "sha256": "fcd6b703239298cd149f99cb6e7bc98bca4a1cdbc230f362364ae60f70c2dd3f",
+      "size": 84372,
+      "normalized_sha256": "fcd6b703239298cd149f99cb6e7bc98bca4a1cdbc230f362364ae60f70c2dd3f"
+    },
+    "lean-math/LeanMath/AntiCollapse/SecondOrder/DualTimeScale.lean": {
+      "role": "index",
+      "sha256": "77e4c1832eae2787229615f15b809a296a42af1b6e74fa4c312afa5a2ce8c802",
+      "size": 14073,
+      "normalized_sha256": "77e4c1832eae2787229615f15b809a296a42af1b6e74fa4c312afa5a2ce8c802"
     },
     "lean-math/LeanMath/AntiCollapse/SecondOrder/EBReg.lean": {
       "role": "index",
@@ -755,9 +767,9 @@
     },
     "math.md": {
       "role": "index",
-      "sha256": "2e9e4a00cb3b2dc33f38b01b6f72daf000c132ba0ddbf053a7ad03efa77a55e4",
-      "size": 568186,
-      "normalized_sha256": "2e9e4a00cb3b2dc33f38b01b6f72daf000c132ba0ddbf053a7ad03efa77a55e4"
+      "sha256": "045a17d05dd975c10a203c806d8ba5f0602df18c50e06edec6f556a612a44b09",
+      "size": 600031,
+      "normalized_sha256": "045a17d05dd975c10a203c806d8ba5f0602df18c50e06edec6f556a612a44b09"
     },
     "model/__init__.py": {
       "role": "index",
