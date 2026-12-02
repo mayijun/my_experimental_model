@@ -11,6 +11,43 @@ from model.flow import (
     flow_loss,
     score_anchor_loss,
 )
+from model.cumulative_memory import (
+    aggregate as _mbar_aggregate,
+    var_from_moments,
+    cov_from_moments,
+    gauss_from_moments,
+)
+
+
+def adapt_lambdas(model, device):
+    """Adapt-M5（math.md §2.2.14.11）：从 M̄ 双时间常数诊断算每模态逃逸门控 λ_m。
+
+    λ_m = λ_min + (λ_max−λ_min)·sigmoid(β·def_m − γ·Δ_m)。
+    返回 (λ_image, λ_text)，均为带 device 的 fp32 标量张量——从 detach 的 EMA 算出，
+    不引入新梯度路径，故只缩放逃逸力强度、不改变梯度方向（M2）。
+    关闭时返回 (1,1)（完全旧行为）；冷启动无诊断时 λ=λ_min（保守，保 M5 逐点成立）。
+    """
+    cfg = model.cfg
+    if not getattr(cfg, "adapt_gate_enabled", False):
+        one = torch.ones((), device=device, dtype=torch.float32)
+        return one, one
+    lo = float(cfg.adapt_gate_lambda_min)
+    hi = float(cfg.adapt_gate_lambda_max)
+    beta = float(cfg.adapt_gate_beta)
+    gamma = float(cfg.adapt_gate_gamma)
+    space = getattr(cfg, "adapt_gate_space", "token")
+    out = []
+    for mod in ("image", "text"):
+        diag = model.memory_bank.health_diagnostics(mod, space)
+        if diag is None:
+            lam = lo                       # 冷启动：最小门控，绝不削弱基线逃逸
+        else:
+            def_m, delta_m = diag
+            z = beta * def_m - gamma * delta_m
+            lam = lo + (hi - lo) * float(torch.sigmoid(
+                torch.tensor(z, dtype=torch.float32)).item())
+        out.append(torch.tensor(lam, device=device, dtype=torch.float32))
+    return out[0], out[1]
 
 
 def mask_patches(batch, n_patches, ratio, device):
@@ -337,23 +374,19 @@ def psi_losses(model, img_z, txt_z, img_ctx, txt_ctx, img_tgt, txt_tgt):
     # §3.7.3 防线 4：h 信息量约束（VICReg 方差 + 协方差，防 h 塌缩为常数 → 算子退化为常值映射）
     h_i = model.psi_layer.infer_h(img_z)
     h_t = model.psi_layer.infer_h(txt_z)
-    # 命题 B（§2.2.8 实现补强第 5 条）：h 的反塌缩统计跨 grad_accum microbatch 合并，
-    # 与对齐投影 AC buffer 同语义（BatchNorm：统计共享、梯度只回传当前样本）——
-    # 把有效样本从 microbatch B 扩到 grad_accum·B，降低方差/协方差估计噪声、补回组间信号，
+    # 命题 B（§2.2.8 实现补强第 5 条）：h 的反塌缩统计跨 grad_accum microbatch 合并，从 M̄ 在
+    # B_eff 上估计（A 类），替代旧 _ac_buf_h_* 拼接；梯度只回传当前 microbatch（M2），
     # 使 ψ_h_var/ψ_h_cov 的逃逸梯度在小 B 下也稳定（定理 B2：单样本杠杆 ~1/n）。
-    if getattr(model.cfg, "psi_h_ac_buffer", True):
-        buf_h_i = getattr(model, "_ac_buf_h_i", None) or []
-        buf_h_t = getattr(model, "_ac_buf_h_t", None) or []
-        pool_h_i = torch.cat([*buf_h_i, h_i], dim=0) if buf_h_i else h_i
-        pool_h_t = torch.cat([*buf_h_t, h_t], dim=0) if buf_h_t else h_t
-        model._ac_buf_h_i = buf_h_i + [h_i.detach()]
-        model._ac_buf_h_t = buf_h_t + [h_t.detach()]
-    else:
-        pool_h_i, pool_h_t = h_i, h_t
-    out["h_var_i"] = variance_loss(pool_h_i)
-    out["h_var_t"] = variance_loss(pool_h_t)
-    out["h_cov_i"] = covariance_loss(pool_h_i)
-    out["h_cov_t"] = covariance_loss(pool_h_t)
+    # psi_h_ac_buffer=False 时退回 per-microbatch 矩（单因子对照），但 ema 仍持续更新。
+    use_hist = bool(getattr(model.cfg, "psi_h_ac_buffer", True))
+    n_h_i, _, C_h_i = model.memory_bank.observe(
+        "image", "h", h_i, training=model.training, use_history=use_hist)
+    n_h_t, _, C_h_t = model.memory_bank.observe(
+        "text", "h", h_t, training=model.training, use_history=use_hist)
+    out["h_var_i"] = var_from_moments(n_h_i, C_h_i)
+    out["h_var_t"] = var_from_moments(n_h_t, C_h_t)
+    out["h_cov_i"] = cov_from_moments(n_h_i, C_h_i)
+    out["h_cov_t"] = cov_from_moments(n_h_t, C_h_t)
     # §3.7 L_consist：算子把掩码上下文变换到干净目标（改端，改分量 g_change→1）
     img_ctx_star = model.psi_layer(img_ctx)
     txt_ctx_star = model.psi_layer(txt_ctx)
@@ -387,6 +420,11 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     cfg = model.cfg
     batch = img.size(0)
     device = img.device
+
+    # —— Adapt-M5 自适应模态门控（math.md §2.2.14.11）：从上一步 M̄ 的双时间常数诊断算 λ_m ——
+    # 读跨 step 持久的 ema（detach），与当前 batch 的 observe 解耦，避免自指循环；
+    # 关闭时 lam_i=lam_t=1（完全旧行为）。仅缩放 A 类矩型逃逸项强度，不改梯度方向（M2）。
+    lam_i, lam_t = adapt_lambdas(model, device)
 
     # —— 课程门控（§3.4.2）：上游 ε-平稳前下游目标权重置 0；curriculum_enabled=False 时全 1 ——
     gates = curriculum_gates(step, total_steps, cfg)
@@ -429,6 +467,24 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         n = gates["new"] if anchor_is_img else gates["anchor"]
         return a * img_term + n * txt_term
 
+    def escale(img_term, txt_term):
+        """A 类矩型反塌缩逃逸项的模态缩放：PAC 静态权重 × Adapt-M5 动态 λ_m。
+
+        adapt 关闭时 ≡ mscale（旧行为）。λ_m>0 保 M5 逐点成立（不消除任一模态逃逸），
+        只把逃逸力向塌缩模态倾斜（math.md §2.2.14.11）。
+        """
+        if not getattr(cfg, "adapt_gate_enabled", False):
+            return mscale(img_term, txt_term)
+        a = gates["anchor"] if anchor_is_img else gates["new"]
+        n = gates["new"] if anchor_is_img else gates["anchor"]
+        return a * lam_i * img_term + n * lam_t * txt_term
+
+    def adapt_avg(a, b):
+        """两模态等权平均的反塌缩项（align 系列，无 PAC 门控）；开启时乘 λ_m，关闭=0.5(a+b)。"""
+        if not getattr(cfg, "adapt_gate_enabled", False):
+            return 0.5 * (a + b)
+        return 0.5 * (lam_i * a + lam_t * b)
+
     # —— 推理：JEPA 潜预测（按模态拆分，供 mscale 门控）——
     img_pred = model.image_predictor(img_ctx)
     txt_pred = model.text_predictor(txt_ctx)
@@ -455,13 +511,17 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     align = alignment_loss(model, img_cls, txt_cls)
     # 软对齐权重 warmup（§2.2.8）：前 align_warmup_steps 步从 0 ramp，让反塌缩先铺开表征。
     align_w = align_weight_schedule(step, cfg)
-    var_i = variance_loss(img_tokens)
-    var_t = variance_loss(txt_tokens)
-    # —— token 序列 Z 的协方差去相关（§2.2.4(c) 补足）：原协方差只作用在对齐投影空间（CLS），
-    #    而 token 序列（重建 + JEPA 的核心潜变量）只受方差约束、无去相关，仍可低秩塌缩。
-    #    方差管「每个维度有足够方差」，协方差管「维度间不冗余」，二者合起来才是完整 VICReg。
-    cov_i = covariance_loss(img_tokens.reshape(-1, img_tokens.size(-1)))
-    cov_t = covariance_loss(txt_tokens.reshape(-1, txt_tokens.size(-1)))
+    # token 序列 Z 的反塌缩（方差 + 协方差去相关，§2.2.4(c)）：从 M̄ 在 B_eff 上估计（A 类），
+    # 替代旧 per-microbatch 估计（小 B 下噪声大）；样本 = B*N 个 token 向量（d 维），梯度只回传
+    # 当前 microbatch（M2）。方差管「每维度有足够方差」、协方差管「维度间不冗余」，合为完整 VICReg。
+    n_tok_i, _, C_tok_i = model.memory_bank.observe(
+        "image", "token", img_tokens.reshape(-1, img_tokens.size(-1)), training=model.training)
+    n_tok_t, _, C_tok_t = model.memory_bank.observe(
+        "text", "token", txt_tokens.reshape(-1, txt_tokens.size(-1)), training=model.training)
+    var_i = var_from_moments(n_tok_i, C_tok_i)
+    var_t = var_from_moments(n_tok_t, C_tok_t)
+    cov_i = cov_from_moments(n_tok_i, C_tok_i)
+    cov_t = cov_from_moments(n_tok_t, C_tok_t)
     # —— 对齐投影空间反塌缩（VICReg 方差 + 协方差）：补足 BYOL 余弦 + LayerNorm 无防塌缩的缺口。
     #    math.md §2.2.4 ⚠️ 已指出「余弦 + EMA 不能排除塌缩」；CLS 只受对齐损失监督，故需在此显式正则。
     align_var = torch.zeros((), device=device)
@@ -472,41 +532,38 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     if model.align is not None or cfg.alignment_method == "infonce":
         align_rep_i = model.embed(img_cls)
         align_rep_t = model.embed(txt_cls)
-        # 有效 batch 统计（math.md §2.2.8 梯度动力学 + 小 batch caveat）：per-microbatch 的
-        # micro-batch B 太小（显存受限下常为 2–3）时，batch 内二阶统计（var/gauss/cov/uniformity）
-        # 估计噪声极大，且 gauss 在 σ≈0 处逃逸梯度消失；grad_accum 只累加梯度、不合并统计，
-        # 故有效 batch 并未真正变大。这里把同一 accum 窗口内**先前** microbatch 的对齐投影
-        # （detach，不回传梯度）与当前 microbatch 的投影（带梯度）拼接，在
-        # B_eff = 窗口内累计样本数上估计统计量——当前样本获得基于更大样本的反塌缩梯度
-        # （与 BatchNorm 同语义：统计量跨样本共享、梯度只回传当前样本）。
-        # 缓冲由 train.py 在每个 optimizer step 开始时 _reset_ac_buffer() 清空；
-        # grad_accum=1 时缓冲恒空，退化为原 per-microbatch 行为（向后兼容）。
+        # —— A 类（矩型，可由 M̄ 精确还原）：var/cov/gauss 在 B_eff 上估计 ——
+        # observe 合并 window 历史（detach）+ 当前 microbatch（带梯度），梯度只回传当前 microbatch
+        # （math.md M2；与旧 _ac_buf 拼接数值等价，但只存 (n,μ,C) 不存全量样本）。eval 旁路（M4）。
+        is_training = model.training
+        n_i, _, C_i = model.memory_bank.observe("image", "align", align_rep_i, training=is_training)
+        n_t, _, C_t = model.memory_bank.observe("text", "align", align_rep_t, training=is_training)
+        # A 类矩型逃逸项：按模态拆分后经 adapt_avg 组合（开启 Adapt-M5 时乘 λ_m，关闭=0.5(a+b)）。
+        _av_i, _av_t = var_from_moments(n_i, C_i), var_from_moments(n_t, C_t)
+        _ac_i, _ac_t = cov_from_moments(n_i, C_i), cov_from_moments(n_t, C_t)
+        _ag_i, _ag_t = gauss_from_moments(n_i, C_i), gauss_from_moments(n_t, C_t)
+        align_var = adapt_avg(_av_i, _av_t)
+        align_cov = adapt_avg(_ac_i, _ac_t)
+        align_gauss = adapt_avg(_ag_i, _ag_t)
+        # EMA 方差反塌缩（命题 9/P3）：从 M̄ 的 ema 尺度还原（替代旧 _ema_var_buf_* 逐维方差 EMA）。
+        # w=0 关闭（默认）；α 由 cfg.mbar_ema_alpha（缺省回退 align_ema_alpha）。
+        ema_w = float(getattr(cfg, "align_ema_weight", 0.0))
+        if ema_w > 0:
+            ema_i = model.memory_bank.query_ema("image", "align")
+            ema_t = model.memory_bank.query_ema("text", "align")
+            if ema_i is not None and ema_t is not None:
+                _ae_i = gauss_from_moments(ema_i[0], ema_i[2])
+                _ae_t = gauss_from_moments(ema_t[0], ema_t[2])
+                align_ema_var = adapt_avg(_ae_i, _ae_t)
+        # —— B 类（向量型，M̄ 不可还原）：uniformity 需逐样本两两距离，保留 _ac_buf_{i,t} 拼接 ——
         buf_i = getattr(model, "_ac_buf_i", None) or []
         buf_t = getattr(model, "_ac_buf_t", None) or []
         pool_i = torch.cat([*buf_i, align_rep_i], dim=0) if buf_i else align_rep_i
         pool_t = torch.cat([*buf_t, align_rep_t], dim=0) if buf_t else align_rep_t
-        align_var = 0.5 * (variance_loss(pool_i) + variance_loss(pool_t))
-        align_cov = 0.5 * (covariance_loss(pool_i) + covariance_loss(pool_t))
-        align_gauss = 0.5 * (gauss_penalty(pool_i) + gauss_penalty(pool_t))
-        # —— EMA 方差估计量反塌缩(命题 9/P3,§2.2.8):目标固定=1,估计量跨 step EMA 平滑降噪声 ——
-        # 小 batch 逐维 var 秩亏+噪声大,EMA 把瞬时估计方差降到 α/(2−α) 倍(Lean: weight_sq_sum_tendsto);
-        # α=1 退化为瞬时估计,w=0 关闭(默认)。v_ema 写回 model(跨 step 持久,与 _ac_buf 每 step 重置不同)。
-        ema_w = float(getattr(cfg, "align_ema_weight", 0.0))
-        if ema_w > 0:
-            ema_alpha = float(getattr(cfg, "align_ema_alpha", 1.0))
-            v_cur_i = pool_i.reshape(-1, pool_i.size(-1)).var(dim=0, unbiased=False)
-            v_cur_t = pool_t.reshape(-1, pool_t.size(-1)).var(dim=0, unbiased=False)
-            if getattr(model, "_ema_var_buf_i", None) is None:
-                model._ema_var_buf_i = v_cur_i.detach()
-                model._ema_var_buf_t = v_cur_t.detach()
-            model._ema_var_buf_i = ema_alpha * v_cur_i + (1.0 - ema_alpha) * model._ema_var_buf_i.detach()
-            model._ema_var_buf_t = ema_alpha * v_cur_t + (1.0 - ema_alpha) * model._ema_var_buf_t.detach()
-            align_ema_var = 0.5 * (((model._ema_var_buf_i - 1.0) ** 2).mean()
-                                   + ((model._ema_var_buf_t - 1.0) ** 2).mean())
         # Wang-Isola 均匀性（§2.2.9）：超球面铺开排斥，补方差/协方差之外的「样本级」防塌缩。
         align_unif = 0.5 * (uniformity_loss(pool_i, cfg.uniformity_temp)
                             + uniformity_loss(pool_t, cfg.uniformity_temp))
-        # 累积当前 microbatch（detach）供同窗口后续 microbatch 的统计估计使用
+        # 累积当前 microbatch（detach）供同窗口后续 microbatch 的 uniformity 估计使用
         model._ac_buf_i = buf_i + [align_rep_i.detach()]
         model._ac_buf_t = buf_t + [align_rep_t.detach()]
     # —— CLS 读出头锚定（§3.7.3 防线 2）：CLS 预测冻结锚点 f₀ 的池化 token（不漂移），防 CLS 退化塌缩 ——
@@ -609,14 +666,18 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
 
     # —— 命题 D（§2.2.8.1.4）：修复 1 逃逸损失前移到归一化前 pooled + 修复 2 token 有效秩 IPR ——
     # 默认权重 0（向后兼容）；gates["psi_reg"] 门控与 h 反塌缩一致（S1/S2 课程缩放）。
+    # 修复 1：归一化前 pooled 的逃逸方差/协方差（命题 D）。从 M̄ 在 B_eff 上估计（A 类），
+    # 替代旧 per-microbatch 估计；梯度只回传当前 microbatch（M2）。
     if img_pooled is not None:
-        pooled_var_i = variance_loss(img_pooled)
-        pooled_cov_i = covariance_loss(img_pooled)
+        n_p_i, _, C_p_i = model.memory_bank.observe("image", "pooled", img_pooled, training=model.training)
+        pooled_var_i = var_from_moments(n_p_i, C_p_i)
+        pooled_cov_i = cov_from_moments(n_p_i, C_p_i)
     else:
         pooled_var_i = pooled_cov_i = torch.zeros((), device=device)
     if txt_pooled is not None:
-        pooled_var_t = variance_loss(txt_pooled)
-        pooled_cov_t = covariance_loss(txt_pooled)
+        n_p_t, _, C_p_t = model.memory_bank.observe("text", "pooled", txt_pooled, training=model.training)
+        pooled_var_t = var_from_moments(n_p_t, C_p_t)
+        pooled_cov_t = cov_from_moments(n_p_t, C_p_t)
     else:
         pooled_var_t = pooled_cov_t = torch.zeros((), device=device)
     # —— 命题 D 修正：token_rank IPR 必须在 B_eff≥3 上估计 ——
@@ -645,8 +706,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + cfg.recon_weight * mscale(recon_img_self, recon_txt_self)
         + cfg.cross_weight * mscale(recon_img_cross, recon_txt_cross)
         + align_w * align
-        + cfg.var_weight * mscale(var_i, var_t)
-        + cfg.cov_weight * mscale(cov_i, cov_t)
+        + cfg.var_weight * escale(var_i, var_t)
+        + cfg.cov_weight * escale(cov_i, cov_t)
         + cfg.align_var_weight * align_var
         + cfg.align_cov_weight * align_cov
         + cfg.align_gauss_weight * align_gauss
@@ -659,11 +720,11 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + cfg.cross_mask_weight * mscale(cross_pred_i, cross_pred_t)
         + cfg.psi_readout_weight * mscale(psi_readout_i, psi_readout_t) * gates["psi_read"]
         + cfg.psi_stop_weight * mscale(psi_stop_i, psi_stop_t) * gates["psi_read"]
-        + cfg.psi_var_weight * mscale(psi_var_i, psi_var_t) * gates["psi_reg"]
-        + cfg.psi_h_var_weight * mscale(psi_h_var_i, psi_h_var_t) * gates["psi_reg"]
-        + cfg.psi_h_cov_weight * mscale(psi_h_cov_i, psi_h_cov_t) * gates["psi_reg"]
-        + cfg.psi_pooled_var_weight * mscale(pooled_var_i, pooled_var_t) * gates["psi_reg"]
-        + cfg.psi_pooled_cov_weight * mscale(pooled_cov_i, pooled_cov_t) * gates["psi_reg"]
+        + cfg.psi_var_weight * escale(psi_var_i, psi_var_t) * gates["psi_reg"]
+        + cfg.psi_h_var_weight * escale(psi_h_var_i, psi_h_var_t) * gates["psi_reg"]
+        + cfg.psi_h_cov_weight * escale(psi_h_cov_i, psi_h_cov_t) * gates["psi_reg"]
+        + cfg.psi_pooled_var_weight * escale(pooled_var_i, pooled_var_t) * gates["psi_reg"]
+        + cfg.psi_pooled_cov_weight * escale(pooled_cov_i, pooled_cov_t) * gates["psi_reg"]
         + cfg.token_rank_weight * mscale(token_rank_i, token_rank_t) * gates["psi_reg"]
         + cfg.psi_consist_weight * mscale(psi_consist_i, psi_consist_t) * gates["psi_change"]
         + cfg.psi_nontriv_weight * mscale(psi_nontriv_i, psi_nontriv_t) * gates["psi_change"]
@@ -722,9 +783,13 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         # 软对齐有效权重（warmup 后）：观测 ramp 是否按预期从 0 升到 align_weight。
         stats["align_w"] = float(align_w)
         # EMA 方差估计量均值(命题 9):观测 v_ema 是否被拉向目标 1(塌缩→0,健康→1)。
-        if getattr(cfg, "align_ema_weight", 0.0) > 0 and getattr(model, "_ema_var_buf_i", None) is not None:
-            stats["align_ema_v"] = 0.5 * (model._ema_var_buf_i.detach().mean()
-                                          + model._ema_var_buf_t.detach().mean())
+        if getattr(cfg, "align_ema_weight", 0.0) > 0:
+            ema_i = model.memory_bank.query_ema("image", "align")
+            ema_t = model.memory_bank.query_ema("text", "align")
+            if ema_i is not None and ema_t is not None:
+                v_ema_i = ema_i[2].diagonal() / ema_i[0].clamp_min(1.0)
+                v_ema_t = ema_t[2].diagonal() / ema_t[0].clamp_min(1.0)
+                stats["align_ema_v"] = 0.5 * (v_ema_i.mean() + v_ema_t.mean())
     # 4) 交叉掩码实际比例：递进调度 ρ_mask(t)，诊断 cross_pred 曲线变化时需对照。
     if cm_ratio is not None:
         stats["cross_mask_ratio"] = torch.tensor(cm_ratio, device=device)

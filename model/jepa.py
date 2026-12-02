@@ -12,6 +12,7 @@ from .alignment import build_alignment_head
 from .representation import CrossMaskPredictor, LatentPredictor
 from .operator import PsiLayer
 from .flow import VelocityField, conditional_flow_loss, flow_loss
+from .cumulative_memory import CumulativeMemoryBank
 
 
 def _decoder_heads(dim, head_dim=64):
@@ -155,34 +156,30 @@ class MultimodalJEPA(nn.Module):
             if cfg.flow_enabled else None
         )
 
-        # —— 有效 batch 反塌缩统计缓冲（§2.2.8）：跨 grad_accum microbatch 累积，
-        #    由 train.py 每 optimizer step 重置（_reset_ac_buffer），forward_losses 读写。
-        #    仅存 detach 后的小张量（[B, d]），不入 state_dict、不参与 DDP 同步 ——
-        #    _ac_buf_{i,t}：对齐投影（原实装）；_ac_buf_h_{i,t}：算子层 h（命题 B，§2.2.8 实现补强第 5 条）；
-        #    _ac_buf_tok_{i,t}：摊平 token [B, N*d]，供 token_rank IPR 在 B_eff 上估计（命题 D 修正）。
+        # —— 增量记忆 M̄（math.md §2.2.14）：跨 microbatch / 跨 step 的矩 (n, μ, C) 累积 ——
+        #    window 尺度（每 step 重置，_reset_ac_buffer）提供 B_eff 矩估计，替代旧 _ac_buf_*
+        #    拼接对 var/cov/gauss/ema_var 的矩估计；ema 尺度跨 step 持久，替代旧 _ema_var_buf_*。
+        #    矩是统计量、不参与梯度，不入模型 state_dict，由 train.py 单独落盘 / 恢复。
+        self.memory_bank = CumulativeMemoryBank(cfg)
+        # —— 以下向量缓冲为 M̄ 不可替代的 B 类（需逐样本向量，矩无法还原），予以保留：
+        #    _ac_buf_{i,t}：对齐投影向量，供 align uniformity（两两排斥）在 B_eff 上估计；
+        #    _ac_buf_tok_{i,t}：摊平 token [B, N*d]，供 token_rank IPR 的样本 Gram [B_eff,B_eff]
+        #      估计（特征 Gram 维度 N*d 过大，无法存 [N*d,N*d] 矩，只能存向量）。
         self._ac_buf_i: list = []
         self._ac_buf_t: list = []
-        self._ac_buf_h_i: list = []
-        self._ac_buf_h_t: list = []
         self._ac_buf_tok_i: list = []
         self._ac_buf_tok_t: list = []
-        # —— EMA 方差估计量缓冲(命题 9/P3,§2.2.8):跨 step 持久的逐维方差 EMA([d] 向量),
-        #    不在 _reset_ac_buffer 清空——EMA 是估计量、需跨 step 累积降噪声,与 _ac_buf 每 step
-        #    重置的「同 accum 窗口拼接」语义不同。plain attribute、不入 state_dict:resume 时首
-        #    batch 重新初始化,EMA 半衰期 ~1/α 步,瞬态可忽略。
-        self._ema_var_buf_i = None   # Optional[Tensor([d])]
-        self._ema_var_buf_t = None   # Optional[Tensor([d])]
 
     def _reset_ac_buffer(self):
-        """清空跨 microbatch 的反塌缩统计缓冲（每个 optimizer step 开始时调用）。
+        """清空跨 microbatch 的反塌缩统计窗口（每个 optimizer step 开始时调用）。
 
-        对齐投影（_ac_buf_{i,t}）、算子层 h（_ac_buf_h_{i,t}，命题 B）与 token 摊平
-        （_ac_buf_tok_{i,t}，命题 D IPR）同窗口、同语义：B_eff = 窗口内累计样本数。
+        重置 M̄ 的 window 尺度矩（align/token/pooled/h 各空间），以及保留的向量缓冲
+        （_ac_buf_{i,t} 供 align uniformity、_ac_buf_tok_{i,t} 供 token IPR）：三者同窗口、
+        同语义，B_eff = 窗口内累计样本数。ema / calib 尺度跨 step 持久，不在此重置。
         """
+        self.memory_bank.reset_window()
         self._ac_buf_i = []
         self._ac_buf_t = []
-        self._ac_buf_h_i = []
-        self._ac_buf_h_t = []
         self._ac_buf_tok_i = []
         self._ac_buf_tok_t = []
 

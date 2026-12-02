@@ -27,6 +27,8 @@ import LeanMath.AntiCollapse.SecondOrder.CumulativeMemory
 import LeanMath.AntiCollapse.SecondOrder.AllOrdersMoment
 import LeanMath.AntiCollapse.SecondOrder.DualTimeScale
 import LeanMath.AntiCollapse.SecondOrder.AsymmetricEscapeWeighting
+import LeanMath.AntiCollapse.SecondOrder.DirectionGuidance
+import LeanMath.AntiCollapse.SecondOrder.CalibrationRefresh
 
 -- 反塌缩：谱势族推广
 import LeanMath.AntiCollapse.Spectral.SpectralAntiCollapse

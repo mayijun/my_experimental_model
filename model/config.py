@@ -81,6 +81,28 @@ class MJEPAConfig:
     # 默认 w=0 即旧行为,向后兼容。GPU 友善(逐维 var + 向量 EMA,O(d)),三档同构。
     align_ema_alpha: float = 1.0   # EMA 平滑系数 α∈(0,1];1=瞬时(现状),越小越平滑(稳态噪声 ∝α/(2−α))
     align_ema_weight: float = 0.0  # L_ema_var = w·0.5·[mean_j(v_ema_i,j−1)² + mean_j(v_ema_t,j−1)²];0=关闭
+    # —— 增量记忆 M̄（math.md §2.2.14）：跨 microbatch/step 的矩 (n,μ,C) 累积，提供 B_eff 反塌缩估计 ——
+    # window 尺度每 step 由 _reset_ac_buffer 重置（替代旧 _ac_buf_* 拼接对矩的估计）；
+    # ema 尺度跨 step 持久（替代旧 _ema_var_buf_*）。mbar_enabled=False 退回 per-microbatch 矩（单因子对照）。
+    # 三档同构、纯配置切换；矩以 fp32 存储、与权重精度解耦，由 train.py 单独落盘/恢复。
+    mbar_enabled: bool = True
+    mbar_ema_alpha: float = 1.0   # ema 尺度指数遗忘系数 α∈(0,1]；缺省回退 align_ema_alpha（=1 瞬时）
+    # —— 双时间常数（math.md §2.2.14.3 / DS 命题：单一 α 不可能同时最优检测速度与平滑性）——
+    # fast（α_f 大）跟当前分布、及时触发逃逸；slow（α_s 小）锚长期、抗单 batch 噪声；
+    # Δ = σ_fast − σ_slow 是分布漂移的自参照信号（DS-1），无漂移时趋零（DS-2）。
+    # 两者都 =0（默认）→ 回退 mbar_ema_alpha（=1 瞬时），fast==slow，Δ≡0，等价旧单一 ema，向后兼容。
+    mbar_ema_fast_alpha: float = 0.0   # α_f∈(0,1]；0=回退 mbar_ema_alpha
+    mbar_ema_slow_alpha: float = 0.0   # α_s∈(0,1]；0=回退 mbar_ema_alpha
+    # —— Adapt-M5 自适应模态门控（math.md §2.2.14.11，Lean adaptM5_* 已证）——
+    # λ_m(t)=λ_min+(λ_max−λ_min)·sigmoid(β·def_m − γ·Δ_m)，调制该模态反塌缩逃逸项强度：
+    # 塌缩模态（def 高 / Δ<0）→λ↑→逃逸力倾斜；健康模态→λ≈λ_min 保持基线。λ_min>0 保 M5 逐点成立。
+    # 默认关闭（False）⇒ 所有 λ≡1，完全旧行为，向后兼容；GPU 友善（仅几个标量 sigmoid，无额外前向）。
+    adapt_gate_enabled: bool = False
+    adapt_gate_lambda_min: float = 0.5
+    adapt_gate_lambda_max: float = 2.0
+    adapt_gate_beta: float = 1.0
+    adapt_gate_gamma: float = 1.0
+    adapt_gate_space: str = "token"   # 诊断信号取自哪个 space（token 主表征 / align 对齐投影）
     # —— DINOv3 Gram-anchoring（§3.4）：冻结 Gram teacher 锚定 dense 特征 Gram 矩阵 ——
     gram_anchor_weight: float = 0.1  # ‖X_S·X_Sᵀ − X_G·X_Gᵀ‖²_F，X_G 来自冻结锚点
     # Gram 矩阵为 O(N²)（N=token 数）。3B/7B 档 N=4096，峰值显存 = 4·B·N²·2B（gs+gg+diff+grad，bf16）。

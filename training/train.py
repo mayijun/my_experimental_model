@@ -441,6 +441,8 @@ def save_checkpoint(path, model, cfg, vocab_size, tokenizer_meta=None, save_dtyp
     # 统一落盘 dtype：save_dtype="bf16" 时，model 权重与 optimizer moments 降到 bf16；
     # step 保持 fp32（Adafactor bias correction 依赖整数步数精度）；rng 的 uint8 非浮点原样保留。
     state = model.state_dict_for_save()
+    # 增量记忆 M̄ 的矩以 fp32 单独落盘（不参与 _cast_floating，统计量需精度），resume 时恢复。
+    memory_bank_state = model.memory_bank.state_dict() if hasattr(model, "memory_bank") else None
     optimizer_state = optimizer.state_dict() if optimizer is not None else None
     if save_dtype == "bf16":
         # 逐张量转到 CPU 再降精度，避免在 GPU 上额外驻留一份权重。
@@ -467,6 +469,7 @@ def save_checkpoint(path, model, cfg, vocab_size, tokenizer_meta=None, save_dtyp
             "step": step,
             "optimizer": optimizer_state,
             "rng_state": rng_state,
+            "memory_bank": memory_bank_state,
         },
         path,
     )
@@ -823,6 +826,10 @@ def main():
         raw = _unwrap(model)
         raw.load_state_dict(resume_blob["model"], strict=False)
         raw.init_target_from_online()
+        # 恢复增量记忆 M̄ 的矩（window/ema/calib），旧 checkpoint 无此键时跳过。
+        if resume_blob.get("memory_bank") and hasattr(raw, "memory_bank"):
+            raw.memory_bank.load_state_dict(resume_blob["memory_bank"])
+            raw.memory_bank.to(device)
     if world_size > 1:
         # find_unused_parameters=True：默认 BYOL 下 proj 等分支本步不参与 loss，
         # 需遍历图跳过未用参数，否则 DDP 报「未参与反向」错。代价是一次图遍历。

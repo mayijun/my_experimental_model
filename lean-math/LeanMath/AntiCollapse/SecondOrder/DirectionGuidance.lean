@@ -1,0 +1,332 @@
+import Mathlib
+import LeanMath.AntiCollapse.SecondOrder.CumulativeMemory
+import LeanMath.AntiCollapse.SecondOrder.AsymmetricEscapeWeighting
+import LeanMath.AntiCollapse.SecondOrder.EmaVarianceEstimator
+
+open Filter Finset
+open scoped Topology
+
+/-! # 方向引导、容量遗忘与自适应门控的形式化验证（math.md §2.2.14.9–11）
+
+本文件验证三条方向命题，作为落地代码前的 Lean 门禁
+（AGENTS.md「先数学推导 + Lean 验证，否定即停止」）。全部为纯线性代数 / 级数 /
+连续性论证，无测度论、无 sorry / 无新增公理：
+
+  - **Direction-D**（§2.2.14.9）：小 batch 反塌缩梯度的「盲区方向」与累积记忆的恢复。
+    *修正记录*：原初表述「满秩 C ⇒ (C−I) 满秩」经核查为假（反例 C=diag(2,1,…,1)：
+    C 满秩、C≠I，但 C−I 秩 1）。本文件把命题修正为可证且有意义的版本：小 batch 时
+    梯度被限制在当前 batch 样本张成的真子空间内（盲区方向存在）；累积协方差满秩时
+    任一「方差未达标」方向都获得非零梯度作用。这才是「记忆指引学习方向」的代数实质。
+  - **Forget-F**（§2.2.14.10）：EMA 有效窗 = 1/α 有界（不被海量数据淹没）；精确 Welford
+    新样本权重 1/(n+1) → 0（塑性丧失），故 EMA 遗忘是增量塑性的必要条件。
+  - **Adapt-M5**（§2.2.14.11）：sigmoid 自适应门控有正下界 λ_min > 0 ⇒ M5 逐点成立
+    （联合零集不变 / 单侧塌缩仍检出 / 逃逸方向不反转）；sigmoid 连续 ⇒ 无量化瓶颈。
+
+注：向量统一用 `Fin d → ℝ`，内积用显式实点积 `dot`（避免 Mathlib `inner` 类型类与
+`Vec d` 别名在当前版本的歧义）。`dot u v = Σ_i u i * v i`，对称、双线性。
+-/
+
+namespace DirectionGuidance
+
+/-- 实点积（显式，避免 `inner` 类型类实例问题）。 -/
+noncomputable def dot {d : ℕ} (u v : Fin d → ℝ) : ℝ := ∑ i : Fin d, u i * v i
+
+theorem dot_comm {d : ℕ} (u v : Fin d → ℝ) : dot u v = dot v u := by
+  dsimp [dot]; apply Finset.sum_congr rfl; intro i _; ring
+
+/-- `dot` 对第一个变元线性（用于 D6 线性映射的 `map_add'` / `map_smul'`）。 -/
+theorem dot_add_left {d : ℕ} (u v w : Fin d → ℝ) : dot (u + v) w = dot u w + dot v w := by
+  simp [dot, Finset.sum_add_distrib, add_mul]
+
+theorem dot_smul_left {d : ℕ} (c : ℝ) (u v : Fin d → ℝ) : dot (c • u) v = c * dot u v := by
+  simp [dot, Finset.mul_sum, mul_comm, mul_left_comm, mul_assoc]
+
+/-- `dot` 对第二个变元线性（用于 D6 张成归纳）。 -/
+theorem dot_add {d : ℕ} (u v w : Fin d → ℝ) : dot u (v + w) = dot u v + dot u w := by
+  simp [dot, Finset.sum_add_distrib, mul_add]
+
+theorem dot_smul {d : ℕ} (c : ℝ) (u v : Fin d → ℝ) : dot u (c • v) = c * dot u v := by
+  simp [dot, Finset.mul_sum, mul_comm, mul_left_comm, mul_assoc]
+
+/-! ## Forget-F：EMA 有效窗有界 vs Welford 新样本权重消失（容量 / 遗忘） -/
+
+/-- **F1（EMA 有效窗有界）**：`0 < α < 1` 时，EMA 权重级数 `Σ_{k≥0} (1-α)^k`
+    收敛到 `1/α`（HasSum），故有效样本窗 `1/α < ∞`——记忆不随数据量增长，不被淹没。 -/
+theorem forgetF_ema_window_has_sum (α : ℝ) (hα0 : 0 < α) (hα1 : α < 1) :
+    HasSum (fun k : ℕ => (1 - α)^k) (1 / α) := by
+  have hnorm : ‖(1 - α : ℝ)‖ < 1 := by
+    have h : |1 - α| < 1 := by
+      have h1 : 1 - α > 0 := by linarith
+      have h2 : 1 - α < 1 := by linarith
+      rw [abs_of_pos h1] <;> linarith
+    simpa [abs_eq] using h
+  set r : ℝ := 1 - α with hr
+  have hs : HasSum (fun k : ℕ => r ^ k) (1 - r)⁻¹ := hasSum_geometric_of_norm_lt_one hnorm
+  have hgoal : (1 - r)⁻¹ = 1 / α := by
+    rw [hr]
+    field_simp [hα0.ne'] <;> ring
+  rw [hgoal] at hs
+  simpa [hr] using hs
+
+/-- **F2（精确 Welford 新样本权重消失）**：精确累积把第 `n` 个样本的权重赋为 `1/n`，
+    当 `n → ∞` 时该权重 `→ 0`——**塑性丧失**：新域到来时累积统计不响应。对比 F1 的 EMA
+    （每步固定学习率 α > 0），这正是「EMA 遗忘是增量塑性必要条件」的形式化依据。 -/
+theorem forgetF_welford_new_sample_weight_tendsto_zero :
+    Tendsto (fun n : ℕ => (1 : ℝ) / (n : ℝ)) atTop (𝓝 0) := by
+  have hdiv : (fun n : ℕ => (1 : ℝ) / (n : ℝ)) = fun n : ℕ => (n : ℝ)⁻¹ := by
+    funext n; field_simp
+  rw [hdiv]
+  exact tendsto_inv_atTop_zero.comp tendsto_natCast_atTop_atTop
+
+/-! ## Adapt-M5：sigmoid 自适应门控保 M5 契约 + 保 Z 连续 -/
+
+/-- sigmoid：`σ(x) = 1 / (1 + e^{-x})`，取值 `[0,1]`。 -/
+noncomputable def sigmoid (x : ℝ) : ℝ := 1 / (1 + Real.exp (-x))
+
+theorem continuous_sigmoid : Continuous sigmoid := by
+  have hexp : Continuous (fun x : ℝ => Real.exp (-x)) :=
+    Real.continuous_exp.comp (continuous_id.neg)
+  have hden : Continuous (fun x : ℝ => 1 + Real.exp (-x)) := continuous_const.add hexp
+  have hpos : ∀ x : ℝ, 1 + Real.exp (-x) ≠ 0 := by
+    intro x; have h : 0 < Real.exp (-x) := Real.exp_pos (-x); linarith
+  exact continuous_const.div hden hpos
+
+theorem sigmoid_nonneg (x : ℝ) : 0 ≤ sigmoid x := by
+  have hpos : 0 < 1 + Real.exp (-x) := by have h : 0 < Real.exp (-x) := Real.exp_pos (-x); linarith
+  exact div_nonneg zero_le_one (le_of_lt hpos)
+
+theorem sigmoid_le_one (x : ℝ) : sigmoid x ≤ 1 := by
+  have hpos : 0 < 1 + Real.exp (-x) := by have h : 0 < Real.exp (-x) := Real.exp_pos (-x); linarith
+  have h : 1 ≤ 1 + Real.exp (-x) := by have h' : 0 ≤ Real.exp (-x) := le_of_lt (Real.exp_pos (-x)); linarith
+  rw [sigmoid]
+  rw [div_le_one (hpos)] <;> linarith
+
+/-- 自适应门控：`λ = λ_min + (λ_max − λ_min) · σ(β·deficit − γ·Δ)`。 -/
+noncomputable def adaptGate (lamMin lamMax β γ deficit delta : ℝ) : ℝ :=
+  lamMin + (lamMax - lamMin) * sigmoid (β * deficit - γ * delta)
+
+/-- **A1（门控有界且正下界）**：`0 < λ_min ≤ λ_max` ⇒ `λ_min ≤ adaptGate ≤ λ_max`，故 `adaptGate > 0`。 -/
+theorem adaptGate_bounds (lamMin lamMax β γ deficit delta : ℝ)
+    (hlo : 0 < lamMin) (hhi : lamMin ≤ lamMax) :
+    lamMin ≤ adaptGate lamMin lamMax β γ deficit delta ∧
+    adaptGate lamMin lamMax β γ deficit delta ≤ lamMax := by
+  have hs0 : 0 ≤ sigmoid (β * deficit - γ * delta) := sigmoid_nonneg _
+  have hs1 : sigmoid (β * deficit - γ * delta) ≤ 1 := sigmoid_le_one _
+  have hwidth_nonneg : 0 ≤ lamMax - lamMin := by linarith
+  constructor
+  · have h : (lamMax - lamMin) * sigmoid (β * deficit - γ * delta) ≥ 0 := mul_nonneg hwidth_nonneg hs0
+    dsimp [adaptGate]; linarith
+  · have h : (lamMax - lamMin) * sigmoid (β * deficit - γ * delta) ≤ (lamMax - lamMin) := by nlinarith
+    dsimp [adaptGate]; linarith
+
+theorem adaptGate_pos (lamMin lamMax β γ deficit delta : ℝ)
+    (hlo : 0 < lamMin) (hhi : lamMin ≤ lamMax) :
+    0 < adaptGate lamMin lamMax β γ deficit delta :=
+  lt_of_lt_of_le hlo (adaptGate_bounds lamMin lamMax β γ deficit delta hlo hhi).1
+
+/-- **A2（自适应门控关于健康信号连续）**：`adaptGate` 关于 `(deficit, delta)` 连续——
+    无量化 / 硬路由瓶颈，保 `Z` 连续契约（M4）。 -/
+theorem adaptGate_continuous (lamMin lamMax β γ : ℝ) :
+    Continuous (fun p : ℝ × ℝ => adaptGate lamMin lamMax β γ p.1 p.2) := by
+  have hfst : Continuous (fun p : ℝ × ℝ => p.1) := continuous_fst
+  have hsnd : Continuous (fun p : ℝ × ℝ => p.2) := continuous_snd
+  have hβd : Continuous (fun p : ℝ × ℝ => β * p.1) := continuous_const.mul hfst
+  have hγΔ : Continuous (fun p : ℝ × ℝ => γ * p.2) := continuous_const.mul hsnd
+  have harg : Continuous (fun p : ℝ × ℝ => β * p.1 - γ * p.2) := hβd.sub hγΔ
+  have hsig : Continuous (fun p : ℝ × ℝ => sigmoid (β * p.1 - γ * p.2)) := continuous_sigmoid.comp harg
+  have hwidth : Continuous (fun (_ : ℝ × ℝ) => lamMax - lamMin) := continuous_const
+  have hterm : Continuous (fun p : ℝ × ℝ => (lamMax - lamMin) * sigmoid (β * p.1 - γ * p.2)) := hwidth.mul hsig
+  exact continuous_const.add hterm
+
+/-- **A3a（M5 逐点保持：联合零集不变）**：门控在每个 `t` 都取正下界 ⇒ 把 `lam m` 实例化为
+    `adaptGate ... m` 后 `m5_family_zero_iff` 直接适用——自适应只改逃逸力的模态间选择性，
+    不改「联合零损失 = 逐模态达标」的契约。 -/
+theorem adaptM5_family_zero_iff {α : Type*} [DecidableEq α] (s : Finset α) (σ : α → ℝ)
+    (lamMin lamMax β γ deficit delta : α → ℝ)
+    (hlo : ∀ m ∈ s, 0 < lamMin m) (hhi : ∀ m ∈ s, lamMin m ≤ lamMax m) :
+    (∑ m ∈ s, (adaptGate (lamMin m) (lamMax m) (β m) (γ m) (deficit m) (delta m))
+       * AntiCollapse.varPenalty (σ m) = 0) ↔
+    (∀ m ∈ s, 1 ≤ σ m) := by
+  let lam : α → ℝ := fun m => adaptGate (lamMin m) (lamMax m) (β m) (γ m) (deficit m) (delta m)
+  have hlam : ∀ m ∈ s, 0 < lam m := by
+    intro m hm; exact adaptGate_pos (lamMin m) (lamMax m) (β m) (γ m) (deficit m) (delta m) (hlo m hm) (hhi m hm)
+  simpa [lam] using CumulativeMemory.m5_family_zero_iff s lam σ hlam
+
+/-- **A3b（M5 逐点保持：任一模态塌缩 ⇒ 联合损失 > 0）**。 -/
+theorem adaptM5_family_excludes_collapse {α : Type*} [DecidableEq α] (s : Finset α) (σ : α → ℝ)
+    (lamMin lamMax β γ deficit delta : α → ℝ)
+    (hlo : ∀ m ∈ s, 0 < lamMin m) (hhi : ∀ m ∈ s, lamMin m ≤ lamMax m)
+    (m₀ : α) (hm₀ : m₀ ∈ s) (hcol : σ m₀ = 0) :
+    0 < ∑ m ∈ s, (adaptGate (lamMin m) (lamMax m) (β m) (γ m) (deficit m) (delta m))
+        * AntiCollapse.varPenalty (σ m) := by
+  let lam : α → ℝ := fun m => adaptGate (lamMin m) (lamMax m) (β m) (γ m) (deficit m) (delta m)
+  have hlam : ∀ m ∈ s, 0 < lam m := by
+    intro m hm; exact adaptGate_pos (lamMin m) (lamMax m) (β m) (γ m) (deficit m) (delta m) (hlo m hm) (hhi m hm)
+  simpa [lam] using CumulativeMemory.m5_family_excludes_collapse s lam σ hlam m₀ hm₀ hcol
+
+/-- **A3c（M5 逐点保持：逃逸方向不反转）**：门控 > 0 ⇒ `varPenalty` 在 `σ ≤ 1` 上仍严格递减。 -/
+theorem adaptM5_gating_preserves_escape_direction
+    (lamMin lamMax β γ deficit delta : ℝ) (hlo : 0 < lamMin) (hhi : lamMin ≤ lamMax)
+    {σ₁ σ₂ : ℝ} (hlt : σ₁ < σ₂) (hle : σ₂ ≤ 1) :
+    (adaptGate lamMin lamMax β γ deficit delta) * AntiCollapse.varPenalty σ₁ >
+    (adaptGate lamMin lamMax β γ deficit delta) * AntiCollapse.varPenalty σ₂ :=
+  CumulativeMemory.m5_gating_preserves_escape_direction
+    (adaptGate lamMin lamMax β γ deficit delta)
+    (adaptGate_pos lamMin lamMax β γ deficit delta hlo hhi) hlt hle
+
+/-! ## Direction-D：小 batch 梯度盲区 vs 累积记忆恢复（修正版）
+
+  ⚠ 修正记录：math.md 初稿曾写「满秩 C ⇒ (C−I) 满秩」，该命题为假
+  （反例 C = diag(2,1,…,1)：C 满秩、C≠I，但 rank(C−I)=1）。
+  本文件以可证的正确命题取代：
+    小 batch 时反塌缩候选梯度 `(C−I)(zᵢ−μ)` 被限制在「当前 batch 中心化样本张成的
+    真子空间」内，该子空间的正交补 = 零方差方向（盲区）；当样本数 n < d 时盲区非零。
+    累积记忆使协方差满秩 ⇒ 任一「方差未达标」方向都获得非零梯度作用（D7）。 -/
+
+open Matrix
+
+/-- 第 `k` 个样本的中心化向量 `z_k − μ`，`μ = meanVecOn univ z`。 -/
+noncomputable def centeredSample {n d : ℕ} (z : Fin n → (Fin d → ℝ)) (k : Fin n) : Fin d → ℝ :=
+  z k - CumulativeMemory.meanVecOn (Finset.univ : Finset (Fin n)) z
+
+/-- 当前 batch 中心化样本张成的子空间 `S = span{z_k − μ}`。 -/
+noncomputable def sampleSpan {n d : ℕ} (z : Fin n → (Fin d → ℝ)) : Submodule ℝ (Fin d → ℝ) :=
+  Submodule.span ℝ (Set.range (centeredSample z))
+
+/-- **D1（中心化样本 ∈ 样本张成）**。 -/
+theorem directionD_centered_in_span {n d : ℕ} (z : Fin n → (Fin d → ℝ)) (k : Fin n) :
+    centeredSample z k ∈ sampleSpan z :=
+  Submodule.subset_span (show centeredSample z k ∈ Set.range (centeredSample z) from ⟨k, rfl⟩)
+
+/-- **D2（Gram 的列 ∈ 样本张成）**：`im(G) ⊆ S`——小 batch 协方差秩亏的根源。 -/
+theorem directionD_gram_col_in_span {n d : ℕ} (z : Fin n → (Fin d → ℝ)) (q : Fin d) :
+    (fun p : Fin d => CumulativeMemory.gramOn (Finset.univ : Finset (Fin n)) z p q)
+      ∈ sampleSpan z := by
+  have hcol : (fun p : Fin d => CumulativeMemory.gramOn (Finset.univ : Finset (Fin n)) z p q)
+      = ∑ k ∈ (Finset.univ : Finset (Fin n)),
+          (centeredSample z k q) • (centeredSample z k) := by
+    ext p
+    simp [CumulativeMemory.gramOn, CumulativeMemory.meanVecOn, centeredSample,
+      Finset.sum_apply, smul_eq_mul]
+    apply Finset.sum_congr rfl
+    intro i _
+    ring
+  rw [hcol]
+  apply Submodule.sum_mem
+  intro k _
+  apply Submodule.smul_mem
+  exact directionD_centered_in_span z k
+
+/-- **D3（Gram 乘任意向量 ∈ 样本张成）**：`∀ w, G w ∈ S`，即 `im(G) ⊆ S`。 -/
+theorem directionD_mulVec_gram_in_span {n d : ℕ} (z : Fin n → (Fin d → ℝ)) (w : Fin d → ℝ) :
+    Matrix.mulVec (CumulativeMemory.gramOn (Finset.univ : Finset (Fin n)) z) w ∈ sampleSpan z := by
+  have h : Matrix.mulVec (CumulativeMemory.gramOn (Finset.univ : Finset (Fin n)) z) w
+      = ∑ q ∈ (Finset.univ : Finset (Fin d)),
+          (w q) • (fun p : Fin d => CumulativeMemory.gramOn (Finset.univ : Finset (Fin n)) z p q) := by
+    ext i
+    dsimp only [Matrix.mulVec]
+    simp [Finset.sum_apply, smul_eq_mul]
+    apply Finset.sum_congr rfl
+    intro q _
+    ring
+  rw [h]
+  apply Submodule.sum_mem
+  intro q _
+  apply Submodule.smul_mem
+  exact directionD_gram_col_in_span z q
+
+/-- **D4（候选梯度 ∈ 样本张成）**：梯度方向恒落在当前 batch 张成的子空间内；当 `B < d`
+    时这是真子空间，梯度在其正交补（盲区）上恒为零分量。 -/
+theorem directionD_gradient_direction_in_span {n d : ℕ} (z : Fin n → (Fin d → ℝ)) (i : Fin n) :
+    Matrix.mulVec (CumulativeMemory.gramOn (Finset.univ : Finset (Fin n)) z) (centeredSample z i)
+      - (centeredSample z i) ∈ sampleSpan z := by
+  apply Submodule.sub_mem
+  · exact directionD_mulVec_gram_in_span z (centeredSample z i)
+  · exact directionD_centered_in_span z i
+
+/-- **D5（Gram 对称）**：`gramOn z p q = gramOn z q p`。 -/
+theorem directionD_gram_symm {n d : ℕ} (z : Fin n → (Fin d → ℝ))
+    (p q : Fin d) :
+    CumulativeMemory.gramOn (Finset.univ : Finset (Fin n)) z p q
+      = CumulativeMemory.gramOn (Finset.univ : Finset (Fin n)) z q p := by
+  simp [CumulativeMemory.gramOn, CumulativeMemory.meanVecOn]
+  apply Finset.sum_congr rfl
+  intro i _
+  ring
+
+/-- 点积正交：`v ⟂ S` 即 `∀ w ∈ S, dot v w = 0`。等价于 `v` 与每个生成元正交。 -/
+lemma dot_ortho_iff_span {n d : ℕ} {z : Fin n → (Fin d → ℝ)} {v : Fin d → ℝ} :
+    (∀ w : Fin d → ℝ, w ∈ sampleSpan z → dot v w = 0) ↔
+    (∀ k : Fin n, dot v (centeredSample z k) = 0) := by
+  constructor
+  · intro h k; exact h (centeredSample z k) (directionD_centered_in_span z k)
+  · intro h w hw
+    induction hw using Submodule.span_induction with
+    | mem x hx =>
+      rcases hx with ⟨k, rfl⟩; exact h k
+    | zero => simp [dot]
+    | add x y _ _ ihx ihy =>
+      rw [dot_add, ihx, ihy]; ring
+    | smul c x _ ihx =>
+      rw [dot_smul, ihx]; ring
+
+/-- **D6（样本数 < 维数 ⇒ 盲区方向存在）**：当 `n < d` 时，线性映射
+    `T : ℝ^d → ℝ^n, T(v)_k = dot v (centered z k)` 的秩 `≤ n < d`，由秩-零度定理
+    `dim ker T = d − rank T ≥ d − n > 0`，故 `ker T ≠ ⊥`，存在非零 `v` 与每个中心化样本正交，
+    进而与 `sampleSpan z` 中所有向量点积为零——这些是小 batch 下塌缩可静默发生的**盲区方向**。
+    证明刻意避开内积空间 / 正交补实例（`Fin d → ℝ` 无 `DecidableEq` 会卡住 `Fintype` 实例合成），
+    只用 `LinearMap` 秩-零度定理。 -/
+theorem directionD_small_batch_has_blind_directions {n d : ℕ} (z : Fin n → (Fin d → ℝ)) (hnd : n < d) :
+    ∃ (v : Fin d → ℝ), v ≠ 0 ∧ ∀ (w : Fin d → ℝ), w ∈ sampleSpan z → dot v w = 0 := by
+  let T : (Fin d → ℝ) →ₗ[ℝ] (Fin n → ℝ) :=
+    { toFun := fun v k => dot v (centeredSample z k),
+      map_add' := by
+        intro v w; ext k
+        rw [dot_add_left]; rfl,
+      map_smul' := by
+        intro c v; ext k
+        rw [dot_smul_left]; rfl }
+  have hker_iff : ∀ (v : Fin d → ℝ), v ∈ T.ker ↔ ∀ k : Fin n, dot v (centeredSample z k) = 0 := by
+    intro v
+    simp [LinearMap.mem_ker, T]
+    constructor
+    · intro h k; have := congrFun h k; simpa using this
+    · intro h; ext k; exact h k
+  have hsum : Module.finrank ℝ (LinearMap.range T) + Module.finrank ℝ T.ker
+      = Module.finrank ℝ (Fin d → ℝ) := LinearMap.finrank_range_add_finrank_ker T
+  have hrange_le : Module.finrank ℝ (LinearMap.range T) ≤ Module.finrank ℝ (Fin n → ℝ) :=
+    Submodule.finrank_le (LinearMap.range T)
+  have hn : Module.finrank ℝ (Fin n → ℝ) = n := by
+    simpa [Fintype.card_fin] using Module.finrank_fintype_fun ℝ (Fin n)
+  have hd : Module.finrank ℝ (Fin d → ℝ) = d := by
+    simpa [Fintype.card_fin] using Module.finrank_fintype_fun ℝ (Fin d)
+  have hker_pos : 0 < Module.finrank ℝ T.ker := by
+    rw [hd] at hsum; rw [hn] at hrange_le
+    linarith
+  have hker_ne_bot : T.ker ≠ (⊥ : Submodule ℝ (Fin d → ℝ)) := by
+    intro h
+    rw [h] at hker_pos
+    simp at hker_pos
+  have hex : ∃ (x : Fin d → ℝ), x ∈ T.ker ∧ x ≠ 0 :=
+    Submodule.exists_mem_ne_zero_of_ne_bot hker_ne_bot
+  obtain ⟨v, hvk, hv0⟩ := hex
+  have hv_ortho_all : ∀ k : Fin n, dot v (centeredSample z k) = 0 := (hker_iff v).mp hvk
+  have hall : ∀ (w : Fin d → ℝ), w ∈ sampleSpan z → dot v w = 0 :=
+    dot_ortho_iff_span.mpr hv_ortho_all
+  exact ⟨v, hv0, hall⟩
+
+/-- **D7（累积记忆恢复：任一未达标方向获得梯度作用）**：与协方差矩阵 `C` 沿单位方向 `u`
+    的方差 `dot u (C u) ≠ 1`（未达标），则梯度方向 `(C−I)u` 非零——损失对该方向有非零推动。
+    纯代数（无需对称）：逆否 `(C−I)u = 0 ⟹ C u = u ⟹ dot u (C u) = dot u u = 1`。
+    对比 D6：小 batch 时 `C` 来自秩亏的 `G/n`，存在盲区方向 `u` 本应推动但梯度被限制在
+    `S ⊥ u` 而无法推动；累积 `C` 满秩时 D7 保证所有未达标方向都能被推动。 -/
+theorem directionD_offtarget_direction_has_gradient {d : ℕ} (C : Matrix (Fin d) (Fin d) ℝ)
+    (u : Fin d → ℝ) (hunit : dot u u = 1) (hoff : dot u (Matrix.mulVec C u) ≠ 1) :
+    Matrix.mulVec C u - u ≠ 0 := by
+  intro h
+  have hCu : Matrix.mulVec C u = u := by simpa [sub_eq_zero] using h
+  have hinner : dot u (Matrix.mulVec C u) = dot u u := by rw [hCu]
+  rw [hinner] at hoff
+  exact hoff hunit
+
+end DirectionGuidance

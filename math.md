@@ -171,6 +171,9 @@
 | §2.2.14.8 方向 A（边际高阶在线累积量，补 M6 缺口）：Pébay 在线递推把 Welford 等价推广到边际三阶 / 四阶中心矩并支持批组合（Chan），$\bar M$ 可携带边际偏度 / 峰度；M6 witness 上二阶损失 $=0$ 但边际四阶残差 $>0$ ⇒ 叠加高阶项后联合损失 $>0$，且非负项族保 M3/M5 的零集与严格正契约 | `AntiCollapse/SecondOrder/CumulativeMemory.lean` : `a1_m3_eq` / `a1_m4_eq` / `a2_m3_batch_welford` / `a2_m4_batch_welford` / `a3_higher_loss_closes_m6_gap` / `a3_joint_loss_pos_on_witness` / `a4_family_zero_iff` / `a4_family_pos_if_one_pos` | ✅ 已证（无 sorry / 无新增公理，lake build 通过） |
 | §2.2.14.8 方向 C（多尺度时间常数记忆，$\bar M$ 增强）：一组 $\alpha_k$ 尺度各自维护二阶统计，逐尺度实例化 M3/M5——无陈旧掩盖、联合损失保零集契约、跨尺度不互相掩盖（fast 塌缩不被 slow 健康掩盖为零）；双时间常数的数学根基见上一行 DS（§2.2.14.3） | `AntiCollapse/SecondOrder/CumulativeMemory.lean` : `c1_multi_scale_no_stale_masking` / `c2_multiscale_loss_zero_iff` / `c2_multiscale_excludes_collapse` / `c3_cross_scale_no_masking` | ✅ 已证（无 sorry / 无新增公理，lake build 通过） |
 | §2.2.14.8 方向 D（条件化 / 混合记忆，$K$ 模式软路由）：softmax 软路由保 $Z$ 连续（凸组合 / softmax / 路由输出均连续，无量化瓶颈）；M5 推广到稀疏非负权重（被分配的塌缩模式仍检出，零权重模式不贡献）；$\sum w_k=1$ ⇒ 无全零退化分配 | `AntiCollapse/SecondOrder/CumulativeMemory.lean` : `d1_convex_combo_continuous` / `d1_softmax_weights_continuous` / `d1_soft_routing_preserves_z_continuity` / `d2_mixture_zero_iff` / `d2_mixture_detects_collapse` / `d2_mixture_excludes_assigned_collapse` / `d3_no_all_zero_assignment` | ✅ 已证（无 sorry / 无新增公理，lake build 通过） |
+| §2.2.14.9 Direction-D（方向引导 / 盲区）：per-microbatch 候选梯度恒落在样本张成子空间（D1–D4），$B<d$ 时由秩-零度定理存在盲区方向梯度恒零（D6）；累积协方差下任一方差未达标方向 $\langle u,Cu\rangle\neq1$ 获非零梯度 $(C-I)u\neq0$（D7）——原「满秩 $C\Rightarrow C-I$ 满秩」猜想已被反例 $\mathrm{diag}(2,1,\dots,1)$ 否决并替换为 D6/D7 | `AntiCollapse/SecondOrder/DirectionGuidance.lean` : `directionD_centered_in_span` / `directionD_gram_col_in_span` / `directionD_mulVec_gram_in_span` / `directionD_gradient_direction_in_span` / `directionD_small_batch_has_blind_directions` / `directionD_offtarget_direction_has_gradient` | ✅ 已证（无 sorry / 无新增公理，整项目 lake build 通过；原过强命题已纠正，见 §2.2.14.9） |
+| §2.2.14.10 Forget-F（容量 / 遗忘 / 洪水界）：$0<\alpha<1$ 时 EMA 权重级数 $\sum_{k\ge0}(1-\alpha)^k=1/\alpha$ 可和 ⇒ 有效样本窗有界（不被淹没）；精确 Welford 新样本权重 $1/n\to0$ ⇒ 塑性丧失，故 EMA 遗忘是增量塑性的必要条件 | `AntiCollapse/SecondOrder/DirectionGuidance.lean` : `forgetF_ema_window_has_sum` / `forgetF_welford_new_sample_weight_tendsto_zero` | ✅ 已证（无 sorry / 无新增公理，整项目 lake build 通过） |
+| §2.2.14.11 Adapt-M5（模态自适应门控保契约）：sigmoid 门控 $\lambda_m(t)\in[\lambda^{\min},\lambda^{\max}]$、下界正、连续 ⇒ M5 逐点成立（联合零集不变 / 单侧塌缩检出 / 逃逸方向不反转），且不引入量化瓶颈、保 $Z$ 连续 | `AntiCollapse/SecondOrder/DirectionGuidance.lean` : `continuous_sigmoid` / `sigmoid_nonneg` / `sigmoid_le_one` / `adaptGate_bounds` / `adaptGate_pos` / `adaptGate_continuous` / `adaptM5_family_zero_iff` / `adaptM5_family_excludes_collapse` / `adaptM5_gating_preserves_escape_direction` | ✅ 已证（无 sorry / 无新增公理，整项目 lake build 通过） |
 | §3.4.2 loss U 型回升 = 课程门控（代数分解）：分量降 + 门控升 ⟹ 加权贡献可升；必要性（分量全降 + 总损升 ⟹ 必有门控升，排除分量发散）；两项实测量级见证 | `Reasoning/CurriculumGating.lean` : `single_term_gate_rise_beats_term_fall` / `gate_must_rise_when_contribution_rises_under_falling_term` / `two_term_falling_terms_rising_gates_yield_rising_sum` | ✅ 已证 |
 | 式 (2)/(4)/(26) 位计数常量机器校验（24·32=768、77^24、24log₂77≈150.40、768log₂100≈5102、高斯差分熵每维≈2.047 等） | `InfoTheory/Numeric.lean` : `example`（`norm_num` 精确校验整数部分）+ `#eval`（`Float` 近似显示对数部分） | ✅ 已证（整数位计数用 `norm_num` 精确校验；对数为 `Float` 近似显示，见 lean-math README 问题 1） |
 | 命题 12（跨模态裁剪的单调占优，附录 §8 分析命题） | `InfoTheory/DataProcessing.lean` : `data_processing_inequality`（边际 DPI：$I(X;f(Y))\le I(X;Y)$）；`InfoTheory/ConditionalDPI.lean` : `conditional_data_processing_with_context`（条件 DPI：在条件独立 $X\!\perp\!\!\!\perp C\mid(Y,Z)$（式 51）下 $I(X;Y\mid Z,C)\le I(X;Y\mid Z)$，即式 55 $s^{\mathrm{cross}}\le s^{\mathrm{intra}}$ 的精确形式） | ✅ 已证（有限字母表边际 + 条件 DPI 均形式化；条件形式依赖式 51 共同原因条件独立，缺之一般不成立——XOR 反例：$X,Y$ 独立、$C=X\oplus Y$ 时 $I(X;Y)=0$ 但 $I(X;Y\mid C)=1$；连续测度论 MI 推广仍属测度论，见 README 问题 4） |
@@ -1816,9 +1819,11 @@ $$\mathcal L_{\bar M}=\tfrac12\|C-I\|_F^2=\tfrac12\sum_{j,k}(C_{jk}-\delta_{jk})
 
 $$\frac{\partial\mathcal L_{\bar M}}{\partial z_i}=\frac{2}{n}\,(C-I)\,(z_i-\mu). \tag{D-grad}$$
 
-当 $C$ 满秩且 $C\neq I$ 时，$(C-I)$ 是满秩对称矩阵，把每个 $(z_i-\mu)$ 映到一个**覆盖全部 $d$ 个主方向**的向量——梯度在所有主方向上都有非零分量（只要 $z_i\neq\mu$）。对比 per-microbatch：$C_{\text{mb}}$ 秩 $\le 2$ ⇒ $(C_{\text{mb}}-I)$ 的像空间维数 $\le 2$ ⇒ 梯度只在 2 个方向非零。**$\bar M$ 把反塌缩梯度的像空间从秩 2 恢复到秩 $d$。** 这就是「记忆指引学习方向」的代数实质：不是记忆直接吐出一个更新向量，而是记忆让损失景观在全部方向上非退化，使当前 batch 的梯度能获得全部方向上的分量。
+对比 per-microbatch：$C_{\text{mb}}$ 由至多 $B$ 个中心化样本张成 ⇒ 其像空间 $\operatorname{im}(C_{\text{mb}})\subseteq\operatorname{span}\{z_i-\mu\}$ 维数 $\le B$（D2/D3）；当 $B<d$ 时存在**盲区方向** $v\perp\operatorname{span}\{z_i-\mu\}$，使当前 batch 对任意输入的候选梯度在 $v$ 上分量恒为 0（D6）——塌缩可沿这些方向静默发生而不被任何损失项检出。$\bar M$ 恢复的不是「$(C-I)$ 满秩」（见下方纠正：满秩 $C$ 一般**不**蕴含 $C-I$ 满秩），而是更强的**逐方向非退化**：对任意单位方向 $u$，若该方向方差 $\sigma_u^2=u^\top C u\neq 1$（未达标），则 $(C-I)u\neq 0$，即梯度对该方向有非零推动（D7）。于是**没有一个未达标方向是梯度盲区**——这正是阻止静默塌缩所需的代数性质：塌缩 $=$ 某方向方差偏离 1，D7 保证该方向必受恢复力。已达标方向（$\sigma_u^2=1$）梯度为 0 是期望行为（已达目标），不构成盲区。这就是「记忆指引学习方向」的代数实质：不是记忆直接吐出一个更新向量，而是记忆让损失景观在每个未达标方向上非退化，使当前 batch 的梯度能获得那些方向上的分量。
 
-**命题 Direction-D（待 Lean）：满秩记忆 ⇒ 反塌缩梯度满秩。** 形式化：$C\in\mathbb R^{d\times d}$ 对称满秩（$n\ge d$ 个线性无关样本的累积协方差，M1）且 $C\neq I$，则线性映射 $v\mapsto(C-I)v$ 的秩 $=d$，故对任意非零 $z_i-\mu$，梯度 (D-grad) 非零且（随 $z_i$ 遍历）张成 $\mathbb R^d$；而 $B<d$ 时 per-microbatch $C_{\text{mb}}$ 秩 $<d$ ⇒ 存在 $v\perp\operatorname{im}(C_{\text{mb}}-I)$ 使梯度为 0（盲区方向存在）。纯线性代数，无测度论。这是 M1（满秩可估）的下游推论，把「统计量可估」推进到「梯度方向可估」。
+**命题 Direction-D（已 Lean 验证，见 §2.2.14.13）：小 batch 梯度被样本张成子空间限制 ⇒ 盲区存在；累积记忆逐方向恢复非零梯度。** 形式化为两条。(D6) $n<d$ 时，线性映射 $T(v)_k=\langle v,z_k-\mu\rangle$（$\mathbb R^d\to\mathbb R^n$）的秩 $\le n<d$，由秩-零度定理 $\dim\ker T=d-\operatorname{rank}T\ge d-n>0$ ⇒ 存在非零 $v$ 与所有中心化样本正交，进而与样本张成子空间 $S=\operatorname{span}\{z_k-\mu\}$ 中所有向量正交；而 per-microbatch 候选梯度恒落在 $S$ 内（D2/D3/D4），故在 $v$ 方向分量恒为零（盲区）。(D7) 对任意矩阵 $C$ 与单位方向 $u$，若该方向方差 $u^\top C u\neq 1$（未达标），则 $(C-I)u\neq 0$（逆否：$(C-I)u=0\Rightarrow Cu=u\Rightarrow u^\top C u=u^\top u=1$）——累积 $C$（$n\gg d$，M1）使每个未达标方向都获得非零恢复梯度。纯线性代数 / 秩-零度，无测度论。这是 M1（满秩可估）的方向层下游：把「统计量可估」推进到「梯度方向可估」。
+
+> **纠正（原命题过强，已由反例否决，不进入代码）**：本节初稿曾断言「$C$ 对称满秩且 $C\neq I$ $\Rightarrow$ 线性映射 $v\mapsto(C-I)v$ 满秩」。该命题**不成立**——反例 $C=\operatorname{diag}(2,1,\dots,1)$：$C$ 对称、满秩、$C\neq I$，但 $\operatorname{rank}(C-I)=1$（仅首个对角元非零），像空间远未覆盖 $\mathbb R^d$。故「满秩记忆 ⇒ 反塌缩梯度满秩」是假的，已在写 Lean 之前的线性代数核验中发现，并按 AGENTS.md「否定即停止」将原命题替换为上述 D6/D7 形式。D7 的逐方向表述（未达标 ⇒ 梯度非零）才是真正需要且可证明的性质，且其前提比「$C$ 满秩且 $C\neq I$」更弱（不要求 $C$ 满秩或全局 $C\neq I$），更贴合实际需求。
 
 **更新向量的分量分解（用户的「累积向量的分量」）。** 把每步总梯度按任务语义分解为方向分量之和：
 
@@ -1848,7 +1853,7 @@ $$\operatorname{mem}_{\text{total}}=M\!\cdot\!S\!\cdot\!K\!\cdot\!(1+d+d^2), \ta
 
 解决：把精确累积换成**指数遗忘 EMA**（§2.2.14.3 已采用 $\alpha_{\text{fast}}>\alpha_{\text{slow}}$）。矩阵 EMA 须保留 Chan 的组间项 $\delta\delta^\top$ 以保精确性（M1d 的 EMA 推广；标量核已由 `EmaVarianceEstimator.closed_form` 覆盖）。EMA 的有效样本窗 $\sim 1/\alpha$ 步——记忆是**有界容量 + 有界时效**，既不被淹没也不死板。多尺度（方向 C）同时保留多个时效：fast 跟当前、slow 锚长期。
 
-**命题 Forget-F（待 Lean，标量核）：EMA 有效窗有界。** $\alpha>0$ 时 EMA 权重 $(1-\alpha)^k$ 可和，有效样本数 $\sum_{k\ge0}(1-\alpha)^k=1/\alpha<\infty$；精确 Welford 的有效样本数 $=n\to\infty$。即 EMA 把无限记忆压缩到有限窗，是增量塑性的必要条件。纯级数求和，无测度论。
+**命题 Forget-F（已 Lean 验证，标量核，见 §2.2.14.13）：EMA 有效窗有界。** $\alpha>0$ 时 EMA 权重 $(1-\alpha)^k$ 可和，有效样本数 $\sum_{k\ge0}(1-\alpha)^k=1/\alpha<\infty$；精确 Welford 的有效样本数 $=n\to\infty$。即 EMA 把无限记忆压缩到有限窗，是增量塑性的必要条件。纯级数求和，无测度论。
 
 **遗忘的代价与缓释（灾难性遗忘）。** EMA 遗忘旧分布 = 增量学习的标准灾难性遗忘风险：旧域统计从 $\bar M$ 淡出后，若模型在旧域上塌缩，不再被检出。缓释路径（不破坏契约）：
 
@@ -1875,7 +1880,7 @@ $$\lambda_m(t)=\lambda_m^{\min}+(\lambda_m^{\max}-\lambda_m^{\min})\cdot\sigma_{
 - text 塌缩 ⇒ $\text{def}_T$ 高、$\Delta_T<0$ ⇒ $\lambda_T(t)$ 升高 ⇒ 反塌缩逃逸力向 text 倾斜；
 - image 健康 ⇒ $\text{def}_I\approx0$、$\Delta_I\approx0$ ⇒ $\lambda_I(t)\approx\lambda_I^{\min}$ 保持基线，不浪费逃逸预算。
 
-**契约保持（M5 的逐点推论，核心命题 Adapt-M5，待 Lean）。** (adapt) 中 $\lambda_m(t)\ge\lambda_m^{\min}>0$ 对所有 $t$ 成立（sigmoid 值域 $[0,1]$、下界正）。M5（`m5_family_zero_iff` / `m5_family_excludes_collapse` / `m5_family_gating_preserves_escape_direction`）的前提只要求**每个** $\lambda_m>0$，与 $t$ 无关 ⇒ **M5 对每个 $t$ 逐点成立**：
+**契约保持（M5 的逐点推论，核心命题 Adapt-M5，已 Lean 验证，见 §2.2.14.13）。** (adapt) 中 $\lambda_m(t)\ge\lambda_m^{\min}>0$ 对所有 $t$ 成立（sigmoid 值域 $[0,1]$、下界正）。M5（`m5_family_zero_iff` / `m5_family_excludes_collapse` / `m5_family_gating_preserves_escape_direction`）的前提只要求**每个** $\lambda_m>0$，与 $t$ 无关 ⇒ **M5 对每个 $t$ 逐点成立**：
 
 - 联合零损失集不变（$\sum\lambda_m\ell_m=0\iff\forall m,\ell_m=0$）；
 - 任一模态塌缩（$\ell_{m_0}>0$）⇒ 联合损失 $>0$（检出不失效）；
@@ -1914,15 +1919,36 @@ $$\lambda_m(t)=\lambda_m^{\min}+(\lambda_m^{\max}-\lambda_m^{\min})\cdot\sigma_{
 
 #### 2.2.14.13 新增命题的 Lean 门禁（方向引导 / 容量遗忘 / 自适应门控）
 
-> 按 AGENTS.md「先数学推导 + Lean 验证，否定即停止」。§2.2.14.9–11 在既有 M1–M6 / DS / D1 之上引入 3 条新命题，**全部为纯线性代数 / 级数 / 连续性论证，无测度论**，应可机械化。落地代码前必须全绿。
+> 按 AGENTS.md「先数学推导 + Lean 验证，否定即停止」。§2.2.14.9–11 在既有 M1–M6 / DS / D1 之上引入 3 条新命题 + 校准集刷新（Calib-R，§2.2.14.14），**全部为纯线性代数 / 级数 / 连续性论证，无测度论**。✅ 已全绿（见下表），落地代码门禁通过。
 
-| 命题 | 内容 | 依赖 | 待证 Lean 定理（占位） | 状态 |
+| 命题 | 内容 | 依赖 | Lean 定理 | 状态 |
 |---|---|---|---|---|
-| **Direction-D**（§2.2.14.9） | $C$ 对称满秩且 $C\neq I$ ⇒ $v\mapsto(C-I)v$ 秩 $d$（反塌缩梯度满秩）；$B<d$ 时 per-microbatch $C_{\text{mb}}$ 秩 $<d$ ⇒ 存在盲区方向梯度为 0 | M1（满秩可估） | `directionD_full_rank_jacobian` / `directionD_small_batch_rank_deficient` | ⏳ 待证 |
-| **Forget-F**（§2.2.14.10） | EMA（$\alpha>0$）有效样本窗 $=1/\alpha<\infty$；精确 Welford 有效样本 $=n\to\infty$ ⇒ EMA 是增量塑性的必要条件 | `EmaVarianceEstimator.weight_sum_one` | `forgetF_ema_window_bounded` / `forgetF_welford_unbounded` | ⏳ 待证 |
-| **Adapt-M5**（§2.2.14.11） | $\lambda_m(t)\ge\lambda^{\min}>0$（sigmoid 下界）⇒ M5 逐点成立（联合零集不变 / 单侧塌缩检出 / 逃逸方向不反转）；sigmoid 连续 ⇒ 无量化瓶颈 | M5 / D1 | `adaptM5_positive_lower_bound_preserves_M5` / `adaptM5_sigmoid_continuous` | ⏳ 待证 |
+| **Direction-D**（§2.2.14.9） | （修正版）原猜想「满秩 $C\neq I\Rightarrow C-I$ 满秩」为假（反例 $C=\mathrm{diag}(2,1,\dots,1)$：$C$ 满秩但 $C-I$ 秩 1）。可证且有意义的版本：$B<d$ 时 per-microbatch 梯度被限制在样本张成的真子空间内，存在盲区方向梯度为 0；累积协方差下任一「方差未达标」方向 $\langle u,Cu\rangle\neq1$ 获得非零梯度 $(C-I)u\neq0$ | M1（满秩可估） | `directionD_centered_in_span` / `directionD_gram_col_in_span` / `directionD_mulVec_gram_in_span` / `directionD_gradient_direction_in_span` / `directionD_small_batch_has_blind_directions` / `directionD_offtarget_direction_has_gradient` | ✅ 已证 |
+| **Forget-F**（§2.2.14.10） | EMA（$\alpha>0$）有效样本窗 $=1/\alpha<\infty$；精确 Welford 新样本权重 $1/(n+1)\to0$（塑性丧失）⇒ EMA 遗忘是增量塑性的必要条件 | `EmaVarianceEstimator.weight_sum_one` | `forgetF_ema_window_has_sum` / `forgetF_welford_new_sample_weight_tendsto_zero` | ✅ 已证 |
+| **Adapt-M5**（§2.2.14.11） | $\lambda_m(t)\ge\lambda^{\min}>0$（sigmoid 下界）⇒ M5 逐点成立（联合零集不变 / 单侧塌缩检出 / 逃逸方向不反转）；sigmoid 连续 ⇒ 无量化瓶颈 | M5 / D1 | `adaptM5_family_zero_iff` / `adaptM5_family_excludes_collapse` / `adaptM5_gating_preserves_escape_direction`（+ 门控 `adaptGate_bounds` / `adaptGate_pos` / `adaptGate_continuous` / `continuous_sigmoid`） | ✅ 已证 |
+| **Calib-R**（§2.2.14.14） | 校准集用当前编码器重编码后 Chan 并入 $\bar M$ 永不陈旧：合并 = 全量重算（CR1，M1d 推论）；旧样本只经聚合量影响合并矩（CR1'）；缓存旧编码掩盖塌缩（损失 $=0$）而当前重编码检出（损失 $>0$），刷新必须走当前编码器（CR2） | M1d / M2 / `loss_var` | `calibR_refresh_exactness` / `calibR_old_samples_only_through_aggregates` / `calibR_stale_masks_collapse` / `calibR_fresh_detects_collapse` / `calibR_refresh_strictly_better_than_cache` | ✅ 已证 |
 
-任一行 Lean 否定 ⇒ 该方向按规则 3 停止，不进入实现（同 §2.2.14.6 / §2.2.14.8 门禁纪律）。三条均为 M1–M6 / DS / D1 的下游推论，预期通过；若 Direction-D 在 $C=I$ 边界（$C-I$ 秩 0）需要剔除，以「健康处梯度为 0 是期望的（已达目标）」处理，不构成否定。
+任一行 Lean 否定 ⇒ 该方向按规则 3 停止，不进入实现（同 §2.2.14.6 / §2.2.14.8 门禁纪律）。四条（Direction-D / Forget-F / Adapt-M5 / Calib-R）均已通过 ✅；Direction-D 在 $C=I$ 边界（$C-I$ 秩 0）以「健康处梯度为 0 是期望的（已达目标）」处理，不构成否定。实现见 [`model/cumulative_memory.py`](file:///home/simon-ma/JEPA/model/cumulative_memory.py)。
+
+#### 2.2.14.14 校准集刷新（Calib-R）：永不陈旧的反塌缩参考
+
+> 用户在评审 §2.2.14 时指出「校准集用当前编码器重编码、永不陈旧」的想法值得单独推导验证——它是 $\bar M$ 跨 step 持久性与「编码器漂移导致历史投影失效」之间矛盾的解法。本节给出数学命题并 Lean 验证（AGENTS.md 门禁）。**明确排除方向 E（MoCo 式缓存 target 表征队列）**：CR2 证明缓存旧编码会掩盖塌缩，故校准块必须走当前编码器。
+
+**设定**：$\bar M_A=(n_A,\mu_A,C_A)$ 为已存聚合（旧编码器投影），当前 microbatch 的校准块 $B$ 有 $n_B$ 个样本。刷新分两步：(1) 用**当前**编码器 $f_\theta^{\text{cur}}$ 把 $B$ 重编码，得 $(\mu_B^{\text{cur}},C_B^{\text{cur}})$；(2) 用 Chan 公式（M1d）合并 $\bar M_A\oplus\bar M_B^{\text{cur}}$。
+
+**命题 CR1（刷新精确性）**：Chan 合并「存储聚合 $A$ + 当前编码器重编码的校准块 $B$」等于把 $A\cup B$ 用当前编码器**全量重算**的二阶矩——增量刷新对二阶矩无信息损失。Lean：`calibR_refresh_exactness`，是 `CumulativeMemory.m1_matrix_gram`（M1d）的直接推论。
+
+**命题 CR1'（旧样本只经聚合量传递）**：合并矩对旧块 $A$ 原始样本的依赖**只经其聚合量** $(\mu_A,C_A)$ 传递——保持聚合量不变地扰动旧样本，合并矩不变。这是 M2 梯度局部性的聚合不变性推广（`AllOrdersMoment.mk_aggregate_invariance` 的推论）。Lean：`calibR_old_samples_only_through_aggregates`。
+
+**命题 CR2（重编码检出塌缩 vs 缓存掩盖）**：同一存储聚合 $\bar M_A$ 在目标 $\tau$（$C_A/n_A=\tau I$，损失本应 $=0$），当前编码器塌缩（输出常数 $\mu_A$，故 $C_B^{\text{cur}}=0$、$\mu_B^{\text{cur}}=\mu_A$，组间项 $\delta=0$）时：
+- **CR2a（缓存掩盖）**：若校准块用缓存的历史健康投影（$C_B=n_B\tau I$），合并方差仍 $=\tau$，损失 $=0$——塌缩被掩盖（项目 9 / 方向 E 死路的代数根因）。
+- **CR2b（重编码检出）**：若校准块用当前编码器重编码（$C_B^{\text{cur}}=0$），合并方差 $=n_A\tau/(n_A+n_B)<\tau$，损失 $>0$——塌缩被检出。
+
+故校准集刷新**必须**走当前编码器，缓存历史投影被此对比排除。Lean：`calibR_stale_masks_collapse` / `calibR_fresh_detects_collapse` / `calibR_refresh_strictly_better_than_cache`。
+
+**实现含义**：`CumulativeMemoryBank` 维护一个小规模校准集（原始输入，$O(K\cdot d)$，$K$ 几百），每 $R$ 步用当前编码器重编码并 Chan 合并；旧投影只存聚合量不存原始张量。这保证 $\bar M$ 反映**当前**编码器的健康度，不被历史编码器的投影冻结。
+
+**Lean 门禁**：[`AntiCollapse/SecondOrder/CalibrationRefresh.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/CalibrationRefresh.lean)（namespace `CalibrationRefresh`，CR1 / CR1' / CR2a / CR2b / CR2），无 sorry / 无新增公理，lake build 全绿。
 
 #### 2.2.15 盲区审计：slow-feature collapse 与时间维条件信息塌缩（借鉴 H-JEPA 附录 L / Sobal 2022）
 
