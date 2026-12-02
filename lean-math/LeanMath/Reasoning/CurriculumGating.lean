@@ -14,7 +14,7 @@
    recon_txt/cross_txt 分量与 PAC new_gate 0.06→0.48）——两项分量都降、两项门控都升，
    加权和严格上升。形式化「分量全降 + 门控升 ⟹ 总损可升」。
 
-对应 math.md §3.4.2 课程门控；经验分解见 dev/analyze_scratch_log.py（实测加权和 −3.98 vs
+对应 math.md §3.4.2 课程门控；经验分解见 math.md 诚实边界块（实测加权和 −3.98 vs
 总损 +2.39，差额 6.37 全部来自 PAC new_gate / psi 门控 ramp / align_w warmup）。
 -/
 

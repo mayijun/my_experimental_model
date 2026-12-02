@@ -3,11 +3,14 @@
 用法: python dev/analyze_ckpt_params.py /path/to/ckpt.pt
 远程 CPU 加载；不构建完整模型（省内存），直接对 state_dict 张量统计。
 """
-import sys, collections, math
+import argparse, collections, math
 import torch
 import numpy as np
 
-CKPT = sys.argv[1] if len(sys.argv) > 1 else "/root/autodl-tmp/jepa_autodl/runs/jepa_scratch_pairalign.pt"
+_ap = argparse.ArgumentParser(
+    description="checkpoint 权重健康度与塌缩迹象体检（只读；直接对 state_dict 统计，不构建模型，省内存）")
+_ap.add_argument("checkpoint", help="checkpoint 路径（.pt）")
+CKPT = _ap.parse_args().checkpoint
 
 ck = torch.load(CKPT, map_location="cpu", weights_only=False)
 sd = ck["model"]

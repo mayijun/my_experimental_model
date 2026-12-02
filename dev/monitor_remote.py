@@ -6,7 +6,7 @@ Usage: python dev/monitor_remote.py <target_step> <logdir_name> [logfile]
 Exits when: step >= target, process dead, or errors found in log.
 Prints heartbeats every poll so the background log shows progress.
 """
-import subprocess, sys, time, re
+import os, subprocess, sys, time, re
 
 # 重定向到文件时默认块缓冲，心跳看不见；改行缓冲确保后台日志实时可见、完成时必 flush。
 try:
@@ -14,9 +14,17 @@ try:
 except Exception:
     pass
 
-SSH = ["ssh", "-i", "/home/simon-ma/.ssh/jepa_autodl", "-p", "25529",
+# 连接与远程布局全部可由环境变量覆盖，使本脚本能适配不同主机 / 仓库路径 / 训练入口。
+SSH_KEY = os.environ.get("SSH_KEY", "/home/simon-ma/.ssh/jepa_autodl")
+SSH_PORT = os.environ.get("SSH_PORT", "25529")
+SSH_HOST = os.environ.get("SSH_HOST", "root@connect.nma1.seetacloud.com")
+REMOTE_REPO = os.environ.get("REMOTE_REPO", "/root/JEPA")
+TB_LOGS_DIR = os.environ.get("TB_LOGS_DIR", "/root/tf-logs")
+PROC_PATTERN = os.environ.get("PROC_PATTERN", "train_on_AutoDL.py")
+
+SSH = ["ssh", "-i", SSH_KEY, "-p", SSH_PORT,
        "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new",
-       "root@connect.nma1.seetacloud.com"]
+       SSH_HOST]
 
 target = int(sys.argv[1])
 logdir = sys.argv[2]
@@ -38,8 +46,8 @@ def max_step():
 
 def diag_metrics():
     """到达目标后跑一次 tfevents 诊断，带重试（活文件偶发半写）。"""
-    cmd = (f"cd /root/JEPA && export PYTHONPATH=/root/JEPA && "
-           f"F=$(ls -t /root/tf-logs/{logdir}/events.out.tfevents* 2>/dev/null | head -1); "
+    cmd = (f"cd {REMOTE_REPO} && export PYTHONPATH={REMOTE_REPO} && "
+           f"F=$(ls -t {TB_LOGS_DIR}/{logdir}/events.out.tfevents* 2>/dev/null | head -1); "
            f".venv/bin/python dev/diag_tfevents.py \"$F\" 2>&1 | "
            f"grep -E 'max step|train/loss |train/lambda|train/health|train/z_std|train/rate '")
     for _ in range(3):
@@ -54,7 +62,7 @@ last_step = -1
 stall = 0
 while True:
     # liveness（先查步数：正常跑完会退出，须与真正崩溃区分）
-    alive = "ALIVE" in remote("pgrep -f 'train_on_AutoDL.py' >/dev/null && echo ALIVE || echo DEAD")
+    alive = "ALIVE" in remote(f"pgrep -f '{PROC_PATTERN}' >/dev/null && echo ALIVE || echo DEAD")
     if not alive:
         s = max_step()
         if s is not None and s >= target:

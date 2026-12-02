@@ -3,11 +3,17 @@
 远程：/root/JEPA/.venv/bin/python /tmp/cmp_tb.py <runA> <runB>
 例：/tmp/cmp_tb.py jepa_scratch_pairalign jepa_scratch_attn_pool
 """
-import sys, os, glob
+import argparse, os
 from tensorboard.backend.event_processing import event_accumulator
 
-RUNS = sys.argv[1], sys.argv[2]
-BASE = "/root/tf-logs"
+_ap = argparse.ArgumentParser(description="对比两个 TensorBoard run 的关键标量在相同 step 上的取值")
+_ap.add_argument("runA")
+_ap.add_argument("runB")
+_ap.add_argument("--base", default=os.environ.get("TB_LOGS_DIR", "/root/tf-logs"),
+                 help="TB 日志根目录（runA/runB 是其下子目录）；默认 $TB_LOGS_DIR 或 /root/tf-logs")
+_ns = _ap.parse_args()
+RUNS = (_ns.runA, _ns.runB)
+BASE = _ns.base
 TAGS = ["align_gauss", "align_std", "align_var", "token_rank", "token_ipr",
         "pooled_std_img", "pooled_std_txt", "z_std_img", "z_std_txt",
         "cross_cos_sim", "psi_pooled_var", "loss"]

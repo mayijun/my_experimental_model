@@ -9,6 +9,7 @@ import LeanMath.InfoTheory.Entropy
 import LeanMath.InfoTheory.InfoTheory
 import LeanMath.InfoTheory.Numeric
 import LeanMath.InfoTheory.Lossy
+import LeanMath.InfoTheory.DataProcessing
 
 -- 反塌缩：二阶族
 import LeanMath.AntiCollapse.SecondOrder.AntiCollapse
@@ -51,6 +52,8 @@ import LeanMath.Reasoning.FixedPoint
 import LeanMath.Reasoning.Semigroup
 import LeanMath.Reasoning.LoopedZReasoner
 import LeanMath.Reasoning.DiscreteOperator
+import LeanMath.Reasoning.CellBanach
+import LeanMath.Reasoning.SpectralSandwich
 import LeanMath.Reasoning.TemporalHierarchy
 import LeanMath.Reasoning.LiquidTransient
 import LeanMath.Reasoning.Curriculum

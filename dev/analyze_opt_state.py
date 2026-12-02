@@ -1,7 +1,12 @@
 """探查 optimizer param_groups 结构，找 pid->参数名映射，并按模块统计梯度二阶矩强弱。"""
-import torch, numpy as np, collections, sys
+import argparse, collections
+import numpy as np
+import torch
 
-CKPT = sys.argv[1] if len(sys.argv) > 1 else "/root/autodl-tmp/jepa_autodl/runs/jepa_scratch_pairalign.pt"
+_ap = argparse.ArgumentParser(
+    description="探查 optimizer param_groups 结构与梯度二阶矩强弱（只读；从 ckpt 的 optimizer 字段读取）")
+_ap.add_argument("checkpoint", help="checkpoint 路径（.pt，须含 optimizer 字段）")
+CKPT = _ap.parse_args().checkpoint
 ck = torch.load(CKPT, map_location="cpu", weights_only=False)
 opt = ck["optimizer"]; pgs = opt["param_groups"]; state = opt["state"]
 

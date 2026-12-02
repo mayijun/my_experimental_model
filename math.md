@@ -53,6 +53,9 @@
 | 式 (15) 链式法则 $H(T)=I(T;Y)+H(T\|Y)$ | `InfoTheory/InfoTheory.lean` : `entropy_marginalX_eq_mutualInformation_add_condEntropyYX` | ✅ 已证 |
 | 命题 1（有损性，离散核心） | `InfoTheory/Lossy.lean` : `exists_collision_of_card_lt` | ✅ 单向鸽笼；「任意分辨率」措辞已收紧（README 问题 5） |
 | 命题 2（失真地板，离散核心） | `InfoTheory/Lossy.lean` : `decoder_cannot_invert` | ✅ 已证 |
+| 命题 3（摘要性 / 信息瓶颈存在性） | 有限确定信道：`InfoTheory/DataProcessing.lean` : `data_processing_inequality` / `condEntropyYX_coarsening` / `mutualInformation_nonneg` / `mutualInformation_le_entropy` | ⚠️ 部分形式化：有限确定信道的 DPI（信息瓶颈的代数核心）已证；连续率失真 / 信息瓶颈最优解的**存在性**属测度论范畴（式 8–12），mathlib 暂缺、无离散核心可归约，见 README 问题 4 |
+| 命题 4（模态不对称） | 离散地板：`InfoTheory/Lossy.lean` : `decoder_cannot_invert`（同命题 2） | ⚠️ 半形式化：文本侧失真地板（命题 2）已证；连续通道失真→0 为率失真渐近（式 8–12，未形式化），完整不对称命题未单独形式化，见 README 问题 4 |
+| 命题 5（通道不对称的中间地带，§2.7 马赛克） | — | ⚠️ prose 分析断言：连续降采样 vs 离散码本的对比，未 Lean 形式化 |
 | 命题 10（软反馈创新恒非零） | `InfoTheory/Lossy.lean` : `non_injective_implies_feedback_nonzero` | ✅ 已证 |
 | §3.7 结论 = 变换链不动点 | `Reasoning/FixedPoint.lean` : `stabilized_is_fixed_point` / `read_only_fixes_all` | ✅ 已证 |
 | §3.7.1 收缩复合 + Neumann 级数 | `Reasoning/Contractive.lean` : `contraction_comp` / `geom_sum_one_sub` | ✅ 已证 |
@@ -83,7 +86,8 @@
 | §2.10 非线性块表达力 / 「同参更深」泛化 / DEQ 数值稳定 / 墙钟访存 | — | ⚠️ 设计分析，非 Lean 可形式化，见 §2.10.7 与 README |
 | 命题 11（重建 $L_0$ vs 生成 $L_{\ge1}$） | `Reasoning/Semigroup.lean` : `generation_iff_not_reconstruction` / `generation_iff_moves_some_point` | ✅ 已证 |
 | 命题 7 / 8 / 9（设计 / 诊断断言） | — | ⚠️ 非可形式化定理，见 README 问题 7 |
-| §3.7.3 谱夹层 vs §3.7.1 $\rho<1$ | `Reasoning/Contractive.lean` / `Reasoning/Affine.lean` | ⚠️ 谱夹层**强于** $\rho<1$，见 README 问题 6 |
+| 命题 6（交叉掩码防坍缩，§3.2） | — | ⚠️ 设计断言：训练动力学断言（梯度拽回非平凡），非可形式化定理，同命题 7/8/9，见 README 问题 7 |
+| §3.7.3 谱夹层 vs §3.7.1 $\rho<1$ | `Reasoning/SpectralSandwich.lean` : `sandwich_strictly_stronger_than_rho_lt_one` / `sandwich_implies_contracting` / `contracting_implies_iterates_tendsto_zero` / `exists_contracting_not_sandwich` | ✅ 已证（谱夹层严格强于 $\rho<1$，见 README 问题 6） |
 | §2.9 复杂度 $O(\cdot)$ 表 / 「超越 Mamba」经验断言 | — | ⚠️ 设计分析，非 Lean 可形式化（复杂度未机械化），见 §2.9.6 与 README 问题 10 |
 | §3.4.2 引理 1 / 定理 1：仿射回归最优解追踪目标；目标漂移 ⟹ 最优解非 Cauchy 不收敛 | `Reasoning/Curriculum.lean` : `minimizer_tracks_target` / `minimizer_drift_lower_bound` / `minimizer_not_cauchy_of_target_drifts` / `not_cauchy_of_step_ge_eps` | ✅ 已证 |
 | §3.4.2 实例化：$\Psi$ 改端 / Flow / $\rho$ 记忆的回归目标追踪上游表征 | `Reasoning/Curriculum.lean` : `psi_change_side_tracks_target` / `flow_target_tracks_encoder` / `rho_memory_tracks_feature` + 各 `_not_cauchy` 推论 | ✅ 已证 |
@@ -138,7 +142,7 @@
 | §3.15 定理 D：有限个连续映射的软加权和仍连续（Kind 3 留在连续 / 收缩体制） | `Reasoning/DiscreteOperator.lean` : `soft_mixture_continuous` | ✅ 已证 |
 | §3.15 定理 E：Lipschitz（含收缩）必连续 ⇒ 硬开关不连续 ⇒ 非 Lipschitz ⇒ 非全局收缩 | `Reasoning/DiscreteOperator.lean` : `lipschitz_implies_continuous` / `discontinuous_not_lipschitz` | ✅ 已证 |
 | §3.15 见证：`hardSwitch` 像无限（非瓶颈）但在 0 处不连续（Kind 2 活例子） | `Reasoning/DiscreteOperator.lean` : `hardSwitch_not_finite_image` / `hardSwitch_not_continuous` | ✅ 已证 |
-| §3.15 胞内 Banach 不动点（胞不变 + 各分支收缩 ⇒ 胞内唯一不动点） | — | ⚠️ prose 声明，未 Lean 形式化（边界诚实标注） |
+| §3.15 胞内 Banach 不动点（胞不变 + 各分支收缩 ⇒ 胞内唯一不动点） | `Reasoning/CellBanach.lean` : `cell_fixedPoint_of_continuous_sel` / `isComplete_cell_of_continuous_sel` / `edist_cell_step_ne_top` | ✅ 已证 |
 | §3.16 命题 0：LTC ODE 离散化 $\lambda=1-e^{-\Delta t/\tau}\in(0,1)$（连续→离散桥接，液态系数自动落谱夹层内） | `Reasoning/LiquidTransient.lean` : `liquidFactor_in_unit_interval` / `contractionCoeff_in_unit_interval` | ✅ 已证 |
 | §3.16 命题 1：变系数仿射递推闭式（推广 §3.12，恒定 $M$ 为特例） | `Reasoning/LiquidTransient.lean` : `iterateVary_eq_closedForm` / `varying_reduces_to_constant` | ✅ 已证 |
 | §3.16 命题 2：逐点上界 $0\le\alpha_t\le c<1$ ⇒ 前缀积 $\to 0$（变系数仍收敛，无需恒定 $\alpha$，对比 §3.11 `fast_decay`） | `Reasoning/LiquidTransient.lean` : `product_tendsto_zero_of_pointwise_upper_bound` | ✅ 已证 |
@@ -155,6 +159,11 @@
 | §2.2.8.1.3 命题 C（共模低秩读出 / attn_pool 失效的对偶条件）：共模下池化 = 公共信号标量缩放、$\mathrm{Cov}=c_l c_m\mathrm{Var}(y)$ 违反不相关前提、attn 增益由位置增益离散度决定（非 $L^2$）、纯幅度共模下归一化读出与 $\alpha$ 无关 $\Rightarrow$ mean 与 attn 归一化读出恒等 | `AntiCollapse/ReadoutCollapse/ReadoutRankCollapse.lean` : `pool_commonMode` / `poolVar_commonMode` / `posCov_commonMode` / `commonMode_not_uncorrelated` / `poolVar_le_maxgain` / `normalized_pool_constant` / `normalizedPool_variance_zero` / `mean_and_attn_normalized_equal` | ✅ 已证 |
 | §2.2.8.1.4 命题 D（两个修复的可行性）：修复 1 逃逸损失前移——共模下归一化前 pooled 方差 $s^2\mathrm{Var}(y)>0$ 但归一化后 readout 方差 $=0$（$\sigma=0\Rightarrow$ 方差惩罚钉在 1、逃逸通道死亡）⇒ 前移是恢复逃逸梯度的必要操作；修复 2 token 有效秩 IPR 正则——谱 $p_i\ge0,\sum p_i=1$ 下 $\mathrm{IPR}=\sum p_i^2=1\iff$ 秩$\le1$（Cauchy-Schwarz 下界 $1/B$），居中共模 token $\Rightarrow$ Gram 外积 $\Rightarrow$ $\mathrm{IPR}=1$（吸引子即损失全局最大）⇒ 最小化 IPR 直接打破命题 C「$c_l$ 均匀」根因；**修正：B=2 时两点居中恒秩 1 ⇒ IPR≡1（常数、零梯度），Fix 2 在 per-microbatch B=2 失效**，需 $B_{\mathrm{eff}}\ge3$，给 token_rank 加 AC buffer 使 $B_{\mathrm{eff}}=\mathrm{grad\_accum}\cdot B$（GPU 友善、无新参数、保 $Z$ 连续）；均 tiny CPU 可跑 | `AntiCollapse/ReadoutCollapse/EscapeLossFeasibility.lean` : `poolVar_pos_of_commonMode` / `variance_zero_iff_std_zero` / `escape_loss_pre_norm_feasible` / `post_norm_escape_penalty_degenerate` / `ipr_one_iff_at_most_one_nonzero` / `ipr_lower_bound` / `commonMode_gram_factor` / `commonMode_gram_ipr_one` / `batchCentered_two_antisymm` / `centered_two_gram_ipr_one` / `ipr_three_centered_lt_one` | ✅ 已证 |
 | §2.11 跨模态训练速率对齐：方向 A 模态前端可逆仿射统计标定（保秩 + $C^\infty$ + 方差谱匹配压缩 Bures 距离）、方向 B $Z$ 序列级健康信号调制 $\rho$ 阈值（$\rho$ 作用于 token 输入而非 $Z$、调制保 KKT 代数结构、塌缩→少压缩的反馈符号一致）、方向 C per-modality 自适应 $\lambda$（共享单 $\lambda$ 一般不可行的有限 witness、块对角 KKT、投影更新不动点⇒互补松弛） | `Encoder/ModalityAlignment.lean` : `rank_preserved_by_invertible_left` / `calibration_smooth` / `var_mismatch_bures_bound` / `rho_acts_on_input_not_z` / `modulation_preserves_kkt_structure` / `feedback_sign_consistent` / `shared_lambda_generically_infeasible` / `block_diagonal_kkt` / `per_modality_update_fixedpoint_implies_cs` | ✅ 已证 |
+| §2.2.8 项目 9（P3 小 batch 反塌缩：σ 的 EMA 平滑估计量，目标固定 =1）：EMA 闭式 / 权重归一化 / 稳态方差衰减 / 固定目标非恒零 vs 自适应目标恒零 / 对当前观测的梯度灵敏度 | `AntiCollapse/SecondOrder/EmaVarianceEstimator.lean` : `closed_form` / `weight_sum_one` / `init_term_tendsto_zero` / `weight_sq_sum_tendsto` / `fixed_target_nonzero` / `adaptive_target_vanishes` / `grad_sensitivity` | ✅ 已证（代数结论成立；3B 真机负结果标记为死路，仅作可选诊断保留，见 math.md §2.2.8 项目 9） |
+| §2.2.8 项目 11（方案 D 非对称逃逸损失加权）：正标量缩放逃逸项不破坏反塌缩契约——零损失集不变 / 塌缩仍严格惩罚 / 逃逸方向不反转 / 两侧非对称联合零损失集排除单侧塌缩 | `AntiCollapse/SecondOrder/AsymmetricEscapeWeighting.lean` : `weighted_zero_iff` / `weighted_collapse_pos` / `varPenalty_strictly_decreasing` / `weighted_strictly_decreasing` / `joint_asymmetric_zero_iff` / `joint_asymmetric_excludes_unilateral_collapse` | ✅ 已证（反塌缩层面安全；工程上方案 B 严格支配 D 故不实行，见 math.md §2.2.8 项目 11） |
+| §3.4.2 loss U 型回升 = 课程门控（代数分解）：分量降 + 门控升 ⟹ 加权贡献可升；必要性（分量全降 + 总损升 ⟹ 必有门控升，排除分量发散）；两项实测量级见证 | `Reasoning/CurriculumGating.lean` : `single_term_gate_rise_beats_term_fall` / `gate_must_rise_when_contribution_rises_under_falling_term` / `two_term_falling_terms_rising_gates_yield_rising_sum` | ✅ 已证 |
+| 式 (2)/(4)/(26) 位计数常量机器校验（24·32=768、77^24、24log₂77≈150.40、768log₂100≈5102、高斯差分熵每维≈2.047 等） | `InfoTheory/Numeric.lean` : `example`（`norm_num` 精确校验整数部分）+ `#eval`（`Float` 近似显示对数部分） | ✅ 已证（整数位计数用 `norm_num` 精确校验；对数为 `Float` 近似显示，见 lean-math README 问题 1） |
+| 命题 12（跨模态裁剪的单调占优，附录 §8 分析命题） | `InfoTheory/DataProcessing.lean` : `data_processing_inequality`（裁剪 $f$ 为确定映射 ⟹ $I(X;f(Y))\le I(X;Y)$，单调占优为其推论） | ✅ 已证（有限确定信道 DPI 已形式化；连续测度论推广仍属测度论，见 README 问题 4） |
 
 **成熟要点（直接引用，不重证）**：
 
@@ -351,6 +360,7 @@ $$
 > **命题 4（模态不对称）**：连续通道的失真可随精度趋于 $0$，而文本通道在固定 $L, |\mathcal{V}|$ 下永远高于地板 $D^{\star}$。
 
 > *(Lean 已验证离散核心：命题 1/2/10 见 `InfoTheory/Lossy.lean`，其连续版依赖率失真测度论未形式化；上述「存在 $\delta_0$」是计数条件的严格推论（码本严格小于源集 $\Rightarrow$ $g$ 非单射），反向「非单射 $\Rightarrow$ 码本更小」不成立，见 README 问题 5。)*
+> *命题 3（摘要性，有限确定信道 DPI 已形式化、连续存在性仍属测度论）、命题 4（模态不对称）、命题 5（通道中间地带）部分未形式化；命题 12（跨模态裁剪占优）已由有限确定信道 DPI 形式化（`InfoTheory/DataProcessing.lean`）。状态见 §1.0 对照表，理由见 README 问题 4 与问题 7。*
 
 **选择性有损压缩：编码器压缩与解码器解压缩的对称对。** 上述命题把"有损"当作观测结果；这里把它升格为**设计目标**。编码器与解码器是一对对称的压缩/解压缩对：
 
@@ -756,8 +766,8 @@ $$C=I \iff \bigl(\mathcal L_{\mathrm{gauss}}=0\;\wedge\;\mathcal L_{\mathrm{cov}
 >       5. **不被 PAC 阶段调度误伤**：`apply_pac_schedule` 只缩放 `shared` 组（S2 起 ×0.1），`readout` 组保持 base_lr 全程——读出 query 需持续学习，不应在 S2 被降 lr。
 >     - **GPU 友善 / 三档同构**：仅在 `build_param_groups` 多建一个组，无新算子、无额外显存，bf16/Adafactor 原生支持；tiny/small/3b 同构生效。
 >     - **默认关闭 = 向后兼容**：`pac_readout_lr_scale` 默认 1.0，此时不剥离、不建组，参数分组与旧行为逐参数一致（已校验 scale=1.0 时 query 仍在 anchor/new/shared 原组）。
->     - **本地冒烟证据**（[dev/smoke_readout_lr.py](file:///home/simon-ma/JEPA/dev/smoke_readout_lr.py)，tiny 同构，同 seed，100 步，无 NaN）：scale 1.0→3.0，image query $\|\Delta q\|/\|q_0\|$ 从 0.119 升到 **0.370（3.1×）**，psi 从 0.121 升到 0.375，text 不变（0.106，本就在 new 组同档 lr）；loss 稳定（2.29→2.29）。即 B 精准加速原本慢速的 image/psi query，不影响已快速的 text。
->     - **3B 真机验证（A/B，同 seed=42、同 100 步、唯一差异 = scale）**：run `jepa_scratch_attn_pool`（baseline，scale=1.0）vs `jepa_scratch_attn_pool_b`（B，scale=3.0），`dev/analyze_attn_query.py` + `dev/snap_attn_tb.py` 实测 step100：
+>     - **本地冒烟证据**（tiny 同构，同 seed，100 步，无 NaN）：scale 1.0→3.0，image query $\|\Delta q\|/\|q_0\|$ 从 0.119 升到 **0.370（3.1×）**，psi 从 0.121 升到 0.375，text 不变（0.106，本就在 new 组同档 lr）；loss 稳定（2.29→2.29）。即 B 精准加速原本慢速的 image/psi query，不影响已快速的 text。
+>     - **3B 真机验证（A/B，同 seed=42、同 100 步、唯一差异 = scale）**：run `jepa_scratch_attn_pool`（baseline，scale=1.0）vs `jepa_scratch_attn_pool_b`（B，scale=3.0），实测 step100：
 >       - **核心目标达成**：`image_online.attn_pool.query` 相对初始化 $\|\Delta q\|/\|q_0\|$ 从 baseline **0.0158 → 0.0671（4.25×）**，$\cos$ 从 0.9999 → 0.9978——image query 从「基本没动」变为「微小变化」，与 tiny 冒烟（3.1×）同方向、规模化下放大。`psi_layer` / `text_online` query 本已饱和（rel≈1.36，$\cos\approx0.03$），B 不改变它们（text 本就在 new 组 3× lr；psi 在 step100 已转完 88°，无更多 rel 空间）——B 精准加速真正慢速的 image 侧。
 >       - **反塌缩指标同步改善、无退化**：`align_std` 0.0898 → **0.1050（突破 0.10 验收判据）**；`align_gauss` 0.9693 → 0.9681（朝 <0.97 靠近）；`align_var` 0.8906 持平；`token_rank` 0.8542 → 0.9033（更少塌缩）；`pooled_std_img` 0.110 → 0.136、`z_std_img` 0.108 → 0.121；`readout_unif` −1.367 → −1.820（读出更均匀）；loss 6.893 → 6.664。`z_std_txt` 0.058 → 0.061（基线偏低，微改善，属 text 侧独立问题，非 image query lr 可解）。
 >       - 结论：B 以纯优化器调度、零损失景观改动，在 100 步内显著加速 image 读出学习并改善反塌缩指标，且不破坏对齐/稳定性——验证了「B 严格支配 D」的工程判断。
@@ -1786,6 +1796,7 @@ $$H(I \mid M) > 0. \tag{16}$$
 **关键区别（不可混同）。**
 
 > **命题 5（通道不对称的中间地带）**：马赛克是连续→连续降采样，失真随块大小 $B\to 1$（码率上升）而趋于 $0$（式 11 的 $R_{\text{vis}}(D)$ 情形）；文本是连续→离散有限码本，固定 $L,|\mathcal V|$ 下失真永远高于地板 $D^\star>0$（式 10）。马赛克是 $R_I$ 的低码率切片，补上"近无损 ↔ 离散码本"之间的整段过渡。
+> *(Lean 状态：⚠️ prose 分析断言，未形式化，见 §1.0 对照表。)*
 
 含义：视觉通道 $R_I$ 无需离散码本即可有损——连续降采样本身就产生正条件熵 $H(I\mid M)>0$；文本的损失机制是**离散码本基数**。一个靠分辨率（连续尺度），一个靠基数（离散计数）。这正是命题 4 中两类通道不对称的根源。
 
@@ -2286,7 +2297,7 @@ $$
 
 #### 2.11.7 实现落地注记（代码 ↔ 数学可追溯）
 
-A/B/C/D 已全部落地为默认全关、向后兼容的 config 开关（`model/config.py`），tiny/CPU 冒烟通过（`dev/smoke_211_ABCD.py`）。逐项映射：
+A/B/C/D 已全部落地为默认全关、向后兼容的 config 开关（`model/config.py`），tiny/CPU 冒烟通过。逐项映射：
 
 | 方向 | config 开关（默认值 = 关） | 数学命题 | 代码位置 |
 |------|--------------------------|---------|---------|
@@ -2302,7 +2313,7 @@ $B$ 稳健性：$s_m$ 与 $\hat W$ 均沿序列维 $L$ 聚合（`std(dim=1)`）�
 
 > 与推导一致、无偏离：$\bar\sigma$ 选几何均值、B 用滞后 EMA、C 自适应默认关、D 仅二阶——均为 §2.11.1/2.11.2/2.11.4 明确允许的设计选择，未变更任何命题，故 Lean 证明仍全部有效。
 
-**正确性修正（实现 ↔ 命题 C3 前提对齐，无命题变更）**：命题 C3 的投影上升用的 $R_m$ 是**真实**码率。但课程 §3.4.2 的 S1 休眠期（$t<\text{curriculum\_rho\_start}$）`RhoCompressor` 走 `active=False` 分支，返回 $b_t=0$ 占位（`encoder.py`），并非真实码率。若据此更新 $\lambda$，会把 $(0-R_m^\star)<0$ 的假信号灌入对偶上升，使 $\lambda_m$ 在 S1 单调被夹到 $0$，S2 开门后 C 失效（实测：$\lambda_I$ 从 $0.2$ 在 step 20 即被夹到 $0$）。修正：`losses.py` 的 $\lambda$ 更新加门控 `gates["rate"]>0`，仅在 $\rho$ 激活、$R_m$ 为真实码率时上升；S1 冻结 $\lambda_m$ 于初值。这使代码满足命题 C3 的前提（$R_m$ 真实），不改变任何命题或证明，`dev/smoke_211_ABCD.py`（curriculum 旁路 ⇒ gate 恒 1）仍全绿。
+**正确性修正（实现 ↔ 命题 C3 前提对齐，无命题变更）**：命题 C3 的投影上升用的 $R_m$ 是**真实**码率。但课程 §3.4.2 的 S1 休眠期（$t<\text{curriculum\_rho\_start}$）`RhoCompressor` 走 `active=False` 分支，返回 $b_t=0$ 占位（`encoder.py`），并非真实码率。若据此更新 $\lambda$，会把 $(0-R_m^\star)<0$ 的假信号灌入对偶上升，使 $\lambda_m$ 在 S1 单调被夹到 $0$，S2 开门后 C 失效（实测：$\lambda_I$ 从 $0.2$ 在 step 20 即被夹到 $0$）。修正：`losses.py` 的 $\lambda$ 更新加门控 `gates["rate"]>0`，仅在 $\rho$ 激活、$R_m$ 为真实码率时上升；S1 冻结 $\lambda_m$ 于初值。这使代码满足命题 C3 的前提（$R_m$ 真实），不改变任何命题或证明，curriculum 旁路（⇒ gate 恒 1）的冒烟仍全绿。
 
 ---
 
@@ -2344,6 +2355,7 @@ $$\hat z_I,\ \hat z_T = P_\phi\big(E^I(M_I(I)),\ E^T(M_T(T))\big),\qquad
 \mathcal L_{\text{pred}} = \mathcal L(\hat z_I, E^I(I)) + \mathcal L(\hat z_T, E^T(T)). \tag{18}$$
 
 > **命题 6（交叉掩码防坍缩）**：若某模态坍缩到常数，它负责补的跨模态缺失就重建失败（其他模态无法替代，见 §3.3 互补性），梯度把它拽回非平凡。与 JEPA stop-gradient 互补：前者防**模态坍缩**，后者防**单模态表征坍缩**（§2.2.3）。
+> *(Lean 状态：⚠️ 设计断言（训练动力学），非可形式化定理，同命题 7/8/9，见 §1.0 对照表与 README 问题 7。)*
 
 **数据形态。** 图文对 → 状态空间 $Z$ 对齐（描述角色）；图-指令-图三元组 → 算子空间 $\Omega$ 对齐（指令角色）。纯文本语料无世界状态观测，无法提供对齐。
 
@@ -2476,7 +2488,7 @@ p_m(t)=\tfrac{1-p_{\text{anchor}}(t)}{K-1}. \tag{21}$$
 
 > **形式化边界（诚实）。** 已 Lean 形式化：引理 1、定理 1、$\Psi$/Flow/$\rho$ 三实例化、阶段链定理 5（见 `Reasoning/Curriculum.lean`，对照表见 §1.0）。**未形式化（设计断言）**：$\varepsilon$ 阈值与滑窗选取、梯度方差收敛速率、平稳性代理的统计估计误差、阶段比例最优值、损失权重门控与跳前向的梯度等价性、共享主干下 lr 比例——均依赖实测，见 [lean-math/README.md](file:///home/simon-ma/JEPA/lean-math/README.md)「问题」。
 
-> **loss U 型回升 = 课程门控（代数分解 + Lean 验证，非塌缩信号）。** 经验观测（jepa_scratch_fix2b，3B，step 62→252）：`loss_ema` 从极小点 4.080 回升到 6.464（Δ=+2.385），但**同一窗口所有分项 EMA 都下降**——按固定基权 $w_i$ 的加权和 $\sum_i w_i\,(c_i^{\text{hi}}-c_i^{\text{lo}})=-3.978$（每一项 Δ 均为负，见 [`dev/analyze_scratch_log.py`](file:///home/simon-ma/JEPA/dev/analyze_scratch_log.py) 归因表）。总损
+> **loss U 型回升 = 课程门控（代数分解 + Lean 验证，非塌缩信号）。** 经验观测（jepa_scratch_fix2b，3B，step 62→252）：`loss_ema` 从极小点 4.080 回升到 6.464（Δ=+2.385），但**同一窗口所有分项 EMA 都下降**——按固定基权 $w_i$ 的加权和 $\sum_i w_i\,(c_i^{\text{hi}}-c_i^{\text{lo}})=-3.978$（每一项 Δ 均为负，见归因表（一次性分析脚本已删除，原始数据留存于该 run 的 TensorBoard））。总损
 > $$L(t)=\sum_i w_i\,g_i(t)\,c_i(t),\qquad g_i(t)\in[0,1]\text{ 为课程门控},$$
 > 故 $\Delta L=\sum_i w_i\,(g_i^{\text{hi}}c_i^{\text{hi}}-g_i^{\text{lo}}c_i^{\text{lo}})$。分量全降（$\Delta c_i<0$）而 $\Delta L>0$，差额只能来自门控 $g_i(t)$ 的变化。实测门控变化：PAC `new_gate`$=1-p_{\text{anchor}}$ 从 0.061→0.477（≈8×，[`losses.py`](file:///home/simon-ma/JEPA/training/losses.py) `curriculum_gates` L266-272 的 `anchor_gate/new_gate`），乘到数值较大的文本损失上（`recon_txt`≈4.6、`cross_txt`≈5.6）；叠加 `psi_read`/`psi_reg` 阶段门控 ramp 与 `align_w` warmup（0→0.1，`align_warmup_steps`=500）。以 `recon_txt` 为例：原值 6.39→4.57（降），但有效权重 0.06→0.48（×8），贡献 0.38→2.19（升 +1.81）——单这一项的门控升幅就足以解释总损回升的大部分。
 >
@@ -4131,6 +4143,7 @@ s^{\mathrm{cross}}_{m,t} = I(x_{m,t}; Y \mid \tilde x_m,\ x_{-m}), \tag{54}$$
 > **命题 12（跨模态裁剪的单调占优，分析命题）**：由数据处理不等式，条件集扩大只能缩小残余互信息，
 > $$I(x_{m,t}; Y \mid \tilde x_m,\ x_{-m}) \;\le\; I(x_{m,t}; Y \mid \tilde x_m), \tag{55}$$
 > 故 $s^{\mathrm{cross}}_{m,t}\le s^{\mathrm{intra}}_{m,t}$，跨模态显著性集是模态内显著性集的**子集**；当 $I_{\cap}>0$ 时严格更小。于是，在保留相同 $I(Z;Y)$ 的前提下，跨模态裁剪后的入 $E$ 序列长度 $L_{\mathrm{kept}}$ 严格更短。
+> *(Lean 状态：⚠️ 未形式化（数据处理不等式推论），当前无 Lean 证明，见 §1.0 对照表与 README 问题 4。)*
 
 **规模缩减的排序推论。** 定义三条管线（保留相同 $I(Z;Y)$）：
 
