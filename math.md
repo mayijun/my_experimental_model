@@ -1278,11 +1278,11 @@ $L_\rho$ 只依赖一个 $d\times d$ 经验协方差矩阵的特征值谱：每 
 - **反塌缩零集契约不变**：对任意可对角化协方差（token Z 协方差对称半正定 → 由实谱定理恒可对角化），`spectralPenalty=0 ⟺ gauss=0 ∧ cov=0 ⟺ C=I`（Lean `spectral_contract_transfers_to_backbone`，空间无关）→ 下放到 backbone 不改变零集，token 空间 `var/cov` 被统一并严格加强；
 - **小 batch 友善 / 增量训练**：复用 M̄（B_eff 累积），不归一化统计不依赖单步全量数据；window 每 step 重置、ema 跨 step 持久 → 增量训练友好，无「全量一次性」假设。
 
-**6. GPU 友善 / 三档同构。** 每模态每 step 一次 `eigvalsh`（d×d，token d=768 ~ms；bf16→fp32 已在 `spectral_from_moments` 处理），batch 完全并行、无跨样本串行。tiny / small / large 共用同一实现，仅 config 切换。新增 `token_spectral_weight`（默认 0.0 关闭 → 向后逐字兼容），作为 token `var/cov` 的**并行 A/B 项**，不删除旧项。是否用谱势**替代** token `var/cov`（以及 align 空间的 `var/gauss/cov`）留待长程 A/B 验证逃逸速率与下游效果后再定（与 §2.2.10.5 的下一步同口径）。
+**6. GPU 友善 / 三档同构。** 每模态每 step 一次 `eigvalsh`（d×d，token d=768 ~ms；bf16→fp32 已在 `spectral_from_moments` 处理），batch 完全并行、无跨样本串行。tiny / small / large 共用同一实现，仅 config 切换。`token_spectral_weight` 现已默认 0.3 开启，并在 §2.2.10.7 中**替代**了 token `var/cov`（align 空间同步删 `align_gauss`/`align_cov`/`align_ema_var`，由谱势统一承担二阶）；长程 A/B 仍待规模化验证逃逸速率与下游效果。
 
-##### 2.2.10.7 精简：谱势族统一反塌缩能力——等价项删除与架构简化（推导，2026-12-03，未实施）
+##### 2.2.10.7 精简：谱势族统一反塌缩能力——等价项删除与架构简化（已实施，2026-12-03）
 
-> **【状态 · 纯推导，不实施】** 谱势族（§2.2.10）已分别在 align 投影空间（`align_spectral`，`spectral_weight` 默认 0.3 开）与 token Z 空间（`token_spectral`，`token_spectral_weight` 默认 0.0 关，A/B 中）落地。Lean 已证它与现行二阶项存在零集等价 / 蕴含关系（§2.2.11.2）。本节推导：在投影空间与 token 空间删除谱势族可**等价替代**的反塌缩项，使两空间反塌缩能力统一；评估架构精简空间；并按用户约束过滤「不下放到 backbone」的等价候选。**只推导，不写代码**；所有删除决策以「零集被谱势等价或蕴含 ∧ 逃逸能力不丢失」为判据，经验敏感性显式标注为条件，不强行精简。
+> **【状态 · 已实施（第一阶段），2026-12-03】** 谱势族（§2.2.10）已在 align 投影空间（`align_spectral`，`spectral_weight` 默认 0.3 开）与 token Z 空间（`token_spectral`，`token_spectral_weight` 默认 0.3 开）落地。Lean 已证它与现行二阶项存在零集等价 / 蕴含关系（§2.2.11.2）。本节先推导再实施：在投影空间与 token 空间删除谱势族可**等价替代**的反塌缩项，使两空间反塌缩能力统一，并评估架构精简空间。所有删除决策以「零集被谱势等价或蕴含 ∧ 逃逸能力不丢失」为判据；`escape_loss` 按用户决策**保留**作 onset 放大器（非数学必需，待长程 A/B 再议）。已删项：align 空间 `align_gauss`/`align_cov`/`align_ema_var`；token 空间 `var`/`cov`/`token_rank`；对应 config 旋钮与 CLI 已移除，诊断标量（var/cov/gauss/cov 原始值）保留仅作监控。否定即停止（门禁第 5 条）仍适用。
 
 **判据。** 一项反塌缩损失 $L_X$ 可被谱势 $L_\rho$ 等价删除，当且仅当同时满足：
 
@@ -1290,7 +1290,7 @@ $L_\rho$ 只依赖一个 $d\times d$ 经验协方差矩阵的特征值谱：每 
 2. **逃逸能力不丢失**：在塌缩点 $C=0$（$\lambda_i=\sigma_j=0$），$L_X$ 提供的非零逃逸梯度必须已由 $L_\rho$ 提供。谱高斯 $\rho=(\lambda-1)^2$ 在 $\lambda=0$ 处 $\partial\rho/\partial\lambda=-2\ne0$（Lean `gaussSpectralρ_hasDerivAt_collapse`），故谱势天然具备非零逃逸——凡被删项的逃逸梯度若**消失**（如 gauss $G'(0)=0$、`gaussPenalty_hasDerivAt_collapse`）则其逃逸作用本就无效，删除无损失；若被删项逃逸梯度非零（如 var/escape hinge $G'(0)=-1$，`varPenalty_deriv_at_collapse`），则谱势的非零逃逸与之**相当**（单位权重逃逸强度属经验标定，不是数学等价的障碍）。
 3. **工程特性不算独立数学能力**：被删项若有「健康点惰性」（$\sigma\ge\tau$ 时恒 0）或 onset 门控放大，这些是加权调度手段，可由谱势权重 / 同一 onset 门控（`adapt_gate` $\lambda_m$）替代，不构成保留它的数学理由——但替代效果需经验验证（见 escape 的条件裁决）。
 
-**等价项清单（投影 align 空间）。** 当前默认开：`align_gauss`(0.3) + `align_cov`(0.3) + `align_spectral`(0.3) + `escape_loss`(0.5) + `align_higher`(0.1) + `align_unif`(0.1)；默认关：`align_ema_var`(0.0)。
+**等价项清单（投影 align 空间）。** 实施前默认开：`align_gauss`(0.3) + `align_cov`(0.3) + `align_spectral`(0.3) + `escape_loss`(0.5) + `align_higher`(0.1) + `align_unif`(0.1)；默认关：`align_ema_var`(0.0)。**已实施删除** `align_gauss`/`align_cov`/`align_ema_var`；当前默认保留 `align_spectral`(0.3) + `escape_loss`(0.5) + `align_higher`(0.1) + `align_unif`(0.1)。
 
 | 项 | 零集关系（Lean 依据） | 逃逸梯度 | 裁决 |
 |---|---|---|---|
@@ -1313,7 +1313,7 @@ $L_\rho$ 只依赖一个 $d\times d$ 经验协方差矩阵的特征值谱：每 
 
 > **对 §2.2.8 冗余性结论的更新。** §2.2.8「不可过度简化」断言 `align_cov` 与 `align_gauss`「必须保留」——那是在谱势族引入之前。`spectralPenalty_zero_iff_gauss_cov_zero` 证明 gauss∧cov 的联合零集**恰好等于**谱势零集 $\{C=I\}$，且谱势逃逸梯度严格更强（gauss/cov 在塌缩点梯度都消失，谱势不消失）。故该断言被本节**取代**：gauss 与 cov 可安全删除，由谱势统一承担。§2.2.8 的 caveat（gauss 梯度消失 ⇒ 需 var/escape 提供逃逸）正是谱势要解决的问题——谱势引入后，caveat 的前提（唯一的二阶对角项是梯度消失的 gauss）不再成立。注意这**不**推翻 §2.2.8 其余结论（readout_unif、attn_pool 等与谱势正交的修复仍有效）。
 
-**等价项清单（token Z 空间）。** 当前默认开：`var`(0.1) + `cov`(0.1) + `score_anchor`(0.1，已作用于 `img_tokens`/`txt_tokens`)；默认关：`token_spectral`(0.0) + `token_rank`(0.0)。
+**等价项清单（token Z 空间）。** 实施前默认开：`var`(0.1) + `cov`(0.1) + `score_anchor`(0.1，已作用于 `img_tokens`/`txt_tokens`)；默认关：`token_spectral`(0.0) + `token_rank`(0.0)。**已实施删除** `var`/`cov`/`token_rank`，开启 `token_spectral`（默认 0.3）；当前默认保留 `token_spectral`(0.3) + `score_anchor`(0.1) 补盲区 2。
 
 | 项 | 零集关系（Lean 依据） | 逃逸梯度 | 裁决 |
 |---|---|---|---|
@@ -1336,7 +1336,7 @@ token 空间删除 `var/cov` 的**契约变化（必须显式标注，不是单�
 | 全分布 score 锚（→ $\mathcal N(0,I)$） | 盲区 2（跨维联合高阶 / copula） | ⚠️ 无（经 Z→token 间接） | ✅ `score_anchor` | 正交（不可替代） |
 | Gram 均匀性 | 盲区 4（样本间几何 / 模态） | ✅ `align_unif` / `readout_unif` | ⚠️ 缺（A3 待落地） | 正交（不可替代） |
 | ~~gauss~~ / ~~cov~~ / ~~var~~ | （二阶，被谱势覆盖） | 删 gauss / cov | 删 var / cov | **等价（删除）** |
-| ~~escape_loss~~ | （二阶方差 hinge，被谱势严格覆盖） | **条件删**（A/B 后定） | — | 严格蕴含（条件删） |
+| `escape_loss` | （二阶方差 hinge，被谱势严格覆盖） | ✅ **保留**（用户决策：onset 放大器） | — | 严格蕴含（非数学必需，待 A/B 再议） |
 | 算子谱夹层 $L_{\text{spec}}$ | 算子骨架塌缩（轴 A2 区间目标） | — | ✅ `ssm_spec`（SSM 层内） | 正交（不同对象） |
 | 冻结锚点 / Gram / readout 配对 | 静态 / 语义塌缩（轴 A4） | ✅ `cls_readout` / `gram_anchor` / `pair_readout` | — | 正交（不同对象） |
 
@@ -1350,7 +1350,15 @@ token 空间删除 `var/cov` 的**契约变化（必须显式标注，不是单�
 4. **梯度量级重标定（实施前必做，非数学障碍）**。删除项的损失贡献须由谱势权重补偿，避免反塌缩总梯度骤降被对齐项主导（1560× 陷阱的镜像风险）。以冒烟 step1 实测量级为基准：
    - **align**：删 `align_gauss`（$0.3\times0.976=0.293$）+ `align_cov`（$0.3\times0.010=0.003$），保留 `align_spectral`（$0.3\times0.979=0.294$）→ **量级几乎逐字相等**（spectral 恰好替代 gauss，cov 贡献可忽略），`spectral_weight` 无需大幅调整；
    - **token**：删 `var`（$0.1\times0.546=0.055$）+ `cov`（$0.1\times4.466=0.447$）$=0.501$；`token_spectral`@0.3 $=0.3\times1.139=0.342$ → 少约 32%。为保持反塌缩总强度，`token_spectral_weight` 应标定到约 0.44（$0.44\times1.139\approx0.501$）；或接受略低强度（谱势单位权重逃逸效率更高，可能无需满补偿）——这是 A/B 标定项。
-5. **`escape_loss` 条件删除后的 onset 去向**。若 escape 删除，`adapt_gate` 的 $\lambda_m$ onset 放大直接作用于 `spectral`（已在 `adapt_avg` 集合），即 onset 塌缩时放大谱势权重——与 escape 的 onset 放大同语义，且谱势放大有效（$G'(0)\ne0$）而 gauss 放大无效。这反而**简化** onset 机制：只需一个 onset 放大目标（谱势），不再需要 escape 单独通道。
+5. **`escape_loss` 条件删除后的 onset 去向**。若 escape 删除，`adapt_gate` 的 $\lambda_m$ onset 放大直接作用于 `spectral`（已在 `adapt_avg` 集合），即 onset 塌缩时放大谱势权重——与 escape 的 onset 放大同语义，且谱势放大有效（$G'(0)\ne0$）而 gauss 放大无效。这反而**简化** onset 机制：只需一个 onset 放大目标（谱势），不再需要 escape 单独通道（escape 保留，此项暂未触发）。
+
+**实施记录（2026-12-03，第一阶段）。** 已落地：
+- **config 旋钮**：删除 `var_weight`/`cov_weight`/`align_cov_weight`/`align_gauss_weight`/`align_ema_weight`/`align_ema_alpha`/`token_rank_weight`（[config.py](file:///home/simon-ma/JEPA/model/config.py)）；`token_spectral_weight` 默认 0.0→0.3（与 `spectral_weight` 统一）；`escape_loss_weight` 保留默认 0.5。
+- **损失组装**（[losses.py](file:///home/simon-ma/JEPA/training/losses.py)）：`total` 移除被删 6 项（var/cov/align_cov/align_gauss/align_ema_var/token_rank），保留 `align_spectral`/`token_spectral`/`escape_loss`/`align_higher`/`ssm_spec` 及正交项；原始矩→标量的诊断计算保留（不计入 loss，仅 TB 监控与 dev 探针）。
+- **CLI / 启动脚本**（[train.py](file:///home/simon-ma/JEPA/training/train.py)、[train_on_AutoDL.py](file:///home/simon-ma/JEPA/scripts/train_on_AutoDL.py)）：移除对应 argparse 与传参；AutoDL 默认 argv 去掉硬编码 `--align-gauss-weight 0.3`（由谱势默认 gauss/0.3 顶替）。
+- **联合零集不变**（M5 单调子集，门禁第 4 条）：删去一项不改变其余项联合零集；`token_spectral` 默认开启后其零集 $\{C=I\}$ 严格蕴含被删 var/cov 零集，检出能力不降反升。
+- **量级重标定**：选 `token_spectral_weight=0.3`（统一原则默认）而非 step-1 满补偿的 ~0.44；tiny 冒烟（替代）确认 0.3 下 loss 下降、无 NaN、`token_spectral` 收敛，~0.44 留作规模化 A/B 的可选上调。
+- **未触发**：escape 条件删除（门禁第 3 条，用户决策保留）、`token_higher`/`token_unif` 落地（A1/A3 正交补盲，留后续）。
 
 **不可精简（防误删）。** 以下与谱势正交或作用对象不同，**不得**因「统一」删除：
 - `align_higher` /（待落地）`token_higher`：盲区 1，Lean 已证谱势不可替代；
@@ -1375,7 +1383,7 @@ token 空间删除 `var/cov` 的**契约变化（必须显式标注，不是单�
 4. **删除前对齐**：每步删除更新本节并记录「删除后联合零集不变」——M5 有限族的单调子集性质（删去一项，其余项联合零集不变或更小，`a4_family_zero_iff` / `m5_family_zero_iff` 的推论，数学上平凡无需新证明，但须在 math.md 留痕，确保与代码不脱节）；
 5. **否定即停止**：若任一步 A/B 显示塌缩复发或下游退化，回退该删除项，不强行精简。
 
-**诚实边界。** 本节推导的是「零集 + 逃逸能力」层面的等价性，这是反塌缩的充分判据，但不是训练动力学的全部。删除后是否引入新优化困难（如谱势在非塌缩鞍点的梯度方向与对齐冲突、双边约束是否过强抑制有用的 $\sigma>1$ 方向）属经验问题，必须 A/B 验证。§2.2.8 的历史教训（多次看似安全的删减导致规模化塌缩复发，项目 8/9/10 死路）要求：**精简必须分步、每步有真机验证，不得一次性全删**。本节不实施、只给出推导与门禁，待经验证据齐备后再执行删除。
+**诚实边界。** 本节推导的是「零集 + 逃逸能力」层面的等价性，这是反塌缩的充分判据，但不是训练动力学的全部。删除后是否引入新优化困难（如谱势在非塌缩鞍点的梯度方向与对齐冲突、双边约束是否过强抑制有用的 $\sigma>1$ 方向）属经验问题，必须 A/B 验证。§2.2.8 的历史教训（多次看似安全的删减导致规模化塌缩复发，项目 8/9/10 死路）要求：**精简必须分步、每步有真机验证，不得一次性全删**。本节已实施第一阶段（无经验条件的等价项：gauss/cov/var/cov/ema_var/token_rank），`escape_loss` 按用户决策保留；escape 条件删除（门禁第 3 条）与 A1/A3 正交补盲待长程 A/B 与规模化验证，仍分步执行、否定即停止（门禁第 5 条）。
 
 #### 2.2.11 反塌缩机制的分类、可替代性边界与更一般机制：广义谱势族（GSP）
 
@@ -1674,6 +1682,8 @@ $$\mathbb E_{z,z'}[(z^\top z')^r]=\sum_{j_1,\dots,j_r}\bigl(\mathbb E[z_{j_1}\cd
 - **已可用**：`score_anchor`（EBReg，§2.2.9）把 $Z$ 推向解析固定目标 $\mathcal N(0,I)$（score $=-z$），不依赖批统计、也不依赖累积核统计，$B=1$ 有效、塌缩处逃逸梯度非零（`collapse_score_anchor_pos_of_ne_zero`），且现已全程开启（`score_anchor_start` 默认 0.0，与课程阶段解耦，见 [losses.py](file:///home/simon-ma/JEPA/training/losses.py) `curriculum_stage`）。这是当前 S1 最稳健的全分布兜底。
 - **若要核机制进 S1**：需扩展 $\bar M$ 存**随机傅里叶特征（RFF）均值** $\bar\phi=\frac{1}{n}\sum_i\phi(z_i)$（$\phi$ 为 $k$ 的 RFF 映射，固定维 $m$），目标 $\mathbb E_{z\sim\mathcal N(0,I)}[\phi(z)]$ 解析可算；$\bar\phi$ 跨 step 可累积、小 batch 友好。但这是**新存储结构**（既非 $(n,\mu,C)$ 也非边际高阶矩），需新推导（RFF 近似误差界、与 §2.6 $Z$ 连续性契约、小 batch 累积稳定性）+ Lean 验证，目前未做——按 AGENTS.md 门禁，落地前必须先补推导与证明，否定即停止。
 
+> **空间相对性补注（2026-12-03）**：本节「核机制在 S1 不可用」的结论是**空间相关**的——它针对 align 投影空间（$n=B_{\text{eff}}\ll d$，核 Gram 恒秩亏）。在 backbone token $Z$ 空间，$n=B_{\text{eff}}\times N$（$N$ = 每图 token 数），0.3b 及以上单图即有 $N>d$，当前 microbatch 的核 Gram 可**绕过 $\bar M$ 直接计算**，S1 可用、无需 RFF 新存储。完整推导见 **§2.2.13.8**；§2.2.13.7 轴 4 的状态据此更新。
+
 ##### 2.2.13.6 拉回度量加权的 score 锚（轴 3 推广）
 
 > **【实现状态 · 未实现，仅推导；Lean 待证】** 本节把上一条「`score_anchor` 可作 S1 全分布兜底」的结论沿**度量轴**推广：用解码器拉回度量 $\mathbf{G}=J_D^\top J_D$ 给 score 锚的残差 $z+s_\psi(z)$ 加权，使其只在「解码器可读出的方向」推熵。默认关闭 = 逐字等价当前欧氏行为（向后兼容）。按 AGENTS.md 门禁，本节**只完成推导**；落地前须先完成 §2.2.13.6.7 所列 Lean 证明，否定即停止。本节不含任何代码改动。
@@ -1804,13 +1814,126 @@ $$
 | **轴 1** | 一般目标分布 → 条件目标 $p^*(z\mid c)$ | 静态塌缩修复的关键 | 中（需先确定 $c$ 的获取） | 高，但应等 §5 自反馈落地时一起做 · 未推导 |
 | **轴 2** | 一般 score-matching 目标形式 → 多尺度 / 切片 score matching | 数值稳定性 | 低 | 中：作为 score_anchor 的数值改进 · 未推导 |
 | **轴 3** | 拉回度量加权（$\mathbf{G}=J_D^\top J_D$ 加权残差） | 只在可解码方向推熵，避免 $\ker J_D$ 方向浪费容量 | 解码器自塌缩（$\mathbf{G}\to0$）时失效，需欧氏锚 / Calib-R 兜底（§2.2.13.6.5） | ✅ 已推导（§2.2.13.6）· Lean 待证（§2.2.13.6.7）· 未实现 |
-| **轴 4** | 核化 MMD 替代路线（核 $\mathrm{MMD}^2$ 对 $\mathcal N(0,I)$，score-free 的全分布匹配） | 全分布匹配的 score-free 替代 | 依赖批统计，小 batch / S1 不友好（见 §2.2.12、§2.2.13.5） | 原始分析优先级待补 · 未推导 |
+| **轴 4** | 核化 MMD / 核谱势下放到 backbone token $Z$（score-free 全分布匹配，绕过 $\bar M$） | 全分布匹配的 score-free 替代，补跨维联合高阶盲区（盲区 2） | align 空间依赖批统计、S1 不友好（§2.2.13.5）；**token 空间 $n=B\times N\gg d$ 可绕过 $\bar M$，S1 可用**（§2.2.13.8） | ✅ 已推导（§2.2.13.8）· Lean 待证（§2.2.13.8.7）· 未实现 |
 
 说明：
 
-- **轴 1 / 轴 2** 的各行措辞逐字录自原始推广分析；**轴 3** 行由 §2.2.13.6 推导结论回填；**轴 4** 的「风险」列由 §2.2.12 / §2.2.13.5 既有结论衔接给出，但其原始分析表中的「优先级」精确措辞未留存，故标注「待补」，不臆造数字。
-- 四轴地位不同：轴 3 已进入「推导完成、待 Lean」阶段；轴 1 依赖 §5 自反馈的条件信号 $c$，不宜提前；轴 2 是数值稳定性改进，风险低但收益中等；轴 4 受小 batch 约束（§2.2.14）限制，短期内不作为 S1 主路径。
+- **轴 1 / 轴 2** 的各行措辞逐字录自原始推广分析；**轴 3** 行由 §2.2.13.6 推导结论回填；**轴 4** 行由 §2.2.13.8 推导结论回填（2026-12-03 新增：核机制在 token 空间绕过 $\bar M$、S1 可用）。
+- 四轴地位不同：轴 3 与轴 4 均已进入「推导完成、待 Lean」阶段（轴 3 §2.2.13.6、轴 4 §2.2.13.8）；轴 1 依赖 §5 自反馈的条件信号 $c$，不宜提前；轴 2 是数值稳定性改进，风险低但收益中等。轴 4 在 align 空间仍受小 batch 约束（§2.2.14），但在 token 空间已绕过该约束（§2.2.13.8），故是补盲区 2（跨维联合高阶）的候选主路径，待 Lean 验证后评估。
 - 任一新轴启动时，须在本节把对应行的「状态」从「未推导」更新为「推导中 → 已推导 / 已 Lean / 已落地」，并在 math.md 新增该轴的推导节（参照 §2.2.13.6 的结构：动机 / 定义 / 语义 / 梯度与不动点 / 塌缩排除 / 契约核对 / Lean 门禁 / 诚实边界），保持代码与数学不脱节。
+
+##### 2.2.13.8 核机制下放到 backbone token $Z$：绕过 $\bar M$ 的 S1 可用性（2026-12-03 推导，待 Lean 验证）
+
+> **【实现状态 · 未实现，仅推导；Lean 待证】** 本节证明 §2.2.13.5「核机制在 S1 不可用」的障碍在 backbone token $Z$ 空间**不成立**：token 样本数 $n=B\times N$ 在真实预设（0.3b+）下单图即超过 $d$，可直接对当前 microbatch 的 token 张量构造核 Gram $K^k$，**无需 $\bar M$ 累积、无需 RFF 新存储**，从而在小 batch（$B=1$）下原生支撑核机制（核 MMD / 核谱势），补二阶谱势族覆盖不了的**盲区 2（跨维联合高阶退化 / copula）**。按 AGENTS.md 门禁，本节**只完成推导**；落地前须先补 §2.2.13.8.7 所列 Lean 命题，否定即停止。本节不含任何代码改动。
+
+###### 2.2.13.8.1 问题重述
+
+§2.2.13.5 证明：核机制（核 MMD / 核谱势）需要的统计量**无法从 $\bar M$ 现有矩存储 $(n,\mu,C)$ + 边际 M3/M4 恢复**——$p\ge3$ 多项式核需 $r$ 阶**联合**矩张量 $[d^r]$（$d=768,r=4$ 时 $\sim3.5\times10^{11}$，不可行），Gaussian 核含任意阶项，核谱势是样本级算子谱（非线性映射，非矩函数）。该节推论的出路是扩展 $\bar M$ 存 RFF 均值——新存储结构，未推导未证明。
+
+但该结论隐含一个前提：**样本数 $n$ 太小，必须靠 $\bar M$ 跨 step 累积才能得到有意义的核统计**。这个前提在 align 空间成立（$n=B_{\text{eff}}\le 6\ll d$，核 Gram 恒秩亏、高阶信息几乎为零），在 token 空间**不成立**。
+
+###### 2.2.13.8.2 关键事实：两个空间的样本数 $n$ 不在一个量级
+
+token 空间的样本是**摊平后的 token 向量**：$n=B_{\text{eff}}\times N$（$N$ = 每图 token 数，文本硬对齐长度 = $N$，pad 位排除）。逐档核对 $N$ 与 $d$（[config.py](file:///home/simon-ma/JEPA/model/config.py) `PRESETS`，$N=\lceil\text{image}/\text{patch}\rceil^2$）：
+
+| preset | $N$ | $d$ | $B_{\text{eff}}=1$ 时 $n=N$ | $n\ge d$？ |
+|---|---|---|---|---|
+| tiny | 16 | 64 | 16 | ❌（守卫旁路） |
+| small | 16 | 128 | 16 | ❌ |
+| base | 64 | 256 | 64 | ❌ |
+| **0.3b** | **1024** | 256 | 1024 | ✅ |
+| **1b** | 1024 | 512 | 1024 | ✅ |
+| **3b** | 4096 | 768 | 4096 | ✅ |
+| **7b** | 4096 | 1024 | 4096 | ✅ |
+
+> **结论**：0.3b 及以上，**单张图像的 token 数 $N$ 就超过 $d$**。即便 microbatch $B=1$，token 空间 $n=N>d$，线性核 Gram（= 协方差）可满秩、非线性核 Gram 可携带全分布高阶信息——这正是 align 空间 $n=B\ll d$ 做不到的事。
+
+###### 2.2.13.8.3 绕过路线：不经过 $\bar M$，直接对当前 batch token 算核 Gram
+
+§2.2.13.5 的障碍是「**从矩恢复**核量」。token 空间根本**不需要恢复**——$n$ 个 token 向量就在当前 microbatch 里，直接构造：
+
+$$K^k_{ij}=k(z_i,z_j),\qquad K_c^k=(I-J)K^k(I-J),\quad J=\tfrac1n\mathbf 1\mathbf 1^\top.$$
+
+这条路径：
+- 不需要联合矩张量 $[d^r]$（那是「从矩恢复」才需要的）；
+- 不需要 RFF 新存储（RFF 是为了把核量压缩成可跨 step 累积的有限维均值；现在直接用原始样本算，无需压缩）；
+- 与现有 `token_spectral` / `var` / `cov` 作用在**同一批摊平 token** 上（[losses.py](file:///home/simon-ma/JEPA/training/losses.py#L596-L608)），语义一致（都是 token 经验分布的度量，只是从二阶升到全分布），不引入新的"这是什么分布"问题。
+
+> **§2.2.13.5 障碍的精确范围**：该障碍仅对「align 投影空间（$n\ll d$）+ 想从 $\bar M$ 矩恢复核量」成立。token 空间走「当前 batch 直接算核 Gram」的不同路线，障碍被**绕过**，非在 $\bar M$ 内解决。
+
+###### 2.2.13.8.4 两种损失形式（都直接复用现有 Lean 资产）
+
+**形式 (a)：token 核谱势**（强零集契约，复用 `kernelSpectralPenalty`）
+
+$$L_{\rho}^{k,\text{tok}}=\sum_{i=1}^{K}\rho\big(\lambda_i(\tfrac1K K_c^k)\big),$$
+
+直接复用 [`KernelSpectralPotential.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/Kernel/KernelSpectralPotential.lean) 的 `kernelSpectralPenalty`（只是把作用对象从 $C$ 换成 $K_c^k$ 的谱）。因此非负 / 零集 = {谱全部健康} / 塌缩（$K_c^k=0$）⇒ 损失 $\ge K\rho(0)>0$ 全部继承 `gen_nonneg` / `gen_zero_iff_all_healthy` / `gen_collapse_lower_bound`（§2.2.11.3）。严格强于二阶由 `witness_kernel_spectral_strictly_stronger` 保证。代价：一次 `eigvalsh`（$O(K^3)$）。
+
+**形式 (b)：token 核 MMD vs $\mathcal N(0,I)$**（GPU 更友善，$O(K^2)$ 无特征分解，推荐默认）
+
+$$L_{\text{mmd}}^{\text{tok}}=\tfrac1{K^2}\!\!\sum_{i,j}k(z_i,z_j)+\mathbb E_{y,y'\sim\mathcal N(0,I)}k(y,y')-\tfrac2K\!\sum_i\mathbb E_{y\sim\mathcal N(0,I)}k(z_i,y).$$
+
+RBF 核 $k(z,z')=\exp(-\|z-z'\|^2/2\sigma^2)$ 下，目标期望**解析闭式**（不依赖 $d$ 维积分）：
+
+$$\mathbb E_{y\sim\mathcal N(0,I)}k(z,y)=\Big(\tfrac{\sigma^2}{\sigma^2+1}\Big)^{d/2}\exp\!\Big(-\tfrac{\|z\|^2}{2(\sigma^2+1)}\Big),\qquad \mathbb E_{y,y'}k(y,y')=\Big(\tfrac{\sigma^2}{2\sigma^2+1}\Big)^{d/2}.$$
+
+纯张量运算、无 SVD，GPU 最友善；检测力继承 `equal_second_order_but_gaussian_mmd2_pos`；目标分布与 `score_anchor` 完全一致（$\mathcal N(0,I)$），可直接 A/B。
+
+> $K$ 为 token 下采样数（见 §2.2.13.8.6 GPU 代价）。
+
+###### 2.2.13.8.5 小 batch / $B=1$ 行为（S1 可用性的核心）
+
+- **$B=1$ 时** $n=N$，真实预设 $N>d$ → 核 Gram 秩可到 $d$ → 高阶信息存在 → **机制在 $B=1$ 有效**。这是 headline：align 空间核机制在 S1 不可用的根因（$n=B\ll d$ 秩亏）在 token 空间不存在。
+- **三个 regime 诚实标注**：
+
+| regime | 条件 | 行为 |
+|---|---|---|
+| 健康（图像，真实预设） | $n=B\times N\ge d$ | 核机制生效，当前 microbatch 直接算 |
+| 短文本 / pad 重 | 有效 token $n_t<d$ | 秩亏 → 与 align 同病 → **守卫旁路返回 0**（同 `token_spectral` 的 $n<2$ 守卫口径，§2.2.10.6） |
+| tiny / small / base | $N<d$ | 始终秩亏 → 默认关闭，不参与 CPU 冒烟（冒烟用线性核对恢复定理做正确性验证） |
+
+- **单图内 token 的空间相关性**：同一图像的 $N$ 个 token 非 i.i.d.（空间相关），单图核 Gram 是 $p(z\mid\text{image})$ 的经验估计，非数据集边缘 $p(z)$。但这与现有 `token_spectral`/`var`/`cov` 语义**完全一致**（它们也对同一批摊平 token 算 $C$）；token 核只是把度量从二阶升到全分布，不引入新语义问题。若要更接近边缘 $p(z)$，可跨 microbatch 拼接 detached token（像 AC buffer）——方差优化，非机制成立前提。
+
+###### 2.2.13.8.6 契约核对（AGENTS.md 门禁逐项）
+
+| 契约 | 结论 | 依据 |
+|---|---|---|
+| $Z$ 连续（§2.6，不引入量化瓶颈） | ✅ | $k$ 连续（RBF = exp 复合、多项式）⇒ $K^k,K_c^k$ 连续 ⇒ 谱 / MMD 连续，与 `spectral_from_moments` 同口径；`eigvalsh` 谱合并处 backward 给合法次梯度 |
+| 反塌缩可证（塌缩→损失>0） | ✅（待 Lean 形式化，见 §2.2.13.8.7） | 常数 token batch ⇒ $K^k=\mathbf{1}\mathbf{1}^\top$ ⇒ $K_c^k=0$ ⇒ 核谱势 $=K\rho(0)>0$；MMD²(常数, $\mathcal N(0,I)$)$>0$ |
+| 严格补盲区 2（二阶替代不了） | ✅ | `witness_kernel_spectral_strictly_stronger` / `equal_second_order_but_gaussian_mmd2_pos` |
+| 小 batch 友善（$B=1$） | ✅（真实预设） | $n=N>d$；秩亏 regime 守卫旁路 |
+| 增量训练友好 | ⚠️ 部分 | 不依赖 $\bar M$ ⇒ 无「陈旧掩盖」风险（方向 E 死路，§2.2.14.8）；但也不跨 step 累积核统计 → 每步独立估计。真实预设 $n$ 大，方差可接受；进一步降方差需 RFF（新结构，另行门禁） |
+| GPU 友善 / 三档同构 | ⚠️ 需 token 下采样 | $n=B\times N$ 可达 $24576$，$[n\times n]$ 核 Gram ~2.4GB 不可行 → 必须下采样 token 到 $K$（复用 `gram_anchor` 的 `gram_max_tokens` 机制，[config.py](file:///home/simon-ma/JEPA/model/config.py) L145）。核 MMD $O(K^2)$、核谱势 $O(K^3)$；取 $K=1024$（$>d$ 保满秩） |
+
+> **下采样的统计影响**：从 $n$ 个 token 无放回抽 $K$ 个，估计量方差乘 $n/K$ 因子，但 $n$ 大时仍可控；不影响「塌缩→损失>0」检测契约（常数 batch 下采样后仍常数）。
+
+###### 2.2.13.8.7 Lean 门禁（待证，落地前必须全部通过，缺一不可）
+
+**现有 Lean 资产直接可复用**（无需新证）：核机制严格强于二阶（`witness_kernel_spectral_strictly_stronger`、`equal_second_order_but_gaussian_mmd2_pos`）；`kernelSpectralPenalty` 继承谱势族的非负 / 零集 / 塌缩正（`gen_*`）；线性核恢复 GSP（`linear_gram_covariance_charpoly_same_nonzero`）。
+
+**需要新证**（纯 $\mathbb R$ 代数，本仓库 Lean 可做，无测度论）：
+
+1. **`kernel_collapse_centered_zero`**：若 $\forall i,\ z_i=z_0$（常数塌缩），则 $K_c^k=0$ 矩阵（双重中心化消去常数核矩阵）→ 核谱势 $=K\rho(0)>0$。短代数证明，复用 `sum_double_centering`（`KernelSpectralPotential.lean` L64）。
+2. **`mmd2_const_vs_gaussian_pos`**：常数样本的 MMD²(·, $\mathcal N(0,I)$) $>0$（实例化 `equal_second_order_but_gaussian_mmd2_pos` 或直接闭式比较）。
+3. **核 MMD 闭式目标非负组合**：$\mathrm{MMD}^2\ge0$（若 lean 中已有 `mmd2_nonneg` 则复用，否则补证自项 − 2 交叉项 + 目标项的非负性）。
+
+**保持 prose（与 §2.2.12.5 / §2.2.13.5 同口径，不在本仓库 Lean 证）**：
+- Gaussian RBF 是特征核 ⇒ 均值嵌入单射 ⇒ 匹配核均值 = 匹配全分布（Bochner + Fourier 唯一性）。
+- $n\ge d$ ⇒ 核 Gram 满秩 ⇒ 携带全分布信息（统计采样质量陈述，非纯代数；与「特征核单射」同类）。
+- $Z$ 连续性（`eigvalsh` 次梯度）——`spectral_from_moments` 已在生产代码用同口径，未单独 Lean 证，保持一致。
+
+###### 2.2.13.8.8 诚实边界
+
+- **不是全分布完备匹配**：即使核为特征核，$K_c^k$ 的谱 / 核均值只是分布的摘要（谱摘要 / 均值摘要），不等价于分布本身；witness 只证明「比二阶强」，不证明「完备区分所有不同分布」（与 §2.2.13.4 同口径）。
+- **token 内空间相关**：单图 token 非 i.i.d.，核估计是条件分布 $p(z\mid\text{image})$ 的经验量，跨图像混合才逼近边缘；这限制了"匹配数据集边缘 $\mathcal N(0,I)$"的精度，但不破坏塌缩检测契约。
+- **与 score_anchor 共享目标但不冗余**：见 §2.2.13.8.9。
+- **tiny/small/base 不可用**：$N<d$ 恒秩亏，机制默认关闭；这些档只能用线性核对恢复定理做正确性验证，不能验证全分布区分力（需上 0.3b+ 真机）。
+
+###### 2.2.13.8.9 与现有机制的关系（避免重复计数）
+
+- **vs `score_anchor`（已在 token 默认开）**：目标分布**相同**（$\mathcal N(0,I)$），路径正交——`score_anchor` 需已训好的 score 头 $s_\psi$，冷启动梯度 $O(0.02)$ 极弱（§2.2.8 caveat）；核 MMD **无需 score 头**，从 step 0 给直接分布距离梯度。故核 MMD 是 `score_anchor` 的**早期 / 直接兜底**，非冗余；收敛后 `score_anchor` 达 $\mathcal N(0,I)$ ⇒ 核 MMD → 0，二者自动解耦。
+- **vs `token_spectral`（二阶）**：线性核时核谱势退化为 `token_spectral`（恢复定理）；非线性核时**严格更强**。开非线性核后，`token_spectral` 在检测力上被蕴含，但二者零集 / 优化几何不同（核谱势零集是 $K_c^k$ 谱健康，不是 $C=I$），是否删 `token_spectral` 需 A/B，不能凭检测蕴含直接删（同 §2.2.8「零集冗余 ≠ 优化冗余」纪律）。
+- **vs `align_higher`（边际 4 阶）**：正交。边际高阶只补每维形状；核补**跨维联合**（copula）。M6 witness 是边际退化，核 witness 是二阶相同但分布不同——两个不同盲区，缺一不可（§2.2.14.8 文档决策 2）。
 
 ### 2.2.14 小 batch 与增量学习：累积记忆 $\bar M$ 架构审计与方向
 

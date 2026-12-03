@@ -100,9 +100,12 @@ def eval_align_sigma_and_norm2(model, eval_img, eval_txt, pad_id):
 def escape_prod_terms(rep, cfg):
     # align_var_weight 已删除，方差 hinge 现由 escape_loss_weight 承担（τ=1.0 等价）；旧 ckpt 回落 align_var_weight。
     _vw = float(getattr(cfg, "escape_loss_weight", 0.0) or getattr(cfg, "align_var_weight", 0.0) or 0.0)
+    # align_cov/align_gauss 已从生产 loss 移除（§2.2.10.7，由谱势等价替代）；新 cfg 无该字段 → 默认 0，旧 ckpt 回落原值。
+    _acw = float(getattr(cfg, "align_cov_weight", 0.0) or 0.0)
+    _agw = float(getattr(cfg, "align_gauss_weight", 0.0) or 0.0)
     return (_vw * variance_loss(rep)
-            + cfg.align_cov_weight * covariance_loss(rep)
-            + cfg.align_gauss_weight * gauss_penalty(rep)
+            + _acw * covariance_loss(rep)
+            + _agw * gauss_penalty(rep)
             + cfg.uniformity_weight * uniformity_loss(rep, cfg.uniformity_temp))
 
 

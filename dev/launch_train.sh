@@ -15,7 +15,7 @@
 #   RESUME_CKPT        非空 → 加 --resume（从塌缩 / 旧 ckpt 续训）
 #   READOUT_POOL       非空 → 加 --readout-pool
 #   READOUT_LR_SCALE   非空 → 加 --pac-readout-lr-scale
-#   RU / PAIR / TKR / PP_VAR / PP_COV   非空 → 加对应 loss 权重 flag
+#   RU / PAIR / PP_VAR / PP_COV   非空 → 加对应 loss 权重 flag（TKR token-rank 已移除，见 §2.2.10.7）
 #   RUNS_DIR (默认 /root/autodl-tmp/jepa_autodl/runs)
 #   TB_LOGS_DIR (默认 /root/tf-logs) → LOGDIR=$TB_LOGS_DIR/$RUN_NAME, SAVE=$RUNS_DIR/$RUN_NAME.pt
 #   EXTRA_ARGS         额外透传给 training.train 的参数字符串
@@ -23,7 +23,7 @@
 #
 # 用法示例：
 #   RUN_NAME=scratch_baseline DATA_CONFIG=/path/manifest.json bash dev/launch_train.sh
-#   RUN_NAME=fix2b RESUME_CKPT=/path/collapsed.pt TKR=0.05 PP_VAR=0.5 PP_COV=0.1 bash dev/launch_train.sh
+#   RUN_NAME=fix2b RESUME_CKPT=/path/collapsed.pt PP_VAR=0.5 PP_COV=0.1 bash dev/launch_train.sh
 #   RUN_NAME=attn_b READOUT_POOL=attn READOUT_LR_SCALE=3.0 bash dev/launch_train.sh
 set -euo pipefail
 
@@ -84,7 +84,7 @@ args=(
 [[ -n "${READOUT_LR_SCALE:-}" ]] && args+=(--pac-readout-lr-scale "$READOUT_LR_SCALE")
 [[ -n "${RU:-}" ]]               && args+=(--readout-unif-weight "$RU")
 [[ -n "${PAIR:-}" ]]             && args+=(--pair-readout-align-weight "$PAIR")
-[[ -n "${TKR:-}" ]]              && args+=(--token-rank-weight "$TKR")
+# TKR (token-rank) 已移除（§2.2.10.7，由 token_spectral 统一承担）；PP_VAR / PP_COV 保留
 [[ -n "${PP_VAR:-}" ]]           && args+=(--psi-pooled-var-weight "$PP_VAR")
 [[ -n "${PP_COV:-}" ]]           && args+=(--psi-pooled-cov-weight "$PP_COV")
 if [[ -n "${EXTRA_ARGS:-}" ]]; then

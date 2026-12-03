@@ -44,9 +44,12 @@ def so_terms(rep, cfg):
     """单表征二阶项（探针本地口径，unif 固定 t=2.0）。"""
     # align_var_weight 已删除，方差 hinge 现由 escape_loss_weight 承担（τ=1.0 等价）；旧 ckpt 回落 align_var_weight。
     _vw = float(getattr(cfg, "escape_loss_weight", 0.0) or getattr(cfg, "align_var_weight", 0.0) or 0.0)
-    return (cfg.align_gauss_weight * gauss(rep)
+    # align_cov/align_gauss 已从生产 loss 移除（§2.2.10.7，由谱势等价替代）；新 cfg 无该字段 → 默认 0，旧 ckpt 回落原值。
+    _agw = float(getattr(cfg, "align_gauss_weight", 0.0) or 0.0)
+    _acw = float(getattr(cfg, "align_cov_weight", 0.0) or 0.0)
+    return (_agw * gauss(rep)
             + _vw * var_loss(rep)
-            + cfg.align_cov_weight * cov_loss(rep)
+            + _acw * cov_loss(rep)
             + cfg.uniformity_weight * unif(rep))
 
 
