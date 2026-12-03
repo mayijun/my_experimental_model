@@ -17,6 +17,7 @@ from model.cumulative_memory import (
     cov_from_moments,
     gauss_from_moments,
     std_from_moments,
+    spectral_from_moments,
 )
 
 
@@ -610,11 +611,14 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     align_var = torch.zeros((), device=device)
     align_cov = torch.zeros((), device=device)
     align_gauss = torch.zeros((), device=device)
+    align_spectral = torch.zeros((), device=device)
     align_unif = torch.zeros((), device=device)
     align_ema_var = torch.zeros((), device=device)
     escape_loss = torch.zeros((), device=device)  # L_esc（math.md §2.2.8.3）；weight==0 时保持 0，逐字等价旧行为
     # None-safe：旧 ckpt resume 时 cfg 里这些字段可能为 None（训练时尚未生效），统一回落到默认 → P_esc.3 旁路。
     _esc_w = float(getattr(cfg, "escape_loss_weight", 0.0) or 0.0)
+    _spec_w = float(getattr(cfg, "spectral_weight", 0.0) or 0.0)
+    _spec_kind = str(getattr(cfg, "spectral_reg", "none") or "none")
     if model.align is not None or cfg.alignment_method == "infonce":
         align_rep_i = model.embed(img_cls)
         align_rep_t = model.embed(txt_cls)
@@ -631,6 +635,13 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         align_var = adapt_avg(_av_i, _av_t)
         align_cov = adapt_avg(_ac_i, _ac_t)
         align_gauss = adapt_avg(_ag_i, _ag_t)
+        # —— 谱势反塌缩（math.md §2.2.10）：单一损失统一 align 空间 gauss+cov（零集等价，严格加强）——
+        # 复用 observe 已返回的 C_i/C_t（M2：梯度只回传当前 microbatch），不额外 observe；
+        # 谱高斯 (λ−1)² 在 λ→0 处梯度 −2≠0（非消失逃逸），绕开 gauss_penalty 的 σ→0 梯度消失。
+        if _spec_w > 0.0 and _spec_kind != "none":
+            _sp_i = spectral_from_moments(n_i, C_i, _spec_kind)
+            _sp_t = spectral_from_moments(n_t, C_t, _spec_kind)
+            align_spectral = adapt_avg(_sp_i, _sp_t)
         # —— 反塌缩逃逸损失 L_esc（math.md §2.2.8.3）：onset-gated hinge ——
         # σ_j 取自 align 空间 M̄ B_eff 矩（与 align_var/gauss 同口径，std_from_moments）；
         # 放进 adapt_avg 集合 → 复用 Adapt-M5 λ_m onset 门控（adapt 关闭时 λ≡1，P_esc.3）。
@@ -821,6 +832,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + cfg.align_var_weight * align_var
         + cfg.align_cov_weight * align_cov
         + cfg.align_gauss_weight * align_gauss
+        + _spec_w * align_spectral
         + _esc_w * escape_loss
         + cfg.align_ema_weight * align_ema_var
         + cfg.uniformity_weight * align_unif
@@ -850,7 +862,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "cross_img": recon_img_cross, "cross_txt": recon_txt_cross,
         "align": align, "var": var_i + var_t, "cov": cov_i + cov_t,
         "align_var": align_var, "align_cov": align_cov,
-        "align_gauss": align_gauss, "align_ema_var": align_ema_var, "align_unif": align_unif,
+        "align_gauss": align_gauss, "align_spectral": align_spectral,
+        "align_ema_var": align_ema_var, "align_unif": align_unif,
         "escape_loss": escape_loss,
         "readout_unif": readout_unif,
         "pair_readout_align": pair_readout_align,

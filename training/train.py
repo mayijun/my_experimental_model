@@ -612,6 +612,8 @@ def main():
                         help="图像 block masking（I-JEPA 多块连续掩码；默认开启，传 0 退回逐位置 Bernoulli）")
     parser.add_argument("--block-mask-num", type=int, default=None)          # I-JEPA 式多块掩码的块数
     parser.add_argument("--align-gauss-weight", type=float, default=None)    # 对齐空间高斯 χ² 分布正则 (σ²-1)²
+    parser.add_argument("--spectral-reg", type=str, default=None)            # 谱势反塌缩（math.md §2.2.10）：none|gauss|bures|logdet（默认 none 关闭）
+    parser.add_argument("--spectral-weight", type=float, default=None)       # 谱势损失权重（默认 0 关闭；align 空间，经 M̄ C 特征值，单一损失统一 gauss+cov）
     parser.add_argument("--align-ema-weight", type=float, default=None)    # 命题 9/P3:EMA 方差估计量反塌缩(目标固定=1,默认 0 关闭)
     parser.add_argument("--align-ema-alpha", type=float, default=None)     # 命题 9:EMA 平滑系数 α∈(0,1](默认 1=瞬时估计)
     parser.add_argument("--uniformity-weight", type=float, default=None)    # Wang-Isola 均匀性损失（§2.2.9 无参数超球面排斥，防 CLS 投影塌缩）
@@ -768,6 +770,8 @@ def main():
         block_mask=args.block_mask,
         block_mask_num=args.block_mask_num,
         align_gauss_weight=args.align_gauss_weight,
+        spectral_reg=args.spectral_reg,
+        spectral_weight=args.spectral_weight,
         align_ema_weight=args.align_ema_weight,
         align_ema_alpha=args.align_ema_alpha,
         uniformity_weight=args.uniformity_weight,
@@ -861,6 +865,11 @@ def main():
             cfg.escape_loss_weight = args.escape_loss_weight
         if args.escape_loss_tau is not None:
             cfg.escape_loss_tau = args.escape_loss_tau
+        # 谱势反塌缩（math.md §2.2.10）：纯损失标量 + 字符串开关，不影响权重形状，resume 对照需可开
+        if args.spectral_reg is not None:
+            cfg.spectral_reg = args.spectral_reg
+        if args.spectral_weight is not None:
+            cfg.spectral_weight = args.spectral_weight
         # M̄ Δ 合成门控（math.md §3.7）：默认关，对照可开
         if args.curriculum_use_mbar_delta is not None:
             cfg.curriculum_use_mbar_delta = bool(args.curriculum_use_mbar_delta)

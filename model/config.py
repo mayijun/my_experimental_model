@@ -73,6 +73,15 @@ class MJEPAConfig:
     block_mask_num: int = 4          # I-JEPA 式多块掩码的块数
     # —— 分布正则（LeWorldModel/LeJEPA/UniJEPA，§2.2.4(b) 补强）：对齐空间高斯 χ² 正则 ——
     align_gauss_weight: float = 0.3  # (σ²-1)² 双端正则，严格强于 relu(1-σ)（Lean: DistributionReg.gauss_strictly_stronger）
+    # —— 谱势反塌缩（math.md §2.2.10/§2.2.11，Lean: SpectralAntiCollapse.* 无 sorry/axiom）——
+    # L_ρ = (1/d) Σ_i ρ(λ_i)，λ_i 为 M̄ 提供的 align 空间经验协方差 C/(n−1) 的特征值。
+    # 单一损失统一「对角 gauss + 非对角 cov」分工：零集 = gauss∧cov 联合零集（严格加强）；
+    # 谱高斯 (λ−1)² 在 λ→0 处梯度 −2≠0（非消失逃逸），绕开 gauss_penalty 在 σ→0 的梯度消失。
+    # 经 M̄ observe 复用 C_i/C_t（M2：梯度只回传当前 microbatch），与 align_var/gauss 同口径。
+    # 默认 none/0 = 关闭，向后兼容；开启时与 align_var/align_gauss/align_cov 并用（单因子 A/B 对照），
+    # 验证逃逸非零与收敛正常后再讨论精简重复项。
+    spectral_reg: str = "none"       # none | gauss | bures | logdet
+    spectral_weight: float = 0.0     # 谱势损失权重（作用于 align 空间，经 adapt_avg 跨模态组合）
     # —— EMA 方差估计量反塌缩（math.md §2.2.8 命题 9 / P3，Lean: EmaVarianceEstimator.*）——
     # 小 batch(B=2)时逐维二阶统计量秩亏(经验协方差秩≤2≪d)+ gauss 在 σ→0 逃逸梯度消失,
     # 双重锁死 align_std~0.10(3B 实测)。本项把 σ² 的估计量用 EMA 跨 step 平滑(目标仍固定=1,

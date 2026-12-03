@@ -1248,6 +1248,8 @@ $L_\rho$ 只依赖一个 $d\times d$ 经验协方差矩阵的特征值谱：每 
 - **改进 1（全分布匹配 / MMD）** 是谱势族的**下一步超越**：谱势只约束二阶矩谱（$C=I$），而 MMD / 特征函数 / 切片 Wasserstein 约束**整个分布**，能排除「协方差为 $I$ 但高阶矩退化」的静态塌缩（改进 2 的静态信息保留）。谱势族是二阶闭合的最一般形式，全分布匹配是其向高阶的推广。
 - 谱势族**不修改核心数学结构**（$Z$ 连续性、反塌缩契约不变），是训练目标侧的 config 开关，符合 AGENTS.md 三档可伸缩规则。
 
+> **实装状态（2026-12-03）**：谱势族已落地到 align 投影空间，作为 `align_var`/`align_gauss`/`align_cov` 的**并行对照项**（默认关闭，单因子 A/B 对比，不删除旧项）。实现：[cumulative_memory.py](file:///home/simon-ma/JEPA/model/cumulative_memory.py) `spectral_from_moments(n, C, kind)` 从 M̄ `observe` 返回的完整协方差 `C` 做 `eigvalsh`，支持 `gauss`（谱高斯 $(s{-}1)^2$）/ `bures`（$(\sqrt s{-}1)^2$）/ `logdet`（$-\log s$，SACReg 无界防低秩）三种 ρ；config 开关 `spectral_reg` / `spectral_weight`（默认 `none` / `0.0`）；[losses.py](file:///home/simon-ma/JEPA/training/losses.py) 在 align 分支复用已 observe 的 `C_i`/`C_t`（M2 梯度局部性自动成立，不额外 observe），经 `adapt_avg` 跨模态组合后加入总损失与 `scalars`。关键性质已由 tiny 冒烟验证：cov=I 时三种 ρ 均 ≈0（零集契约）；C=0 / rank-1 时 >0（塌缩严格正，logdet 无界 ≈13.8）；谱高斯在 λ→0 处逃逸梯度 ‖∇x‖≈4.4 非零（绕开 `gauss_penalty` 的梯度消失）；量级与 gauss 可比（塌缩侧均 ≈1.0）；开启 `--spectral-reg gauss --spectral-weight 0.1` 跑 30 步无 NaN、总 loss 正常下降；默认关闭时 `align_spectral=0.000`、行为逐字等价旧版（向后兼容）。下一步：长程验证逃逸非零后，讨论是否用它精简 align 空间重复的 `var+gauss+cov`。
+
 #### 2.2.11 反塌缩机制的分类、可替代性边界与更一般机制：广义谱势族（GSP）
 
 **（Lean 形式化：`AntiCollapse/Spectral/GeneralizedSpectralAntiCollapse.lean`，全部无 sorry / 无新增公理；与 §1.0 对照表一致。）**
