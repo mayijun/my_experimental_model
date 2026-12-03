@@ -232,7 +232,7 @@ def alignment_loss(model, img_cls, txt_cls):
     cfg.align_normalize=True 时，四个对齐张量（online img/txt + target img/txt）在进损失前
     做 L2 归一化：align 与表征幅度解耦（定理 cosineAlignLoss_scale_invariant），无法通过压缩
     跨样本幅度降低损失 ⇒ 削弱 A'(0) 的幅度分量、打破低位锁死（local_min_right_of_collapse）。
-    注意：反塌缩 align_gauss/align_var 仍作用在未归一化的 model.embed 原始输出上（forward_losses
+    注意：反塌缩 align_gauss/escape 仍作用在未归一化的 model.embed 原始输出上（forward_losses
     单独取 model.embed），需测原始 std 才能产生逃逸梯度——归一化只影响 align 项，二者解耦。
     byol/infonce 的 cosine 内部已归一化（定理 4 天然满足），归一化幂等无副作用；主要补齐
     dino/dinov3（softmax 对正缩放不不变 + DINOHead.student 无 final LayerNorm ⇒ 幅度自由）。
@@ -388,7 +388,7 @@ def align_weight_schedule(step, cfg):
     """软对齐权重 warmup：前 align_warmup_steps 步把 align_weight 从 0 线性 ramp 到目标值。
 
     实测依据（math.md §2.2.8 梯度动力学 caveat，fix7 梯度诊断）：DINO 软对齐损失对投影器/
-    编码器的梯度范数是反塌缩逃逸项（align_var/align_gauss）的 ~1000×，而编码器初始化时
+    编码器的梯度范数是反塌缩逃逸项（escape/align_gauss）的 ~1000×，而编码器初始化时
     不同输入的 CLS 已 ~0.93 余弦相似（投影 std≈0.06，起步即退化）。故训练首步对齐梯度就
     把表征锁死在塌缩盆地，逃逸项（即使权重提到 0.5）被完全淹没。warmup 让反塌缩先把表征
     铺开，再逐步介入对齐——直接攻击测得的梯度失衡。
@@ -590,9 +590,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     align = alignment_loss(model, img_cls, txt_cls)
     # 软对齐权重 warmup（§2.2.8）：前 align_warmup_steps 步从 0 ramp，让反塌缩先铺开表征。
     align_w = align_weight_schedule(step, cfg)
-    # token 序列 Z 的反塌缩（方差 + 协方差去相关，§2.2.4(c)）：从 M̄ 在 B_eff 上估计（A 类），
-    # 替代旧 per-microbatch 估计（小 B 下噪声大）；样本 = B*N 个 token 向量（d 维），梯度只回传
-    # 当前 microbatch（M2）。方差管「每维度有足够方差」、协方差管「维度间不冗余」，合为完整 VICReg。
+    # token 序列 Z 的 M̄ 观测（B_eff 上估计，A 类）：样本 = B*N 个 token 向量（d 维），梯度只回传
+    # 当前 microbatch（M2）。var/cov 在此仅作诊断标量（已从总损失移除，§2.2.10.7 由 token_spectral
+    # 统一承担二阶反塌缩）；C_tok 同时喂给 token_spectral。
     n_tok_i, _, C_tok_i, _, _ = model.memory_bank.observe(
         "image", "token", img_tokens.reshape(-1, img_tokens.size(-1)), training=model.training)
     # 文本 token 空间：排除 pad 位（图像无 pad，天然全内容）；全 pad 极端情况兜底退化为全量。
@@ -606,21 +606,34 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     var_t = var_from_moments(n_tok_t, C_tok_t)
     cov_i = cov_from_moments(n_tok_i, C_tok_i)
     cov_t = cov_from_moments(n_tok_t, C_tok_t)
-    # —— 对齐投影空间反塌缩（VICReg 方差 + 协方差）：补足 BYOL 余弦 + LayerNorm 无防塌缩的缺口。
-    #    math.md §2.2.4 ⚠️ 已指出「余弦 + EMA 不能排除塌缩」；CLS 只受对齐损失监督，故需在此显式正则。
-    align_var = torch.zeros((), device=device)
+    # —— 对齐投影空间：align_cov/align_gauss 在此仅作诊断标量（已从总损失移除，§2.2.10.7 由
+    #    align_spectral 统一承担二阶反塌缩；math.md §2.2.4 指出「余弦+EMA 不能排除塌缩」）。
     align_cov = torch.zeros((), device=device)
     align_gauss = torch.zeros((), device=device)
     align_spectral = torch.zeros((), device=device)
+    token_spectral = torch.zeros((), device=device)  # 谱势→backbone token Z（§2.2.10.6/§2.2.10.7），默认 0.3 开启，替代 token var/cov
     align_unif = torch.zeros((), device=device)
     align_ema_var = torch.zeros((), device=device)
-    escape_loss = torch.zeros((), device=device)  # L_esc（math.md §2.2.8.3）；weight==0 时保持 0，逐字等价旧行为
+    escape_loss = torch.zeros((), device=device)  # L_esc（math.md §2.2.8.3）；align 空间主方差 hinge（取代被删的 align_var）
     align_higher = torch.zeros((), device=device)  # L_higher（方向 A，math.md §2.2.14.8）；weight==0 保持 0
     # None-safe：旧 ckpt resume 时 cfg 里这些字段可能为 None（训练时尚未生效），统一回落到默认 → P_esc.3 旁路。
     _esc_w = float(getattr(cfg, "escape_loss_weight", 0.0) or 0.0)
     _spec_w = float(getattr(cfg, "spectral_weight", 0.0) or 0.0)
     _higher_w = float(getattr(cfg, "higher_order_weight", 0.0) or 0.0)
     _spec_kind = str(getattr(cfg, "spectral_reg", "none") or "none")
+    _tok_spec_w = float(getattr(cfg, "token_spectral_weight", 0.0) or 0.0)  # 谱势→backbone token Z（§2.2.10.6），默认 0 关闭
+    # —— 主干 SSM 选择性扫描谱正则 L_spec（math.md §3.7.4）：软推 Ā=exp(ΔA) 上界远离 1 ——
+    #    各 SelectiveSSMBlock 在 forward 时把本层 mean(relu(Ā-(1-γ))²) 存入 .spec_loss；这里聚合。
+    #    weight==0 时保持 0，逐字等价旧行为；ssm_selective=False 时无该模块 → 0。
+    #    冻结的目标编码器其 spec_loss 不带梯度，求和后只贡献常数（不影响训练梯度）。
+    _ssm_spec_w = float(getattr(cfg, "ssm_spec_weight", 0.0) or 0.0)
+    ssm_spec = torch.zeros((), device=device)
+    if _ssm_spec_w > 0.0:
+        from model.encoder import SelectiveSSMBlock
+        _specs = [b.spec_loss for b in model.modules()
+                  if isinstance(b, SelectiveSSMBlock) and b.spec_loss is not None]
+        if _specs:
+            ssm_spec = torch.stack(_specs).mean()
     if model.align is not None or cfg.alignment_method == "infonce":
         align_rep_i = model.embed(img_cls)
         align_rep_t = model.embed(txt_cls)
@@ -632,10 +645,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         n_i, _, C_i, _, M4_i = model.memory_bank.observe("image", "align", align_rep_i, training=is_training)
         n_t, _, C_t, _, M4_t = model.memory_bank.observe("text", "align", align_rep_t, training=is_training)
         # A 类矩型逃逸项：按模态拆分后经 adapt_avg 组合（开启 Adapt-M5 时乘 λ_m，关闭=0.5(a+b)）。
-        _av_i, _av_t = var_from_moments(n_i, C_i), var_from_moments(n_t, C_t)
         _ac_i, _ac_t = cov_from_moments(n_i, C_i), cov_from_moments(n_t, C_t)
         _ag_i, _ag_t = gauss_from_moments(n_i, C_i), gauss_from_moments(n_t, C_t)
-        align_var = adapt_avg(_av_i, _av_t)
         align_cov = adapt_avg(_ac_i, _ac_t)
         align_gauss = adapt_avg(_ag_i, _ag_t)
         # —— 谱势反塌缩（math.md §2.2.10）：单一损失统一 align 空间 gauss+cov（零集等价，严格加强）——
@@ -645,10 +656,19 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             _sp_i = spectral_from_moments(n_i, C_i, _spec_kind)
             _sp_t = spectral_from_moments(n_t, C_t, _spec_kind)
             align_spectral = adapt_avg(_sp_i, _sp_t)
-        # —— 反塌缩逃逸损失 L_esc（math.md §2.2.8.3）：onset-gated hinge ——
-        # 即 var_from_moments 的 τ 可配版（同一 relu(τ−σ) hinge，σ 取自 align 空间 M̄ B_eff 矩，
-        # 与 align_var 共享实现、同口径）；放进 adapt_avg 集合 → 复用 Adapt-M5 λ_m onset 门控
-        # （adapt 关闭时 λ≡1，P_esc.3）。escape_loss_weight==0 时整分支不计算（保持 0，逐字等价旧行为，TR-7.1）。
+        # —— 谱势下放到 backbone token Z（math.md §2.2.10.6）：复用 observe 已返回的 C_tok_i/C_tok_t ——
+        # token 空间 n = B_eff×N（图像 ~2048 > d）→ 协方差可满秩、零集 {C=I} 可达（align 空间 n=B≪d 不可达）；
+        # 谱高斯 (λ−1)² 在 λ→0 导数 −2≠0（Lean gaussSpectralρ_hasDerivAt_collapse），秩亏 regime（短文本/B=1）
+        # 经 spectral_from_moments 内 εI 平移 + M̄ 累积仍良定义。走 escale（与 token var/cov 同口径），默认关闭。
+        if _tok_spec_w > 0.0 and _spec_kind != "none":
+            _tsp_i = spectral_from_moments(n_tok_i, C_tok_i, _spec_kind)
+            _tsp_t = spectral_from_moments(n_tok_t, C_tok_t, _spec_kind)
+            token_spectral = escale(_tsp_i, _tsp_t)
+        # —— 反塌缩逃逸损失 L_esc（math.md §2.2.8.3）：align 空间主方差 hinge（已取代被删的 align_var）——
+        # var_from_moments 的 τ 可配版（同一 relu(τ−σ) hinge，σ 取自 align 空间 M̄ B_eff 矩）；τ=1.0 时
+        # 与旧 align_var 逐字等价（1b/18attn+6ssm 300 步对照实测两曲线完全重合）。放进 adapt_avg 集合 →
+        # 复用 Adapt-M5 λ_m onset 门控（adapt 关闭时 λ≡1，P_esc.3）。B=1 (n<2) 单样本无方差信号 →
+        # (n>=2) 安全旁路 0（比旧 align_var 在 B=1 仍给非零信号更正确）。escape_loss_weight==0 时整分支不计算。
         if _esc_w > 0.0:
             tau = float(getattr(cfg, "escape_loss_tau", 1.0) or 1.0)
             # B=1 (n<2) 单样本无方差信号 → 安全旁路 0（math.md B=1 边界）；n≥2 或 AC buffer 合并后生效。
@@ -691,7 +711,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     # 直接把 uniformity_loss 作用在 L2 归一化 readout img_cls/txt_cls（投影前），命中
     # readout_cos_img 可观测坐标（fresh-init 0.94→训练 0.98 的结构性均值池化塌缩；
     # token 主干 rank-1 R²=0.37 未塌，被 N=1024 均值池化洗掉）。无门控、从 step 1 生效
-    # （同 align_var/align_gauss）；B<2 时 uniformity_loss 自返 0，安全。
+    # （同 escape/align_gauss）；B<2 时 uniformity_loss 自返 0，安全。
     # §2.2.14.16.3 (C)：跨 grad_accum microbatch 拼接，在 B_eff 上估均匀性（与 align_unif 同语义），
     # 降低小 batch 下两两距离估计的方差。readout_unif_ac_buffer=False 退回 per-microbatch（单因子对照）。
     if bool(getattr(cfg, "readout_unif_ac_buffer", True)):
@@ -836,15 +856,15 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + cfg.recon_weight * mscale(recon_img_self, recon_txt_self)
         + cfg.cross_weight * mscale(recon_img_cross, recon_txt_cross)
         + align_w * align
-        + cfg.var_weight * escale(var_i, var_t)
-        + cfg.cov_weight * escale(cov_i, cov_t)
-        + cfg.align_var_weight * align_var
-        + cfg.align_cov_weight * align_cov
-        + cfg.align_gauss_weight * align_gauss
+        # 二阶反塌缩统一由谱势承担（math.md §2.2.10.7，2026-12-03 架构精简）：
+        # token_spectral（backbone Z）+ align_spectral（投影），零集 {C=I} 等价覆盖已删的
+        # var/cov/align_gauss/align_cov/align_ema_var/token_rank，且塌缩点逃逸梯度非消失。
+        # escape_loss 保留作 onset 放大器（用户决策）。
         + _spec_w * align_spectral
+        + _tok_spec_w * token_spectral
         + _esc_w * escape_loss
         + _higher_w * align_higher
-        + cfg.align_ema_weight * align_ema_var
+        + _ssm_spec_w * ssm_spec
         + cfg.uniformity_weight * align_unif
         + cfg.readout_unif_weight * readout_unif
         + cfg.pair_readout_align_weight * pair_readout_align
@@ -858,7 +878,6 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + cfg.psi_h_cov_weight * escale(psi_h_cov_i, psi_h_cov_t) * gates["psi_reg"]
         + cfg.psi_pooled_var_weight * escale(pooled_var_i, pooled_var_t) * gates["psi_reg"]
         + cfg.psi_pooled_cov_weight * escale(pooled_cov_i, pooled_cov_t) * gates["psi_reg"]
-        + cfg.token_rank_weight * mscale(token_rank_i, token_rank_t) * gates["psi_reg"]
         + cfg.psi_consist_weight * mscale(psi_consist_i, psi_consist_t) * gates["psi_change"]
         + cfg.psi_nontriv_weight * mscale(psi_nontriv_i, psi_nontriv_t) * gates["psi_change"]
         + cfg.psi_gen_weight * mscale(psi_gen_i, psi_gen_t) * gates["psi_change"]
@@ -871,10 +890,12 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "jepa": jepa_i + jepa_t, "recon_img": recon_img_self, "recon_txt": recon_txt_self,
         "cross_img": recon_img_cross, "cross_txt": recon_txt_cross,
         "align": align, "var": var_i + var_t, "cov": cov_i + cov_t,
-        "align_var": align_var, "align_cov": align_cov,
+        "align_cov": align_cov,
         "align_gauss": align_gauss, "align_spectral": align_spectral,
+        "token_spectral": token_spectral,
         "align_ema_var": align_ema_var, "align_unif": align_unif,
         "escape_loss": escape_loss, "align_higher": align_higher,
+        "ssm_spec": ssm_spec,
         "readout_unif": readout_unif,
         "pair_readout_align": pair_readout_align,
         "gram_anchor": gram_i + gram_t,
@@ -924,7 +945,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         zi = F.normalize(ai, dim=-1)
         zt = F.normalize(at, dim=-1)
         stats["cross_cos_sim"] = (zi * zt).sum(-1).mean()
-        # 对齐投影空间实际标准差：直接观测 CLS 投影是否塌缩（align_var≈0.98 ⟹ std≈0.02）。
+        # 对齐投影空间实际标准差：直接观测 CLS 投影是否塌缩（escape_loss≈0.98 ⟹ std≈0.02）。
         stats["align_std"] = 0.5 * (ai.std(dim=0).mean() + at.std(dim=0).mean())
         # 软对齐有效权重（warmup 后）：观测 ramp 是否按预期从 0 升到 align_weight。
         stats["align_w"] = float(align_w)

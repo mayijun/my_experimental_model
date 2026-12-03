@@ -21,7 +21,10 @@ print(f"=== {CKPT}  step={step} ===")
 # ---------- 1. cfg 关键项 ----------
 print("\n--- cfg 关键项 ---")
 for k in ["preset","dim","depth","heads","image_size","patch_size","alignment_method",
-          "align_normalize","align_var_weight","align_cov_weight","align_gauss_weight",
+          "align_normalize","align_var_weight",  # 旧 ckpt 字段（已删除；新 ckpt 无，自动跳过）
+          "escape_loss_weight","escape_loss_tau",  # 取代 align_var
+          "spectral_reg","spectral_weight","higher_order_weight",
+          "align_cov_weight","align_gauss_weight",
           "align_unif_weight","uniformity_temp","pair_readout_align_weight",
           "token_rank_weight","psi_pooled_var_weight","psi_pooled_cov_weight",
           "batch_size","grad_accum","optim"]:

@@ -98,7 +98,9 @@ def eval_align_sigma_and_norm2(model, eval_img, eval_txt, pad_id):
 # --- 生产口径（training.losses）的逃逸二阶项，供 ema/scalar/persist/frozen_covmatch 用 ---
 
 def escape_prod_terms(rep, cfg):
-    return (cfg.align_var_weight * variance_loss(rep)
+    # align_var_weight 已删除，方差 hinge 现由 escape_loss_weight 承担（τ=1.0 等价）；旧 ckpt 回落 align_var_weight。
+    _vw = float(getattr(cfg, "escape_loss_weight", 0.0) or getattr(cfg, "align_var_weight", 0.0) or 0.0)
+    return (_vw * variance_loss(rep)
             + cfg.align_cov_weight * covariance_loss(rep)
             + cfg.align_gauss_weight * gauss_penalty(rep)
             + cfg.uniformity_weight * uniformity_loss(rep, cfg.uniformity_temp))

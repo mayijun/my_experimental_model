@@ -32,12 +32,17 @@ class MultimodalJEPA(nn.Module):
         self.dim = cfg.dim
         length = cfg.text_len
 
+        # 主干 SSM 选择性扫描后端参数（math.md §3.7.4）：在线/目标/共享主干共用同一份。
+        ssm_kw = dict(
+            ssm_selective=cfg.ssm_selective, ssm_delta_min=cfg.ssm_delta_min,
+            ssm_delta_max=cfg.ssm_delta_max, ssm_spec_gamma=cfg.ssm_spec_gamma,
+        )
         # —— 共享主干（§2.8 共享 E）：图文复用同一条 trunk，薄接口每模态一份 ——
         if cfg.share_trunk:
             trunk_kwargs = dict(
                 backbone=cfg.backbone, dim=(cfg.hidden_dim or cfg.dim), heads=cfg.heads,
                 depth=cfg.depth, mlp_ratio=cfg.mlp_ratio, attn_layers=cfg.attn_layers,
-                grad_checkpoint=cfg.grad_checkpoint,
+                grad_checkpoint=cfg.grad_checkpoint, **ssm_kw,
             )
             self.shared_online = build_backbone(**trunk_kwargs)
             self.shared_target = build_backbone(**trunk_kwargs)
@@ -53,14 +58,14 @@ class MultimodalJEPA(nn.Module):
             image_frontend=cfg.image_frontend, siglip2_model=cfg.siglip2_model,
             freeze_vision=cfg.freeze_vision,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_online,
-            readout_pool=cfg.readout_pool,
+            readout_pool=cfg.readout_pool, **ssm_kw,
         )
         self.text_online = TextEncoder(
             vocab_size, length, cfg.dim, cfg.heads, cfg.depth, cfg.mlp_ratio,
             hidden_dim=cfg.hidden_dim, backbone=cfg.backbone, attn_layers=cfg.attn_layers,
             embed_factor=cfg.embed_factor,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_online,
-            readout_pool=cfg.readout_pool,
+            readout_pool=cfg.readout_pool, **ssm_kw,
         )
 
         # —— 编码（目标，EMA、stop-gradient）——
@@ -71,14 +76,14 @@ class MultimodalJEPA(nn.Module):
             image_frontend=cfg.image_frontend, siglip2_model=cfg.siglip2_model,
             freeze_vision=cfg.freeze_vision,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_target,
-            readout_pool=cfg.readout_pool,
+            readout_pool=cfg.readout_pool, **ssm_kw,
         )
         self.text_target = TextEncoder(
             vocab_size, length, cfg.dim, cfg.heads, cfg.depth, cfg.mlp_ratio,
             hidden_dim=cfg.hidden_dim, backbone=cfg.backbone, attn_layers=cfg.attn_layers,
             embed_factor=cfg.embed_factor,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_target,
-            readout_pool=cfg.readout_pool,
+            readout_pool=cfg.readout_pool, **ssm_kw,
         )
         self.image_target.load_state_dict(self.image_online.state_dict())
         self.text_target.load_state_dict(self.text_online.state_dict())

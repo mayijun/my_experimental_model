@@ -88,6 +88,10 @@
 | 命题 7 / 8 / 9（设计 / 诊断断言） | — | ⚠️ 非可形式化定理，见 README 问题 7 |
 | 命题 6（交叉掩码防坍缩，§3.2） | — | ⚠️ 设计断言：训练动力学断言（梯度拽回非平凡），非可形式化定理，同命题 7/8/9，见 README 问题 7 |
 | §3.7.3 谱夹层 vs §3.7.1 $\rho<1$ | `Reasoning/SpectralSandwich.lean` : `sandwich_strictly_stronger_than_rho_lt_one` / `sandwich_implies_contracting` / `contracting_implies_iterates_tendsto_zero` / `exists_contracting_not_sandwich` | ✅ 已证（谱夹层严格强于 $\rho<1$，见 README 问题 6） |
+| §3.7.4 命题 0：ZOH 离散化 $\bar A_i=e^{\Delta_i A_i}$，$A_i<0\land\Delta_i>0\Rightarrow 0<\bar A_i<1$（连续 SSM→离散桥接；上界 $\rho<1$ 自动满足、下界 $>0$ 非单步塌缩，类比 §3.16 $\alpha=e^{-\Delta t/\tau}\in(0,1)$） | `Reasoning/SelectiveScanSpectral.lean` : `zohCoeff_in_unit_interval` | ✅ 已证（换主干 SSM 实现为 mamba_ssm 前的门禁，无 sorry / 无新增公理） |
+| §3.7.4 命题 1：$\Delta_i\in[\Delta_{\min},\Delta_{\max}]$（$\Delta_{\min}>0$）、$A_i\in[A_{\min},A_{\max}]$（$A_{\max}<0$）⇒ 指数 $\Delta_i A_i\in[\Delta_{\max}A_{\min},\Delta_{\min}A_{\max}]$；选 $\delta,\gamma$ 使 $e^{\Delta_{\max}A_{\min}}>\delta$、$e^{\Delta_{\min}A_{\max}}<1-\gamma$ ⇒ $\bar A$ 满足 `SpectralSandwich.sandwich`（谱夹层上下界同时夹） | `Reasoning/SelectiveScanSpectral.lean` : `zohVec_exp_bounds` / `zohVec_sandwich` | ✅ 已证 |
+| §3.7.4 命题 2：上界 $\bar A_i\le 1-\gamma$（$0<\gamma\le1$）⇒ `SpectralSandwich.contracting`（$\rho<1$，齐次前缀积→0，收敛契约；上界单独足够收敛，下界 $\delta$ 另责反单步塌缩） | `Reasoning/SelectiveScanSpectral.lean` : `zohVec_upper_bound_implies_contracting` | ✅ 已证 |
+| §3.7.4 命题 3：退化等价——$\Delta,A$ 输入无关（常数）⇒ $\bar A$ 逐维为同一常数 $c\in(0,1)$，匹配 `SSMBlock.make_contractive_a` 的逐维常数 $a\in(\delta,1-\gamma)$；且任意 $a\in(0,1)$ 都可由某组 $(\Delta_0>0,A_0<0)$ 经 ZOH 精确还原（满射性）⇒ mamba ZOH 路径严格包含手写路径，选择性是其上的严格推广 | `Reasoning/SelectiveScanSpectral.lean` : `zoh_constant_degeneration` / `exists_zoh_realizes` | ✅ 已证 |
 | §2.9 复杂度 $O(\cdot)$ 表 / 「超越 Mamba」经验断言 | — | ⚠️ 设计分析，非 Lean 可形式化（复杂度未机械化），见 §2.9.6 与 README 问题 10 |
 | §3.4.2 引理 1 / 定理 1：仿射回归最优解追踪目标；目标漂移 ⟹ 最优解非 Cauchy 不收敛 | `Reasoning/Curriculum.lean` : `minimizer_tracks_target` / `minimizer_drift_lower_bound` / `minimizer_not_cauchy_of_target_drifts` / `not_cauchy_of_step_ge_eps` | ✅ 已证 |
 | §3.4.2 实例化：$\Psi$ 改端 / Flow / $\rho$ 记忆的回归目标追踪上游表征 | `Reasoning/Curriculum.lean` : `psi_change_side_tracks_target` / `flow_target_tracks_encoder` / `rho_memory_tracks_feature` + 各 `_not_cauchy` 推论 | ✅ 已证 |
@@ -522,9 +526,9 @@ $$\mathcal{L}_{\text{cls-readout}} = \|r(\texttt{img\_cls}) - \mathrm{pool}(Z_{f
 
 阶段一总目标（[losses.py](file:///home/simon-ma/JEPA/training/losses.py) 的 `forward_losses`，图文双模态各取一组）：
 
-$$\mathcal{L}_1 = \mathcal{L}_{\text{JEPA}} + \mathcal{L}_{\text{recon}} + 0.5\,\mathcal{L}_{\text{cross}} + 0.1\,\alpha_{\mathrm{align}}(t)\,\mathcal{L}_{\text{align}} + 0.1\,\mathcal{L}_{\text{var}} + 0.1\,\mathcal{L}_{\text{cov}} + 0.5\,\mathcal{L}_{\text{align-var}} + 0.3\,\mathcal{L}_{\text{align-cov}} + 0.3\,\mathcal{L}_{\text{align-gauss}} + 0.1\,\mathcal{L}_{\text{gram-anchor}} + 0.3\,\mathcal{L}_{\text{cls-readout}},$$
+$$\mathcal{L}_1 = \mathcal{L}_{\text{JEPA}} + \mathcal{L}_{\text{recon}} + 0.5\,\mathcal{L}_{\text{cross}} + 0.1\,\alpha_{\mathrm{align}}(t)\,\mathcal{L}_{\text{align}} + 0.1\,\mathcal{L}_{\text{var}} + 0.1\,\mathcal{L}_{\text{cov}} + 0.5\,\mathcal{L}_{\text{esc}} + 0.3\,\mathcal{L}_{\text{align-cov}} + 0.3\,\mathcal{L}_{\text{align-gauss}} + 0.3\,\mathcal{L}_{\text{align-spectral}} + 0.1\,\mathcal{L}_{\text{align-higher}} + 0.1\,\mathcal{L}_{\text{gram-anchor}} + 0.3\,\mathcal{L}_{\text{cls-readout}},$$
 
-其中图像/文本各自有 JEPA 余弦损失与自重建（图像 MSE、文本交叉熵）；$\mathcal{L}_{\text{cross}}$ 是跨模态硬对齐双向重建（文本 token 重建图像、图像 token 重建文本，穿过同一 $Z$）；$\mathcal{L}_{\text{align}}$ 是图像/文本 `[CLS]` 的软对齐（§3.4，默认 dinov3 = DINO centering + 锐化），其权重带 warmup 因子 $\alpha_{\mathrm{align}}(t)=\min(1,\,t/\text{align\_warmup\_steps})$（前 $\text{align\_warmup\_steps}$ 步从 $0$ 线性 ramp 到 $1$，让反塌缩先把起步退化的表征铺开再介入对齐，见 §2.2.8；$\text{align\_warmup\_steps}=0$ 时 $\alpha\equiv1$，退回旧行为）；$\mathcal{L}_{\text{var}}$、$\mathcal{L}_{\text{cov}}$ 是 token 序列 $Z$ 的方差/协方差正则（见 (b)(c)，后者为本次补足）；$\mathcal{L}_{\text{align-var}}$、$\mathcal{L}_{\text{align-cov}}$、$\mathcal{L}_{\text{align-gauss}}$ 是对齐投影空间的方差/协方差/高斯分布正则（见 (b)(b′)(c)，(b′) 替换 relu 单边下界）；$\mathcal{L}_{\text{gram-anchor}}$ 是 DINOv3 Gram-anchoring（锚定 dense 特征 Gram 到冻结锚点 f₀）；$\mathcal{L}_{\text{cls-readout}}$ 是 CLS 读出头锚定（见 (d)，锚定到冻结锚点 f₀）。权重对应 [config.py](file:///home/simon-ma/JEPA/model/config.py) 的 `cross_weight=0.5`、`align_weight=0.1`、`var_weight=0.1`、`cov_weight=0.1`、`align_var_weight=0.5`（默认开启：与 `align_gauss` 并用——gauss 精确收敛到 $\sigma=1$、var 在 $\sigma\approx0$ 提供非零逃逸梯度，见 §2.2.8 梯度动力学 caveat；两者最优处冗余但逃逸动力学互补，故不置零）、`align_cov_weight=0.3`、`align_gauss_weight=0.3`、`gram_anchor_weight=0.1`、`cls_readout_weight=0.3`（`align_cov` 因实测 CLS 投影方差偏弱、由 0.1 提至 0.3；`align_var` 已与 `align_gauss` 并用，最优处冗余但逃逸动力学互补，见 §2.2.8 caveat）。注意：这里**没有**量化器项——量化只发生在 token 读出层（§4.2(f)），$Z$ 全程连续（§2.6）。
+其中图像/文本各自有 JEPA 余弦损失与自重建（图像 MSE、文本交叉熵）；$\mathcal{L}_{\text{cross}}$ 是跨模态硬对齐双向重建（文本 token 重建图像、图像 token 重建文本，穿过同一 $Z$）；$\mathcal{L}_{\text{align}}$ 是图像/文本 `[CLS]` 的软对齐（§3.4，默认 dinov3 = DINO centering + 锐化），其权重带 warmup 因子 $\alpha_{\mathrm{align}}(t)=\min(1,\,t/\text{align\_warmup\_steps})$（前 $\text{align\_warmup\_steps}$ 步从 $0$ 线性 ramp 到 $1$，让反塌缩先把起步退化的表征铺开再介入对齐，见 §2.2.8；$\text{align\_warmup\_steps}=0$ 时 $\alpha\equiv1$，退回旧行为）；$\mathcal{L}_{\text{var}}$、$\mathcal{L}_{\text{cov}}$ 是 token 序列 $Z$ 的方差/协方差正则（见 (b)(c)，后者为本次补足）；$\mathcal{L}_{\text{esc}}$（方差 hinge，取代已删除的 align_var）、$\mathcal{L}_{\text{align-cov}}$、$\mathcal{L}_{\text{align-gauss}}$、$\mathcal{L}_{\text{align-spectral}}$（谱势）、$\mathcal{L}_{\text{align-higher}}$（边际高阶矩）是对齐投影空间的反塌缩正则（见 (b)(b′)(c)、§2.2.8.3、§2.2.10、§2.2.14.8）；$\mathcal{L}_{\text{gram-anchor}}$ 是 DINOv3 Gram-anchoring（锚定 dense 特征 Gram 到冻结锚点 f₀）；$\mathcal{L}_{\text{cls-readout}}$ 是 CLS 读出头锚定（见 (d)，锚定到冻结锚点 f₀）。权重对应 [config.py](file:///home/simon-ma/JEPA/model/config.py) 的 `cross_weight=0.5`、`align_weight=0.1`、`var_weight=0.1`、`cov_weight=0.1`、`escape_loss_weight=0.5`/`escape_loss_tau=1.0`（取代已删除的 `align_var`：τ=1.0 时逐字等价，escape 是 τ 可配的严格推广，默认行为与旧 align_var 逐字等价；与 `align_gauss` 并用——gauss 收敛到 $\sigma=1$、escape 在 $\sigma\approx0$ 提供非零逃逸梯度，见 §2.2.8 梯度动力学 caveat 与 §2.2.8.3）、`align_cov_weight=0.3`、`align_gauss_weight=0.3`、`spectral_reg='gauss'`/`spectral_weight=0.3`（谱势，默认开启，与 gauss+cov 并用：零集等价但优化动力学互补，见 §2.2.10）、`higher_order_weight=0.1`（边际高阶矩，默认开启低权重；实验 0.5 过大已降权，见 §2.2.14.8）、`gram_anchor_weight=0.1`、`cls_readout_weight=0.3`（`align_cov` 因实测 CLS 投影方差偏弱、由 0.1 提至 0.3）。注意：这里**没有**量化器项——量化只发生在 token 读出层（§4.2(f)），$Z$ 全程连续（§2.6）。
 
 #### 2.2.5 编码器主干的候选选型（测试不理想时的备选路径）
 
@@ -799,11 +803,13 @@ $$C=I \iff \bigl(\mathcal L_{\mathrm{gauss}}=0\;\wedge\;\mathcal L_{\mathrm{cov}
 > | EMA 方差估计量（P3，固定目标 τ=1） | 3b run `jepa_scratch_ema`：v̂→0、σ 更差 | 单样本梯度在深度塌缩恒零（$\partial\mathrm{var}/\partial x\propto(x-\bar x)\to0$，9.5 边界致命化） | ❌ 3b 死路；tiny 仅诊断（项目 9） |
 > | 冻结参考集 frozenref | tiny：I2 σ→0.005 | 参考集自身取自 fresh-init 塌缩态，拉当前表征向塌缩 | ❌ 死路（项目 10） |
 >
-> 当前仍有效的逃逸通道：`align_var`（relu hinge，$\sigma<1$ 梯度恒 −1）、`readout_unif`/`uniformity`（两点严格下降，`twoPointUnif_strictly_decreasing_in_spread`）、`cls_readout`/`gram_anchor`（冻结锚）。下一验证方向是**命题 A attn-pool 读出（§2.2.8.1.2）+ 命题 D 逃逸前移（§2.2.8.1.4）**的组合——针对实测根因「mean-pool 把 token 跨样本方差稀释到读出 σ≈0.005，逃逸损失无信号可作用」（见 §2.2.8.1.4 命题 D 的协同说明与 3b baseline `jepa_scratch_pairalign` 的实测）。
+> 当前仍有效的逃逸通道：`escape_loss`（方差 hinge relu(τ−σ)，已取代 align_var；τ=1.0 时 σ<1 梯度恒 −1，`varPenalty_deriv_at_collapse`）、`readout_unif`/`uniformity`（两点严格下降，`twoPointUnif_strictly_decreasing_in_spread`）、`cls_readout`/`gram_anchor`（冻结锚）。下一验证方向是**命题 A attn-pool 读出（§2.2.8.1.2）+ 命题 D 逃逸前移（§2.2.8.1.4）**的组合——针对实测根因「mean-pool 把 token 跨样本方差稀释到读出 σ≈0.005，逃逸损失无信号可作用」（见 §2.2.8.1.4 命题 D 的协同说明与 3b baseline `jepa_scratch_pairalign` 的实测）。
 
 ##### 反塌缩逃逸损失：onset-gated hinge（G'(0)≠0 + 健康点零贡献）
 
-> 对应实现（Task 7）：[losses.py](file:///home/simon-ma/JEPA/training/losses.py) `escape_loss` + [config.py](file:///home/simon-ma/JEPA/model/config.py) `escape_loss_weight` + [train.py](file:///home/simon-ma/JEPA/training/train.py) `--escape-loss-weight`；形式化（Task 6）：`lean-math/LeanMath/AntiCollapse/SecondOrder/EscapeLoss.lean`。默认关闭（`escape_loss_weight=0.0`），逐字等价旧行为。
+> 对应实现：[losses.py](file:///home/simon-ma/JEPA/training/losses.py) `escape_loss` + [config.py](file:///home/simon-ma/JEPA/model/config.py) `escape_loss_weight`/`escape_loss_tau` + [train.py](file:///home/simon-ma/JEPA/training/train.py) `--escape-loss-weight`；形式化：`lean-math/LeanMath/AntiCollapse/SecondOrder/EscapeLoss.lean`。
+>
+> **【统一说明 · 当前状态】** `align_var`（对齐投影空间方差 hinge `relu(1−σ)`，字段 `align_var_weight`）已删除并统一由 `escape_loss` 承担：二者在 τ=1.0 时**逐字等价**（同一 `var_from_moments` 实现；1b/18attn+6ssm 300 步对照实测两曲线完全重合），escape 是 τ 可配的严格推广。现 `escape_loss_weight` 默认 0.5 / `escape_loss_tau`=1.0 = 旧 align_var 默认行为（B≥2 逐字等价；B=1 经 `(n≥2)` 门控安全旁路 0，比旧 align_var 在 B=1 仍给非零信号更正确）。下文历史叙述（fix5–fix8、过往 run）中出现的 `align_var` 均指这一方差 hinge，现由 `escape_loss` 承担；其 Lean 性质（`varPenalty_deriv_at_collapse` 等）不变。resume 旧 ckpt 时 train.py 自动把 `align_var_weight` 迁移到 `escape_loss_weight`（§2.2.8.3 末尾）。
 
 **根因复述（已由 Lean 证明，见 `AntiCollapse/SecondOrder/LowVarianceEquilibrium.lean`）。** 在塌缩点 $\sigma=0$：
 - gauss 惩罚 $G(\sigma)=(\sigma^2-1)^2$ 的导数为 $0$（`gauss_deriv_zero_at_collapse`），故总损失在 $\sigma=0$ 处的导数与 gauss 权重 $\beta$ **无关**（`totalLoss_deriv_at_collapse`：$L'(0)=\alpha\,A'(0)$）；
@@ -815,11 +821,11 @@ $$C=I \iff \bigl(\mathcal L_{\mathrm{gauss}}=0\;\wedge\;\mathcal L_{\mathrm{cov}
 
 $$\mathcal{L}_{\mathrm{esc}}=w_{\mathrm{esc}}\cdot\lambda(t)\cdot\frac{1}{d}\sum_{j=1}^{d}\mathrm{relu}(\tau-\sigma_j).$$
 
-全部自由参数标 **〔设计断言〕**：$\tau$（默认 $\approx 1.0$，与 gauss/var 目标一致）、$w_{\mathrm{esc}}$（默认 $0$ 关闭）、$\lambda$ 调度（默认复用 `adapt_gate`，`adapt_gate_enabled=False` 时退化为 $\lambda\equiv 1$ 或由独立 schedule 给定）、监控空间（默认 align）。
+全部自由参数标 **〔设计断言〕**：$\tau$（默认 $\approx 1.0$，与 gauss/var 目标一致）、$w_{\mathrm{esc}}$（默认 $0.5$ 开启，顶替已删除的 align_var；$0$ 关闭）、$\lambda$ 调度（默认复用 `adapt_gate`，`adapt_gate_enabled=False` 时退化为 $\lambda\equiv 1$ 或由独立 schedule 给定）、监控空间（默认 align）。
 
 **P_esc.1 — 塌缩点非零逃逸梯度（G'(0)≠0）。** 对任意 $\sigma_j<\tau$，$\partial\mathcal{L}_{\mathrm{esc}}/\partial\sigma_j=-w_{\mathrm{esc}}\,\lambda(t)/d$；在 $\sigma_j=0$ 处仍为 $-w_{\mathrm{esc}}\,\lambda(t)/d$。当 $w_{\mathrm{esc}}>0\land\lambda(t)>0$ 时该导数 $<0\ne 0$，与 gauss 的 `gauss_deriv_zero_at_collapse`（$=0$）形成对照——故 onset 门控把 $\lambda$ 拉起时，$\mathcal{L}_{\mathrm{esc}}$ 提供**真实**逃逸力（不是 gauss 的「放大零仍为零」）。这正是把 $\mathcal{L}_{\mathrm{esc}}$ 放进 `adapt_gate` 缩放集合的意义：同一 $\lambda_m$ 放大 gauss 无效（G'(0)=0），放大 $\mathcal{L}_{\mathrm{esc}}$ 有效（G'(0)=−1）。（$\tau=1$ 时即 `varPenalty_deriv_at_collapse`；任意 $\tau>0$ 由 relu 平移得到，Task 6 Lean 推广。）
 
-**P_esc.2 — 健康点零贡献（绕开 1560× 陷阱的关键）。** 若 $\forall j,\ \sigma_j\ge\tau$，则 $\mathrm{relu}(\tau-\sigma_j)=0$ ⇒ $\mathcal{L}_{\mathrm{esc}}\equiv 0$ 且 $\partial\mathcal{L}_{\mathrm{esc}}/\partial\sigma_j=0$。即在健康流形上 $\mathcal{L}_{\mathrm{esc}}$ **恒等惰性**，无论 $w_{\mathrm{esc}}$ 多大都不扰动对齐不动点与既有反塌缩最优。因此可以给 $\mathcal{L}_{\mathrm{esc}}$ 一个大权重（或由 onset 门控拉到大值），它**只在塌缩盆地**（$\sigma_j<\tau$）内开火——避开了「全局提权到 1560× 破坏健康区对齐」的陷阱。这是 $\mathcal{L}_{\mathrm{esc}}$ 相对 `align_var`（始终在线、固定权重、健康区也贡献梯度）的增量价值：`align_var` 保留为基线逃逸，$\mathcal{L}_{\mathrm{esc}}$ 是定向加强。
+**P_esc.2 — 健康点零贡献（绕开 1560× 陷阱的关键）。** 若 $\forall j,\ \sigma_j\ge\tau$，则 $\mathrm{relu}(\tau-\sigma_j)=0$ ⇒ $\mathcal{L}_{\mathrm{esc}}\equiv 0$ 且 $\partial\mathcal{L}_{\mathrm{esc}}/\partial\sigma_j=0$。即在健康流形上 $\mathcal{L}_{\mathrm{esc}}$ **恒等惰性**，无论 $w_{\mathrm{esc}}$ 多大都不扰动对齐不动点与既有反塌缩最优。因此可以给 $\mathcal{L}_{\mathrm{esc}}$ 一个大权重（或由 onset 门控拉到大值），它**只在塌缩盆地**（$\sigma_j<\tau$）内开火——避开了「全局提权到 1560× 破坏健康区对齐」的陷阱。（旧 `align_var` 即 τ=1.0、λ≡1 的特例，已统一为本项；τ 可配 + onset 门控是本项相对旧固定 hinge 的推广——默认 τ=1.0/λ≡1 时与旧基线逐字等价，不改变反塌缩契约。）
 
 **P_esc.3 — onset-gating 安全（不误伤、必旁路）。** $\lambda(t)=0$ ⇒ $\mathcal{L}_{\mathrm{esc}}\equiv 0$，与未启用逐字等价（`escape_loss_weight=0` 或门控关闭时 $\lambda=0$）。$\lambda(t)$ 单调于塌缩 onset 信号 $\Delta_m$（DS-1，§2.2.14.11 / `DualScaleStats`），无塌缩时 $\lambda$ 取最小值（默认 $0$），不干扰正常训练。
 
@@ -830,7 +836,7 @@ $$\mathcal{L}_{\mathrm{esc}}=w_{\mathrm{esc}}\cdot\lambda(t)\cdot\frac{1}{d}\sum
 - **三档同构 / GPU 友善**：逐维 $O(d)$ elementwise 运算（relu + mean），无新参数、无串行瓶颈、bf16 友好；tiny/small/1b 同构，$\tau$/$w_{\mathrm{esc}}$ 仅配置。
 
 **与已知等价 / 更优构造的取舍（AGENTS.md 规则 4）。**
-- vs **VICReg var / `align_var`**（relu(1−σ)，已实现）：G'(0) 同为 $-1$，但始终在线、全局权重受限（1560× 陷阱）。$\mathcal{L}_{\mathrm{esc}}$ 通过 $\tau$ 阈值 + onset 门控获得「健康点惰性」，可定向加权。二者**并用**（`align_var` 基线 + $\mathcal{L}_{\mathrm{esc}}$ 定向加强），非替代。
+- vs **VICReg var**（relu(1−σ)）：G'(0) 同为 $-1$，全局权重受限（1560× 陷阱）。旧 `align_var` 即 relu(1−σ) 的 τ=1.0 特例，**已统一为本项**；$\mathcal{L}_{\mathrm{esc}}$ 通过 τ 阈值 + onset 门控获得「健康点惰性」与可配阈值，是旧固定 hinge 的严格推广。
 - vs **对数排斥 $-\log\sigma$ / log-barrier**：$\sigma\to 0$ 梯度无界，但奇异、无自然零点（需偏移才在 $\sigma=\tau$ 归零）、数值更差。relu hinge 有界、零点自然、更稳定且 GPU 友善 ⇒ 选 relu。
 - vs **uniformity / `readout_unif`**（已实现，G' 处处非零）：作用在归一化方向（尺度不变），不拉幅度 $\sigma$；$\mathcal{L}_{\mathrm{esc}}$ 锚定逐维幅度。互补，不冲突。
 
@@ -891,7 +897,7 @@ $$\|h^{(L)}\|\le \|h^{(0)}\|+\sum_{l=0}^{L-1}\|\Delta_l(h^{(l)})\|.$$
 
 **与既有命题的一致性**：不改 §2.6（$Z$ 连续）、§3.7.3（算子谱夹层）、§2.2.4 任何损失公式。B″-1 是**初始化**改动（对应 §2.2.7(a) 前端 `patch_embed`，落地时在该处补注「`bias=False` 避免共模塌缩，详见 §2.2.8.1」）；去 CLS 是**读出方式**改动（对应 §2.2.4(d) / §2.2.7，落地时更新命名，数学上仍是「一个 $[B,d]$ 全局向量参与对齐/锚定/检索」，公式形式不变）。两者均与规模三档规则（AGENTS.md）兼容：tiny/small/3b 同构生效，不引入仅 GPU 可用的组件，CPU 冒烟路径不变。
 
-**推荐执行顺序**（单因子、可回滚、GPU 友善）：先 **B″-1**（`patch_embed bias=False`，仅改 1 行初始化）→ 本地 CPU 冒烟确认 patch 余弦下降、不崩 → 远程 3B 起训观察 warmup 期 `align_std`/`align_gauss`/`z_std`。若 token 仍塌缩，叠加 **去 CLS + readout-aware 范数有界（B″-2）**。全程保留 fix6/fix7/fix8 既有改动（有效 batch 池化、score 头初始化、`align_var_weight=0.5`、align warmup）。
+**推荐执行顺序**（单因子、可回滚、GPU 友善）：先 **B″-1**（`patch_embed bias=False`，仅改 1 行初始化）→ 本地 CPU 冒烟确认 patch 余弦下降、不崩 → 远程 3B 起训观察 warmup 期 `align_std`/`align_gauss`/`z_std`。若 token 仍塌缩，叠加 **去 CLS + readout-aware 范数有界（B″-2）**。全程保留 fix6/fix7/fix8 既有改动（有效 batch 池化、score 头初始化、`escape_loss_weight=0.5`、align warmup）。
 
 ###### 2.2.8.1.1 B″-2 落地：fix9 单因子证据 + 去 CLS + readout 范数有界化
 
@@ -1248,7 +1254,128 @@ $L_\rho$ 只依赖一个 $d\times d$ 经验协方差矩阵的特征值谱：每 
 - **改进 1（全分布匹配 / MMD）** 是谱势族的**下一步超越**：谱势只约束二阶矩谱（$C=I$），而 MMD / 特征函数 / 切片 Wasserstein 约束**整个分布**，能排除「协方差为 $I$ 但高阶矩退化」的静态塌缩（改进 2 的静态信息保留）。谱势族是二阶闭合的最一般形式，全分布匹配是其向高阶的推广。
 - 谱势族**不修改核心数学结构**（$Z$ 连续性、反塌缩契约不变），是训练目标侧的 config 开关，符合 AGENTS.md 三档可伸缩规则。
 
-> **实装状态（2026-12-03）**：谱势族已落地到 align 投影空间，作为 `align_var`/`align_gauss`/`align_cov` 的**并行对照项**（默认关闭，单因子 A/B 对比，不删除旧项）。实现：[cumulative_memory.py](file:///home/simon-ma/JEPA/model/cumulative_memory.py) `spectral_from_moments(n, C, kind)` 从 M̄ `observe` 返回的完整协方差 `C` 做 `eigvalsh`，支持 `gauss`（谱高斯 $(s{-}1)^2$）/ `bures`（$(\sqrt s{-}1)^2$）/ `logdet`（$-\log s$，SACReg 无界防低秩）三种 ρ；config 开关 `spectral_reg` / `spectral_weight`（默认 `none` / `0.0`）；[losses.py](file:///home/simon-ma/JEPA/training/losses.py) 在 align 分支复用已 observe 的 `C_i`/`C_t`（M2 梯度局部性自动成立，不额外 observe），经 `adapt_avg` 跨模态组合后加入总损失与 `scalars`。关键性质已由 tiny 冒烟验证：cov=I 时三种 ρ 均 ≈0（零集契约）；C=0 / rank-1 时 >0（塌缩严格正，logdet 无界 ≈13.8）；谱高斯在 λ→0 处逃逸梯度 ‖∇x‖≈4.4 非零（绕开 `gauss_penalty` 的梯度消失）；量级与 gauss 可比（塌缩侧均 ≈1.0）；开启 `--spectral-reg gauss --spectral-weight 0.1` 跑 30 步无 NaN、总 loss 正常下降；默认关闭时 `align_spectral=0.000`、行为逐字等价旧版（向后兼容）。下一步：长程验证逃逸非零后，讨论是否用它精简 align 空间重复的 `var+gauss+cov`。
+> **实装状态（2026-12-03）**：谱势族已落地到 align 投影空间，作为 `escape`/`align_gauss`/`align_cov` 的**并行项**（本次起默认开启 `spectral_reg='gauss'`/`spectral_weight=0.3`：1b/300 步 A/B 对照验证健康度不降反升，故由"默认关闭的单因子对照项"转正为默认；不删除 gauss/cov——零集等价但优化动力学互补，见下）。实现：[cumulative_memory.py](file:///home/simon-ma/JEPA/model/cumulative_memory.py) `spectral_from_moments(n, C, kind)` 从 M̄ `observe` 返回的完整协方差 `C` 做 `eigvalsh`，支持 `gauss`（谱高斯 $(s{-}1)^2$）/ `bures`（$(\sqrt s{-}1)^2$）/ `logdet`（$-\log s$，SACReg 无界防低秩）三种 ρ；config 开关 `spectral_reg` / `spectral_weight`（默认 `gauss` / `0.3`；设 `none`/`0.0` 退回旧行为）；[losses.py](file:///home/simon-ma/JEPA/training/losses.py) 在 align 分支复用已 observe 的 `C_i`/`C_t`（M2 梯度局部性自动成立，不额外 observe），经 `adapt_avg` 跨模态组合后加入总损失与 `scalars`。关键性质已由 tiny 冒烟验证：cov=I 时三种 ρ 均 ≈0（零集契约）；C=0 / rank-1 时 >0（塌缩严格正，logdet 无界 ≈13.8）；谱高斯在 λ→0 处逃逸梯度 ‖∇x‖≈4.4 非零（绕开 `gauss_penalty` 的梯度消失）；量级与 gauss 可比（塌缩侧均 ≈1.0）；开启 `--spectral-reg gauss --spectral-weight 0.1` 跑 30 步无 NaN、总 loss 正常下降；设 `none`/`0.0` 时 `align_spectral=0.000`、行为逐字等价旧版（向后兼容）。已据此精简：与 escape 在 τ=1.0 逐字等价的冗余 `align_var` 已统一并入 `escape_loss`（§2.2.8.3）；`align_gauss`/`align_cov` 保留——谱势在 λ→0 处逃逸梯度非零（绕开 gauss 的梯度消失），与之互补；谱势本身保留为默认开的并行项，不替代 gauss/cov。
+
+##### 2.2.10.6 下放到 backbone token Z：小 batch / M̄ 兼容性与逃逸加速（2026-12-03）
+
+把谱势族从 align 投影空间下放到 **backbone token Z** 空间，落实 λ-JEPA（arXiv 2609.35288）「反塌缩正则必须作用在 backbone 而非 projector，否则 projector 高秩 ≠ backbone 高秩」的结论，并论证它在本仓库 B=2 小 batch + M̄ 累积矩系统下的适定性。这是用谱势族**替代**现行二阶 `var/gauss/cov` 的前置验证。
+
+**1. 接口已通，零新基建。** M̄ `observe(modality, "token", x)` 已返回 `(n_tok, μ, C_tok, M3, M4)`，token 空间的 `var/cov` 已从该矩计算（[losses.py](file:///home/simon-ma/JEPA/training/losses.py)）。`spectral_from_moments(n, C, kind)` 是空间无关的，直接复用已 observe 的 `C_tok`，不额外 observe → **M2 梯度局部性**（历史侧 detach、当前 microbatch 带梯度）逐字成立（`CumulativeMemory.m1_matrix_gram` / `m2_grad_wrt_mB` 已证，与空间无关）。落地只需在 token 分支调用同一函数、加 config 开关。
+
+**2. 小 batch 下 token 空间协方差可满秩——比 align 空间更强。** 关键量级差异：
+- align 空间：`n = B_eff`（样本数），B=2 → n ≤ 2 ≪ d=768 → 经验协方差恒秩亏，零集 `{C=I}` 结构上不可达；
+- token 空间：`n = B_eff × N`（摊平 token 数）。图像 B=2、N≈1024 → n≈2048 > d=768，协方差**可满秩** → 谱势的零集 `{∀i λ_i=1}`（= C=I）在 token 空间**实际上可达**，不存在 align 空间那种「目标不可达」的地板。这是把谱势下放到 backbone 的一个结构性优势：**逃逸目标在 token 空间是可实现的**。
+
+**3. 秩亏 regime（短文本 / B=1）的适定性。** 文本去 pad 后有效 token 少、或 B=1 时 `n_tok` 可能 ≤ d，协方差秩亏，谱势仍良定义：
+- `d < 2` 或 `n < 2` → 返回 0（无谱信号，与 `cov_from_moments` 旁路一致，不误导）；
+- 加 `εI` 平移（λ ≥ ε > 0）→ `eigvalsh` backward 在简并谱处取合法次梯度、`logdet` 定义域有保障（无 −∞）；
+- 逃逸梯度不消失：谱高斯 `(λ−1)²` 在每个 λ→0 处导数 −2 ≠ 0（Lean `gaussSpectralρ_hasDerivAt_collapse`），与秩无关——每个塌缩特征值都被非零梯度推离 0；且对任意 λ ∈ [0,1) 导数 2(λ−1) < 0（Lean `gaussSpectralρ_deriv_neg_below_one`），逃逸方向整段指向健康目标。M̄ window 累积到 B_eff 后秩与信噪比同步改善。
+
+**4. 逃逸加速的代数根因（对比 gauss）。** §2.2.8.2 已证 gauss 惩罚 `(σ²−1)²` 在 σ=0 导数 = 0（`gaussPenalty_hasDerivAt_collapse`），放大零仍为零 → 无法从深度塌缩逃逸；谱高斯 `(λ−1)²` 在 λ=0 导数 = −2 ≠ 0（`gaussSpectralρ_hasDerivAt_collapse`）→ 每个塌缩特征值受非零逃逸梯度。这就是「谱势族加速逃逸」的形式化依据，且**不依赖 batch 大小**（标量函数性质）。
+
+**5. 契约保持（AGENTS.md 前提核验）。**
+- **Z 全程连续**：ρ 连续（Lean `SpectralPotential.cont`），`eigvalsh` 连续可微，谱势是 C 的连续函数 → 不破坏 §2.6 Z 连续契约，不引入语义量化瓶颈；
+- **反塌缩零集契约不变**：对任意可对角化协方差（token Z 协方差对称半正定 → 由实谱定理恒可对角化），`spectralPenalty=0 ⟺ gauss=0 ∧ cov=0 ⟺ C=I`（Lean `spectral_contract_transfers_to_backbone`，空间无关）→ 下放到 backbone 不改变零集，token 空间 `var/cov` 被统一并严格加强；
+- **小 batch 友善 / 增量训练**：复用 M̄（B_eff 累积），不归一化统计不依赖单步全量数据；window 每 step 重置、ema 跨 step 持久 → 增量训练友好，无「全量一次性」假设。
+
+**6. GPU 友善 / 三档同构。** 每模态每 step 一次 `eigvalsh`（d×d，token d=768 ~ms；bf16→fp32 已在 `spectral_from_moments` 处理），batch 完全并行、无跨样本串行。tiny / small / large 共用同一实现，仅 config 切换。新增 `token_spectral_weight`（默认 0.0 关闭 → 向后逐字兼容），作为 token `var/cov` 的**并行 A/B 项**，不删除旧项。是否用谱势**替代** token `var/cov`（以及 align 空间的 `var/gauss/cov`）留待长程 A/B 验证逃逸速率与下游效果后再定（与 §2.2.10.5 的下一步同口径）。
+
+##### 2.2.10.7 精简：谱势族统一反塌缩能力——等价项删除与架构简化（推导，2026-12-03，未实施）
+
+> **【状态 · 纯推导，不实施】** 谱势族（§2.2.10）已分别在 align 投影空间（`align_spectral`，`spectral_weight` 默认 0.3 开）与 token Z 空间（`token_spectral`，`token_spectral_weight` 默认 0.0 关，A/B 中）落地。Lean 已证它与现行二阶项存在零集等价 / 蕴含关系（§2.2.11.2）。本节推导：在投影空间与 token 空间删除谱势族可**等价替代**的反塌缩项，使两空间反塌缩能力统一；评估架构精简空间；并按用户约束过滤「不下放到 backbone」的等价候选。**只推导，不写代码**；所有删除决策以「零集被谱势等价或蕴含 ∧ 逃逸能力不丢失」为判据，经验敏感性显式标注为条件，不强行精简。
+
+**判据。** 一项反塌缩损失 $L_X$ 可被谱势 $L_\rho$ 等价删除，当且仅当同时满足：
+
+1. **零集被覆盖**：$\{L_\rho=0\}\subseteq\{L_X=0\}$（谱势零集 $\{C=I\}$ ⟹ $L_X=0$），即 $L_X$ 的塌缩检出不超出谱势；若 $\{L_\rho=0\}\subsetneq\{L_X=0\}$（谱势零集严格更小），则谱势**严格更强**，删除 $L_X$ 不削弱检出；
+2. **逃逸能力不丢失**：在塌缩点 $C=0$（$\lambda_i=\sigma_j=0$），$L_X$ 提供的非零逃逸梯度必须已由 $L_\rho$ 提供。谱高斯 $\rho=(\lambda-1)^2$ 在 $\lambda=0$ 处 $\partial\rho/\partial\lambda=-2\ne0$（Lean `gaussSpectralρ_hasDerivAt_collapse`），故谱势天然具备非零逃逸——凡被删项的逃逸梯度若**消失**（如 gauss $G'(0)=0$、`gaussPenalty_hasDerivAt_collapse`）则其逃逸作用本就无效，删除无损失；若被删项逃逸梯度非零（如 var/escape hinge $G'(0)=-1$，`varPenalty_deriv_at_collapse`），则谱势的非零逃逸与之**相当**（单位权重逃逸强度属经验标定，不是数学等价的障碍）。
+3. **工程特性不算独立数学能力**：被删项若有「健康点惰性」（$\sigma\ge\tau$ 时恒 0）或 onset 门控放大，这些是加权调度手段，可由谱势权重 / 同一 onset 门控（`adapt_gate` $\lambda_m$）替代，不构成保留它的数学理由——但替代效果需经验验证（见 escape 的条件裁决）。
+
+**等价项清单（投影 align 空间）。** 当前默认开：`align_gauss`(0.3) + `align_cov`(0.3) + `align_spectral`(0.3) + `escape_loss`(0.5) + `align_higher`(0.1) + `align_unif`(0.1)；默认关：`align_ema_var`(0.0)。
+
+| 项 | 零集关系（Lean 依据） | 逃逸梯度 | 裁决 |
+|---|---|---|---|
+| `align_gauss` $=\tfrac1d\sum_j(\sigma_j^2-1)^2$ | $\{L_\rho=0\}=\{L_{\text{gauss}}=0\}\cap\{L_{\text{cov}}=0\}$（`spectralPenalty_zero_iff_gauss_cov_zero`）→ **等价** | $G'(0)=\mathbf{0}$（消失，`gaussPenalty_hasDerivAt_collapse`） | **删**：零集被等价覆盖，逃逸梯度严格弱于谱势 |
+| `align_cov` $=\tfrac1d\sum_{i\ne j}C_{ij}^2$ | 同上（与 gauss 联合零集 = 谱势零集，`gauss_cov_zero_iff_isotropic`）→ **等价** | $G'(0)=\mathbf{0}$（二次型在原点） | **删**：同上 |
+| `align_ema_var`（gauss 作用于 EMA 尺度矩） | gauss 零集的子集 → 被谱势蕴含 | 同 gauss；且 3B 实测死路（§2.2.8 项目 9） | **删**：死路 + 冗余 |
+| `escape_loss` $=\tfrac1d\sum_j\mathrm{relu}(\tau-\sigma_j)$ | $\{L_\rho=0\}=\{C=I\}\subsetneq\{\forall j\,\sigma_j\ge\tau\}=\{L_{\text{esc}}=0\}$（$\tau\le1$，`spectralPenalty_zero_implies_all_second_order_zero`）→ 谱势**严格更强**；反向不成立（witness $\sigma=2$：esc=0 但 $\rho=(2-1)^2>0$） | $G'(0)=-1$（非零，`varPenalty_deriv_at_collapse`）；谱势 $G'(0)=-2$（非零，`gaussSpectralρ_hasDerivAt_collapse`） | **条件删**（见下） |
+| `align_higher` 边际四阶矩残差 | 谱势**不能**替代（M6 witness，`spectral_family_cannot_substitute_higher_moment`）→ 正交 | — | **留**：补盲区 1 |
+| `align_unif` / `readout_unif` Gram 均匀性 | 谱势**不能**替代（Gram 元素函数，非谱函数，轴 A3）→ 正交 | — | **留**：补盲区 4 |
+
+`escape_loss` 的条件裁决（本节唯一经验条件）。它的两项数学能力均已被谱势覆盖：
+- **塌缩检出**：零集被谱势严格蕴含（谱势零集更小，检出更多退化）；
+- **逃逸能力**：谱势在塌缩点非零逃逸（$-2$），与 escape 的非零逃逸（$-1$）相当——逃逸方向都指向健康目标（谱势整段 $\lambda\in[0,1)$ 导数 $<0$，Lean `gaussSpectralρ_deriv_neg_below_one`）。
+
+它的两个工程特性不构成独立数学能力：
+- **健康点惰性**（P_esc.2，$\sigma\ge\tau$ 时 $L_{\text{esc}}\equiv0$）：谱势是光滑抛物 $(\lambda-1)^2$，在 $\lambda=1$ 处梯度也为 $0$，健康区梯度天然小；且谱势额外提供 $\lambda>1$ 的回收力（esc 放任 $\sigma>1$）→ 在「目标 = 各向同性 $C=I$」下谱势行为**更正确**，esc 的惰性不是优点；
+- **onset 门控放大**（P_esc.3，$\lambda(t)$ 塌缩 onset 放大）：这是加权调度，可等价地对谱势做 onset 门控——谱势已在 `adapt_avg` 集合（[losses.py](file:///home/simon-ma/JEPA/training/losses.py#L658)），同一 `adapt_gate` $\lambda_m$ 可直接放大谱势，且放大**有效**（谱势 $G'(0)\ne0$，而 gauss 放大无效）。
+
+因此**若谱势单独提供的逃逸力足以逃出 align 主导的塌缩盆地**（1560× 陷阱，§2.2.8.3），`escape_loss` 可删；否则保留为 onset 放大器。**必须由长程 A/B（含规模化）确认**：`align_gauss`/`align_cov`/`escape_loss` 全删、仅留 `align_spectral` 时，`align_std` 能否突破 0.1 且不复发塌缩。当前 tiny 冒烟只验证了 `token_spectral` **叠加**无副作用，未验证**替代** sufficiency → **第一阶段只删 gauss/cov（无经验条件），escape 暂留**。
+
+> **对 §2.2.8 冗余性结论的更新。** §2.2.8「不可过度简化」断言 `align_cov` 与 `align_gauss`「必须保留」——那是在谱势族引入之前。`spectralPenalty_zero_iff_gauss_cov_zero` 证明 gauss∧cov 的联合零集**恰好等于**谱势零集 $\{C=I\}$，且谱势逃逸梯度严格更强（gauss/cov 在塌缩点梯度都消失，谱势不消失）。故该断言被本节**取代**：gauss 与 cov 可安全删除，由谱势统一承担。§2.2.8 的 caveat（gauss 梯度消失 ⇒ 需 var/escape 提供逃逸）正是谱势要解决的问题——谱势引入后，caveat 的前提（唯一的二阶对角项是梯度消失的 gauss）不再成立。注意这**不**推翻 §2.2.8 其余结论（readout_unif、attn_pool 等与谱势正交的修复仍有效）。
+
+**等价项清单（token Z 空间）。** 当前默认开：`var`(0.1) + `cov`(0.1) + `score_anchor`(0.1，已作用于 `img_tokens`/`txt_tokens`)；默认关：`token_spectral`(0.0) + `token_rank`(0.0)。
+
+| 项 | 零集关系（Lean 依据） | 逃逸梯度 | 裁决 |
+|---|---|---|---|
+| `var` $=\tfrac1d\sum_j\mathrm{relu}(1-\sigma_j)$（单边 hinge） | $\{L_\rho=0\}=\{C=I\}\subsetneq\{\forall j\,\sigma_j\ge1\}=\{L_{\text{var}}=0\}$（`spectralPenalty_zero_implies_all_second_order_zero`；反向 witness $\sigma=2$：var=0, $\rho>0$）→ 谱势**严格更强** | $G'(0)=-1$（非零）；谱势 $G'(0)=-2$（非零） | **删（条件：`token_spectral` 开启）** |
+| `cov` $=\tfrac1d\sum_{i\ne j}C_{ij}^2$ | 被谱势蕴含（同上定理） | $G'(0)=0$（消失） | **删（条件：`token_spectral` 开启）** |
+| `token_rank`（IPR，居中 Gram 谱熵） | $\{L_\rho=0\}=\{C=I\}\Rightarrow$ 满秩 $\Rightarrow$ IPR→最大 → 被谱势蕴含 | — | **删**：默认已关，零集被覆盖 |
+| `score_anchor` $\|z+s_\psi(z)\|^2$ | 全分布匹配，收敛时蕴含全部二阶（`score_anchor_target_subsumes_second_order`），但检测谱势检测不到的跨维联合高阶（盲区 2，§2.2.11.4）→ 正交 | 塌缩处非零（`collapse_score_anchor_pos_of_ne_zero`） | **留**：补盲区 2，已默认开 |
+
+token 空间删除 `var/cov` 的**契约变化（必须显式标注，不是单纯删除）**：
+- `var` 是**单边** hinge（$\sigma\ge1$ 即零损失，放任 $\sigma>1$）；谱势是**双边**（$\sigma\ne1$ 都惩罚，目标恰好 $\sigma=1$）。这是从弱目标到正确目标的升级，与 align 空间 gauss（已双边）一致——token 用单边 var 是历史不一致，统一为双边是修正，不是削弱；
+- 逃逸不丢失：var 的 $G'(0)=-1$ 被谱势每个塌缩特征值的 $G'(0)=-2$ 覆盖；
+- 因此 token 空间统一为：`token_spectral`（开启，替代 var/cov）+ `score_anchor` +（若落地 A1）`token_higher` +（若落地 A3）`token_unif`。
+
+**两空间统一后的反塌缩能力表。** 删除等价项后，两个空间的**统计核心**统一为「谱势（二阶）+ 边际高阶矩（盲区 1）+ 全分布 score 锚（盲区 2）+ Gram 均匀性（盲区 4）」——恰好是 §2.2.11.1 分类表中轴 A1（谱势）与轴 A3（全分布/高阶）的正交并，无重叠。
+
+| 能力 | 覆盖盲区 | align 空间 | token 空间 | 与谱势关系 |
+|---|---|---|---|---|
+| 谱势 $L_\rho$（$C$ 谱 → $\{C=I\}$） | 二阶（常数 / 低秩 / 各向异性） | ✅ `align_spectral` | ✅ `token_spectral` | 基准 |
+| 边际高阶矩（峰度残差） | 盲区 1（$C=I$ 但边际 4 阶退化） | ✅ `align_higher` | ⚠️ 缺（A1 待落地） | 正交（不可替代） |
+| 全分布 score 锚（→ $\mathcal N(0,I)$） | 盲区 2（跨维联合高阶 / copula） | ⚠️ 无（经 Z→token 间接） | ✅ `score_anchor` | 正交（不可替代） |
+| Gram 均匀性 | 盲区 4（样本间几何 / 模态） | ✅ `align_unif` / `readout_unif` | ⚠️ 缺（A3 待落地） | 正交（不可替代） |
+| ~~gauss~~ / ~~cov~~ / ~~var~~ | （二阶，被谱势覆盖） | 删 gauss / cov | 删 var / cov | **等价（删除）** |
+| ~~escape_loss~~ | （二阶方差 hinge，被谱势严格覆盖） | **条件删**（A/B 后定） | — | 严格蕴含（条件删） |
+| 算子谱夹层 $L_{\text{spec}}$ | 算子骨架塌缩（轴 A2 区间目标） | — | ✅ `ssm_spec`（SSM 层内） | 正交（不同对象） |
+| 冻结锚点 / Gram / readout 配对 | 静态 / 语义塌缩（轴 A4） | ✅ `cls_readout` / `gram_anchor` / `pair_readout` | — | 正交（不同对象） |
+
+> 注意「统一」不等于「两空间每项都相同」：align 空间有 readout 专属项（`readout_unif`/`pair_readout_align`/`cls_readout`/`gram_anchor`），token 空间有 `score_anchor` 与 `ssm_spec`——这些是空间职责差异，不是冗余。统一的是**统计谱核心**：两空间都用谱势承担二阶，用正交项补盲区。
+
+**架构精简空间（推导，未实施）。** 删除等价项后可连带简化：
+
+1. **损失计算路径合并**。`forward_losses` 中 align 分支的 `gauss_from_moments`/`cov_from_moments` 调用收敛为单次 `spectral_from_moments`（$C$ 已 observe）；token 分支的 `var_from_moments`/`cov_from_moments` 同理。可抽出统一 `space_anti_collapse(modality, space, C, M4)` 计算 `{spectral, higher, [unif]}`，消除数处重复矩→损失 plumbing。`var_from_moments` 仍需保留（escape 若暂留则用），但其消费方减少。
+2. **M̄ 矩消费简化**。二阶矩 $C$ 只被 `spectral_from_moments` 消费（gauss/cov/var 不再消费 $C$ 的对角 / 非对角）；边际 $M4$ 只被 `higher_order_from_moments` 消费。`observe` 仍返回五元组（存储不变，因 spectral 需 $C$、higher 需 $M4$），但消费路径从「5 个函数各取所需」收敛为「2 个函数」，降低维护面。
+3. **Config 旋钮收缩**。删除 `var_weight`/`cov_weight`/`align_cov_weight`/`align_gauss_weight`/`align_ema_weight`/`token_rank_weight`（+ 条件删 `escape_loss_weight`/`escape_loss_tau`），保留 `spectral_reg`/`spectral_weight`/`token_spectral_weight`/`higher_order_weight`/`uniformity_weight`/`score_anchor_weight`。反塌缩旋钮从约 12 个降到约 6 个，且全部对应正交能力，消除重叠调参（不再需要同时调 gauss 与 spectral 的平衡）。
+4. **梯度量级重标定（实施前必做，非数学障碍）**。删除项的损失贡献须由谱势权重补偿，避免反塌缩总梯度骤降被对齐项主导（1560× 陷阱的镜像风险）。以冒烟 step1 实测量级为基准：
+   - **align**：删 `align_gauss`（$0.3\times0.976=0.293$）+ `align_cov`（$0.3\times0.010=0.003$），保留 `align_spectral`（$0.3\times0.979=0.294$）→ **量级几乎逐字相等**（spectral 恰好替代 gauss，cov 贡献可忽略），`spectral_weight` 无需大幅调整；
+   - **token**：删 `var`（$0.1\times0.546=0.055$）+ `cov`（$0.1\times4.466=0.447$）$=0.501$；`token_spectral`@0.3 $=0.3\times1.139=0.342$ → 少约 32%。为保持反塌缩总强度，`token_spectral_weight` 应标定到约 0.44（$0.44\times1.139\approx0.501$）；或接受略低强度（谱势单位权重逃逸效率更高，可能无需满补偿）——这是 A/B 标定项。
+5. **`escape_loss` 条件删除后的 onset 去向**。若 escape 删除，`adapt_gate` 的 $\lambda_m$ onset 放大直接作用于 `spectral`（已在 `adapt_avg` 集合），即 onset 塌缩时放大谱势权重——与 escape 的 onset 放大同语义，且谱势放大有效（$G'(0)\ne0$）而 gauss 放大无效。这反而**简化** onset 机制：只需一个 onset 放大目标（谱势），不再需要 escape 单独通道。
+
+**不可精简（防误删）。** 以下与谱势正交或作用对象不同，**不得**因「统一」删除：
+- `align_higher` /（待落地）`token_higher`：盲区 1，Lean 已证谱势不可替代；
+- `score_anchor`（token）：盲区 2，全分布；
+- `align_unif`/`readout_unif` /（待落地）`token_unif`：盲区 4；
+- `ssm_spec`（算子谱夹层，轴 A2 区间目标 $(\delta,1-\gamma)$）：与点目标 $\{1\}$ 谱势正交（`interval_zero_not_point_zero`/`point_zero_not_interval_zero`），作用对象是算子骨架 $\tilde A_h$ 不是表征协方差；
+- `cls_readout`/`gram_anchor`/`pair_readout_align`（轴 A4 冻结锚点）：不同对象；
+- `jepa`/`recon`/`cross_pred`（主任务，非反塌缩正则）。
+
+**下放到 backbone 的过滤（回应用户约束）。** 在「补谱势盲区」的下放候选中，**等价于谱势的不下放**：
+- ❌ **token gauss / token cov / token var**：均被 `token_spectral` 等价覆盖（零集），且本就在 token 空间——应删除而非新增；
+- ❌ **token logdet 作为独立新机制**：logdet 只是 `spectral_reg` 的一个 $\rho$ 选项（$-\log s$），已包含在 `token_spectral` 内，零新代码，无需另设；
+- ❌ **token 方差 hinge / escape 下放**：被谱势严格蕴含，下放 = 引入冗余；
+- ✅ **token 边际高阶矩（A1）**：正交（盲区 1），且 token observe 已返回 `M4` 被丢弃（[losses.py](file:///home/simon-ma/JEPA/training/losses.py#L596-L604)），零基建可立即开；
+- ✅ **token uniformity（A3）**：正交（盲区 4），低成本；
+- ⚠️ **token 核谱势 / 核 MMD（B1）**：正交（盲区 2 的更强版），但需先推导小 batch 行为——§2.2.13.5 的「M̄ 不能恢复核统计」结论针对 align 空间 $n=B\ll d$；token 空间 $n=B\times N$ 大，当前 batch 核 Gram 可能无需 M̄ 累积，是开放问题，须先走 math 推导 + Lean 门禁。
+
+**门禁与实施顺序（推导，按 AGENTS.md 规则 3）。**
+1. **经验前提确认**：由当前冒烟 + 长程 A/B 确认 `token_spectral` **替代** token `var/cov`（`var_weight=cov_weight=0`，`token_spectral_weight>0`）不破坏收敛、逃逸达标——这是删除 token var/cov 的前提；
+2. **第一阶段删除（无经验条件）**：align 空间删 `align_gauss`/`align_cov`（零集等价 + 逃逸梯度严格弱，Lean 已证），标定 `spectral_weight`；token 空间在步骤 1 通过后删 `var`/`cov`，开启 `token_spectral` 并标定权重；
+3. **第二阶段删除（条件）**：仅当步骤 1/2 显示谱势单独逃逸足够（`align_std` 突破 0.1 不复发）才删 `escape_loss`；否则保留为 onset 放大器；
+4. **删除前对齐**：每步删除更新本节并记录「删除后联合零集不变」——M5 有限族的单调子集性质（删去一项，其余项联合零集不变或更小，`a4_family_zero_iff` / `m5_family_zero_iff` 的推论，数学上平凡无需新证明，但须在 math.md 留痕，确保与代码不脱节）；
+5. **否定即停止**：若任一步 A/B 显示塌缩复发或下游退化，回退该删除项，不强行精简。
+
+**诚实边界。** 本节推导的是「零集 + 逃逸能力」层面的等价性，这是反塌缩的充分判据，但不是训练动力学的全部。删除后是否引入新优化困难（如谱势在非塌缩鞍点的梯度方向与对齐冲突、双边约束是否过强抑制有用的 $\sigma>1$ 方向）属经验问题，必须 A/B 验证。§2.2.8 的历史教训（多次看似安全的删减导致规模化塌缩复发，项目 8/9/10 死路）要求：**精简必须分步、每步有真机验证，不得一次性全删**。本节不实施、只给出推导与门禁，待经验证据齐备后再执行删除。
 
 #### 2.2.11 反塌缩机制的分类、可替代性边界与更一般机制：广义谱势族（GSP）
 
@@ -4021,6 +4148,55 @@ def text_to_operator(ids, H, W_ch, proj_a, proj_b, r):
 PSCO 相对三者独有、学不来的：**早停免费**（扫描物化轨迹，无需串行等停机概率）、**停机语义统一**（残差归零 = 改分量归零，而非外挂网络）、**$O(\log N)$ 深度**与**收敛保证**。代价是**实现复杂度最高**与**线性化假设**（渐近段需收缩）。
 
 **备选方案与实验判据。** 本小节把自适应深度的四条路线一并列为备选：ACT、Universal Transformer、PonderNet、PSCO。四者不是替代而是互补——**停机策略（借 ACT/PonderNet/UT）、收敛保证（PSCO）、$O(\log N)$ 深度（PSCO）可以合体**。但要诚实：目前所有结论都来自机制分析与 [`psco.py`](file:///home/simon-ma/JEPA/model/psco.py) 的线性骨架原型，**哪一个在真实多模态 JEPA 任务上更好，只能靠具体实验判定**，本小节不作先验取舍。
+
+#### 3.7.4 选择性扫描（mamba_ssm）后端的谱夹层契约：连续 SSM → ZOH 离散化
+
+**动机（换主干 SSM 实现前的门禁）。** 主干 [`SSMBlock`](file:///home/simon-ma/JEPA/model/encoder.py) 当前用**手写对角递推** $z=a\odot z+b$，收缩系数 $a\in(\delta,1-\gamma)$ 由 `make_contractive_a` 直接钳位（§3.7.3 防线 1），扫描走 `psco.associative_scan`（纯 torch Hillis-Steele）。这**不是真 Mamba**——没有输入依赖的选择性扫描。规模化档（0.3B–7B）应换成 `mamba_ssm.selective_scan`（GPU 融合核，硬件利用率显著更高），但只能**换内部实现**：层混合（attn + ssm）、对外接口 $x\to Z$、张量形状均不变。按 AGENTS 规则，换实现属于模型改进，必须先证明新离散化仍满足同一谱夹层契约，才允许落码。本节与 [Lean 形式化](file:///home/simon-ma/JEPA/lean-math/LeanMath/Reasoning/SelectiveScanSpectral.lean) 给出该证明。
+
+> 与 §3.7.3 已落地的 `scan_backend="mamba"` 区分：那是 **Ψ 算子渐近段**的扫描后端（[`model/scan.py`](file:///home/simon-ma/JEPA/model/scan.py)），那里 $a$ 已被 `make_contractive_a` 预先钳进 $(\delta,1-\gamma)$，再用 $A=-1,\ \Delta=-\log a,\ u=b/\Delta$ **重编码**进 mamba 形式——因 $a<1\Rightarrow\Delta>0$，除法安全，是精确等价（§3.7.3 末「PyTorch 落地要点」）。本节则针对**主干 `SSMBlock`**：让 $A,\Delta$ 直接被学习 / 输入依赖（真 Mamba 语义），需证明由此产生的 $\bar A$ 仍被夹进谱夹层。二者数学同根（都是对角 ZOH），但前提强弱不同。
+
+**连续→离散桥接（ZOH）。** 连续 SSM（Mamba2 约定）：
+
+$$\frac{dx}{dt}=A\,x+B\,u,\qquad A=\mathrm{diag}(A_i),\ A_i<0\ \text{（参数化 } A=-\exp(A_{\log})\text{ 保证 }A<0\text{）},$$
+
+零阶保持（ZOH）离散化，输入依赖步长 $\Delta_i>0$（`softplus` 后 clip 到 $[\Delta_{\min},\Delta_{\max}]$）：
+
+$$\bar A_i=\exp(\Delta_i\,A_i),\qquad \bar B_i=\Delta_i\,B_i.$$
+
+**命题 0（ZOH 自动落 $(0,1)$，连续→离散桥接）。** $A_i<0,\ \Delta_i>0\Rightarrow 0<\bar A_i=\exp(\Delta_i A_i)<1$。
+- **上界** $\bar A_i<1\Rightarrow\rho(\bar A)<1$：收敛契约**自动满足**，无需像手写 `SSMBlock` 那样显式钳上界 $1-\gamma$。
+- **下界** $\bar A_i>0$：$\bar A$ 不一步到 $0$，**非单步塌缩**（对比谱夹层下界 $\delta$ 的语义）。
+
+与 §3.16 `LiquidTransient` 同构：那里液态系数 $\alpha=\exp(-\Delta t/\tau)\in(0,1)$，这里 $\bar A=\exp(\Delta A)\in(0,1)$——都是「连续参数经 $\exp$ 离散化自动落 $(0,1)$」。Lean：`zohCoeff_in_unit_interval`（类比 `LiquidTransient.contractionCoeff_in_unit_interval`）。
+
+**命题 1（有界区间内选界落谱夹层）。** 给定 $\Delta_i\in[\Delta_{\min},\Delta_{\max}]$（$\Delta_{\min}>0$）、$A_i\in[A_{\min},A_{\max}]$（$A_{\max}<0$），函数 $f(\Delta,A)=\Delta\,A$ 对 $\Delta$ 严格减（$A<0$）、对 $A$ 严格增（$\Delta>0$），故指数的极值在角点交换：
+
+$$\Delta_i A_i\in[\,\Delta_{\max}A_{\min},\ \Delta_{\min}A_{\max}\,]\ \Rightarrow\ \bar A_i\in\big[\,\exp(\Delta_{\max}A_{\min}),\ \exp(\Delta_{\min}A_{\max})\,\big].$$
+
+选 $\delta,\gamma$ 使下界留余量 $\delta<\exp(\Delta_{\max}A_{\min})$、上界留余量 $\exp(\Delta_{\min}A_{\max})<1-\gamma$，则 $\bar A$ 向量满足 `SpectralSandwich.sandwich`（$\forall i,\ \delta<\bar A_i<1$）——上界保收敛、下界 $\delta$ 封死「$\bar A\to0$ 一步把所有 $Z$ 拉到共享 $b$」（§3.7.3 防线 1 的同一根因）。Lean：`zohVec_exp_bounds` / `zohVec_sandwich`。
+
+**命题 2（上界单独足够收敛）。** 若 $\bar A_i\le 1-\gamma$（$0<\gamma\le1$），则 `SpectralSandwich.contracting`（$\rho<1$，齐次前缀积 $\to0$，由 `contracting_implies_iterates_tendsto_zero`）。上界单独即足够收敛（与 §3.7.3 上界语义一致）；下界 $\delta$ 另责反单步塌缩，二者分工不变。Lean：`zohVec_upper_bound_implies_contracting`。
+
+**命题 3（退化等价 + 满射：换实现不丢既有行为）。**
+- 当 $\Delta,A$ **输入无关**（退化为常数 $\Delta_0,A_0$）时，$\bar A$ 逐维为同一常数 $c=\exp(\Delta_0 A_0)\in(0,1)$，与手写 `SSMBlock.make_contractive_a` 产生的逐维常数 $a\in(\delta,1-\gamma)$ **数值同构**（都是逐维常数对角递推 $z=c\odot z+b$）。
+- 更强地：任意给定手写路径的目标系数 $a\in(0,1)$，都存在 $\Delta_0>0,\ A_0<0$ 使 ZOH 精确还原（取 $A_0=-1,\ \Delta_0=-\log a>0$，因 $a<1\Rightarrow\log a<0$）——**满射性**。
+
+故 mamba ZOH 路径**严格包含**手写路径的全部可达系数：输入无关时退化为常数对角（与现状逐字等价），输入依赖时是其上的**严格推广**（选择性扫描）。把 `SSMBlock` 内部扫描换成 `mamba_ssm` 不会丢失任何既有行为，也不破坏层混合与对外接口 $x\to Z$。Lean：`zoh_constant_degeneration` / `exists_zoh_realizes`。
+
+**与手写 `SSMBlock` 的关键工程差异（契约核对与边界）。**
+
+| 维度 | 手写 `SSMBlock`（现状） | mamba_ssm ZOH（拟换） | 契约影响 |
+|---|---|---|---|
+| 上界 $\bar A_i<1-\gamma$ | `make_contractive_a` **硬钳** $a<1-\gamma$ | $A<0,\Delta>0$ 自动 $\bar A<1$；留 $1-\gamma$ 余量靠 $\|A\|$ 有界 + 软正则 | 上界自动成立，但需防 $\bar A\to1$（算子塌缩为恒等），叠加 $L_{\mathrm{spec}}$ 软兜底 |
+| 下界 $\bar A_i>\delta$ | `make_contractive_a` **硬钳** $a>\delta$ | 靠 $\Delta$ 硬 clip 下界 $\Delta_{\min}>0$ + $\|A\|$ 上界 | 若 $\Delta_{\min}$ 选失当或 $\|A\|$ 无界，$\bar A\to0$ 单步塌缩仍可能——**必须**显式设 $\Delta_{\min}$ 并叠加 $L_{\mathrm{spec}}$ |
+| 谱正则兜底 | （硬钳已足够，软正则可选） | $L_{\mathrm{spec}}=\mathrm{relu}\big(\|\bar A\|_2-(1-\gamma)\big)^2$（与 §3.7.3 同式）软推上界 | 下界无软正则对应（$\bar A\to0$ 时梯度弱），故下界**只能靠硬 clip**，不能只靠软损失 |
+
+- **$Z$ 连续**：$\bar A=\exp(\Delta A)$ 是 $\Delta,A$ 的连续函数，`selective_scan` 输出对输入连续 ⇒ 不引入语义量化瓶颈（§3.15 契约）。
+- **接口不变**：只换 `SSMBlock` 内部扫描核，输入输出张量形状 $[B,L,d_{\text{hidden}}]$ 不变，attn+ssm 层混合、`build_backbone` 调用约定均不动。
+- **小 batch 友善**：`selective_scan` 无 batch 维统计依赖，$B=1$ 仍稳定；$\Delta/A$ 参数化无 BatchNorm ⇒ 不依赖大批量统计量，满足小 batch 与增量训练约束。
+- **GPU 友善 + 三档同构**：GPU 走 `mamba_ssm` 融合核（CUDA only，`pyproject.toml` 可选 `mamba` extra，懒加载 + `torch.cuda.is_available()` 守卫）；CPU 冒烟恒回退纯 torch 对角递推（与现状同路径，零新依赖），第 1 档纯 CPU 可跑。
+
+**诚实边界。** 下界靠 $\Delta$ 硬 clip（而非直接钳 $\bar A$）是与手写路径的本质差异：若 $|A|$ 无上界（学到 $|A|\to\infty$）或 $\Delta_{\min}$ 设得过小，$\bar A=\exp(\Delta A)\to0$ 仍会触发单步塌缩，而软正则 $L_{\mathrm{spec}}$ 在 $\bar A\to0$ 处梯度弱（$\exp$ 平坦区），拉不回来。因此接入层**必须**：① 显式 clip $\Delta\ge\Delta_{\min}>0$；② 对 $|A|$ 施上界（$A=-\exp(A_{\log})$ 已保证 $A<0$，但 $|A|$ 无上界，需加 $L_{\mathrm{spec}}$ 软推 $\|\bar A\|_2$ 不逼近 0 的另一侧——实际是上界侧；下界侧建议对 $A_{\log}$ 做范围限制或加 $\bar A$ 下界 hinge）。这些是**工程接入时的硬约束**，本节约束已在数学上证明「若界选得对则契约成立」，但「界确实选对」需在接入代码里落实并用 tiny/CPU 冒烟验证 $\bar A$ 的统计分布（$\min_i\bar A_i$ 不逼近 0、$\max_i\bar A_i<1$）。
 
 ### 3.8 重建作为预测的特例：统一预测框架
 

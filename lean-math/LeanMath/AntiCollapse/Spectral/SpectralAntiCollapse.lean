@@ -425,4 +425,68 @@ theorem spectralPenalty_zero_implies_all_second_order_zero
     (AntiCollapseRedundancy.gauss_cov_zero_iff_isotropic X hn hd).mp ⟨hg, hc⟩
   exact AntiCollapseRedundancy.isotropic_implies_all_zero X hn hd hiso
 
+/-! ## 8. 逃逸动力学：谱高斯势在塌缩点的非消失梯度（加速逃逸的代数根因）
+
+§2.2.8.2 LowVarianceEquilibrium 证明：gauss 惩罚 G(σ)=(σ²−1)² 在塌缩点 σ=0 的导数为 0
+（JEPAAntiCollapse.gaussPenalty_hasDerivAt_collapse），故调大其权重无法在塌缩点产生逃逸梯度
+（「放大零仍为零」）。谱势族改用协方差**谱** λ 作变量：谱高斯势 ρ_G(s)=(s−1)² 在 s=0 处
+导数 = −2 ≠ 0，因此每个趋于 0 的特征值都受到一个严格指向「增大 λ」的非零梯度。这是谱势族
+能**加速逃逸**（相对 gauss 的梯度消失停滞）的代数根因——且是标量函数性质，与协方差秩 /
+batch 大小无关，故下放到 backbone token Z（小 batch 下可能秩亏）后逃逸梯度仍不消失。 -/
+
+/-- 谱高斯势 ρ_G(s)=(s−1)² 是 s 的多项式，处处可微。 -/
+theorem gaussSpectralρ_differentiable : Differentiable ℝ gaussSpectralρ := by
+  unfold gaussSpectralρ
+  fun_prop
+
+/-- **逃逸梯度非消失（核心命题）**：谱高斯势在塌缩点 s=0 的导数 = −2 ≠ 0。
+    对比 JEPAAntiCollapse.gaussPenalty_hasDerivAt_collapse（gauss 惩罚 (σ²−1)² 在 σ=0 导数 = 0）：
+    gauss 放大零仍为零、无法从深度塌缩逃逸；谱高斯每个塌缩特征值 λ→0 都受 −2 方向的非零梯度
+    推动，把 λ 推离 0、推向健康目标 1。导数是标量函数性质、与协方差秩无关，故小 batch 秩亏
+    regime（短文本 / B=1）下逃逸梯度仍存在（配合 spectral_from_moments 的 εI 平移与 M̄ 累积）。
+    这是把谱势族用作「加速逃逸」反塌缩项、并下放到 backbone 的形式化依据。 -/
+theorem gaussSpectralρ_hasDerivAt_collapse : HasDerivAt gaussSpectralρ (-2) 0 := by
+  have hd : DifferentiableAt ℝ gaussSpectralρ 0 := gaussSpectralρ_differentiable.differentiableAt
+  have hder : deriv gaussSpectralρ 0 = -2 := by
+    unfold gaussSpectralρ
+    simp [deriv_pow, deriv_sub, deriv_const]
+  have h : HasDerivAt gaussSpectralρ (deriv gaussSpectralρ 0) 0 := hd.hasDerivAt
+  rw [hder] at h
+  exact h
+
+/-- 谱高斯势在塌缩点的导数严格非零：逃逸梯度存在（−2 ≠ 0）。 -/
+theorem gaussSpectralρ_collapse_deriv_ne_zero :
+    ∃ c : ℝ, c ≠ 0 ∧ HasDerivAt gaussSpectralρ c 0 :=
+  ⟨-2, by norm_num, gaussSpectralρ_hasDerivAt_collapse⟩
+
+/-- **逃逸方向单调**：对任意 s < 1（健康目标下方），ρ_G'(s) = 2(s−1) < 0，
+    即损失沿「s 增大」方向严格下降——从塌缩到健康的整段区间内处处指向健康目标，
+    无 gauss 式的平坦停滞。配合 gaussSpectralρ_hasDerivAt_collapse 给出「整条逃逸路径有非零梯度」。 -/
+theorem gaussSpectralρ_deriv_neg_below_one (s : ℝ) (hs : s < 1) :
+    deriv gaussSpectralρ s < 0 := by
+  have hd : DifferentiableAt ℝ gaussSpectralρ s := gaussSpectralρ_differentiable.differentiableAt
+  have hder : deriv gaussSpectralρ s = 2 * (s - 1) := by
+    unfold gaussSpectralρ
+    simp [deriv_pow, deriv_sub, deriv_const]
+  rw [hder]
+  linarith
+
+/-! ## 9. 契约下放到任意空间：backbone token Z 的反塌缩零集不变
+
+§7 的主桥接定理对任意可对角化协方差成立。backbone token Z 的经验协方差是对称半正定矩阵，
+由实谱定理恒可对角化，故谱势族的零集契约（spectralPenalty=0 ⟺ gauss=0 ∧ cov=0 ⟺ C=I）
+在 token 空间逐字成立。下面把它显式具名为「下放别名」，作为把 spectral_from_moments 从
+align 空间的 C_i 复用到 token 空间 C_tok 的 Lean 凭据（空间无关，仅换 observe 的 space 键）。 -/
+
+/-- **契约下放**：对任意可对角化协方差（backbone token Z 经验协方差对称半正定 ⇒ 恒可对角化），
+    谱损失 = 0 ⟺ gauss=0 ∧ cov=0 ⟺ C=I。即谱势族下放到 backbone 不改变反塌缩零集契约，
+    token 空间的 var/cov 被谱势统一并严格加强。证明即 §7 主推论对任意 X/lam 的实例化。 -/
+theorem spectral_contract_transfers_to_backbone
+    (sp : SpectralPotential) (X : Fin n → Fin d → ℝ)
+    (hn : n ≠ 0) (hd : d ≠ 0) (lam : Fin d → ℝ)
+    (hdiag : Diagonalizable (covMatrixAsMatrix X) lam) :
+    spectralPenalty sp lam = 0 ↔
+      AntiCollapseRedundancy.gaussLoss X = 0 ∧ AntiCollapseRedundancy.covarianceLoss X = 0 :=
+  spectralPenalty_zero_iff_gauss_cov_zero sp X hn hd lam hdiag
+
 end SpectralAntiCollapse

@@ -70,6 +70,7 @@ import LeanMath.Reasoning.CellBanach
 import LeanMath.Reasoning.SpectralSandwich
 import LeanMath.Reasoning.TemporalHierarchy
 import LeanMath.Reasoning.LiquidTransient
+import LeanMath.Reasoning.SelectiveScanSpectral
 import LeanMath.Reasoning.Curriculum
 import LeanMath.Reasoning.CurriculumGating
 import LeanMath.Reasoning.CurriculumDynamicGating

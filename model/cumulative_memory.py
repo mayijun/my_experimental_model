@@ -248,8 +248,7 @@ class CumulativeMemoryBank:
     def __init__(self, cfg):
         self.cfg = cfg
         self.enabled = bool(getattr(cfg, "mbar_enabled", True))
-        base = float(getattr(cfg, "mbar_ema_alpha",
-                             getattr(cfg, "align_ema_alpha", 1.0)))
+        base = float(getattr(cfg, "mbar_ema_alpha", 1.0))
         # 双时间常数（DS）：fast/slow 各自 α；=0 回退 base（默认 =1 瞬时 → 两者相等 → 旧行为）。
         fa = float(getattr(cfg, "mbar_ema_fast_alpha", 0.0))
         sa = float(getattr(cfg, "mbar_ema_slow_alpha", 0.0))

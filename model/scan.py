@@ -76,6 +76,14 @@ def _probe_mamba():
     return _MAMBA
 
 
+def get_mamba_selective_scan():
+    """公开入口：返回 mamba_ssm.selective_scan 可调用对象；CUDA 不可用/缺依赖则 None（进程级缓存）。
+
+    供主干 SSMBlock 选择性扫描后端（math.md §3.7.4）复用同一懒加载 + CUDA 守卫，避免重复探测。
+    """
+    return _probe_mamba()
+
+
 def _scan_fla_bP(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """fla HGRN：o_t = exp(g_t) ⊙ o_{t-1} + x_t；令 g=log a, x=b 即精确还原。"""
     fn = _probe_fla()

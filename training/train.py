@@ -556,6 +556,40 @@ def save_checkpoint(path, model, cfg, vocab_size, tokenizer_meta=None, save_dtyp
     print(f"checkpoint 已保存: {path}（dtype={save_dtype}，step={step}）")
 
 
+def compile_for_training(model, enabled, device):
+    """训练侧 torch.compile 开关（不改变数学，仅算子融合 / 代码生成加速）。
+
+    按子模块编译而非整模型：在线编码器主干（image/text/shared_online）+ 预测器
+    （image/text_predictor）+ 解码器（image/text_decoder）。编码器内 SSM 的对角扫描
+    若触发 graph break，torch.compile 会自动把该段回落 eager、其余线性/注意力/MLP 段
+    仍被融合，不影响正确性。
+
+    为什么不整模型编译：DDP(find_unused_parameters=True) + 动态 shape + EMA 目标每步
+    load_state_dict 会让整图反复重编译，收益不稳；按子模块编译隔离风险，且编译必须在
+    DDP wrap 之前完成（compile → DDP 是推荐顺序）。
+
+    审计结论（除主干外还能加的部分）：
+      ✓ 已编译：online 编码器主干、预测器、解码器（纯 matmul/attn/MLP，收益高、风险低）。
+      · 可选未编译：target 编码器（EMA、no_grad，结构稳定可编译但收益较低）、
+        velocity 流场（含采样循环，可能 graph break，暂缓）、proj（太小不值得）。
+      ✗ 不编译：memory_bank（非 nn.Module 的在线统计）、anchor（EMA 副本）。
+    CPU 下默认跳过（tiny 冒烟编译开销 > 收益）；--compile 1 可强制在 CPU 上开启用于验证。
+    """
+    if not enabled or not hasattr(torch, "compile"):
+        return
+    raw = model.module if isinstance(model, DDP) else model
+    mode = "reduce-overhead" if device.type == "cuda" else "default"
+    compiled = []
+    for name in ("image_online", "text_online", "shared_online",
+                 "image_predictor", "text_predictor",
+                 "image_decoder", "text_decoder"):
+        mod = getattr(raw, name, None)
+        if mod is not None:
+            setattr(raw, name, torch.compile(mod, mode=mode))
+            compiled.append(name)
+    return compiled
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preset", choices=list(PRESETS), default="0.3b")
@@ -601,21 +635,19 @@ def main():
     parser.add_argument("--anchor-modality", choices=["image", "text"], default=None)
     parser.add_argument("--pac-readout-lr-scale", type=float, default=None,
                         help="方案 B：读出头 attn_pool.query 独立 lr 倍数（1.0=不剥离，向后兼容；>1 加速 query 学习）")
-    # 表征层 VICReg 反塌缩权重（§2.2.4）：作用于 token 序列 Z / 对齐投影空间
-    parser.add_argument("--cov-weight", type=float, default=None)          # token 序列协方差去相关（防低秩塌缩）
-    parser.add_argument("--align-var-weight", type=float, default=None)    # 对齐投影空间方差正则
-    parser.add_argument("--align-cov-weight", type=float, default=None)    # 对齐投影空间协方差去相关
+    # 二阶反塌缩统一为谱势（math.md §2.2.10.7，2026-12-03 精简）：--var-weight/--cov-weight/
+    # --align-cov-weight/--align-gauss-weight/--align-ema-weight/--align-ema-alpha/--token-rank-weight
+    # 均为谱势可等价替代项，已移除；由 --spectral-weight（align）+ --token-spectral-weight（token）承担。
+    # 注：--align-var-weight 更早已并入 --escape-loss-weight（τ=1.0 逐字等价；escape 保留作 onset 放大器）。
     # 本次防塌缩实装（§2.2.4/§3.4）：冻结锚点 / block mask / 高斯分布正则 / DINOv3 Gram-anchoring
     parser.add_argument("--anchor-frozen", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="冻结初始化锚点 f₀（cls_readout + Gram teacher 共用；默认开启，传 0 关闭）")
     parser.add_argument("--block-mask", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="图像 block masking（I-JEPA 多块连续掩码；默认开启，传 0 退回逐位置 Bernoulli）")
     parser.add_argument("--block-mask-num", type=int, default=None)          # I-JEPA 式多块掩码的块数
-    parser.add_argument("--align-gauss-weight", type=float, default=None)    # 对齐空间高斯 χ² 分布正则 (σ²-1)²
-    parser.add_argument("--spectral-reg", type=str, default=None)            # 谱势反塌缩（math.md §2.2.10）：none|gauss|bures|logdet（默认 none 关闭）
-    parser.add_argument("--spectral-weight", type=float, default=None)       # 谱势损失权重（默认 0 关闭；align 空间，经 M̄ C 特征值，单一损失统一 gauss+cov）
-    parser.add_argument("--align-ema-weight", type=float, default=None)    # 命题 9/P3:EMA 方差估计量反塌缩(目标固定=1,默认 0 关闭)
-    parser.add_argument("--align-ema-alpha", type=float, default=None)     # 命题 9:EMA 平滑系数 α∈(0,1](默认 1=瞬时估计)
+    parser.add_argument("--spectral-reg", type=str, default=None)            # 谱势反塌缩（math.md §2.2.10）：none|gauss|bures|logdet（默认 gauss）
+    parser.add_argument("--spectral-weight", type=float, default=None)       # 谱势损失权重（align 投影空间，默认 0.3；经 M̄ C 特征值，唯一二阶反塌缩项）
+    parser.add_argument("--token-spectral-weight", type=float, default=None) # 谱势→backbone token Z（§2.2.10.6/§2.2.10.7）；默认 0.3 开启，替代 token var/cov
     parser.add_argument("--uniformity-weight", type=float, default=None)    # Wang-Isola 均匀性损失（§2.2.9 无参数超球面排斥，防 CLS 投影塌缩）
     parser.add_argument("--uniformity-temp", type=float, default=None)      # 均匀性温度 t（越大越强调远距离排斥）
     parser.add_argument("--gram-anchor-weight", type=float, default=None)    # DINOv3 Gram-anchoring 权重
@@ -635,7 +667,7 @@ def main():
     parser.add_argument("--psi-h-cov-weight", type=float, default=None)   # 防线 4：h 协方差去相关（防 h 低秩）
     parser.add_argument("--psi-pooled-var-weight", type=float, default=None)  # 命题 D 修复 1：归一化前 pooled 方差（逃逸前移）
     parser.add_argument("--psi-pooled-cov-weight", type=float, default=None)  # 命题 D 修复 1：归一化前 pooled 协方差
-    parser.add_argument("--token-rank-weight", type=float, default=None)       # 命题 D 修复 2：token IPR 正则
+    # 命题 D 修复 2 token-rank（IPR）已移除（§2.2.10.7 精简）：零集被 token_spectral 蕴含，由谱势统一承担
     parser.add_argument("--readout-unif-weight", type=float, default=None)     # §2.2.8 修复：归一化 readout 均匀性（命中 readout_cos_img，默认 0 关闭）
     parser.add_argument("--readout-unif-ac-buffer", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="readout_unif 跨 grad_accum microbatch 拼接（默认开启；传 0 退回 per-microbatch 单因子对照）")
@@ -661,6 +693,16 @@ def main():
     parser.add_argument("--share-trunk", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     parser.add_argument("--embed-factor", type=int, default=None)  # 文本词嵌入低秩分解维 F（0=关闭）
     parser.add_argument("--grad-checkpoint", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)  # 梯度检查点（省激活显存）
+    parser.add_argument("--compile", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="torch.compile 训练热路径：不传=auto（CUDA 开 / CPU 关），1=true 强制开，0=false 关。"
+                             "编译在线编码器主干 + 预测器 + 解码器（按子模块编译，DDP 前）。")
+    # 主干 SSM 选择性扫描后端（math.md §3.7.4）：mamba/hybrid 的 SSM 层用真选择性扫描核
+    parser.add_argument("--ssm-selective", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="主干 SSM 用 SelectiveSSMBlock（真选择性扫描，§3.7.4）："
+                             "不传=auto（CUDA 且 backbone∈{mamba,hybrid} 时开），1=强制开，0=关。"
+                             "CUDA+mamba 可用走融合核，否则回退同递推 torch 实现；False 逐字等价旧行为。")
+    parser.add_argument("--ssm-spec-weight", type=float, default=None,
+                        help="L_spec 谱正则权重（软推 Ā 上界远离 1，默认 0.0 关闭）")
     # 平稳性门控多阶段课程（§3.4.2；默认开启，传 0 退回旧行为）
     parser.add_argument("--curriculum-enabled", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="平稳性门控多阶段课程（默认开启；传 0 关闭，退回旧行为）")
@@ -771,19 +813,14 @@ def main():
         anchor_frozen=args.anchor_frozen,
         block_mask=args.block_mask,
         block_mask_num=args.block_mask_num,
-        align_gauss_weight=args.align_gauss_weight,
         spectral_reg=args.spectral_reg,
         spectral_weight=args.spectral_weight,
-        align_ema_weight=args.align_ema_weight,
-        align_ema_alpha=args.align_ema_alpha,
+        token_spectral_weight=args.token_spectral_weight,
         uniformity_weight=args.uniformity_weight,
         uniformity_temp=args.uniformity_temp,
         gram_anchor_weight=args.gram_anchor_weight,
         gram_max_tokens=args.gram_max_tokens,
         cross_mask=args.cross_mask,
-        cov_weight=args.cov_weight,
-        align_var_weight=args.align_var_weight,
-        align_cov_weight=args.align_cov_weight,
         pac_enabled=args.pac,
         anchor_modality=args.anchor_modality,
         pac_readout_lr_scale=args.pac_readout_lr_scale,
@@ -801,7 +838,6 @@ def main():
         psi_h_cov_weight=args.psi_h_cov_weight,
         psi_pooled_var_weight=args.psi_pooled_var_weight,
         psi_pooled_cov_weight=args.psi_pooled_cov_weight,
-        token_rank_weight=args.token_rank_weight,
         readout_unif_weight=args.readout_unif_weight,
         readout_unif_ac_buffer=args.readout_unif_ac_buffer,
         pair_readout_align_weight=args.pair_readout_align_weight,
@@ -847,14 +883,20 @@ def main():
         # resume：cfg 以 checkpoint 为准，忽略本次 CLI 覆盖项（保证权重形状一致）。
         # 过滤掉已删除/未知字段（如历史 ckpt 中的压缩配置 rho_*），兼容旧 ckpt resume。
         _known_cfg = set(MJEPAConfig.__dataclass_fields__.keys())
-        cfg = MJEPAConfig(**{k: v for k, v in resume_blob["cfg"].items() if k in _known_cfg})
+        # —— 字段迁移：align_var_weight（已删除）→ escape_loss_weight ——
+        # 旧 ckpt 训练时 align_var 开（默认 0.5）、escape 关（0.0）；resume 若直接用 ckpt 的 escape=0.0
+        # 会丢失方差逃逸。把旧 align_var_weight 迁移到 escape_loss_weight（τ 默认 1.0 = 旧行为），
+        # 仅当 ckpt 未显式设 escape 时才迁移，避免覆盖用户已开 escape 的对照 run。
+        _raw_cfg = dict(resume_blob["cfg"])
+        _esc_in_ckpt = _raw_cfg.get("escape_loss_weight")
+        if (_esc_in_ckpt in (None, 0.0, 0)) and _raw_cfg.get("align_var_weight") not in (None, 0.0, 0):
+            _raw_cfg["escape_loss_weight"] = _raw_cfg["align_var_weight"]
+        cfg = MJEPAConfig(**{k: v for k, v in _raw_cfg.items() if k in _known_cfg})
         # 命题 D 修复：纯损失标量不影响权重形状，resume 时显式重覆盖（旧 ckpt 的 cfg 里这些字段=0）。
         if args.psi_pooled_var_weight is not None:
             cfg.psi_pooled_var_weight = args.psi_pooled_var_weight
         if args.psi_pooled_cov_weight is not None:
             cfg.psi_pooled_cov_weight = args.psi_pooled_cov_weight
-        if args.token_rank_weight is not None:
-            cfg.token_rank_weight = args.token_rank_weight
         if args.readout_unif_weight is not None:
             cfg.readout_unif_weight = args.readout_unif_weight
         if args.pair_readout_align_weight is not None:
@@ -873,6 +915,8 @@ def main():
             cfg.spectral_reg = args.spectral_reg
         if args.spectral_weight is not None:
             cfg.spectral_weight = args.spectral_weight
+        if args.token_spectral_weight is not None:
+            cfg.token_spectral_weight = args.token_spectral_weight
         # 方向 A 边际高阶矩反塌缩（math.md §2.2.14.8）：纯损失标量，不影响权重形状，resume 对照需可开
         if args.higher_order_weight is not None:
             cfg.higher_order_weight = args.higher_order_weight
@@ -881,6 +925,15 @@ def main():
             cfg.curriculum_use_mbar_delta = bool(args.curriculum_use_mbar_delta)
         if args.curriculum_mbar_delta_eps is not None:
             cfg.curriculum_mbar_delta_eps = args.curriculum_mbar_delta_eps
+    # —— 主干 SSM 选择性扫描后端（math.md §3.7.4）：显式 CLI >（fresh auto）> ckpt/fresh 默认 ——
+    # ssm_selective 是结构开关（换 SSM 层类）：resume 时默认沿用 ckpt（旧 ckpt 缺省 False → 逐字旧行为）；
+    # fresh 未显式传时 auto = CUDA 且 backbone∈{mamba,hybrid}。ssm_spec_weight 是纯损失标量，resume 可覆盖。
+    if args.ssm_selective is not None:
+        cfg.ssm_selective = bool(args.ssm_selective)
+    elif resume_blob is None:
+        cfg.ssm_selective = bool(device.type == "cuda" and cfg.backbone in ("mamba", "hybrid"))
+    if args.ssm_spec_weight is not None:
+        cfg.ssm_spec_weight = float(args.ssm_spec_weight)
     assert cfg.width % cfg.heads == 0, f"主干宽度 ({cfg.width}) 必须能被 heads ({cfg.heads}) 整除"
     assert cfg.image_size % cfg.vision_patch == 0, "image_size 必须能被前端 patch 边长整除"
 
@@ -972,6 +1025,23 @@ def main():
         if resume_blob.get("memory_bank") and hasattr(raw, "memory_bank"):
             raw.memory_bank.load_state_dict(resume_blob["memory_bank"])
             raw.memory_bank.to(device)
+
+    # —— torch.compile 训练热路径（不改变数学，仅算子融合加速；auto → CUDA 开 / CPU 关）——
+    # 必须在 DDP wrap 之前完成（compile → DDP 是推荐顺序）。
+    use_compile = args.compile if args.compile is not None else (device.type == "cuda")
+    cfg.compile = use_compile
+    if use_compile:
+        names = compile_for_training(model, use_compile, device) or []
+        if rank == 0:
+            mode = "reduce-overhead" if device.type == "cuda" else "default"
+            print(f"torch.compile: ON mode={mode} modules={names}")
+    elif rank == 0:
+        print("torch.compile: OFF（CPU auto 或 --compile 0）")
+    if rank == 0:
+        _ssm_note = "ON" if cfg.ssm_selective else "OFF"
+        if cfg.ssm_selective:
+            _ssm_note += f"（spec_weight={cfg.ssm_spec_weight}）"
+        print(f"ssm_selective: {_ssm_note}（backbone={cfg.backbone}, math.md §3.7.4）")
     if world_size > 1:
         # find_unused_parameters=True：默认 BYOL 下 proj 等分支本步不参与 loss，
         # 需遍历图跳过未用参数，否则 DDP 报「未参与反向」错。代价是一次图遍历。

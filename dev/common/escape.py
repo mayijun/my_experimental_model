@@ -42,8 +42,10 @@ def unif(z, t=2.0):
 
 def so_terms(rep, cfg):
     """单表征二阶项（探针本地口径，unif 固定 t=2.0）。"""
+    # align_var_weight 已删除，方差 hinge 现由 escape_loss_weight 承担（τ=1.0 等价）；旧 ckpt 回落 align_var_weight。
+    _vw = float(getattr(cfg, "escape_loss_weight", 0.0) or getattr(cfg, "align_var_weight", 0.0) or 0.0)
     return (cfg.align_gauss_weight * gauss(rep)
-            + cfg.align_var_weight * var_loss(rep)
+            + _vw * var_loss(rep)
             + cfg.align_cov_weight * cov_loss(rep)
             + cfg.uniformity_weight * unif(rep))
 

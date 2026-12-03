@@ -45,7 +45,7 @@
 |---|---|---|
 | `F.scaled_dot_product_attention`（当前） | ✅ 保留 | 已是 torch 内置的成熟 attention 内核，无需再包一层 |
 | `flash-attn`（`flash_attn` 显式 FlashAttention-2/3） | ⚪ 可选 | 仅当需要 FA-3 / 手动控制 kernel 时；SDPA 默认已覆盖 FA-2，多数场景无收益 |
-| `torch.compile` | ✅ 建议 | 融合逐元素 op、生成 Triton kernel，无新依赖（torch 自带），第 1 档纯 CPU 同样可用 |
+| `torch.compile` | ✅ 已接 | 训练侧 `--compile` 开关已接入（[training/train.py](file:///home/simon-ma/JEPA/training/train.py) `compile_for_training`）：按子模块编译在线编码器主干 + 预测器 + 解码器，在 DDP wrap 前完成；auto 模式 CUDA 开 / CPU 关，tiny 冒烟开/关均验证 loss 下降、不塌缩。无新依赖（torch 自带），CPU 同样可用 |
 | HF `transformers`（`BertModel`/`GPT2Model` 等） | ❌ 不用 | 面向**预训练权重**设计，自带预训练头 / 位置假设；本框架是 from-scratch 掩码潜预测 + 硬对齐，复用不到其权重，反而引入调用约定耦合 |
 
 ### 3.3 结论
@@ -79,7 +79,7 @@ $$z_{t+1}=a_t\odot z_t+b_t,\qquad a_t=\delta+(1-\gamma-\delta)\,\sigma(a_{\text{
 - **手写 `SSMBlock`** 直接参数化 $\tilde a=\delta+(1-\gamma-\delta)\sigma(a_{\text{raw}})$，逐维钳进 $(\delta,1-\gamma)$，谱夹层**逐字成立**（对应 [psco.py](file:///home/simon-ma/JEPA/model/psco.py#L25-L33) 的 `make_contractive_a`）。
 - **真 Mamba** 的 $A$ 是**输入依赖**（selective），谱半径不直接受控；收缩需经 ZOH 离散化 $\bar A=\exp(\Delta A)$ 与 $\Delta$ 的上下界重映射来**间接**保证 $\rho(\bar A)<1$。不能把 `sigmoid(a_raw)` 的钳法直接套到 Mamba 上。
 
-**结论**：`mamba-ssm` 满足 C1（输出连续）、C5（线性复杂度），但 C3 的谱夹层需在接入层额外用 $\Delta$ 重参数化 + 谱正则 $\mathcal L_{\text{spec}}=\operatorname{relu}(\|\bar A\|_2-(1-\gamma))^2$ 兜底（§3.7.3 式）。这属于「自研补充」，需在代码注释中标明与 §3.7.3 的对应关系——与手写 `SSMBlock` 的 `delta/gamma` 钳法语义一致、实现位置不同。
+**结论**：`mamba-ssm` 满足 C1（输出连续）、C5（线性复杂度），但 C3 的谱夹层需在接入层额外用 $\Delta$ 重参数化 + 谱正则 $\mathcal L_{\text{spec}}=\operatorname{relu}(\|\bar A\|_2-(1-\gamma))^2$ 兜底（§3.7.3 式）。这属于「自研补充」，需在代码注释中标明与 §3.7.3 的对应关系——与手写 `SSMBlock` 的 `delta/gamma` 钳法语义一致、实现位置不同。该契约已由 [math.md §3.7.4](file:///home/simon-ma/JEPA/math.md) + [Lean 形式化](file:///home/simon-ma/JEPA/lean-math/LeanMath/Reasoning/SelectiveScanSpectral.lean) 机械化证明（`lake build` 通过，无 sorry / 无新增公理）：ZOH 离散化 $\bar A=\exp(\Delta A)$ 在 $A<0,\Delta>0$ 下自动落 $(0,1)$、在 $\Delta,A$ 有界区间内可选界落 `SpectralSandwich.sandwich`，且 $\Delta,A$ 退化为常数时与手写 `SSMBlock` 数值等价（满射性）。**数学门禁已通过，代码接入（§11 第 2 步）不再有数学阻塞，仅待 GPU 环境实测。**
 
 ### 4.4 CPU 回退的扫描实现三档（§3.7.3 已有结论）
 
@@ -283,9 +283,11 @@ $L=(\text{image\_size}/\text{patch\_size})^2$，$d=d_{\text{hidden}}$（主干�
 
 ---
 
-## 11. 建议落地顺序（供后续实现参考，本文不执行）
+## 11. 建议落地顺序（供后续实现参考）
 
-1. 加 `mamba` extra（[pyproject.toml](file:///home/simon-ma/JEPA/pyproject.toml)）。
-2. `build_backbone` 增加 `mamba-ssm` 分支 + CPU 回退 + Δ 谱正则。
-3. 冒烟档跑 `--preset tiny --backbone transformer/mamba/hybrid` 验证三路 loss 均下降、$Z$ 不塌缩（`variance_loss` + 重建）。
-4. GPU 档 `--preset 0.3b --backbone hybrid` 验证 FlashAttention / `mamba-ssm` 显存与单步耗时。
+**前置门禁（已完成 ✅）**：把主干 `SSMBlock` 内部扫描换成 `mamba-ssm` 属于模型改进，按 AGENTS 规则须先 `math.md` 推导 + Lean 形式化验证通过，才允许落码。该门禁已完成：见 [math.md §3.7.4](file:///home/simon-ma/JEPA/math.md)（连续 SSM → ZOH 离散化的谱夹层契约）与 [LeanMath/Reasoning/SelectiveScanSpectral.lean](file:///home/simon-ma/JEPA/lean-math/LeanMath/Reasoning/SelectiveScanSpectral.lean)（`lake build` 通过，无 sorry / 无新增公理）。证明：$\bar A=\exp(\Delta A)$ 自动落 $(0,1)$、有界区间内落谱夹层、常数退化时与手写 `SSMBlock` 逐字等价（满射）。
+
+1. ~~加 `mamba` extra（[pyproject.toml](file:///home/simon-ma/JEPA/pyproject.toml)）~~ ✅ 已加（当前供 Ψ 渐近段 [model/scan.py](file:///home/simon-ma/JEPA/model/scan.py) 的 `scan_backend` 用作备选后端）。
+2. ~~`build_backbone` 增加 `mamba-ssm` 分支 + Δ 重参数化 + 谱正则 $\mathcal L_{\text{spec}}$ 兜底（兑现 §4.3 的 C3）~~ ✅ **已实现**：新增 [SelectiveSSMBlock](file:///home/simon-ma/JEPA/model/encoder.py)（对角 $N=1$ 选择性扫描，$A=-\exp(A_{\log})$、$\Delta=\mathrm{clip}(\mathrm{softplus}(\cdot),\Delta_{\min},\Delta_{\max})$、$\bar A=\exp(\Delta\odot A)$），`ssm_selective=True` 时 `MambaEncoder`/`HybridEncoder` 的 SSM 层用它；CUDA 且 `mamba_ssm` 可用走融合 `selective_scan` 核（首次自检与 torch 参考 `allclose` 对比，不一致自动回退），否则回退同一递推的 `psco.associative_scan`。`L_spec=\mathrm{mean}(\mathrm{relu}(\bar A-(1-\gamma))^2)` 由各层存入 `.spec_loss`，[training/losses.py](file:///home/simon-ma/JEPA/training/losses.py) 聚合进总损失（`--ssm-spec-weight`，默认 0 关闭 → 逐字等价旧行为）。CLI：`--ssm-selective`（auto = CUDA 且 backbone∈{mamba,hybrid}）、`--ssm-spec-weight`。配置字段见 [model/config.py](file:///home/simon-ma/JEPA/model/config.py)（`ssm_selective / ssm_delta_min / ssm_delta_max / ssm_spec_gamma / ssm_spec_weight`）。**GPU 实测待补**（本机 CPU-only，融合核路径仅能验证首次自检逻辑与回退数值等价）。
+3. ~~冒烟档跑 `--preset tiny --backbone transformer/mamba/hybrid` 验证三路 loss 均下降、$Z$ 不塌缩~~ ✅ **CPU 回退路径已验证**：三路 4 步 loss 均下降（transformer 7.34→5.98、mamba 7.23→6.07、hybrid 同基线），`var>0`、重建下降，无塌缩；`ssm_spec=0.0`（weight=0 时正确旁路）。CPU 恒走 torch 回退，`mamba` 融合核分支需在 GPU 环境验证。Ā 谱夹层监控见 [dev/probe_ssm_spectral.py](file:///home/simon-ma/JEPA/dev/probe_ssm_spectral.py)（参数化，可对任意 preset/backbone 跑）。
+4. ⏳ GPU 档 `--preset 0.3b --backbone hybrid` 验证 `mamba-ssm` 显存与单步耗时；监控 $\min_i\bar A_i$ 不逼近 0、$\max_i\bar A_i<1$（§3.7.4 诚实边界），并确认 `mamba` 自检未静默降级。**待 GPU 环境执行。**

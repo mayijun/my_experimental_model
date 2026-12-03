@@ -4,6 +4,7 @@ E^I 与 E^T 各自把模态编译进同一个连续潜空间 Z = [B, L, d]，并
 （图像换 mask_token、文本换 mask_id），供 JEPA 潜预测使用。
 """
 
+import logging
 import math
 
 import torch
@@ -12,6 +13,9 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from .psco import associative_scan
+from .scan import get_mamba_selective_scan
+
+log = logging.getLogger(__name__)
 
 
 def _ckpt(fn, *args, enabled, training):
@@ -173,12 +177,126 @@ class SSMBlock(nn.Module):
         return b_pref.transpose(0, 1)  # 零初始状态：输出即累计状态轨迹
 
 
-class MambaEncoder(nn.Module):
-    """全 SSM 主干：堆叠若干 SSMBlock。"""
+# 进程级缓存：每个 CUDA device 上 mamba 选择性扫描自检是否通过（首次使用时与 torch 参考对比一次）。
+_MAMBA_SELF_TEST: dict[str, bool] = {}
 
-    def __init__(self, dim, depth, mlp_ratio=4.0, grad_checkpoint=False, residual_scale=1.0):
+
+def _make_ssm_block(dim, mlp_ratio, residual_scale, ssm_selective,
+                    delta_min, delta_max, spec_gamma):
+    """按 ssm_selective 选择 SSM 块：True→SelectiveSSMBlock（§3.7.4），False→SSMBlock（旧行为）。"""
+    if ssm_selective:
+        return SelectiveSSMBlock(dim, mlp_ratio, delta_min=delta_min, delta_max=delta_max,
+                                 spec_gamma=spec_gamma, residual_scale=residual_scale)
+    return SSMBlock(dim, mlp_ratio, residual_scale=residual_scale)
+
+
+class SelectiveSSMBlock(nn.Module):
+    """对角选择性扫描 SSM（math.md §3.7.4，Lean SelectiveScanSpectral 已证无 sorry）。
+
+    学到的连续时间 A=-exp(A_log)<0，输入依赖 Δ=clip(softplus(Δ_proj(h)), Δ_min, Δ_max)，
+    ZOH 离散化 Ā=exp(Δ⊙A) 自动落 (0,1)（命题0：上界 ρ<1 自动、下界靠 Δ_min>0 不瞬间塌缩）；
+    Δ/A 有界时 Ā 落谱夹层 sandwich（命题1）。CUDA+mamba_ssm 可用时走融合 selective_scan 核，
+    否则回退同一递推的 psco associative_scan（CPU 冒烟可跑，数值与 GPU 等价）。
+    接口 [B,L,d]→[B,L,d] 与 SSMBlock 完全一致，可在 MambaEncoder/HybridEncoder 中按
+    ssm_selective 互换，不改变 attn+ssm 层混合与 x→Z 契约。
+
+    L_spec = mean(relu(Ā-(1-γ))²) 软推上界远离 1（§3.7.4），每次 forward 后存 self.spec_loss
+    供 training/losses 聚合；ssm_spec_weight=0 时不进总损失（逐字等价旧行为）。
+    """
+
+    def __init__(self, dim, mlp_ratio=4.0, delta_min=0.001, delta_max=1.0,
+                 spec_gamma=0.05, residual_scale=1.0):
         super().__init__()
-        self.blocks = nn.ModuleList([SSMBlock(dim, mlp_ratio, residual_scale=residual_scale) for _ in range(depth)])
+        self.dim = dim
+        self.delta_min = float(delta_min)
+        self.delta_max = float(delta_max)
+        self.spec_gamma = float(spec_gamma)
+        self.norm1 = nn.LayerNorm(dim)
+        self.in_proj = nn.Linear(dim, dim * 2, bias=False)  # -> (Δ_raw, u)，与 SSMBlock 同参数量
+        self.A_log = nn.Parameter(torch.zeros(dim))         # A=-exp(A_log)，init A=-1 → Ā=exp(-Δ)∈(0,1)
+        self.norm2 = nn.LayerNorm(dim)
+        hidden = int(dim * mlp_ratio)
+        self.mlp = nn.Sequential(nn.Linear(dim, hidden), nn.GELU(), nn.Linear(hidden, dim))
+        _rescale_residual(self.mlp[-1], residual_scale)
+        self.spec_loss = None           # 每次 forward 填入 L_spec 标量（带梯度，供 losses 聚合）
+        self._last_abar = None          # detach 后 Ā，供 dev 监控 min/max/mean（不参与反传）
+
+    def forward(self, x):
+        x = x + self._scan(self.norm1(x))
+        x = x + self.mlp(self.norm2(x))
+        return x
+
+    def _scan(self, h):
+        B, L, d = h.shape
+        delta_raw, u = self.in_proj(h).chunk(2, dim=-1)                 # [B,L,d]
+        delta = F.softplus(delta_raw).clamp(self.delta_min, self.delta_max)  # Δ>0
+        A = -torch.exp(self.A_log)                                       # [d], <0
+        abar = torch.exp(delta * A)                                      # [B,L,d] ∈(0,1) 命题0
+        # L_spec：软惩罚 Ā 越过 1-γ（上界兜底；下界靠 Δ_min 硬 clip，§3.7.4 诚实边界）
+        self.spec_loss = F.relu(abar - (1.0 - self.spec_gamma)).pow(2).mean()
+        self._last_abar = abar.detach()
+        return self._dispatch_scan(u, delta, A, abar)
+
+    def _dispatch_scan(self, u, delta, A, abar):
+        device = abar.device
+        fn = get_mamba_selective_scan() if device.type == "cuda" else None
+        if fn is not None and self._self_test_ok(device, fn):
+            # 对角选择性扫描：D_inner=d, N=1；B=C=1 → 输出=状态轨迹，递推 z_t=Ā_t z_{t-1}+Δ_t u_t
+            B, L, d = u.shape
+            z = fn(u=u.transpose(1, 2).contiguous(),                      # [B,d,L]
+                    delta=delta.transpose(1, 2).contiguous(),            # [B,d,L]
+                    A=A.view(d, 1).contiguous(),                         # [d,1]
+                    B=u.new_ones(B, 1, L), C=u.new_ones(B, 1, L),        # [B,1,L]
+                    delta_softplus=False)                                # [B,d,L]
+            return z.transpose(1, 2)                                      # [B,L,d]
+        # CPU / 无 mamba / 自检未过：同一递推的 psco 并行前缀扫描（与 GPU 数值等价）
+        b = delta * u
+        _, b_pref, _ = associative_scan(
+            abar.transpose(0, 1).contiguous(), b.transpose(0, 1).contiguous())
+        return b_pref.transpose(0, 1)
+
+    @torch.no_grad()
+    def _self_test_ok(self, device, fn):
+        """首次在该 device 上使用时：随机输入对比 mamba 核与 torch 参考，一致才走核（经验 700721 维度坑）。"""
+        key = str(device)
+        ok = _MAMBA_SELF_TEST.get(key)
+        if ok is not None:
+            return ok
+        try:
+            B, L, d = 1, 8, self.dim
+            g = torch.Generator(device=device).manual_seed(0)
+            delta = torch.empty(B, L, d, device=device).uniform_(self.delta_min, self.delta_max)
+            A = -torch.exp(torch.randn(d, device=device, generator=g))
+            u = torch.randn(B, L, d, device=device, generator=g)
+            abar = torch.exp(delta * A)
+            z_m = fn(u=u.transpose(1, 2).contiguous(),
+                      delta=delta.transpose(1, 2).contiguous(),
+                      A=A.view(d, 1).contiguous(),
+                      B=u.new_ones(B, 1, L), C=u.new_ones(B, 1, L),
+                      delta_softplus=False).transpose(1, 2)
+            _, b_pref, _ = associative_scan(
+                abar.transpose(0, 1).contiguous(), (delta * u).transpose(0, 1).contiguous())
+            ok = torch.allclose(z_m, b_pref.transpose(0, 1), atol=1e-4, rtol=1e-4)
+        except Exception as e:
+            log.warning("SSM mamba 自检异常，回退 torch associative_scan：%s", e)
+            ok = False
+        _MAMBA_SELF_TEST[key] = ok
+        if not ok:
+            log.warning("SSM mamba 选择性扫描自检未通过（与 torch 参考不一致），device=%s 回退 torch 实现", key)
+        return ok
+
+
+class MambaEncoder(nn.Module):
+    """全 SSM 主干：堆叠若干 SSMBlock（ssm_selective 时为 SelectiveSSMBlock）。"""
+
+    def __init__(self, dim, depth, mlp_ratio=4.0, grad_checkpoint=False, residual_scale=1.0,
+                 ssm_selective=False, ssm_delta_min=0.001, ssm_delta_max=1.0, ssm_spec_gamma=0.05):
+        super().__init__()
+        self.blocks = nn.ModuleList([
+            _make_ssm_block(dim, mlp_ratio, residual_scale, ssm_selective,
+                            ssm_delta_min, ssm_delta_max, ssm_spec_gamma)
+            for _ in range(depth)
+        ])
         self.norm = nn.LayerNorm(dim)
         self.grad_checkpoint = grad_checkpoint
 
@@ -195,11 +313,14 @@ class HybridEncoder(nn.Module):
     """
 
     def __init__(self, dim, heads, depth, mlp_ratio=4.0, attn_layers=2, grad_checkpoint=False,
-                 residual_scale=1.0):
+                 residual_scale=1.0, ssm_selective=False, ssm_delta_min=0.001,
+                 ssm_delta_max=1.0, ssm_spec_gamma=0.05):
         super().__init__()
         attn_layers = max(0, min(attn_layers, depth))
         blocks = [TransformerBlock(dim, heads, mlp_ratio, residual_scale) for _ in range(attn_layers)]
-        blocks += [SSMBlock(dim, mlp_ratio, residual_scale=residual_scale) for _ in range(attn_layers, depth)]
+        blocks += [_make_ssm_block(dim, mlp_ratio, residual_scale, ssm_selective,
+                                   ssm_delta_min, ssm_delta_max, ssm_spec_gamma)
+                   for _ in range(attn_layers, depth)]
         self.blocks = nn.ModuleList(blocks)
         self.norm = nn.LayerNorm(dim)
         self.grad_checkpoint = grad_checkpoint
@@ -210,15 +331,23 @@ class HybridEncoder(nn.Module):
         return self.norm(x)
 
 
-def build_backbone(backbone, dim, heads, depth, mlp_ratio=4.0, attn_layers=2, grad_checkpoint=False):
-    """按 §2.2.5 的主干选型返回序列编码器（transformer / mamba / hybrid）。"""
+def build_backbone(backbone, dim, heads, depth, mlp_ratio=4.0, attn_layers=2, grad_checkpoint=False,
+                   ssm_selective=False, ssm_delta_min=0.001, ssm_delta_max=1.0, ssm_spec_gamma=0.05):
+    """按 §2.2.5 的主干选型返回序列编码器（transformer / mamba / hybrid）。
+
+    ssm_selective=True 时 mamba/hybrid 的 SSM 层用 SelectiveSSMBlock（§3.7.4 真选择性扫描，
+    CUDA+mamba 可用走融合核，否则回退同递推 torch 实现）；False 逐字等价旧 SSMBlock 行为。
+    """
     # B″-2（math.md §2.2.8.1）：残差增益缩放 σ=0.02/√(2L)，由 depth 自动算出——
     # tiny(L=2)/small/3b(L=32) 同构生效，越深缩放越强，不引入仅 GPU 可用组件（三档规则）。
     residual_scale = 0.02 / math.sqrt(2.0 * max(depth, 1))
+    ssm_kw = dict(ssm_selective=ssm_selective, ssm_delta_min=ssm_delta_min,
+                  ssm_delta_max=ssm_delta_max, ssm_spec_gamma=ssm_spec_gamma)
     if backbone == "mamba":
-        return MambaEncoder(dim, depth, mlp_ratio, grad_checkpoint, residual_scale)
+        return MambaEncoder(dim, depth, mlp_ratio, grad_checkpoint, residual_scale, **ssm_kw)
     if backbone == "hybrid":
-        return HybridEncoder(dim, heads, depth, mlp_ratio, attn_layers, grad_checkpoint, residual_scale)
+        return HybridEncoder(dim, heads, depth, mlp_ratio, attn_layers, grad_checkpoint,
+                             residual_scale, **ssm_kw)
     return TransformerEncoder(dim, heads, depth, mlp_ratio, grad_checkpoint, residual_scale)
 
 
@@ -276,7 +405,8 @@ class ImageEncoder(nn.Module):
                  mlp_ratio=4.0, hidden_dim=0, backbone="hybrid", attn_layers=2,
                  image_frontend="patch", siglip2_model="google/siglip2-base-patch16-224",
                  freeze_vision=True, grad_checkpoint=False, shared_encoder=None,
-                 readout_pool="mean"):
+                 readout_pool="mean", ssm_selective=False, ssm_delta_min=0.001,
+                 ssm_delta_max=1.0, ssm_spec_gamma=0.05):
         super().__init__()
         hidden_dim = hidden_dim or dim
         self.frontend = image_frontend
@@ -298,7 +428,9 @@ class ImageEncoder(nn.Module):
         self.mask_token = nn.Parameter(torch.zeros(1, 1, hidden_dim))
         self.encoder = (
             shared_encoder if shared_encoder is not None
-            else build_backbone(backbone, hidden_dim, heads, depth, mlp_ratio, attn_layers, grad_checkpoint)
+            else build_backbone(backbone, hidden_dim, heads, depth, mlp_ratio, attn_layers, grad_checkpoint,
+                                ssm_selective=ssm_selective, ssm_delta_min=ssm_delta_min,
+                                ssm_delta_max=ssm_delta_max, ssm_spec_gamma=ssm_spec_gamma)
         )
         self.head = nn.Linear(hidden_dim, dim) if hidden_dim != dim else nn.Identity()
         # 读出池化（§2.2.8.1.2 命题 A）：attn 用可学习 query + SDPA 替代均值池化，恢复读出方差。
@@ -338,7 +470,8 @@ class TextEncoder(nn.Module):
     def __init__(self, vocab_size, max_len, dim, heads, depth,
                  mlp_ratio=4.0, hidden_dim=0, backbone="hybrid", attn_layers=2,
                  embed_factor=0, grad_checkpoint=False, shared_encoder=None,
-                 readout_pool="mean"):
+                 readout_pool="mean", ssm_selective=False, ssm_delta_min=0.001,
+                 ssm_delta_max=1.0, ssm_spec_gamma=0.05):
         super().__init__()
         hidden_dim = hidden_dim or dim
         # 词嵌入低秩分解（§2.2.7，ALBERT factorized embedding）：V×H → V×F + F×H。
@@ -354,7 +487,9 @@ class TextEncoder(nn.Module):
         self.pos_embed = nn.Parameter(torch.zeros(1, max_len, hidden_dim))
         self.encoder = (
             shared_encoder if shared_encoder is not None
-            else build_backbone(backbone, hidden_dim, heads, depth, mlp_ratio, attn_layers, grad_checkpoint)
+            else build_backbone(backbone, hidden_dim, heads, depth, mlp_ratio, attn_layers, grad_checkpoint,
+                                ssm_selective=ssm_selective, ssm_delta_min=ssm_delta_min,
+                                ssm_delta_max=ssm_delta_max, ssm_spec_gamma=ssm_spec_gamma)
         )
         self.head = nn.Linear(hidden_dim, dim) if hidden_dim != dim else nn.Identity()
         # 读出池化（§2.2.8.1.2 命题 A）：attn 用可学习 query + SDPA 替代均值池化；pad 感知。

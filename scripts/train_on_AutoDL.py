@@ -650,9 +650,9 @@ def run_train(args, manifest_path, ckpt, logdir):
         "--data", "real", "--tokenizer", "llada", "--data-config", str(manifest_path),
         "--backbone", "hybrid", "--share-trunk", "1", "--grad-checkpoint", "1",
         "--embed-factor", "128", "--cross-mask", "1", "--psi", "1",
-        # —— 防塌缩（§2.2.4/§3.4）：dinov3 对齐头 + 冻结锚点 + block mask + 高斯正则 + Gram-anchoring ——
+        # —— 防塌缩（§2.2.4/§3.4/§2.2.10.7）：dinov3 对齐头 + 冻结锚点 + block mask + 谱势正则(默认 gauss/0.3，已替代 gauss/cov) + Gram-anchoring ——
         "--alignment-method", "dinov3", "--anchor-frozen", "1", "--block-mask", "1",
-        "--align-gauss-weight", "0.3", "--gram-anchor-weight", "0.1",
+        "--gram-anchor-weight", "0.1",
         "--gram-max-tokens", "4096",   # AutoDL 3b image_size=256 → N=1024 < 4096，走完整 Gram 不采样
         "--flow", "1", "--flow-adaln", "1", "--flow-steps", "20",
         "--optim", optim, "--batch-size", str(args.batch_size), "--lr", str(args.lr),
@@ -685,8 +685,6 @@ def run_train(args, manifest_path, ckpt, logdir):
     if args.score_anchor_start is not None:
         argv += ["--score-anchor-start", str(args.score_anchor_start)]
     for _k, _v in [
-        ("--align-ema-weight", args.align_ema_weight),
-        ("--align-ema-alpha", args.align_ema_alpha),
         ("--escape-loss-weight", args.escape_loss_weight),
         ("--escape-loss-tau", args.escape_loss_tau),
         ("--attn-layers", args.attn_layers),
@@ -817,22 +815,19 @@ def parse_args():
                    help="score 锚平滑评估尺度（不指定则用 config 默认 0.1）")
     p.add_argument("--score-anchor-start", type=float, default=None,
                    help="score_anchor 激活起点（归一化步数，不指定则用 config 默认 0.0=全程开启）")
-    # 命题 9/P3：EMA 平滑方差估计量反塌缩（目标固定=1），默认 0 关闭；
-    # 小 batch 瞬时方差在 σ≈0 处逃逸梯度消失（math.md §2.2.8）时开启，跨 step 平滑保住梯度
-    p.add_argument("--align-ema-weight", type=float, default=None)
-    p.add_argument("--align-ema-alpha", type=float, default=None)
+    # align-ema 方差估计量已移除（§2.2.10.7 精简：3B 死路 + 被谱势等价替代）；二阶反塌缩统一由谱势承担
     # —— 反塌缩逃逸损失（math.md §2.2.8.3，Lean 已证 G'(0)≠0 + 健康点零贡献）——
     p.add_argument("--escape-loss-weight", type=float, default=None,
-                   help="L_esc 权重 w_esc（默认 None→cfg 默认 0=关，逐字等价旧行为；对照实验开 0.5）")
+                   help="L_esc 权重 w_esc（默认 None→cfg 默认 0.5 开启，onset 放大器；0=关）")
     p.add_argument("--escape-loss-tau", type=float, default=None,
                    help="L_esc 健康阈值 τ（默认 None→cfg 默认 1.0；σ_j≥τ 判健康、损失恒 0）")
-    # —— 谱势反塌缩（math.md §2.2.10）：单一损失统一 gauss+cov，作 align_gauss+align_cov 并行对照 ——
+    # —— 谱势反塌缩（math.md §2.2.10/§2.2.10.7）：单一损失统一 gauss+cov+ema_var，已替代 align_gauss/align_cov/align_ema ——
     p.add_argument("--depth", type=int, default=None,
                    help="覆盖主干层数（默认 None→preset；1b=24 配 --attn-layers 18 即 18attn+6ssm）")
     p.add_argument("--spectral-reg", type=str, default=None, choices=["none", "gauss", "bures", "logdet"],
-                   help="谱势反塌缩（默认 None→cfg 默认 none 关闭；gauss 与 align_gauss+align_cov 同零集）")
+                   help="谱势反塌缩（默认 None→cfg 默认 gauss 开启；gauss 零集 = gauss+cov 联合零集）")
     p.add_argument("--spectral-weight", type=float, default=None,
-                   help="谱势损失权重（默认 None→0 关闭；对照实验开 0.3，与 align_gauss 0.3 同量级）")
+                   help="谱势损失权重（默认 None→cfg 默认 0.3 开启；align 投影空间唯一二阶反塌缩项）")
     # —— 方向 A 边际高阶矩（math.md §2.2.14.8，Lean a1–a4 无 sorry）：闭合二阶矩 M6 缺口 ——
     p.add_argument("--higher-order-weight", type=float, default=None,
                    help="M4 峰度残差反塌缩权重 w_higher（默认 None→0 关闭，逐字等价旧行为；对照开 0.5）")
