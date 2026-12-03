@@ -56,6 +56,7 @@ import LeanMath.Encoder.RhoCompress
 import LeanMath.Encoder.ModalityAlignment
 import LeanMath.Encoder.InferenceCompress
 import LeanMath.Encoder.SharedPrivateSplit
+import LeanMath.Encoder.BackboneArchitecture
 
 -- 阶段二·对齐与推理 / 算子谱系
 import LeanMath.Reasoning.Affine

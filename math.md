@@ -3125,6 +3125,89 @@ $$\mathrm{Var}\!\big(Y-\hat Y\big) \;=\; \frac{\sigma_Y^2\,\sigma_S^2\,\beta^2}{
 
 Lean 形式化文件：[`Encoder/SharedPrivateSplit.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/Encoder/SharedPrivateSplit.lean)（namespace `SharedPrivateSplit`），无 sorry / 无新增公理，纯 ℝ 代数，`lake build LeanMath.Encoder.SharedPrivateSplit` 构建通过。
 
+## 2.13 主干家族与深度的条件最优性审计：transformer / mamba / hybrid + 层数 depth（推导 + Lean 验证）
+
+**动机。** 当前主干由配置切换：[config.py](file:///home/simon-ma/JEPA/model/config.py) `backbone ∈ {transformer, mamba, hybrid}`（默认 `hybrid`），`hybrid` 下前 `attn_layers`（默认 2）层为注意力、其余为对角 SSM 扫描（[encoder.py](file:///home/simon-ma/JEPA/model/encoder.py) `build_backbone` / `HybridEncoder`）；深度 `depth` 从 tiny=2 递增到 3b/7b=32（[PRESETS](file:///home/simon-ma/JEPA/model/config.py#L235-L250)）。[§2.2.5](file:///home/simon-ma/JEPA/math.md#L526-L539) 只给了启发式选型判据（"显存随 $L$ 二次增长就换"），明确写"实际取舍须实测"；`depth` 在 [§2.2.7](file:///home/simon-ma/JEPA/math.md#L573) 只讨论了宽度比 $d:d_{\text{hidden}}=1:4$，**没讨论深度该取多少**。仓库唯一与深度相关的已证命题是 [§2.10.5](file:///home/simon-ma/JEPA/math.md#L2774-L2790) 的 `looped_eq_feedforward_tied`（同深度回环 ⊂ 前馈），但它不回答"选哪个家族"或"多少层最优"。本节审计：在什么条件下哪个家族 / 哪个深度是最优的。只做推导 + Lean 验证，不实现代码；否定 / 条件结论按 AGENTS.md 规则 3 不落地配置变更。
+
+### 2.13.1 三类算子的数学刻画
+
+锚定 [encoder.py](file:///home/simon-ma/JEPA/model/encoder.py) 实现：
+
+- **Transformer（注意力）**：输出 $o_t = \sum_s A(x)_{t,s} v_s$，混合矩阵 $A(x)=\mathrm{softmax}(QK^\top/\sqrt d)$ **依赖输入内容**、非因果、全局（单层 reach 即整个序列 $L$）。前向主导项 $O(L^2 d_h)$（$QK^\top$ 与 $PV$）。
+- **Mamba / 对角 SSM 扫描**：本仓库实现为因果对角扫描 $z_{t+1}=a_t\odot z_t+b_t$（`SSMBlock`，$a\in(\delta,1-\gamma)$ 谱夹层，[§3.7.3](file:///home/simon-ma/JEPA/math.md)），并行前缀扫描 `associative_scan`。其线性混合核是**输入弱依赖**的因果 Toeplitz 型，**单层即达全部因果位置**（扫描全局），主导项 $O(L d_h^2)$（状态维 $\sim d_h$）。
+- **Hybrid**：前 $k$ 层内容依赖全局注意力 + 后 $T-k$ 层因果扫描。默认 $k=2$。
+
+注意本仓库的 SSM **不是**局部卷积：单层扫描就覆盖整个因果序列，故"深度展宽 reach"对它不构成瓶颈（见 2.13.4 的诚实区分）。
+
+### 2.13.2 命题 C：复杂度交叉（Lean 已证）
+
+取 leading-order 主导项（常数因子属硬件 / 实现，标注为设计断言）：
+
+$$C_{\text{attn}}(L,d)=L^2 d,\qquad C_{\text{ssm}}(L,d)=L d^2.$$
+
+交叉长度 $L^\star$ 满足 $C_{\text{attn}}=C_{\text{ssm}}$，对 $L,d>0$：
+
+$$L^2 d = L d^2 \iff L = d.$$
+
+⇒ $L < d \Rightarrow$ attention 更省；$L > d \Rightarrow$ SSM 更省；$L=d$ 持平。代入仓库预设（$L=n_{\text{patches}}$，$d=d_{\text{hidden}}$）：
+
+| preset | $L$ | $d_{\text{hidden}}$ | $L \lessgtr d$ | 主导项更省者 |
+|---|---|---|---|---|
+| tiny | 16 | 64 | $<$ | attention |
+| small | 16 | 128 | $<$ | attention |
+| 0.3b | 1024 | 1024 | $=$ | 持平 |
+| 1b | 1024 | 2048 | $<$ | attention |
+| 3b | 4096 | 3072 | $>$ | ssm |
+| 7b | 4096 | 4096 | $=$ | 持平 |
+
+**结论**：纯算力上不存在"长序列一律选 SSM"——1b 因宽度大仍是 attention 更省，3b 才轮到 SSM。当前默认 `hybrid` 在各档的算力上是两族的折中，**不被复杂度命题排除也不被其强制**（`BackboneArch.crossover_attn_eq_ssm_iff` / `crossover_presets`，Lean 已证纯代数部分）。
+
+### 2.13.3 命题 N：无免费午餐——没有家族无条件最优（Lean 已证）
+
+选型不能只看成本，还要看表达力是否匹配目标。两个 witness 证明两族各有不可替代的 regime：
+
+- **N1（attention 不可省）：内容依赖路由。** 设目标映射 $R(x)$ 在输入满足某内容条件时把 $x_1,x_2$ 交换、否则保持。一个**固定线性**混合图（SSM 的线性扫描核，参数不随输入变）对任意输入是同一个线性变换 $f(x)=Kx$，故 $f(x+y)=f(x)+f(y)$。取三点检验：$R(e_1)=e_1$、$R(e_2)=e_2$（条件不触发），但 $R(e_1+e_2)=(e_2,e_1)$（条件触发，交换）。线性性强制 $f(e_1+e_2)=f(e_1)+f(e_2)=e_1+e_2\ne(e_2,e_1)$，矛盾。⇒ **固定线性混合无法实现内容依赖路由，attention（内容依赖 softmax）对这类目标是必要的**（`BackboneArch.no_linear_map_matches_content_swap`）。
+- **N2（SSM 不可省）：线性扫描目标上的成本。** 若目标本身是固定因果线性卷积 / 累积扫描，SSM 用 $O(L d^2)$ 精确实现；attention 需 $O(L^2 d)$ 且内容依赖机制是多余的。由命题 C，$L>d$ 时 SSM 严格更省。⇒ 这类目标 SSM 更优。
+
+**合取（命题 N）**：$\exists$ 目标族 attention 必需、$\exists$ 目标族 SSM 更优 ⇒ **不存在无条件最优的家族**，选型必须条件依赖于目标的内容依赖结构与序列/宽度比。把 `hybrid` 或 `transformer` 当成默认真理没有数学依据——只是落在"目标同时含内容路由 + 长程压缩"的常见 regime 时的合理折中（2.13.5）。
+
+### 2.13.4 命题 B 与深度：局部混合的 reach 展宽下界（Lean 已证）+ 对当前全局主干的诚实区分
+
+**深度能从第一性原理推出什么？** 只有对**局部混合层**（conv 核半径 $r$ / 窗口注意力窗口 $r$，即 [§2.2.5](file:///home/simon-ma/JEPA/math.md#L535) 候选 4）才能给出 reach 驱动的深度下界：
+
+- 定义层的 **reach $r$**：输出在位置 $i$ 只依赖输入在 $|j-i|\le r$ 的位置。
+- **复合展宽**（`BackboneArch.reach_comp`）：reach $r$ 的层与 reach $s$ 的层复合，reach $\le r+s$。
+- **$T$ 层复合**（`BackboneArch.reach_pow`）：reach $\le T\cdot r$。
+- **深度下界**（`BackboneArch.local_depth_lower_bound`）：若目标要求位置 $i$ 受距离 $|i-j|=D$ 处输入的影响，则局部混合网必须满足 $T\cdot r \ge D$，即 $T \ge \lceil D/r\rceil$；否则输出在 $i$ 与该输入无关（零影响），无法拟合任何耦合该对的目标。
+
+这给出**局部变体的深度下界**：序列越长、每层感受野越小，需要越深。
+
+**对当前主干的诚实区分（关键，非 Lean）**：本仓库的 attention 是**全局**的（单层 reach $=L$）、SSM 是**全局因果扫描**（单层 reach $=L$），因此 **reach 不构成它们的深度瓶颈**——单层就够覆盖全序列。对它们而言，深度 $T$ 只提供：
+1. **非线性复合表达力**：$T$ 个（线性混合 + 逐位置非线性 MLP）阶段的复合。深度分离定理（Telgarsky 型：深层能表达浅层宽网多项式内表达不了的函数）是**渐近 / 测度论断言，不在本仓库 Lean 形式化范围内**（参见 [lean-math/README.md](file:///home/simon-ma/JEPA/lean-math/README.md) 「问题」）——标注为设计断言。
+2. **优化代价**：反传路径长度 $\propto T$，梯度方差随 $T$ 增大；在小 batch（$B=1/2/4$，本仓库硬约束）下，有效梯度信噪比大致 $\propto 1/\sqrt{T\cdot B}$，越深越难稳。这是深度的真实成本，但精确常数依赖优化器与数据，属实测标定。
+
+⇒ **对当前全局主干，"最优 depth"不能从第一性原理推导出来**——只能给出（a）局部变体的 reach 下界（命题 B），（b）全局主干下深度是表达力收益与优化代价之间的**经验 Pareto** 选择。声称存在一个可推导的最优 $T$ 是过强断言，本仓库不予支持；当前 `depth` 取值（2→32）是经验 scaling 配置，**有成本约束依据但无双侧最优性证明**。
+
+### 2.13.5 Hybrid 的条件最优性 + 可行性结论
+
+`hybrid`（前 $k$ 层 attention + 后 $T-k$ 层 SSM）**严格最优**的条件：目标同时包含（i）需要内容依赖混合的部分（命题 N1，attention 必需）与（ii）长程平滑压缩部分（SSM 足够且更省，命题 C/N2）。此时 hybrid 用 $k$ 层 attention 覆盖内容路由、用 $T-k$ 层 SSM 廉价完成长程压缩，成本低于纯 attention（省下 $T-k$ 层的 $O(L^2 d)$）且表达力不弱于纯 SSM（保留了 $k$ 层内容依赖）。$k=2$（默认）是经验值，**不是推导值**——最优 $k$ 取决于内容路由在目标中的占比，需实测。
+
+**最终结论**：
+- 当前 `backbone="hybrid"` + 各档 `depth` 的选择**有条件依据**（落在"内容路由 + 长程压缩"的常见 regime，符合命题 N/C 的折中），但**不是无条件最优**：若目标无内容路由（纯线性压缩任务），纯 SSM 更省（N2）；若目标全是局部短程，局部 conv 更省；若目标无长程依赖，纯 attention 够用。
+- 按 AGENTS.md 规则 3，本节只确立条件最优性凭据，**不落地配置变更**；要切换 `backbone` 或改 `depth`/`attn_layers`，须先证明目标落在对应 regime（实测：内容路由探针、长程依赖探针、复杂度 profiling），再走独立门禁周期。
+- 与既有契约无冲突：不改 §2.6（$Z$ 连续）、不改反塌缩 / M5、不引入量化瓶颈；三档同构（`backbone`/`depth` 纯配置）、GPU 友善（attention 走 SDPA、SSM 走 `associative_scan`，均成熟路径）、小 batch 约束已纳入深度成本讨论。
+
+### 2.13.6 Lean 门禁表
+
+| 命题 | 内容 | Lean 定理 | 状态 |
+|---|---|---|---|
+| **C**（§2.13.2） | $L^2 d = L d^2 \iff L=d$（复杂度交叉）；代入各 preset 得主导项更省者 | `BackboneArch.crossover_attn_eq_ssm_iff` / `crossover_presets` | ✅ 已证 |
+| **N**（§2.13.3） | 固定线性混合无法实现内容依赖交换（线性性矛盾）⇒ attention 对某些目标必需 | `BackboneArch.no_linear_map_matches_content_swap` | ✅ 已证 |
+| **B-comp**（§2.13.4） | 局部混合层复合：reach $r$ + reach $s$ → reach $\le r+s$；$T$ 层 → reach $\le T\cdot r$ | `BackboneArch.reach_comp` / `reach_pow` | ✅ 已证 |
+| **B-depth**（§2.13.4） | $T\cdot r<D \Rightarrow$ 输出在 $i$ 与距离 $D$ 处输入无关（无法拟合耦合目标）⇒ 局部变体深度下界 $T\ge D/r$ | `BackboneArch.local_depth_lower_bound` | ✅ 已证 |
+
+Lean 形式化文件：[`Encoder/BackboneArchitecture.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/Encoder/BackboneArchitecture.lean)（namespace `BackboneArch`），无 sorry / 无新增公理，纯 ℕ/ℤ/ℝ 代数，`lake build LeanMath.Encoder.BackboneArchitecture` 构建通过。**未形式化（设计断言）**：深度的渐近表达力分离（Telgarsky 型）、深度的优化方差常数、复杂度的硬件常数因子——均见 [lean-math/README.md](file:///home/simon-ma/JEPA/lean-math/README.md) 问题栏，不影响上述代数核心结论。
+
 ---
 
 ## 3. 阶段二 · 对齐与推理：表征空间的统一与计算
