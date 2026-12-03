@@ -162,8 +162,10 @@ class MJEPAConfig:
     # 未归一化的 model.embed 原始输出上（需测原始 std 才有逃逸梯度），二者彻底解耦。
     # byol/infonce 的 cosine 内部已归一化（定理 4 已天然满足），此项主要补齐 dino/dinov3
     # （softmax 对正缩放不不变 + student 无 final LayerNorm ⇒ 幅度自由）的缺口。
-    # 默认 False = 旧行为，向后兼容；开启不破坏 Z 连续（L2 归一化连续，eps 兜底）。
-    align_normalize: bool = False
+    # 默认 True：.trae 1b 对照证明有益（loss 更低、pooled_std 更高，findings.md §4.2a，置信度中-高）；
+    # math.md §2.2.8.2 推导 + Lean cosineAlignLoss_scale_invariant 已就位，属激活已验证机制。
+    # 开启不破坏 Z 连续（L2 归一化连续，eps 兜底）。
+    align_normalize: bool = True
 
     # —— 交叉掩码（§3.2 式 18）：本模态剩余 + 其他模态联合预测被掩部分，防模态坍缩 ——
     cross_mask: bool = True          # 启用跨模态交叉掩码
@@ -219,7 +221,7 @@ class MJEPAConfig:
     flow_cond_weight: float = 0.1    # 条件流损失权重
     flow_adaln: bool = False         # 速度场主干：True=DiT AdaLN-Zero 条件（规模化档），False=加法注入（冒烟档）
     grad_checkpoint: bool = False    # 梯度检查点（显存优化）：重计算各层激活，省激活显存（规模档开）
-    compile: bool = False            # torch.compile 训练热路径（CUDA 融合主干/预测器/解码器算子；CPU 冒烟默认关，--compile 不传时 CUDA 自动开）
+    compile: bool = True             # torch.compile 训练热路径（CUDA 融合主干/预测器/解码器算子；config 默认开，CPU 由 train.py 设备守卫 + dev/launch_train.sh --compile 0 保护）
 
     # —— 主干 SSM 选择性扫描后端（math.md §3.7.4，Lean SelectiveScanSpectral 已证）——
     # 把 SSMBlock 内部手写对角扫描换成真 mamba_ssm.selective_scan：学到的 A=-exp(A_log)<0，
@@ -300,18 +302,20 @@ PRESETS = {
     # Flow 速度场加深 + DiT AdaLN-Zero 冲生成质量（§4.1：flow_depth=12、flow_adaln=True、flow_steps=20）。
     # embed_factor=128：LLaDA 大词表（~126k）的 ALBERT 式低秩分解（V×F + F×H），单卡显存必需；
     #   tiny/small 用 char 词表且 hidden_dim 小，保持 0（关闭）。§2.2.7。
+    # 生产档统一 18 层注意力前端（18 attn + 其余 SSM）：0.3b/1b depth=24 → 18+6；3b/7b depth=32 → 18+14。
+    # 基类 attn_layers 默认 2 留给 tiny/small/base 冒烟档（保留 SSM 路径覆盖）；encoder.py 会钳位到 depth。
     "0.3b": dict(image_size=256, patch_size=8, hidden_dim=1024, dim=256, depth=24, heads=16, share_trunk=True,
-                embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True),
+                embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True, attn_layers=18),
     "1b": dict(image_size=256, patch_size=8, hidden_dim=2048, dim=512, depth=24, heads=16, share_trunk=True,
-               embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True),
+               embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True, attn_layers=18),
     "3b": dict(image_size=512, patch_size=8, hidden_dim=3072, dim=768, depth=32, heads=32, share_trunk=True,
-               embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True),
+               embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True, attn_layers=18),
     "7b": dict(image_size=512, patch_size=8, hidden_dim=4096, dim=1024, depth=32, heads=32, share_trunk=True,
-               embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True),
+               embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True, attn_layers=18),
 }
 
 
-def build_config(preset="0.3b", **overrides):
+def build_config(preset="1b", **overrides):
     cfg = MJEPAConfig(**PRESETS.get(preset, {}))
     for key, value in overrides.items():
         if value is not None and hasattr(cfg, key):
@@ -329,15 +333,15 @@ class TrainDefaults:
 
     数值依据：
     * `preset`/`grad_accum`/`save_dtype`/`readout_pool`/`align_normalize` 等沿用 math.md 与
-      `MJEPAConfig` 已标定的默认（readout=attn 见 §2.2.14.16.4；align_normalize=False 见 §2.2.8.2
-      落地状态，3B 验证前保守关闭）。
+      `MJEPAConfig` 已标定的默认（readout=attn 见 §2.2.14.16.4；align_normalize=True 见 §2.2.8.2
+      落地状态，1b 对照证明有益）；`preset` 默认 1b（18 attn + 6 ssm，CUDA 生产默认）。
     * `lr` 从旧的 2e-3 修正为 2e-4：2e-3 对 0.3b+ 预训偏高（典型 1e-4~3e-4），与 AutoDL 实测生产值一致；
       tiny/CPU 冒烟也安全（loss 正常下降）。CPU 上 `optim=adamw8bit` 会被 `build_optimizer` 自动回退 AdamW。
     * 入口默认都「不传这些项」→ 自动取本文件默认；只有环境 / 规模特异的项才显式覆盖（AutoDL / dev 冒烟）。
     """
 
     # —— 规模 / 优化 ——
-    preset: str = "0.3b"  # README/build_config 默认：最小全特性档（token 核 N>d 从 0.3b 起）
+    preset: str = "1b"  # 默认训练 1B（18 attn + 6 ssm，CUDA 生产默认）；0.3b 仍可显式指定（N>d 从 0.3b 起）
     steps: int = 200  # 冒烟步数；生产由入口覆盖（AutoDL 10000+）
     batch_size: int = 32  # 合成冒烟；真实小 batch 由入口覆盖（B=2 硬约束）
     grad_accum: int = 4  # §2.2.14.16.4：让 M̄ window / 向量缓冲的 B_eff 生效

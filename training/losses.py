@@ -702,8 +702,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         align_unif = 0.5 * (uniformity_loss(pool_i, cfg.uniformity_temp)
                             + uniformity_loss(pool_t, cfg.uniformity_temp))
         # 累积当前 microbatch（detach）供同窗口后续 microbatch 的 uniformity 估计使用
-        model._ac_buf_i = buf_i + [align_rep_i.detach()]
-        model._ac_buf_t = buf_t + [align_rep_t.detach()]
+        model._ac_buf_i = buf_i + [align_rep_i.detach().clone()]
+        model._ac_buf_t = buf_t + [align_rep_t.detach().clone()]
     # —— CLS 读出头锚定（§3.7.3 防线 2）：CLS 预测冻结锚点 f₀ 的池化 token（不漂移），防 CLS 退化塌缩 ——
     cls_readout_i = F.mse_loss(model.cls_readout(img_cls), pool_img_anchor)
     cls_readout_t = F.mse_loss(model.cls_readout(txt_cls), pool_txt_anchor)
@@ -721,8 +721,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         pool_ro_t = torch.cat([*ro_buf_t, txt_cls], dim=0) if ro_buf_t else txt_cls
         readout_unif = 0.5 * (uniformity_loss(pool_ro_i, cfg.uniformity_temp)
                               + uniformity_loss(pool_ro_t, cfg.uniformity_temp))
-        model._ac_buf_readout_i = ro_buf_i + [img_cls.detach()]
-        model._ac_buf_readout_t = ro_buf_t + [txt_cls.detach()]
+        model._ac_buf_readout_i = ro_buf_i + [img_cls.detach().clone()]
+        model._ac_buf_readout_t = ro_buf_t + [txt_cls.detach().clone()]
     else:
         readout_unif = 0.5 * (uniformity_loss(img_cls, cfg.uniformity_temp)
                               + uniformity_loss(txt_cls, cfg.uniformity_temp))
@@ -847,8 +847,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     tok_pool_t = torch.cat([*tok_buf_t, txt_tok_flat], dim=0) if tok_buf_t else txt_tok_flat
     token_rank_i = token_rank_loss(tok_pool_i)
     token_rank_t = token_rank_loss(tok_pool_t)
-    model._ac_buf_tok_i = tok_buf_i + [img_tok_flat.detach()]
-    model._ac_buf_tok_t = tok_buf_t + [txt_tok_flat.detach()]
+    model._ac_buf_tok_i = tok_buf_i + [img_tok_flat.detach().clone()]
+    model._ac_buf_tok_t = tok_buf_t + [txt_tok_flat.detach().clone()]
 
     # —— 组装总损失：PAC 模态门控（mscale）× 课程阶段门控（gates）——
     total = (

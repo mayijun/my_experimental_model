@@ -6,8 +6,8 @@
 #
 # 参数集中原则：
 #   lr / batch_size / steps / optim / grad_accum / seed / save_dtype 等「训练编排默认值」
-#   全部由 training/train_config.py 集中定义（单一事实源），本脚本默认不重复传，
-#   只覆盖 CPU 冒烟必需项（tiny / synthetic / char / transformer）。
+#   全部由 model/config.py 集中定义（单一事实源；training/train_config.py 为兼容 re-export），本脚本默认不重复传，
+#   只覆盖 CPU 冒烟必需项（tiny / synthetic / char / transformer / compile 关）。
 #   要覆盖集中默认，用下面的环境变量（非空才拼入命令）。
 #
 # 可覆盖（环境变量，不设 = 集中默认）：
@@ -33,15 +33,16 @@ LOGDIR="${LOGDIR:-runs/smoke/$RUN_NAME}"
 mkdir -p "$LOGDIR"
 export PYTHONUNBUFFERED=1
 
-# CPU 冒烟必需项；其余编排参数走 training/train_config.py 集中默认
+# CPU 冒烟必需项；其余编排参数走 model/config.py 集中默认
 args=(
   --preset "${PRESET:-tiny}"
   --data synthetic
   --tokenizer char
   --backbone transformer
+  --compile 0          # CPU 冒烟显式关 compile（config 默认已翻 True；train.py CPU 守卫也会关）
 )
 
-# 仅在用户显式设置时覆盖集中默认（不设 = train_config 默认，避免两源漂移）
+# 仅在用户显式设置时覆盖集中默认（不设 = model/config.py 默认，避免两源漂移）
 [[ -n "${STEPS:-}" ]]      && args+=(--steps "$STEPS")
 [[ -n "${BATCH:-}" ]]      && args+=(--batch-size "$BATCH")
 [[ -n "${GRAD_ACCUM:-}" ]] && args+=(--grad-accum "$GRAD_ACCUM")

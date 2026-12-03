@@ -424,9 +424,14 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                     step,
                 )
 
-        # 周期性原子落盘：写 .tmp 后 os.replace，存盘中途崩溃也不会损坏旧 checkpoint。
+        # 周期落盘（小磁盘友好）：先删旧文件与残留 .tmp 再写，把峰值占用从 2×（旧+新）降到 1×，
+        # 使单文件滚动存盘能在仅剩约一个 ckpt 空间的磁盘上持续运行。代价：写盘中途崩溃会丢失上一个
+        # checkpoint（最多倒退 save_every 步）；写完成后 os.replace 保证新文件原子可见。
         if rank == 0 and save_path and save_every > 0 and step % save_every == 0 and step < steps:
             tmp = save_path + ".tmp"
+            for _p in (tmp, save_path):
+                if os.path.exists(_p):
+                    os.remove(_p)
             save_checkpoint(tmp, raw, cfg, vocab_size, tokenizer_meta=tokenizer_meta,
                             save_dtype=save_dtype, optimizer=optimizer, step=step,
                             rng_state=_capture_rng())
@@ -518,6 +523,11 @@ def save_checkpoint(path, model, cfg, vocab_size, tokenizer_meta=None, save_dtyp
     inference 的 load_state_dict 会自动把 bf16 拷贝回 fp32 参数。
     optimizer / step / rng_state 为续训状态（--resume 恢复）；inference 忽略这些键。
     """
+    # 小磁盘场景：设 JEPA_SAVE_NO_OPTIMIZER=1 则不持久化优化器状态，ckpt 缩小约 30%（1b 档 ~10G→~7.6G）。
+    # resume 时 optimizer 为 None 会被自动跳过（重新初始化优化器），适用于从头训练的磁盘受限过夜场景；
+    # 不设该变量时行为不变（仍保存完整续训状态）。
+    if os.environ.get("JEPA_SAVE_NO_OPTIMIZER") == "1":
+        optimizer = None
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     # 统一落盘 dtype：save_dtype="bf16" 时，model 权重与 optimizer moments 降到 bf16；
     # step 保持 fp32（Adafactor bias correction 依赖整数步数精度）；rng 的 uint8 非浮点原样保留。
@@ -579,7 +589,12 @@ def compile_for_training(model, enabled, device):
     if not enabled or not hasattr(torch, "compile"):
         return
     raw = model.module if isinstance(model, DDP) else model
-    mode = "reduce-overhead" if device.type == "cuda" else "default"
+    # CUDA 上不用 reduce-overhead（CUDA Graphs）：它复用输出张量存储，而本模型一次
+    # forward 内多次调用不同 compiled 子模块（online/target encoder、predictor、decoder，
+    # image/text），后一次 graph replay 会覆写前一次 backward 仍需的激活 → backward 崩
+    # （"accessing tensor output of CUDAGraphs that has been overwritten"）。
+    # default 仍走 inductor 算子融合（保留主要加速），但不捕获 graph、输出不复用存储，autograd 安全。
+    mode = "default"
     compiled = []
     for name in ("image_online", "text_online", "shared_online",
                  "image_predictor", "text_predictor",
@@ -594,7 +609,7 @@ def compile_for_training(model, enabled, device):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preset", choices=list(PRESETS), default=None,
-                        help="模型规模预设（默认见 training/train_config.py；不传=0.3b）")
+                        help="模型规模预设（默认见 model/config.py；不传=1b，CUDA 生产默认）")
     # 模型规模（覆盖 preset 默认值）
     parser.add_argument("--image-size", type=int, default=None)
     parser.add_argument("--patch-size", type=int, default=None)
@@ -623,9 +638,9 @@ def main():
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--optim", choices=["adamw", "adafactor", "adamw8bit"], default=None)
     parser.add_argument("--max-grad-norm", type=float, default=None,
-                        help="梯度裁剪阈值（0=不裁剪，仍记录 grad_norm 供诊断爆炸/消失；>0 时裁剪到该范数；默认见 train_config）")
+                        help="梯度裁剪阈值（0=不裁剪，仍记录 grad_norm 供诊断爆炸/消失；>0 时裁剪到该范数；默认见 model/config.py）")
     parser.add_argument("--grad-accum", type=int, default=None,
-                        help="梯度累积步数（>1 等效增大有效 batch；默认见 train_config=4，§2.2.14.16.4：让 M̄ B_eff 生效）")
+                        help="梯度累积步数（>1 等效增大有效 batch；默认见 model/config.py=4，§2.2.14.16.4：让 M̄ B_eff 生效）")
     # 对齐方法（§3.4）：infonce / byol / dino / dinov3（默认：DINO centering + Gram-anchoring）
     parser.add_argument("--alignment-method", choices=["infonce", "byol", "dino", "dinov3"], default=None)
     # 对齐归一化解耦（§2.2.8.2 路径 b / 定理 4）：对齐损失前 L2 归一化，使 align 只看方向不看幅度，
@@ -758,13 +773,13 @@ def main():
     parser.add_argument("--save-every", type=int, default=None)  # 每 N 步原子落盘（默认 0=仅结束时）
     parser.add_argument("--resume", type=str, default=None)  # 从 checkpoint 续训：恢复 cfg/权重/优化器/步数/rng
     parser.add_argument("--ledger", type=str, default=None)  # 数据台账 SQLite 路径（空=关闭）
-    # TensorBoard：事件写入 --logdir（空字符串关闭）；默认见 train_config；AutoDL 用 /root/tf-logs
+    # TensorBoard：事件写入 --logdir（空字符串关闭）；默认见 model/config.py；AutoDL 用 /root/tf-logs
     parser.add_argument("--logdir", type=str, default=None)
     # —— 健康断言门控（冒烟真实度优化）：训练结束检查塌缩指标，失败则 exit 1 ——
     parser.add_argument("--assert-health", action="store_true",
                         help="训练结束后断言潜空间/读出/对齐空间健康指标，任一塌缩则 exit 1")
     parser.add_argument("--health-samples", type=int, default=None,
-                        help="健康断言平均的 batch 数（默认见 train_config；降低小 batch 统计噪声）")
+                        help="健康断言平均的 batch 数（默认见 model/config.py；降低小 batch 统计噪声）")
     parser.add_argument("--health-expect-collapse", action="store_true",
                         help="反转健康断言语义（负向测试：确认关闭反塌缩后确实塌缩）")
     # 数据源：synthetic（内置合成图文对，离线） / real（HF datasets 真实图文对）
@@ -780,7 +795,7 @@ def main():
     parser.add_argument("--text-key", type=str, default=None)
     parser.add_argument("--data-dir", type=str, default=None)  # 本地 imagefolder，优先于 dataset-name
     parser.add_argument("--data-config", type=str, default=None)  # 中档 manifest（data_prepare.medium 生成）
-    parser.add_argument("--shuffle-buffer", type=int, default=None)  # 流式 buffer shuffle（默认见 train_config；0=关）
+    parser.add_argument("--shuffle-buffer", type=int, default=None)  # 流式 buffer shuffle（默认见 model/config.py；0=关）
     parser.add_argument("--hf-endpoint", type=str, default=None)
     args = parser.parse_args()
 
@@ -1064,15 +1079,15 @@ def main():
             raw.memory_bank.load_state_dict(resume_blob["memory_bank"])
             raw.memory_bank.to(device)
 
-    # —— torch.compile 训练热路径（不改变数学，仅算子融合加速；auto → CUDA 开 / CPU 关）——
-    # 必须在 DDP wrap 之前完成（compile → DDP 是推荐顺序）。
-    use_compile = args.compile if args.compile is not None else (device.type == "cuda")
+    # —— torch.compile 训练热路径（不改变数学，仅算子融合加速）——
+    # 默认取 cfg.compile（config 默认 True，CUDA 生产开）；CPU 设备守卫自动关，
+    # dev/launch_train.sh 还会显式传 --compile 0。必须在 DDP wrap 之前完成（compile → DDP 是推荐顺序）。
+    use_compile = args.compile if args.compile is not None else (cfg.compile and device.type == "cuda")
     cfg.compile = use_compile
     if use_compile:
         names = compile_for_training(model, use_compile, device) or []
         if rank == 0:
-            mode = "reduce-overhead" if device.type == "cuda" else "default"
-            print(f"torch.compile: ON mode={mode} modules={names}")
+            print(f"torch.compile: ON mode=default modules={names}")
     elif rank == 0:
         print("torch.compile: OFF（CPU auto 或 --compile 0）")
     if rank == 0:
@@ -1117,8 +1132,11 @@ def main():
 
     if rank == 0 and args.save:
         # DDP 下 state_dict 键带 "module." 前缀，落盘前解包回裸模型，供 inference 直接加载。
-        # 原子落盘：写 .tmp 再 os.replace，存盘中途崩溃不损坏既有 checkpoint。
+        # 小磁盘友好：先删旧文件与残留 .tmp 再写（峰值 1×），完成后 os.replace 原子可见。
         tmp = args.save + ".tmp"
+        for _p in (tmp, args.save):
+            if os.path.exists(_p):
+                os.remove(_p)
         save_checkpoint(tmp, _unwrap(model), cfg, vocab_size,
                         tokenizer_meta=tokenizer_meta, save_dtype=args.save_dtype,
                         optimizer=optimizer, step=max(start_step, args.steps),

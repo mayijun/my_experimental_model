@@ -146,7 +146,7 @@ lean-math/       math.md 核心命题的 Lean 4 形式化验证（lake build 通
 ## 主干与规模
 
 - **`--backbone transformer | mamba | hybrid`**（默认 `hybrid`）：短序列用注意力（SDPA，GPU 自动分派 FlashAttention），长序列切 SSM 或混合；`mamba` / `hybrid` 用内置对角 SSM（CPU 可跑），GPU 版 `mamba-ssm` 接入方案见 [docs/backbone-selection.md](docs/backbone-selection.md)。`hybrid` 前 `attn_layers` 层为注意力、其余为 SSM。
-- **`PRESETS`**：同一套模型定义与训练入口，只靠配置伸缩（`build_config` 默认 `0.3b`）。潜空间 $d$ 与主干宽度 $d_{\text{hidden}}$ 解耦，规模化档取 $r = d_{\text{hidden}}/d = 4$（冲生成，math.md §2.2.7 允许 $r\in[4,16]$）；冒烟档 tiny/small 绑定 $d=d_{\text{hidden}}$（字符级词表硬约束）。
+- **`PRESETS`**：同一套模型定义与训练入口，只靠配置伸缩（`build_config` 默认 `1b`，CUDA 生产默认；`0.3b` 仍可显式指定）。潜空间 $d$ 与主干宽度 $d_{\text{hidden}}$ 解耦，规模化档取 $r = d_{\text{hidden}}/d = 4$（冲生成，math.md §2.2.7 允许 $r\in[4,16]$）；冒烟档 tiny/small 绑定 $d=d_{\text{hidden}}$（字符级词表硬约束）。
 
 | 预设 | image/patch | $d_{\text{hidden}}$ | $d$ | depth | heads | $L$（=patch 数） | share_trunk | Flow |
 |---|---|---|---|---|---|---|---|---|
@@ -201,7 +201,7 @@ uv sync --extra cpu --extra data --extra hf --extra train
 # CPU 冒烟：合成图文对 + 字符级 tokenizer
 uv run python -m training.train --preset tiny --steps 150 --tokenizer char --backbone transformer
 
-# 真实图文对 + LLaDA 词表 + 混合主干（默认 preset=0.3b，需要 GPU 与 hf extra）
+# 真实图文对 + LLaDA 词表 + 混合主干（示例用 0.3b；默认 preset=1b，需要 GPU 与 hf extra）
 uv run python -m training.train --preset 0.3b --data real --tokenizer llada --backbone hybrid
 
 # 主训练后接独立 Flow 阶段（冻结 E，只训 v_ψ）

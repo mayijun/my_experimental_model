@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AutoDL 单卡 3b / L=1024 全流程：环境自举 → ImageNet-1K → 训练 → 评测。
+"""AutoDL 单卡（默认 1b / L=1024，3b+ 可选）全流程：环境自举 → ImageNet-1K → 训练 → 评测。
 
 AutoDL 专属行为全部集中在本文件：
 - 数据集按「公开数据(/root/autodl-pub) → 共享数据(网盘/数据盘转存目录) → 公网下载」
@@ -654,7 +654,7 @@ def run_train(args, manifest_path, ckpt, logdir):
     argv = [
         "train_on_AutoDL",
         # —— AutoDL 特殊标注项：环境/规模特异，不等于 model.config 集中默认；其余一律不传 → 集中默认接管 ——
-        "--preset", args.preset,                          # 生产规模 3b（集中默认 0.3b）
+        "--preset", args.preset,                          # 生产规模默认 1b（3b/7b 显式 --preset 覆盖）
         "--image-size", str(AUTODL_IMAGE_SIZE),           # L=1024 计算量（3b preset 默认 512 超显存）
         "--data", "real", "--data-config", str(manifest_path),  # 真实数据 + manifest（集中默认 synthetic）
         "--optim", optim,                                  # GPU 检测：adamw8bit 可用则用，否则 adafactor
@@ -673,7 +673,7 @@ def run_train(args, manifest_path, ckpt, logdir):
     # —— 以下均为可选覆盖：未指定（None）时不传 → model.config 集中默认（单一事实源）——
     for _k, _v in [
         ("--readout-pool", args.readout_pool),          # config 默认 attn（§2.2.14.16.4）
-        ("--align-normalize", args.align_normalize),     # config 默认 False（§2.2.8.2，3B 验证前保守关）
+        ("--align-normalize", args.align_normalize),     # config 默认 True（§2.2.8.2，1b 验证有益）
         ("--psi-h-ac-buffer", args.psi_h_ac_buffer),     # config 默认 True
     ]:
         if _v is not None:
@@ -763,8 +763,8 @@ def parse_args():
     p.add_argument("--download-limit", type=int, default=0,
                    help="公网下载每个 split 的图片上限（仅调试用，0=全量）")
     p.add_argument("--holdout", type=int, default=20, help="无 val 目录时每类切出的评测张数")
-    p.add_argument("--preset", type=str, default="3b",
-                   help="模型预设（tiny/small/base/0.3b/1b/3b/7b；默认 3b）")
+    p.add_argument("--preset", type=str, default="1b",
+                   help="模型预设（tiny/small/base/0.3b/1b/3b/7b；默认 1b，3b/7b 显式覆盖）")
     p.add_argument("--attn-layers", type=int, default=None,
                    help="hybrid 主干前 N 层为注意力、其余为 SSM（覆盖 preset 默认；不传走 cfg 默认 2）")
     p.add_argument("--steps", type=int, default=10000)
@@ -800,7 +800,7 @@ def parse_args():
                    help="h 空间 VICReg 统计跨微批累积：不传=config 默认开；0=退回 per-microbatch 对照")
     # —— 对齐归一化解耦（math.md §2.2.8.2 路径 b / 定理 4）：对齐损失前 L2 归一化，治 align_gauss 钉 0.9x ——
     p.add_argument("--align-normalize", type=int, default=None, choices=[0, 1],
-                   help="对齐损失前 L2 归一化：不传=config 默认 False（§2.2.8.2，3B 验证前保守关）；1=开验证修复")
+                   help="对齐损失前 L2 归一化：不传=config 默认 True（§2.2.8.2，1b 验证有益）；0=关对照")
     # —— Flickr30k（真实图文对，跨模态对齐信号）——
     p.add_argument("--flickr-root", type=str, default="",
                    help="显式指定 Flickr30k 目录（含 flickr30k_train.parquet）；默认按 公开数据→数据盘 自动发现")
@@ -919,7 +919,7 @@ def main():
                    coco_root=coco_root, coco_weight=args.coco_weight,
                    preset=args.preset, image_size=AUTODL_IMAGE_SIZE)
 
-    ckpt = Path(args.ckpt) if args.ckpt else root / "runs" / "jepa_3b_l1024.pt"
+    ckpt = Path(args.ckpt) if args.ckpt else root / "runs" / f"jepa_{args.preset}_l1024.pt"
     ckpt.parent.mkdir(parents=True, exist_ok=True)
     # AutoDL 默认把 TensorBoard 事件写到 /root/tf-logs，AutoPanel 直接可视化。
     logdir = Path(args.logdir) if args.logdir else _default_logdir(root)
