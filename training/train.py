@@ -35,6 +35,7 @@ from evaluation.metrics import evaluate, evaluate_real
 from model import MJEPAConfig, PRESETS, MultimodalJEPA, build_config
 from model.representation import update_target
 from training.losses import curriculum_stage, maybe_autocast, pac_anchor_prob
+from training.train_config import DEFAULTS
 
 
 class StationarityTracker:
@@ -592,7 +593,8 @@ def compile_for_training(model, enabled, device):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--preset", choices=list(PRESETS), default="0.3b")
+    parser.add_argument("--preset", choices=list(PRESETS), default=None,
+                        help="模型规模预设（默认见 training/train_config.py；不传=0.3b）")
     # 模型规模（覆盖 preset 默认值）
     parser.add_argument("--image-size", type=int, default=None)
     parser.add_argument("--patch-size", type=int, default=None)
@@ -614,15 +616,16 @@ def main():
     parser.add_argument("--image-frontend", choices=["patch", "siglip2"], default=None)
     parser.add_argument("--siglip2-model", type=str, default=None)
     parser.add_argument("--freeze-vision", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
-    # 训练
-    parser.add_argument("--steps", type=int, default=200)
-    parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--lr", type=float, default=2e-3)
-    parser.add_argument("--optim", choices=["adamw", "adafactor", "adamw8bit"], default="adamw8bit")
-    parser.add_argument("--max-grad-norm", type=float, default=0.0,
-                        help="梯度裁剪阈值（0=不裁剪，仍记录 grad_norm 供诊断爆炸/消失；>0 时裁剪到该范数）")
-    parser.add_argument("--grad-accum", type=int, default=4,
-                        help="梯度累积步数（>1 等效增大有效 batch：micro-batch=batch-size，每 grad-accum 个 micro-batch 累加梯度后 step）。默认 4（§2.2.14.16.4）：让 M̄ window / 向量缓冲的 B_eff 扩展生效，小 batch 下反塌缩统计稳定")
+    # 训练编排默认值集中在 training/train_config.py（单一事实源）；以下一律 default=None，
+    # parse 后由 DEFAULTS 回填。不要在这里写死数值，避免与入口脚本漂移。
+    parser.add_argument("--steps", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--optim", choices=["adamw", "adafactor", "adamw8bit"], default=None)
+    parser.add_argument("--max-grad-norm", type=float, default=None,
+                        help="梯度裁剪阈值（0=不裁剪，仍记录 grad_norm 供诊断爆炸/消失；>0 时裁剪到该范数；默认见 train_config）")
+    parser.add_argument("--grad-accum", type=int, default=None,
+                        help="梯度累积步数（>1 等效增大有效 batch；默认见 train_config=4，§2.2.14.16.4：让 M̄ B_eff 生效）")
     # 对齐方法（§3.4）：infonce / byol / dino / dinov3（默认：DINO centering + Gram-anchoring）
     parser.add_argument("--alignment-method", choices=["infonce", "byol", "dino", "dinov3"], default=None)
     # 对齐归一化解耦（§2.2.8.2 路径 b / 定理 4）：对齐损失前 L2 归一化，使 align 只看方向不看幅度，
@@ -727,49 +730,65 @@ def main():
     parser.add_argument("--curriculum-mbar-delta-eps", type=float, default=None,
                         help="合成门控 Δ 平稳阈值 δ（默认 0.1，设计断言，tiny 冒烟标定）")
     parser.add_argument("--escape-loss-weight", type=float, default=None,
-                        help="反塌缩逃逸损失 L_esc 权重 w_esc（默认 0=关闭，逐字等价旧行为；math.md §2.2.8.3，Lean 已证 G'(0)≠0）")
+                        help="反塌缩逃逸损失 L_esc 权重 w_esc（默认见 model/config.py=0.5，τ=1.0；math.md §2.2.8.3，Lean 已证 G'(0)≠0）")
     parser.add_argument("--escape-loss-tau", type=float, default=None,
                         help="L_esc 健康阈值 τ（默认 1.0，设计断言；σ_j≥τ 判健康、损失恒 0，绕开 1560× 陷阱）")
     parser.add_argument("--higher-order-weight", type=float, default=None,
-                        help="方向 A 边际高阶矩（峰度）反塌缩权重 w_higher（默认 0=关闭，逐字等价旧行为；math.md §2.2.14.8，Lean a1–a4 无 sorry）")
+                        help="方向 A 边际高阶矩（峰度）反塌缩权重 w_higher（默认见 model/config.py=0.1；math.md §2.2.14.8，Lean a1–a4 无 sorry）")
     parser.add_argument("--score-anchor-start", type=float, default=None,
                         help="score_anchor 激活起点（归一化步数），与课程阶段解耦（默认 0.0=全程开启）")
     parser.add_argument("--flow-in-pretrain", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="主预训是否计 flow 损失（默认 False：Flow 仅在 --flow-stage-steps 冻结 E 阶段）")
-    parser.add_argument("--flow-stage-steps", type=int, default=0)  # >0 时主训练后进入 Flow 阶段（§4.2(e)）
-    parser.add_argument("--dataset-size", type=int, default=2048)
-    parser.add_argument("--eval-samples", type=int, default=16)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--save", type=str, default="")  # 例如 runs/mjepa.pt
-    parser.add_argument("--save-dtype", choices=["fp32", "bf16"], default="fp32")  # 落盘精度（bf16 省一半磁盘）
-    parser.add_argument("--save-every", type=int, default=0)  # 每 N 步原子落盘（0=仅结束时）；长跑防中断丢进度
-    parser.add_argument("--resume", type=str, default="")  # 从 checkpoint 续训：恢复 cfg/权重/优化器/步数/rng
-    parser.add_argument("--ledger", type=str, default="")  # 数据台账 SQLite 路径（空=关闭；记录已训练数据集）
-    # TensorBoard：默认开启，事件写入 --logdir（空字符串关闭）；AutoDL 用 /root/tf-logs
-    parser.add_argument("--logdir", type=str, default="runs/tensorboard")
+    # —— onset 自适应门控 λ(t)（math.md §2.2.14.11，Lean Adapt-M5 已验证契约安全；默认关闭，待 tiny/3B A/B）——
+    parser.add_argument("--adapt-gate", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="开启 onset 门控：def_m 升高 / Δ_m<0 时放大逃逸/谱势/score_anchor 等损失（默认 False=旧行为，λ≡1）")
+    parser.add_argument("--adapt-gate-lambda-min", type=float, default=None, help="门控下界 λ_min（默认 0.5）")
+    parser.add_argument("--adapt-gate-lambda-max", type=float, default=None, help="门控上界 λ_max（默认 2.0）")
+    parser.add_argument("--adapt-gate-beta", type=float, default=None, help="def_m 系数 β（默认 1.0）")
+    parser.add_argument("--adapt-gate-gamma", type=float, default=None, help="Δ_m 系数 γ（默认 1.0）")
+    parser.add_argument("--adapt-gate-space", choices=["token", "align", "pooled"], default=None,
+                        help="def/Δ 取自哪个空间的 M̄（默认 token，估计最干净）")
+    # 以下编排默认值均集中在 training/train_config.py（default=None → parse 后回填）
+    parser.add_argument("--flow-stage-steps", type=int, default=None)  # >0 时主训练后进入 Flow 阶段（§4.2(e)）
+    parser.add_argument("--dataset-size", type=int, default=None)
+    parser.add_argument("--eval-samples", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--save", type=str, default=None)  # 例如 runs/mjepa.pt；空=不落盘
+    parser.add_argument("--save-dtype", choices=["fp32", "bf16"], default=None)  # 落盘精度（默认 fp32；大规模用 bf16）
+    parser.add_argument("--save-every", type=int, default=None)  # 每 N 步原子落盘（默认 0=仅结束时）
+    parser.add_argument("--resume", type=str, default=None)  # 从 checkpoint 续训：恢复 cfg/权重/优化器/步数/rng
+    parser.add_argument("--ledger", type=str, default=None)  # 数据台账 SQLite 路径（空=关闭）
+    # TensorBoard：事件写入 --logdir（空字符串关闭）；默认见 train_config；AutoDL 用 /root/tf-logs
+    parser.add_argument("--logdir", type=str, default=None)
     # —— 健康断言门控（冒烟真实度优化）：训练结束检查塌缩指标，失败则 exit 1 ——
     parser.add_argument("--assert-health", action="store_true",
                         help="训练结束后断言潜空间/读出/对齐空间健康指标，任一塌缩则 exit 1")
-    parser.add_argument("--health-samples", type=int, default=4,
-                        help="健康断言平均的 batch 数（降低小 batch 统计噪声）")
+    parser.add_argument("--health-samples", type=int, default=None,
+                        help="健康断言平均的 batch 数（默认见 train_config；降低小 batch 统计噪声）")
     parser.add_argument("--health-expect-collapse", action="store_true",
                         help="反转健康断言语义（负向测试：确认关闭反塌缩后确实塌缩）")
     # 数据源：synthetic（内置合成图文对，离线） / real（HF datasets 真实图文对）
-    parser.add_argument("--data", choices=["synthetic", "real"], default="synthetic")
+    parser.add_argument("--data", choices=["synthetic", "real"], default=None)
     # 文本 tokenizer：llada（现成词表，内置 mask id，见 math.md §2.2.7） / char（字符级，离线冒烟）
-    parser.add_argument("--tokenizer", choices=["char", "llada"], default="llada")
-    parser.add_argument("--llada-model", type=str, default="GSAI-ML/LLaDA-8B-Instruct")
-    parser.add_argument("--dataset-name", type=str, default="lambdalabs/pokemon-blip-captions")
-    parser.add_argument("--dataset-config", type=str, default="")
-    parser.add_argument("--split", type=str, default="train")
-    parser.add_argument("--tokenizer-name", type=str, default="gpt2")
-    parser.add_argument("--image-key", type=str, default="image")
-    parser.add_argument("--text-key", type=str, default="text")
-    parser.add_argument("--data-dir", type=str, default="")  # 本地 imagefolder，优先于 dataset-name。
-    parser.add_argument("--data-config", type=str, default="")  # 中档 manifest（data_prepare.medium 生成）：多数据集加权混合 + 独立 eval 集。
-    parser.add_argument("--shuffle-buffer", type=int, default=10000)  # 流式 buffer shuffle 大小（0=关闭；越大越接近全局随机，越耗内存）。
-    parser.add_argument("--hf-endpoint", type=str, default="https://hf-mirror.com")
+    parser.add_argument("--tokenizer", choices=["char", "llada"], default=None)
+    parser.add_argument("--llada-model", type=str, default=None)
+    parser.add_argument("--dataset-name", type=str, default=None)
+    parser.add_argument("--dataset-config", type=str, default=None)
+    parser.add_argument("--split", type=str, default=None)
+    parser.add_argument("--tokenizer-name", type=str, default=None)
+    parser.add_argument("--image-key", type=str, default=None)
+    parser.add_argument("--text-key", type=str, default=None)
+    parser.add_argument("--data-dir", type=str, default=None)  # 本地 imagefolder，优先于 dataset-name
+    parser.add_argument("--data-config", type=str, default=None)  # 中档 manifest（data_prepare.medium 生成）
+    parser.add_argument("--shuffle-buffer", type=int, default=None)  # 流式 buffer shuffle（默认见 train_config；0=关）
+    parser.add_argument("--hf-endpoint", type=str, default=None)
     args = parser.parse_args()
+
+    # 训练编排默认值集中在 training/train_config.py（单一事实源）；argparse 一律 default=None，
+    # 此处 None 回填 DEFAULTS，避免 train.py 与入口脚本各自维护默认导致漂移。
+    for _f in dataclasses.fields(DEFAULTS):
+        if getattr(args, _f.name, None) is None:
+            setattr(args, _f.name, _f.default)
 
     # —— 中档 manifest：多数据集加权混合 + 独立 eval 集（data_prepare.medium 生成）——
     data_cfg = None
@@ -878,6 +897,12 @@ def main():
         higher_order_weight=args.higher_order_weight,
         score_anchor_start=args.score_anchor_start,
         flow_in_pretrain=args.flow_in_pretrain,
+        adapt_gate_enabled=args.adapt_gate,
+        adapt_gate_lambda_min=args.adapt_gate_lambda_min,
+        adapt_gate_lambda_max=args.adapt_gate_lambda_max,
+        adapt_gate_beta=args.adapt_gate_beta,
+        adapt_gate_gamma=args.adapt_gate_gamma,
+        adapt_gate_space=args.adapt_gate_space,
     )
     if resume_blob is not None:
         # resume：cfg 以 checkpoint 为准，忽略本次 CLI 覆盖项（保证权重形状一致）。
@@ -925,6 +950,19 @@ def main():
             cfg.curriculum_use_mbar_delta = bool(args.curriculum_use_mbar_delta)
         if args.curriculum_mbar_delta_eps is not None:
             cfg.curriculum_mbar_delta_eps = args.curriculum_mbar_delta_eps
+        # onset 自适应门控 λ(t)（math.md §2.2.14.11）：纯标量/布尔/字符串，不影响权重形状，resume 对照可开
+        if args.adapt_gate is not None:
+            cfg.adapt_gate_enabled = bool(args.adapt_gate)
+        if args.adapt_gate_lambda_min is not None:
+            cfg.adapt_gate_lambda_min = float(args.adapt_gate_lambda_min)
+        if args.adapt_gate_lambda_max is not None:
+            cfg.adapt_gate_lambda_max = float(args.adapt_gate_lambda_max)
+        if args.adapt_gate_beta is not None:
+            cfg.adapt_gate_beta = float(args.adapt_gate_beta)
+        if args.adapt_gate_gamma is not None:
+            cfg.adapt_gate_gamma = float(args.adapt_gate_gamma)
+        if args.adapt_gate_space is not None:
+            cfg.adapt_gate_space = args.adapt_gate_space
     # —— 主干 SSM 选择性扫描后端（math.md §3.7.4）：显式 CLI >（fresh auto）> ckpt/fresh 默认 ——
     # ssm_selective 是结构开关（换 SSM 层类）：resume 时默认沿用 ckpt（旧 ckpt 缺省 False → 逐字旧行为）；
     # fresh 未显式传时 auto = CUDA 且 backbone∈{mamba,hybrid}。ssm_spec_weight 是纯损失标量，resume 可覆盖。

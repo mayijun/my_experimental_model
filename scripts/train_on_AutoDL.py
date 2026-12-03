@@ -645,26 +645,27 @@ def run_train(args, manifest_path, ckpt, logdir):
     optim = "adamw8bit" if _bnb_ok() else "adafactor"
     argv = [
         "train_on_AutoDL",
-        "--preset", args.preset,
-        "--image-size", "256", "--patch-size", "8",
-        "--data", "real", "--tokenizer", "llada", "--data-config", str(manifest_path),
-        "--backbone", "hybrid", "--share-trunk", "1", "--grad-checkpoint", "1",
-        "--embed-factor", "128", "--cross-mask", "1", "--psi", "1",
-        # —— 防塌缩（§2.2.4/§3.4/§2.2.10.7）：dinov3 对齐头 + 冻结锚点 + block mask + 谱势正则(默认 gauss/0.3，已替代 gauss/cov) + Gram-anchoring ——
-        "--alignment-method", "dinov3", "--anchor-frozen", "1", "--block-mask", "1",
-        "--gram-anchor-weight", "0.1",
-        "--gram-max-tokens", "4096",   # AutoDL 3b image_size=256 → N=1024 < 4096，走完整 Gram 不采样
-        "--flow", "1", "--flow-adaln", "1", "--flow-steps", "20",
-        "--optim", optim, "--batch-size", str(args.batch_size), "--lr", str(args.lr),
+        # —— AutoDL 特殊标注项：环境/规模特异，不等于集中默认；其余一律不传 → config / train_config 默认接管 ——
+        "--preset", args.preset,                    # 生产规模 3b（集中默认 0.3b）
+        "--image-size", "256",                       # L=1024 计算量选择（3b preset 默认 512）
+        "--data", "real", "--data-config", str(manifest_path),  # 真实数据 + manifest（集中默认 synthetic）
+        "--embed-factor", "128",                     # LLaDA 大词表低秩分解，单卡 3b 显存（config 默认 0=关）
+        "--flow-steps", "20",                        # Flow 离散步数，生产生成质量（config 默认 8）
+        "--optim", optim,                            # GPU 检测：adamw8bit 可用则用，否则 adafactor
+        "--batch-size", str(args.batch_size), "--lr", str(args.lr),
         "--steps", str(args.steps), "--flow-stage-steps", str(args.flow_steps),
-        "--save", str(ckpt), "--save-dtype", "bf16",
+        "--save", str(ckpt), "--save-dtype", "bf16",  # bf16 省显存/磁盘（集中默认 fp32）
         "--eval-samples", str(args.eval_samples), "--seed", str(args.seed),
-        "--logdir", str(logdir),
-        "--readout-pool", str(args.readout_pool),
-        "--psi-h-ac-buffer", str(args.psi_h_ac_buffer),
-        # —— 归一化解耦（§2.2.8.2 路径 b）：默认开启以验证 align_gauss 低位锁死修复 ——
-        "--align-normalize", str(args.align_normalize),
+        "--logdir", str(logdir),                     # AutoDL /root/tf-logs（集中默认 runs/tensorboard）
     ]
+    # —— 以下均为可选覆盖：未指定（None）时不传 → config / train_config 默认（单一事实源）——
+    for _k, _v in [
+        ("--readout-pool", args.readout_pool),          # config 默认 attn（§2.2.14.16.4）
+        ("--align-normalize", args.align_normalize),     # config 默认 False（§2.2.8.2，3B 验证前保守关）
+        ("--psi-h-ac-buffer", args.psi_h_ac_buffer),     # config 默认 True
+    ]:
+        if _v is not None:
+            argv += [_k, str(_v)]
     # —— EBReg 反塌缩（§2.2.9）：均匀性 + score 头，未显式指定时不传 → config 默认接管（单一事实源）——
     if args.uniformity_weight is not None:
         argv += ["--uniformity-weight", str(args.uniformity_weight)]
@@ -776,13 +777,14 @@ def parse_args():
     p.add_argument("--grad-accum", type=int, default=1,
                    help="梯度累积步数（>1 等效增大有效 batch，稳定 VICReg 方差/协方差等 batch 统计量）")
     # —— 读出池化（math.md §2.2.8.1.2 命题 A）+ h 空间 AC buffer（§2.2.8 实现补强 item 5）——
-    p.add_argument("--readout-pool", type=str, default="mean", choices=["mean", "attn"],
-                   help="编码器/算子读出池化：mean（基线）或 attn（可学习 query，缓解 mean-pool 1/L 稀释）")
-    p.add_argument("--psi-h-ac-buffer", type=int, default=1, choices=[0, 1],
-                   help="psi_losses 中 h 空间 VICReg 统计是否跨微批累积（1=开，对齐 align buffer 语义）")
+    # 不传（None）时 run_train 不转发 → 走 config 默认（readout=attn，psi_h_ac_buffer=True），与其它入口一致
+    p.add_argument("--readout-pool", type=str, default=None, choices=["mean", "attn"],
+                   help="编码器/算子读出池化：不传=config 默认 attn（§2.2.14.16.4）；mean 是 attn 均匀权重特例")
+    p.add_argument("--psi-h-ac-buffer", type=int, default=None, choices=[0, 1],
+                   help="h 空间 VICReg 统计跨微批累积：不传=config 默认开；0=退回 per-microbatch 对照")
     # —— 对齐归一化解耦（math.md §2.2.8.2 路径 b / 定理 4）：对齐损失前 L2 归一化，治 align_gauss 钉 0.9x ——
-    p.add_argument("--align-normalize", type=int, default=1, choices=[0, 1],
-                   help="对齐损失前 L2 归一化（1=开，验证低位锁死修复；0=关，旧行为）")
+    p.add_argument("--align-normalize", type=int, default=None, choices=[0, 1],
+                   help="对齐损失前 L2 归一化：不传=config 默认 False（§2.2.8.2，3B 验证前保守关）；1=开验证修复")
     # —— Flickr30k（真实图文对，跨模态对齐信号）——
     p.add_argument("--flickr-root", type=str, default="",
                    help="显式指定 Flickr30k 目录（含 flickr30k_train.parquet）；默认按 公开数据→数据盘 自动发现")
@@ -830,7 +832,7 @@ def parse_args():
                    help="谱势损失权重（默认 None→cfg 默认 0.3 开启；align 投影空间唯一二阶反塌缩项）")
     # —— 方向 A 边际高阶矩（math.md §2.2.14.8，Lean a1–a4 无 sorry）：闭合二阶矩 M6 缺口 ——
     p.add_argument("--higher-order-weight", type=float, default=None,
-                   help="M4 峰度残差反塌缩权重 w_higher（默认 None→0 关闭，逐字等价旧行为；对照开 0.5）")
+                   help="M4 峰度残差反塌缩权重 w_higher（不传=config 默认 0.1，math.md §2.2.14.8；0=关）")
     return p.parse_args()
 
 

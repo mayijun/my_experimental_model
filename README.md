@@ -159,7 +159,7 @@ lean-math/       math.md 核心命题的 Lean 4 形式化验证（lake build 通
 | `7b` | 512/8 | 4096 | 1024 | 32 | 32 | 4096 | ✓ | AdaLN-Zero, 20 步 |
 
 - **图像前端** `--image-frontend patch | siglip2`：冒烟用单层卷积 patch；真实数据用 SigLIP-2 + MLP 投影（`hf` extra，默认冻结视觉塔，LLaDA-V 对齐），保持潜空间全程连续。
-- **读出** `--readout-pool mean | attn`：默认 `mean`；`attn` 用可学习 query + SDPA 注意力池化，恢复被 $1/L$ 稀释的读出 / $h$ 信号方差（命题 A），`mean` 是其均匀权重特例。
+- **读出** `--readout-pool mean | attn`：默认 `attn`（§2.2.14.16.4：可学习 query + SDPA 注意力池化，恢复被 $1/L$ 稀释的读出 / $h$ 信号方差，命题 A）；`mean` 是其均匀权重特例（向后兼容）。
 - **规模手段**：`--grad-checkpoint`（0.3b+ 默认开）、bf16/AMP、`--optim adamw8bit`（`train-gpu` extra）、多卡 DDP。
 - **Ψ 渐近段扫描内核** `cfg.scan_backend`（默认 `auto`，非 CLI flag，经 `build_config(..., scan_backend=...)` 或 `cfg` 覆盖）：无 CUDA 恒用纯 torch；有 CUDA 时依次尝试 `fla → mamba`（各过进程内自检，`atol=rtol=1e-4`），首个通过者生效，都不可用回退 torch。`fla` / `mamba` 为 `pyproject.toml` 可选 extra（`--extra fla` / `--extra mamba` / `--extra scan-gpu`），CPU 冒烟不装也能跑；`uv run python dev/check_scan_backends.py` 可核对实际生效后端。详见 [math.md §3.7.3](math.md)。
 
