@@ -24,6 +24,13 @@ t_max 是有界回退上界（curriculum_max_s1_frac，默认 0.6）。
 并给出门控的充要刻画 `not_advance_iff_nonstationary_and_before_max`：不推进当且仅当
 （非平稳 且 未到回退上界）。
 
+本文件还形式化「合成门控」：把 M̄ 双时间尺度 EMA 方差尺度漂移 Δ=σ_fast−σ_slow 的平稳性
+（|Δ|<δ，依据 DS-2 `dual_scale_no_drift_tendsto_zero`：无漂移时 Δ→0）作为额外证书合取进
+推进判据。核心安全性质 `combined_stricter_than_base` 证明合成门控比基础门控**更严**
+（合成推进 ⟹ 基础推进），故加入 Δ 条件只会延迟 S3、不可能误推进——继承基础门控已证的
+定理 5 必要性方向。`combined_reduces_to_base_when_delta_zero` 证明 Δ≡0（双时间尺度
+EMA 关闭）时合成门控逐字退化为基础门控，保证配置回退与旧 run resume 安全。
+
 〔设计断言，未形式化〕ε、w、t_max 的具体取值依赖表征尺度与 batch 噪声，由 tiny/CPU
 冒烟标定，见 math.md §3.4.2 与 model/config.py 默认值。定理 1–5 只保证「漂移 ≥ δ ⟹
 不收敛」的必要性，不给出足以判定平稳的 δ 上界。
@@ -74,5 +81,64 @@ theorem not_advance_iff_nonstationary_and_before_max
     rcases h with (h | h)
     · exact h1 h
     · exact h2 h
+
+/-- 合成门控的推进判据：质心平稳（drift < ε）**且**方差尺度平稳（|Δ| < δ），或到回退上界
+    （t ≥ t_max）。Δ = σ_fast − σ_slow 是 M̄ 双时间尺度 EMA 方差尺度漂移
+    （math.md §3.4.2「M̄ Δ 作为平稳性证书」）。 -/
+def advance_combined (drift delta t ε δ t_max : ℝ) : Prop :=
+  (drift < ε ∧ abs delta < δ) ∨ t ≥ t_max
+
+/-- 合成门控比基础门控更严：合成推进 ⟹ 基础推进。
+    形式化「合取只可能延迟、不可能误推进」——加入 |Δ|<δ 条件后，S3 只会更晚（或同时）开启，
+    绝不会比已证安全的基础门控更早。基础门控的 `no_advance_when_nonstationary` 已落实定理 5
+    必要性方向（上游非平稳 ⟹ 下游不适定），合成门控自动继承不误推进。 -/
+theorem combined_stricter_than_base
+    (drift delta t ε δ t_max : ℝ) :
+    advance_combined drift delta t ε δ t_max → advance drift t ε t_max := by
+  intro h
+  rcases h with (h_stationary | h_t)
+  · left
+    exact h_stationary.1
+  · right
+    exact h_t
+
+/-- 合成门控不误推进：质心或尺度任一非平稳（¬(drift<ε ∧ |Δ|<δ)）且未到回退上界时，绝不推进。 -/
+theorem combined_no_advance_when_nonstationary
+    (drift delta t ε δ t_max : ℝ)
+    (h_nonstationary : ¬(drift < ε ∧ abs delta < δ))
+    (h_before_max : ¬(t ≥ t_max)) :
+    ¬ advance_combined drift delta t ε δ t_max := by
+  intro h
+  rcases h with (h_stationary | h_t)
+  · exact h_nonstationary h_stationary
+  · exact h_before_max h_t
+
+/-- 合成门控前进性：到回退上界强制推进，不因 |Δ| 数值噪声永不达标而卡死整个训练。 -/
+theorem combined_eventually_advances
+    (drift delta t ε δ t_max : ℝ)
+    (h : t ≥ t_max) :
+    advance_combined drift delta t ε δ t_max := by
+  right
+  exact h
+
+/-- 回退安全：Δ≡0（双时间尺度 EMA 关闭，σ_fast=σ_slow ⟹ Δ=0）且 δ>0 时，合成门控逐字
+    退化为基础门控。保证关闭 M̄ Δ 信号不改变门控行为，旧 run resume 与配置回退均安全。 -/
+theorem combined_reduces_to_base_when_delta_zero
+    (drift t ε δ t_max : ℝ) (hδ : 0 < δ) :
+    advance_combined drift 0 t ε δ t_max ↔ advance drift t ε t_max := by
+  have h0 : abs (0 : ℝ) < δ := by simpa using hδ
+  constructor
+  · intro h
+    rcases h with (h1 | h2)
+    · left
+      exact h1.1
+    · right
+      exact h2
+  · intro h
+    rcases h with (h1 | h2)
+    · left
+      exact ⟨h1, h0⟩
+    · right
+      exact h2
 
 end CurriculumDynamicGating

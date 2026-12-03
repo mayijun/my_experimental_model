@@ -16,6 +16,7 @@ from model.cumulative_memory import (
     var_from_moments,
     cov_from_moments,
     gauss_from_moments,
+    std_from_moments,
 )
 
 
@@ -277,7 +278,7 @@ def pac_anchor_prob(step, total_steps, cfg):
     return pinf + (p0 - pinf) * float(torch.sigmoid(torch.tensor(-(t - t0) / tau)))
 
 
-def curriculum_stage(step, total_steps, cfg, drift=None):
+def curriculum_stage(step, total_steps, cfg, drift=None, mbar_delta=None):
     """§3.4.2 阶段标签：S1 写/建 Z → S2 过渡 → S3 推理/Ψ 改端。
 
     S4（生成/Flow）是主训练结束后独立的 train_flow_stage，不在此主预训阶段内。
@@ -291,6 +292,8 @@ def curriculum_stage(step, total_steps, cfg, drift=None):
     动态门控 / Lean CurriculumDynamicGating）：drift<ε 提前进 S3，否则待到
     max_s1_frac 强制推进（前进性，不卡死）；drift=None（前 w 步）视为未平稳。
     =False 时逐字等价旧固定比例（t 与 curriculum_s3_start 比较）。
+    合成门控：curriculum_use_mbar_delta=True 时把 M̄ 尺度漂移 Δ（|Δ|<δ）合取进平稳
+    判据（Lean combined_stricter_than_base 已证合成更严=只延迟、不误推进），=False 时不影响。
     """
     if not cfg.curriculum_enabled:
         return "off"
@@ -299,6 +302,10 @@ def curriculum_stage(step, total_steps, cfg, drift=None):
     t = step / max(1, total_steps)
     if getattr(cfg, "curriculum_dynamic_gating", False):
         stationary = (drift is not None) and (drift < cfg.curriculum_eps)
+        if getattr(cfg, "curriculum_use_mbar_delta", False):
+            # 合成门控（math.md §3.4.2）：|Δ|<δ 合取；mbar_delta=None（M̄ 慢 EMA 未就绪）
+            # 视为未满足（保守，保持不误推进），max_s1_frac 回退仍强制前进。
+            stationary = stationary and (mbar_delta is not None and abs(mbar_delta) < cfg.curriculum_mbar_delta_eps)
         advanced_s3 = stationary or (t >= cfg.curriculum_max_s1_frac)
         if advanced_s3:
             return "S3"
@@ -312,13 +319,15 @@ def curriculum_stage(step, total_steps, cfg, drift=None):
     return "S3"
 
 
-def curriculum_gates(step, total_steps, cfg, drift=None):
+def curriculum_gates(step, total_steps, cfg, drift=None, mbar_delta=None):
     """§3.4.2 平稳性门控：返回各损失项的门控系数（curriculum_enabled=False 时全 1.0）。
 
     drift 为目标表征质心的跨步漂移 ‖EMA(Z_tgt,t)−EMA(Z_tgt,t−w)‖（math.md §3.4.2
     指标动态门控）；curriculum_dynamic_gating=True 时用于判 S3 推进（Lean
     CurriculumDynamicGating 已证「不误推进 / 必前进 / 充要刻画」三条安全性质），
     =False 时忽略 drift，逐字走旧固定比例。
+  合成门控：curriculum_use_mbar_delta=True 时把 M̄ 尺度漂移 Δ（|Δ|<δ）合取进平稳
+  判据（Lean combined_stricter_than_base 已证只延迟、不误推进），=False 时不影响。
 
     数学根基：Curriculum.lean 定理 1（目标漂移 ⟹ 最优解非 Cauchy 不收敛）
     + 定理 5（阶段适定性链 S1→S2→S3→S4）：在上游表征 ε-平稳前，把依赖它的下游目标门控为 0。
@@ -346,6 +355,10 @@ def curriculum_gates(step, total_steps, cfg, drift=None):
         if getattr(cfg, "curriculum_require_anticollapse", False):
             # 抗塌缩就绪叠加（默认关闭）：预留接口，具体阈值待 tiny 冒烟标定（设计断言）。
             stationary = stationary and getattr(cfg, "_anticollapse_ready", True)
+        if getattr(cfg, "curriculum_use_mbar_delta", False):
+            # 合成门控（math.md §3.4.2）：|Δ|<δ 合取（Lean combined_stricter_than_base）；
+            # mbar_delta=None（M̄ 未就绪）视为未满足，max_s1_frac 回退仍强制前进。
+            stationary = stationary and (mbar_delta is not None and abs(mbar_delta) < cfg.curriculum_mbar_delta_eps)
         before_s3 = (not stationary) and (t < cfg.curriculum_max_s1_frac)
     else:
         before_s3 = t < cfg.curriculum_s3_start
@@ -459,7 +472,7 @@ def maybe_autocast(device):
     return nullcontext()
 
 
-def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None, drift=None):
+def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None, drift=None, mbar_delta=None):
     """跑通「编码 → 对齐/推理 → 解码」，返回 (总损失, 分项损失 dict, 诊断统计 dict)。
 
     诊断统计（第三项）不参与反传，仅为 TensorBoard 观测服务：ρ 保留率、潜空间 std/均值、
@@ -479,8 +492,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
 
     # —— 课程门控（§3.4.2）：上游 ε-平稳前下游目标权重置 0；curriculum_enabled=False 时全 1 ——
     # drift 为目标质心跨步漂移（由 train.py StationarityTracker 维护，one-step-lag：
-    # 本步门控用 <t 的历史 drift）；dynamic_gating=False 时被忽略，逐字等价旧行为。
-    gates = curriculum_gates(step, total_steps, cfg, drift=drift)
+    # 本步门控用 <t 的历史 drift）；mbar_delta 为 M̄ 尺度漂移 Δ（同理 one-step-lag，
+    # curriculum_use_mbar_delta=False 时 None 被忽略）；dynamic_gating=False 时逐字等价旧行为。
+    gates = curriculum_gates(step, total_steps, cfg, drift=drift, mbar_delta=mbar_delta)
     anchor_is_img = cfg.anchor_modality == "image"
 
     # —— 编码（在线，干净 + 掩码）——
@@ -598,6 +612,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     align_gauss = torch.zeros((), device=device)
     align_unif = torch.zeros((), device=device)
     align_ema_var = torch.zeros((), device=device)
+    escape_loss = torch.zeros((), device=device)  # L_esc（math.md §2.2.8.3）；weight==0 时保持 0，逐字等价旧行为
     if model.align is not None or cfg.alignment_method == "infonce":
         align_rep_i = model.embed(img_cls)
         align_rep_t = model.embed(txt_cls)
@@ -614,6 +629,18 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         align_var = adapt_avg(_av_i, _av_t)
         align_cov = adapt_avg(_ac_i, _ac_t)
         align_gauss = adapt_avg(_ag_i, _ag_t)
+        # —— 反塌缩逃逸损失 L_esc（math.md §2.2.8.3）：onset-gated hinge ——
+        # σ_j 取自 align 空间 M̄ B_eff 矩（与 align_var/gauss 同口径，std_from_moments）；
+        # 放进 adapt_avg 集合 → 复用 Adapt-M5 λ_m onset 门控（adapt 关闭时 λ≡1，P_esc.3）。
+        # escape_loss_weight==0 时整分支不计算（escape_loss 保持 0，逐字等价旧行为，TR-7.1）。
+        if float(getattr(cfg, "escape_loss_weight", 0.0)) > 0.0:
+            tau = float(getattr(cfg, "escape_loss_tau", 1.0))
+            std_i = std_from_moments(n_i, C_i)
+            std_t = std_from_moments(n_t, C_t)
+            # B=1 (n<2) 单样本无方差信号 → 安全旁路 0（math.md B=1 边界）；n≥2 或 AC buffer 合并后生效。
+            _esc_i = torch.nn.functional.relu(tau - std_i).mean() * (n_i >= 2.0)
+            _esc_t = torch.nn.functional.relu(tau - std_t).mean() * (n_t >= 2.0)
+            escape_loss = adapt_avg(_esc_i, _esc_t)
         # EMA 方差反塌缩（命题 9/P3）：从 M̄ 的 ema 尺度还原（替代旧 _ema_var_buf_* 逐维方差 EMA）。
         # w=0 关闭（默认）；α 由 cfg.mbar_ema_alpha（缺省回退 align_ema_alpha）。
         ema_w = float(getattr(cfg, "align_ema_weight", 0.0))
@@ -792,6 +819,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + cfg.align_var_weight * align_var
         + cfg.align_cov_weight * align_cov
         + cfg.align_gauss_weight * align_gauss
+        + cfg.escape_loss_weight * escape_loss
         + cfg.align_ema_weight * align_ema_var
         + cfg.uniformity_weight * align_unif
         + cfg.readout_unif_weight * readout_unif
@@ -821,6 +849,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "align": align, "var": var_i + var_t, "cov": cov_i + cov_t,
         "align_var": align_var, "align_cov": align_cov,
         "align_gauss": align_gauss, "align_ema_var": align_ema_var, "align_unif": align_unif,
+        "escape_loss": escape_loss,
         "readout_unif": readout_unif,
         "pair_readout_align": pair_readout_align,
         "gram_anchor": gram_i + gram_t,

@@ -93,6 +93,7 @@
 | §3.4.2 实例化：$\Psi$ 改端 / Flow / $\rho$ 记忆的回归目标追踪上游表征 | `Reasoning/Curriculum.lean` : `psi_change_side_tracks_target` / `flow_target_tracks_encoder` / `rho_memory_tracks_feature` + 各 `_not_cauchy` 推论 | ✅ 已证 |
 | §3.4.2 定理 5：阶段适定性链 S1→S2→S3→S4（上游非平稳 ⟹ 下游不适定） | `Reasoning/Curriculum.lean` : `stage_chain_well_posedness` / `four_stage_chain_nonstationary_breaks_downstream` | ✅ 已证 |
 | §3.4.2 指标动态门控安全性质：不误推进（非平稳 ⟹ 不进 S3）+ 前进性（到回退上界强制推进）+ 充要刻画 | `Reasoning/CurriculumDynamicGating.lean` : `no_advance_when_nonstationary` / `eventually_advances` / `not_advance_iff_nonstationary_and_before_max` | ✅ 已证 |
+| §3.4.2 合成门控（质心漂移 ∧ M̄ Δ 尺度平稳）：更严（合成推进⟹基础推进，只延迟不误推进）+ 不误推进 + 前进性 + Δ≡0 回退等价 | `Reasoning/CurriculumDynamicGating.lean` : `combined_stricter_than_base` / `combined_no_advance_when_nonstationary` / `combined_eventually_advances` / `combined_reduces_to_base_when_delta_zero` | ✅ 已证 |
 | §3.4.2 $\varepsilon$ 阈值 / 滑窗 $w$ / $t_{\max}$ 回退上界 / 抗塌缩就绪阈值的**具体取值** | — | ⚠️ 设计断言：门控**规则**的安全性质已证（上一行），但阈值取值依赖表征尺度与 batch 噪声，由 tiny/CPU 冒烟标定，非可形式化定理，见 §3.4.2 与 README 问题 14 |
 | §3.11 慢/快谱分离：持久性 $a^k$ 随 $a$ 单调；快特征 $a\in[0,1)$ 衰减到 $0$；快慢比 $(a/b)^k\to0$ | `Reasoning/TemporalHierarchy.lean` : `persistence_mono` / `fast_decay` / `fast_slow_ratio` | ✅ 已证 |
 | §3.11 跨步 = 算子幂（加法性）：$M^{a+b}=M^a\circ M^b$（层次可组合） | `Reasoning/TemporalHierarchy.lean` : `powL_add` | ✅ 已证 |
@@ -124,6 +125,7 @@
 | §2.2.8/§2.2.9 score_anchor 主正则：$\mathcal N(0,I)$ 协方差为 I ⟹ 同空间 var/gauss/cov 全归零；score_anchor 收敛后蕴含全部二阶正则，var/cov/gauss 为其二阶近似与 S1 门控关闭时的早期兜底 | `AntiCollapse/SecondOrder/AntiCollapseRedundancy.lean` : `score_anchor_target_subsumes_second_order` | ✅ 已证 |
 | §2.2.8.1 编码器初始化退化（B″）诊断：余弦主引理 $\cos(u,v)\ge 1-\|u-v\|^2/(2\|u\|\|v\|)$ 统一三条根因——① patch_embed 非零 bias 给所有 patch 加输入无关常数，差分与 bias 无关但范数被其主导 ⇒ 余弦→1；② 深层残差激活范数爆炸、差分有界 ⇒ 余弦→1；③ CLS 结构饥饿；证伪 warmup 假说（align_w≈0.02 时 align_gauss 仍钉 ~0.99），评估去 CLS + token 池化读出方向 | `AntiCollapse/SecondOrder/InitCollapse.lean` : `cosine_lower_bound` / `bias_preserves_differences` / `bias_inflates_cosine` / `residual_norm_growth` / `bounded_diff_large_norm_collapse` | ✅ 已证 |
 | §2.2.8.2 `align_gauss` 钉死 0.9x 的代数根因：gauss 在塌缩点 σ=0 导数=0 ⟹ 总损失 L=αA+βG 在 0 处导数=αA'(0)，与反塌缩权重 β 无关（解释 fix7 权重×2.5 无效）；A'(0)<0 ⟹ σ=0 是右侧严格局部极小（低位锁死）；var 在 0 处导数=−1≠0 但需 β≈1560α 追平不现实；余弦对齐对正缩放不变（归一化解耦使 A 对幅度分量不敏感，是更根本修复路径） | `AntiCollapse/SecondOrder/LowVarianceEquilibrium.lean` : `totalLoss_deriv_at_collapse` / `collapse_is_descent_direction` / `local_min_right_of_collapse` / `varPenalty_deriv_at_collapse` / `var_needs_huge_weight` / `cosineAlignLoss_scale_invariant` | ✅ 已证 |
+| §2.2.8.3 反塌缩逃逸损失（onset-gated hinge：$\mathcal L_{\mathrm{esc}}=w\,\lambda\,\mathbb E_j\mathrm{relu}(\tau-\sigma_j)$）：P_esc.1 塌缩点 $\sigma=0$ 导数 $=-w\lambda\neq0$（绕开 gauss $G'(0)=0$ 的 1560× 陷阱，反塌缩权重终于有效）+ P_esc.2 健康点 $\sigma\ge\tau$ ⇒ 损失与导数恒 $0$（不干扰已收敛流形，绕开 var 需 $\beta\approx1560\alpha$ 的巨大权重）+ P_esc.3 $\lambda=0$ 或 $w=0$ ⇒ 旁路惰性；聚合：$w>0\wedge\lambda>0\wedge\tau>0$ 时 $\mathcal L_{\mathrm{esc}}=0\Leftrightarrow\forall j,\sigma_j\ge\tau$，全塌缩 $\sigma\equiv0$ 时严格为正 | `AntiCollapse/SecondOrder/EscapeLoss.lean` : `escape_deriv_at_collapse` / `escape_deriv_neg_at_collapse` / `escape_zero_when_healthy` / `escape_deriv_zero_when_healthy` / `escape_inert_when_gate_off` / `escape_inert_when_weight_off` / `escapeMean_zero_iff_healthy` / `escapeMean_positive_at_collapse` | ✅ 已证 |
 | §2.2.1 块掩码：块内部位置无抄捷径；孤立掩码有抄捷径（逐位置 Bernoulli 正概率产生） | `AntiCollapse/SecondOrder/JEPAAntiCollapse.lean` : `block_interior_no_shortcut` / `singleton_has_shortcut` | ✅ 已证 |
 | §3.4 DINO centering：居中平移等变（保留相对差异）、把常数塌缩方向精确映到 0 | `AntiCollapse/SecondOrder/JEPAAntiCollapse.lean` : `centered_preserves_differences` / `centered_constant_is_zero` | ✅ 已证 |
 | §3.4 DINOv3 Gram-anchoring：塌缩学生 Gram=全 1（秩 1）；非塌缩 teacher 差异>0，损失>0 推开塌缩 | `AntiCollapse/SecondOrder/JEPAAntiCollapse.lean` : `collapsed_gram_is_ones` / `gram_anchor_excludes_collapse` | ✅ 已证 |
@@ -798,6 +800,39 @@ $$C=I \iff \bigl(\mathcal L_{\mathrm{gauss}}=0\;\wedge\;\mathcal L_{\mathrm{cov}
 > | 冻结参考集 frozenref | tiny：I2 σ→0.005 | 参考集自身取自 fresh-init 塌缩态，拉当前表征向塌缩 | ❌ 死路（项目 10） |
 >
 > 当前仍有效的逃逸通道：`align_var`（relu hinge，$\sigma<1$ 梯度恒 −1）、`readout_unif`/`uniformity`（两点严格下降，`twoPointUnif_strictly_decreasing_in_spread`）、`cls_readout`/`gram_anchor`（冻结锚）。下一验证方向是**命题 A attn-pool 读出（§2.2.8.1.2）+ 命题 D 逃逸前移（§2.2.8.1.4）**的组合——针对实测根因「mean-pool 把 token 跨样本方差稀释到读出 σ≈0.005，逃逸损失无信号可作用」（见 §2.2.8.1.4 命题 D 的协同说明与 3b baseline `jepa_scratch_pairalign` 的实测）。
+
+##### 反塌缩逃逸损失：onset-gated hinge（G'(0)≠0 + 健康点零贡献）
+
+> 对应实现（Task 7）：[losses.py](file:///home/simon-ma/JEPA/training/losses.py) `escape_loss` + [config.py](file:///home/simon-ma/JEPA/model/config.py) `escape_loss_weight` + [train.py](file:///home/simon-ma/JEPA/training/train.py) `--escape-loss-weight`；形式化（Task 6）：`lean-math/LeanMath/AntiCollapse/SecondOrder/EscapeLoss.lean`。默认关闭（`escape_loss_weight=0.0`），逐字等价旧行为。
+
+**根因复述（已由 Lean 证明，见 `AntiCollapse/SecondOrder/LowVarianceEquilibrium.lean`）。** 在塌缩点 $\sigma=0$：
+- gauss 惩罚 $G(\sigma)=(\sigma^2-1)^2$ 的导数为 $0$（`gauss_deriv_zero_at_collapse`），故总损失在 $\sigma=0$ 处的导数与 gauss 权重 $\beta$ **无关**（`totalLoss_deriv_at_collapse`：$L'(0)=\alpha\,A'(0)$）；
+- 因 $A'(0)<0$（对齐项把表征推向塌缩），$\sigma=0$ 右侧是严格局部极小（`local_min_right_of_collapse`）；
+- relu hinge $\mathrm{varPenalty}(\sigma)=\mathrm{relu}(1-\sigma)$ 在 $\sigma=0$ 处导数为 $-1$（`varPenalty_deriv_at_collapse`），是**非零逃逸方向**；
+- 但全局提升 var 权重需 $\beta\approx 1560\cdot\alpha$ 才能追平对齐项的梯度主导（`var_needs_huge_weight`；实测 align 梯度是 align_var 的 ~1560×），而如此大的**全局**权重会在健康区破坏对齐——这就是「1560× 陷阱」：逃逸项有非零梯度，却不能全局加权到足以逃逸的强度。
+
+**逃逸损失的精确形式。** 设 $\sigma_j\ge 0$ 为所监控空间（默认 align，与 `align_var`/`align_gauss` 同口径，取自 M̄ $B_{\mathrm{eff}}$ 二阶矩 `var_from_moments`）的逐维标准差，$\tau>0$ 为目标阈值，$w_{\mathrm{esc}}\ge 0$ 为权重，$\lambda(t)\in[0,\lambda_{\max}]$ 为 onset 门控（复用 Adapt-M5 `adapt_gate` 的 $\lambda_m$，由 M̄ 漂移 $\Delta_m$ 驱动；DS-1：$\Delta_m<0$ 塌缩 onset ⇒ $\lambda\uparrow$；$\lambda=0$ ⇒ 完全旁路）：
+
+$$\mathcal{L}_{\mathrm{esc}}=w_{\mathrm{esc}}\cdot\lambda(t)\cdot\frac{1}{d}\sum_{j=1}^{d}\mathrm{relu}(\tau-\sigma_j).$$
+
+全部自由参数标 **〔设计断言〕**：$\tau$（默认 $\approx 1.0$，与 gauss/var 目标一致）、$w_{\mathrm{esc}}$（默认 $0$ 关闭）、$\lambda$ 调度（默认复用 `adapt_gate`，`adapt_gate_enabled=False` 时退化为 $\lambda\equiv 1$ 或由独立 schedule 给定）、监控空间（默认 align）。
+
+**P_esc.1 — 塌缩点非零逃逸梯度（G'(0)≠0）。** 对任意 $\sigma_j<\tau$，$\partial\mathcal{L}_{\mathrm{esc}}/\partial\sigma_j=-w_{\mathrm{esc}}\,\lambda(t)/d$；在 $\sigma_j=0$ 处仍为 $-w_{\mathrm{esc}}\,\lambda(t)/d$。当 $w_{\mathrm{esc}}>0\land\lambda(t)>0$ 时该导数 $<0\ne 0$，与 gauss 的 `gauss_deriv_zero_at_collapse`（$=0$）形成对照——故 onset 门控把 $\lambda$ 拉起时，$\mathcal{L}_{\mathrm{esc}}$ 提供**真实**逃逸力（不是 gauss 的「放大零仍为零」）。这正是把 $\mathcal{L}_{\mathrm{esc}}$ 放进 `adapt_gate` 缩放集合的意义：同一 $\lambda_m$ 放大 gauss 无效（G'(0)=0），放大 $\mathcal{L}_{\mathrm{esc}}$ 有效（G'(0)=−1）。（$\tau=1$ 时即 `varPenalty_deriv_at_collapse`；任意 $\tau>0$ 由 relu 平移得到，Task 6 Lean 推广。）
+
+**P_esc.2 — 健康点零贡献（绕开 1560× 陷阱的关键）。** 若 $\forall j,\ \sigma_j\ge\tau$，则 $\mathrm{relu}(\tau-\sigma_j)=0$ ⇒ $\mathcal{L}_{\mathrm{esc}}\equiv 0$ 且 $\partial\mathcal{L}_{\mathrm{esc}}/\partial\sigma_j=0$。即在健康流形上 $\mathcal{L}_{\mathrm{esc}}$ **恒等惰性**，无论 $w_{\mathrm{esc}}$ 多大都不扰动对齐不动点与既有反塌缩最优。因此可以给 $\mathcal{L}_{\mathrm{esc}}$ 一个大权重（或由 onset 门控拉到大值），它**只在塌缩盆地**（$\sigma_j<\tau$）内开火——避开了「全局提权到 1560× 破坏健康区对齐」的陷阱。这是 $\mathcal{L}_{\mathrm{esc}}$ 相对 `align_var`（始终在线、固定权重、健康区也贡献梯度）的增量价值：`align_var` 保留为基线逃逸，$\mathcal{L}_{\mathrm{esc}}$ 是定向加强。
+
+**P_esc.3 — onset-gating 安全（不误伤、必旁路）。** $\lambda(t)=0$ ⇒ $\mathcal{L}_{\mathrm{esc}}\equiv 0$，与未启用逐字等价（`escape_loss_weight=0` 或门控关闭时 $\lambda=0$）。$\lambda(t)$ 单调于塌缩 onset 信号 $\Delta_m$（DS-1，§2.2.14.11 / `DualScaleStats`），无塌缩时 $\lambda$ 取最小值（默认 $0$），不干扰正常训练。
+
+**契约核对。**
+- **Z 连续（§2.6）**：$\sigma_j$ 来自 M̄ 矩（连续）；relu、求和、数乘均连续 ⇒ $\mathcal{L}_{\mathrm{esc}}$ 连续，不引入量化或离散瓶颈。detach 只切断 M̄ EMA 历史的梯度回传（同 `adapt_gate` 的 M2），不切断前向信息流。
+- **反塌缩（§2.2.4）**：取 $\tau\le 1$ 时，$\mathcal{L}_{\mathrm{esc}}$ 的零损失集 $\{\forall j,\sigma_j\ge\tau\}\supseteq\{\forall j,\sigma_j\ge 1\}$，蕴含 `align_var`/gauss 的健康目标，不削弱既有反塌缩契约；与 `Uniformity.combined_excludes_collapse`（正系数组合仍排除塌缩）一致。
+- **B=1 边界**：$\sigma_j$ 由样本方差估计，$n\ge 2$ 才良定义；$B=1$ 时方差恒 $0$，$\mathcal{L}_{\mathrm{esc}}$ 对单样本无逃逸梯度（与 `align_var` 同一边界，`LowVarianceEquilibrium` 已刻画）。实现上 $n<2$ 时贡献 $0$（安全旁路）；$B\ge 2$ 或 AC buffer 合并后生效。
+- **三档同构 / GPU 友善**：逐维 $O(d)$ elementwise 运算（relu + mean），无新参数、无串行瓶颈、bf16 友好；tiny/small/1b 同构，$\tau$/$w_{\mathrm{esc}}$ 仅配置。
+
+**与已知等价 / 更优构造的取舍（AGENTS.md 规则 4）。**
+- vs **VICReg var / `align_var`**（relu(1−σ)，已实现）：G'(0) 同为 $-1$，但始终在线、全局权重受限（1560× 陷阱）。$\mathcal{L}_{\mathrm{esc}}$ 通过 $\tau$ 阈值 + onset 门控获得「健康点惰性」，可定向加权。二者**并用**（`align_var` 基线 + $\mathcal{L}_{\mathrm{esc}}$ 定向加强），非替代。
+- vs **对数排斥 $-\log\sigma$ / log-barrier**：$\sigma\to 0$ 梯度无界，但奇异、无自然零点（需偏移才在 $\sigma=\tau$ 归零）、数值更差。relu hinge 有界、零点自然、更稳定且 GPU 友善 ⇒ 选 relu。
+- vs **uniformity / `readout_unif`**（已实现，G' 处处非零）：作用在归一化方向（尺度不变），不拉幅度 $\sigma$；$\mathcal{L}_{\mathrm{esc}}$ 锚定逐维幅度。互补，不冲突。
 
 ##### 2.2.8.1 编码器初始化退化的数学诊断（B″，Lean 验证）
 
@@ -3396,6 +3431,20 @@ $$\text{advance\_S3}(t)\iff \bigl(\text{drift}_t<\varepsilon\bigr)\;\vee\;\bigl(
 > - 抗塌缩就绪条件是否叠加：`align_gauss` 不宜作硬门槛——[`LowVarianceEquilibrium.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/LowVarianceEquilibrium.lean) 证明 `gauss_deriv_zero_at_collapse` 使逃逸梯度在塌缩点消失、`local_min_right_of_collapse` 使 $\sigma=0$ 成为右侧严格局部极小，硬门槛可能永不推进、只能靠回退；默认 `curriculum_require_anticollapse=False` 不叠加，仅记录 `pooled_std`/`align_gauss` 供观测。
 
 **与固定比例课程的关系。** `curriculum_dynamic_gating=False` 时回退到 $\text{before\_S3}=(t<\text{curriculum\_s3\_start})$ 的固定比例行为（当前实现），逐字等价，保证向后兼容（`curriculum_enabled=False` 旁路优先级更高）。阶段表中 S1「0–45%」/ S3「55–100%」在动态门控下应理解为：S3 **最早**可在 $\text{drift}_t<\varepsilon$ 时开启、**最迟**在 $t_{\max}$ 开启；`curriculum_s3_start`(0.55) 不再是硬边界，仅作固定比例回退路径的默认值。
+
+**M̄ Δ 作为平稳性证书（合成门控）。** 上述 $\text{drift}_t$ 只衡量目标编码器输出**质心（一阶矩位置）**的跨步漂移。M̄（增量记忆）还维护双时间尺度 EMA 矩（`mbar_ema_fast_alpha` / `mbar_ema_slow_alpha`，见 §2.2.14 BatchRobustRefactor 与 DS-1/DS-2），其差
+$$\Delta_m(t)=\bar\sigma_{\text{fast}}(t)-\bar\sigma_{\text{slow}}(t),\qquad \bar\sigma=\tfrac1d\sum_{j=1}^d\sigma_j$$
+取自 [`CumulativeMemoryBank.health_diagnostics`](file:///home/simon-ma/JEPA/model/cumulative_memory.py)，衡量**方差尺度（二阶矩）**的漂移，已每步计算并落 `train/mbar_delta_*`，但此前未被课程门控消费（休眠资产）。DS-2（`dual_scale_no_drift_tendsto_zero`，§2.2.14.10）已证：无真实分布漂移时 $\Delta_m\to 0$；DS-1（`drift_causes_emafast_emaslow_divergence`）证有漂移时 fast/slow 与漂移方向一致地分离。故 $|\Delta_m|<\delta$ 是**方差尺度平稳**的合法可计算证书，与质心漂移 $\text{drift}_t<\varepsilon$ 互补——前者看一阶矩位置、后者看二阶矩尺度，合取才是「$Z_{\text{tgt}}$ 分布全面平稳」。把它合取进 S3 推进判据：
+$$\text{advance\_S3}(t)\iff \bigl(\text{drift}_t<\varepsilon\;\wedge\;|\Delta_m(t)|<\delta\bigr)\;\vee\;\bigl(t\ge t_{\max}\bigr),$$
+仅在 `curriculum_dynamic_gating=True` 且 `curriculum_use_mbar_delta=True` 时启用（`curriculum_use_mbar_delta=False` 时 $|\Delta|$ 项不出现，逐字等价上一节的质心漂移门控）。
+
+两条安全性质（与质心漂移门控同构，逻辑上是合取的单调性，已在 Task 2 形式化）：
+- **不误推进**：条件 $\text{drift}<\varepsilon\wedge|\Delta|<\delta$ 比单独 $\text{drift}<\varepsilon$ **更严**，故合取只可能**延迟** S3、不可能**误推进**——$|\Delta|\ge\delta$（方差尺度仍在漂移）时即使质心平稳也不进 S3，避免「S1 抗塌缩未完成就进 S3」。这把定理 5 必要性方向（`four_stage_chain_nonstationary_breaks_downstream`：上游非平稳 $\implies$ 下游不适定）落实到二阶矩：下游 $\Psi$ 改端的最优解随 $Z_{\text{tgt}}$ 的**分布**（不只是位置）漂移（`psi_change_not_cauchy_of_target_drifts`），故方差尺度未平稳时改端不训练。
+- **必前进**：$t\ge t_{\max}$ 回退强制推进不变，保证不因 $|\Delta|$ 数值噪声永不达标而卡死整个训练。
+
+**回退安全。** 若用户置 `mbar_ema_fast_alpha=0` 或 `mbar_ema_slow_alpha=0` 关闭双时间尺度（回退单一 EMA），则 $\sigma_{\text{fast}}=\sigma_{\text{slow}}\Rightarrow\Delta_m\equiv 0<\delta$，门控退化为仅质心漂移——不误推进、不卡死。故 $\Delta$ 接入在任何配置下都是安全的保守加强，不会破坏旧 run 的 resume。
+
+> **〔设计断言〕** $\delta$（`curriculum_mbar_delta_eps`）为方差尺度平稳阈值，未形式化；$\Delta_m$ 量级随 $d$ 与表征尺度变化，是否需按 $d$ 归一化由 tiny/1b 冒烟标定。$\varepsilon$（质心）与 $\delta$（尺度）的相对取值也是工程权衡。
 
 **共享主干下的适配。** `share_trunk=True` 时锚/新模态共享产生 $Z$ 的主干，只有薄前端接口私有。因此 PAC「冻结已有 $Z$」退化为：新模态接入时只新增薄前端接口（高 lr），共享主干与已有薄接口保持低 lr（软锚定），$Z$ 不硬冻结——与「锚定 ≠ 冻结」（§3.2）一致。**〔设计断言〕** 此适配的最优 lr 比例需实验确定。
 

@@ -22,6 +22,7 @@ import LeanMath.AntiCollapse.SecondOrder.IConE
 import LeanMath.AntiCollapse.SecondOrder.CovarianceReg
 import LeanMath.AntiCollapse.SecondOrder.Uniformity
 import LeanMath.AntiCollapse.SecondOrder.LowVarianceEquilibrium
+import LeanMath.AntiCollapse.SecondOrder.EscapeLoss
 import LeanMath.AntiCollapse.SecondOrder.EmaVarianceEstimator
 import LeanMath.AntiCollapse.SecondOrder.CumulativeMemory
 import LeanMath.AntiCollapse.SecondOrder.SharedMemoryMasking

@@ -82,6 +82,12 @@ class MJEPAConfig:
     # 默认 w=0 即旧行为,向后兼容。GPU 友善(逐维 var + 向量 EMA,O(d)),三档同构。
     align_ema_alpha: float = 1.0   # EMA 平滑系数 α∈(0,1];1=瞬时(现状),越小越平滑(稳态噪声 ∝α/(2−α))
     align_ema_weight: float = 0.0  # L_ema_var = w·0.5·[mean_j(v_ema_i,j−1)² + mean_j(v_ema_t,j−1)²];0=关闭
+    # —— 反塌缩逃逸损失 L_esc（math.md §2.2.8.3，Lean: AntiCollapse/SecondOrder/EscapeLoss.*）——
+    # onset-gated hinge：L_esc = w·λ·mean_j relu(τ−σ_j)，σ_j 取自 align 空间 M̄ B_eff 矩（与 align_var/gauss 同口径）。
+    # G'(0)=−1≠0 绕开 gauss 在塌缩点导数为 0 的 1560× 陷阱；健康点 σ≥τ ⇒ 恒 0 不扰动对齐（P_esc.2）；
+    # 放进 adapt_avg 集合复用 Adapt-M5 λ_m onset 门控（adapt 关 ⇒ λ≡1）。w=0 关闭 = 旧行为（TR-7.1）。
+    escape_loss_weight: float = 0.0  # w_esc；0=关闭（默认，逐字等价旧行为）
+    escape_loss_tau: float = 1.0     # τ 阈值（设计断言）：σ_j≥τ 判健康，与 gauss/var 目标 σ=1 一致
     # —— 增量记忆 M̄（math.md §2.2.14）：跨 microbatch/step 的矩 (n,μ,C) 累积，提供 B_eff 反塌缩估计 ——
     # window 尺度每 step 由 _reset_ac_buffer 重置（替代旧 _ac_buf_* 拼接对矩的估计）；
     # ema 尺度跨 step 持久（替代旧 _ema_var_buf_*）。mbar_enabled=False 退回 per-microbatch 矩（单因子对照）。
@@ -217,6 +223,11 @@ class MJEPAConfig:
     curriculum_max_s1_frac: float = 0.6      # 动态门控有界回退上界 t_max：S3 最迟在归一化步数 t≥此时强制开启（前进性，设计断言）
     curriculum_require_anticollapse: bool = False  # 是否叠加抗塌缩就绪条件才推进 S3；默认 False（LowVarianceEquilibrium 证明 align_gauss 逃逸困难，
                                            # 硬门槛可能永不推进），仅记录 pooled_std/align_gauss 供观测
+    curriculum_use_mbar_delta: bool = False   # 合成门控：是否把 M̄ 方差尺度漂移 Δ=σ_fast−σ_slow 合取进 S3 推进判据（math.md §3.4.2）；
+                                           # 默认 False=仅用质心 drift（逐字等价旧路径）；True 时需 drift<ε 且 |Δ|<δ 才推进
+                                           # （Lean combined_stricter_than_base 已证合成更严=只延迟、不误推进；Δ≡0 回退等价旧路径）。
+    curriculum_mbar_delta_eps: float = 0.1   # 合成门控 Δ 平稳阈值 δ（设计断言，tiny 冒烟标定）：|mean(σ_fast)−mean(σ_slow)|<δ 判定尺度平稳；
+                                           # align 空间 Δ 从 M̄ EMA 读出（cumulative_memory.health_diagnostics），与 §2.2.14.11 Adapt-M5 同口径。
 
     @property
     def vision_patch(self) -> int:

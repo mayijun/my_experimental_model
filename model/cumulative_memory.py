@@ -97,6 +97,16 @@ def gauss_from_moments(n, C):
     return ((var - 1.0) * (var - 1.0)).mean()
 
 
+def std_from_moments(n, C, eps=1e-6):
+    """逐维标准差 σ_j = sqrt(C_jj / n)（population，与 var_from_moments 同口径）。
+
+    加 eps 防止 σ=0（塌缩）时 sqrt 反向导数 → inf（与 var_from_moments 一致）；
+    供反塌缩逃逸损失 L_esc（math.md §2.2.8.3）取 σ，返回 (d,) 张量，带 C 的梯度。
+    """
+    var = C.diagonal() / n.clamp_min(torch.tensor(1.0, device=n.device, dtype=n.dtype))
+    return (var.clamp_min(0.0) + eps).sqrt()
+
+
 class CumulativeMemoryBank:
     """M̄：按 (modality, space) 索引的增量矩记忆。
 

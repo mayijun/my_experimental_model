@@ -341,13 +341,26 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         raw._reset_ac_buffer()
         # §3.4.2 指标门控用 one-step-lag drift（本步门控看 <t 的历史，避免自指）。
         drift_val = tracker.drift() if tracker is not None else None
+        # 合成门控（math.md §3.4.2）：M̄ 尺度漂移 Δ，同理 one-step-lag（读 <t 的 EMA 历史）；
+        # use_mbar_delta=False 时始终 None，门控路径逐字等价旧行为。取两模态 align 空间 |Δ|
+        # 的最大值（保守：要求两模态尺度都平稳才推进；Lean combined_stricter_than_base 已证只延迟不误推进）。
+        mbar_delta_val = None
+        if getattr(cfg, "curriculum_use_mbar_delta", False) and hasattr(raw, "memory_bank"):
+            _deltas = []
+            for _m in ("image", "text"):
+                _diag = raw.memory_bank.health_diagnostics(_m, "align")
+                if _diag is not None:
+                    _deltas.append(abs(_diag[1]))
+            if _deltas:
+                mbar_delta_val = max(_deltas)
         # 梯度累积：grad_accum 个 micro-batch 累加梯度后再 step，等效增大有效 batch。
         for _ in range(grad_accum):
             img, txt = batch_fn()
             with maybe_autocast(device):
                 # 走 model(...)（而非直接调 forward_losses），使 DDP 能同步梯度。
                 micro_loss, parts, stats = model(img, txt, pad_id, mask_id, step=step,
-                                                 total_steps=steps, drift=drift_val)
+                                                 total_steps=steps, drift=drift_val,
+                                                 mbar_delta=mbar_delta_val)
             # 用本步目标质心更新平稳性追踪器（detach，不影响反传），供下一步门控。
             if tracker is not None:
                 _c = getattr(raw, "_last_z_tgt_centroid", None)
@@ -395,11 +408,15 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                 writer.add_scalar("train/z_drift", drift_val if drift_val is not None else 0.0, step)
                 _stat = 1.0 if (drift_val is not None and drift_val < cfg.curriculum_eps) else 0.0
                 writer.add_scalar("train/stationary", _stat, step)
+            if getattr(cfg, "curriculum_use_mbar_delta", False):
+                writer.add_scalar("train/mbar_delta", mbar_delta_val if mbar_delta_val is not None else 0.0, step)
+                _dstat = 1.0 if (mbar_delta_val is not None and abs(mbar_delta_val) < cfg.curriculum_mbar_delta_eps) else 0.0
+                writer.add_scalar("train/mbar_stationary", _dstat, step)
             if cfg.curriculum_enabled:
                 writer.add_scalar(
                     "train/stage",
                     {"S1": 1, "S2": 2, "S3": 3}.get(
-                        curriculum_stage(step, steps, cfg, drift=drift_val), 0
+                        curriculum_stage(step, steps, cfg, drift=drift_val, mbar_delta=mbar_delta_val), 0
                     ),
                     step,
                 )
@@ -416,7 +433,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         if rank == 0 and (step == 1 or step % 25 == 0 or step == steps):
             detail = " ".join(f"{k}={v.item():.3f}" for k, v in parts.items())
             extra = f" | p_anchor={pac_anchor_prob(step, steps, cfg):.3f}" if cfg.pac_enabled else ""
-            stage_str = f" stage={curriculum_stage(step, steps, cfg, drift=drift_val)}" if cfg.curriculum_enabled else ""
+            stage_str = f" stage={curriculum_stage(step, steps, cfg, drift=drift_val, mbar_delta=mbar_delta_val)}" if cfg.curriculum_enabled else ""
             drift_str = (
                 (f" drift={drift_val:.4f}" if drift_val is not None else " drift=none")
                 if getattr(cfg, "curriculum_dynamic_gating", False) else ""
@@ -659,6 +676,14 @@ def main():
                         help="动态门控有界回退上界 t_max（默认 0.6）：S3 最迟在该归一化步数强制开启")
     parser.add_argument("--curriculum-require-anticollapse", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="是否叠加抗塌缩就绪条件才推进 S3（默认 False）")
+    parser.add_argument("--curriculum-use-mbar-delta", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="合成门控：把 M̄ 尺度漂移 Δ=σ_fast−σ_slow 合取进 S3 推进判据（默认 False；True 时需 drift<ε 且 |Δ|<δ 才推进，Lean 已证只延迟不误推进）")
+    parser.add_argument("--curriculum-mbar-delta-eps", type=float, default=None,
+                        help="合成门控 Δ 平稳阈值 δ（默认 0.1，设计断言，tiny 冒烟标定）")
+    parser.add_argument("--escape-loss-weight", type=float, default=None,
+                        help="反塌缩逃逸损失 L_esc 权重 w_esc（默认 0=关闭，逐字等价旧行为；math.md §2.2.8.3，Lean 已证 G'(0)≠0）")
+    parser.add_argument("--escape-loss-tau", type=float, default=None,
+                        help="L_esc 健康阈值 τ（默认 1.0，设计断言；σ_j≥τ 判健康、损失恒 0，绕开 1560× 陷阱）")
     parser.add_argument("--score-anchor-start", type=float, default=None,
                         help="score_anchor 激活起点（归一化步数），与课程阶段解耦（默认 0.0=全程开启）")
     parser.add_argument("--flow-in-pretrain", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
@@ -802,6 +827,10 @@ def main():
         curriculum_dynamic_gating=args.curriculum_dynamic_gating,
         curriculum_max_s1_frac=args.curriculum_max_s1_frac,
         curriculum_require_anticollapse=args.curriculum_require_anticollapse,
+        curriculum_use_mbar_delta=args.curriculum_use_mbar_delta,
+        curriculum_mbar_delta_eps=args.curriculum_mbar_delta_eps,
+        escape_loss_weight=args.escape_loss_weight,
+        escape_loss_tau=args.escape_loss_tau,
         score_anchor_start=args.score_anchor_start,
         flow_in_pretrain=args.flow_in_pretrain,
     )
