@@ -377,8 +377,16 @@ def psi_losses(model, img_z, txt_z, img_ctx, txt_ctx, img_tgt, txt_tgt, txt_vali
     txt_star = model.psi_layer(txt_z)
     out["readout_i"] = (model.psi_layer.readout(img_star) - img_z).pow(2).mean()
     out["readout_t"] = (model.psi_layer.readout(txt_star) - txt_z).pow(2).mean()
-    out["var_i"] = variance_loss(img_star)
-    out["var_t"] = variance_loss(txt_star)
+    # §2.2.14.16.1 (A)：psi 输出 Z* 的方差正则（防线 3）接入 M̄，在 B_eff 上估
+    # （与 token/align/h/pooled 四道防线同口径，小 batch 下逃逸梯度稳定）。
+    # psi_var_ac_buffer=False 退回 per-microbatch variance_loss（单因子对照，等价旧行为）。
+    use_hist_psi = bool(getattr(model.cfg, "psi_var_ac_buffer", True))
+    n_psi_i, _, C_psi_i = model.memory_bank.observe(
+        "image", "psi", img_star, training=model.training, use_history=use_hist_psi)
+    n_psi_t, _, C_psi_t = model.memory_bank.observe(
+        "text", "psi", txt_star, training=model.training, use_history=use_hist_psi)
+    out["var_i"] = var_from_moments(n_psi_i, C_psi_i)
+    out["var_t"] = var_from_moments(n_psi_t, C_psi_t)
     # §3.7 L_stop：干净 Z 已是不动点（读端恒等，改分量 g_change→0）
     out["stop_i"] = (img_star - img_z).pow(2).mean()
     out["stop_t"] = (txt_star - txt_z).pow(2).mean()
@@ -596,9 +604,20 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     # readout_cos_img 可观测坐标（fresh-init 0.94→训练 0.98 的结构性均值池化塌缩；
     # token 主干 rank-1 R²=0.37 未塌，被 N=1024 均值池化洗掉）。无门控、从 step 1 生效
     # （同 align_var/align_gauss）；B<2 时 uniformity_loss 自返 0，安全。
-    # 不拼接 ac 缓冲：两点均匀性在 B=2 非退化（Lean: twoPointUnif_*），恰是本配置 microbatch。
-    readout_unif = 0.5 * (uniformity_loss(img_cls, cfg.uniformity_temp)
-                          + uniformity_loss(txt_cls, cfg.uniformity_temp))
+    # §2.2.14.16.3 (C)：跨 grad_accum microbatch 拼接，在 B_eff 上估均匀性（与 align_unif 同语义），
+    # 降低小 batch 下两两距离估计的方差。readout_unif_ac_buffer=False 退回 per-microbatch（单因子对照）。
+    if bool(getattr(cfg, "readout_unif_ac_buffer", True)):
+        ro_buf_i = getattr(model, "_ac_buf_readout_i", None) or []
+        ro_buf_t = getattr(model, "_ac_buf_readout_t", None) or []
+        pool_ro_i = torch.cat([*ro_buf_i, img_cls], dim=0) if ro_buf_i else img_cls
+        pool_ro_t = torch.cat([*ro_buf_t, txt_cls], dim=0) if ro_buf_t else txt_cls
+        readout_unif = 0.5 * (uniformity_loss(pool_ro_i, cfg.uniformity_temp)
+                              + uniformity_loss(pool_ro_t, cfg.uniformity_temp))
+        model._ac_buf_readout_i = ro_buf_i + [img_cls.detach()]
+        model._ac_buf_readout_t = ro_buf_t + [txt_cls.detach()]
+    else:
+        readout_unif = 0.5 * (uniformity_loss(img_cls, cfg.uniformity_temp)
+                              + uniformity_loss(txt_cls, cfg.uniformity_temp))
     # —— readout 空间配对跨模态对齐（命题 C，math.md §2.2.8 实现补强第 7 项）——
     # 实测 cross_cos_sim（配对 img-txt 投影余弦）从 0.51 降至 ~0：readout_unif 只推开
     # 同模态对，无项把配对跨模态对拉到一起。本项在 L2 归一化 readout 空间拉近配对对

@@ -22,7 +22,7 @@ class MJEPAConfig:
     attn_layers: int = 2       # hybrid 下前 attn_layers 层为注意力，其余为 SSM。
     share_trunk: bool = False   # 图文编码器共享同一条主干（§2.8 共享 E；省 ~44% 静态显存）
     embed_factor: int = 0       # 文本词嵌入低秩分解维 F（ALBERT 式 V×H → V×F + F×H；0=关闭，§2.2.7）
-    readout_pool: str = "mean"  # 全局读出池化：mean（默认，B″-2）/ attn（§2.2.8.1.2 命题 A：可学习 query + SDPA，恢复读出方差；保持 Z 连续 §2.6、[B,d] 契约不变；mean 是 attn 均匀权重特例）
+    readout_pool: str = "attn"  # 全局读出池化：attn（默认，§2.2.14.16.4：可学习 query + SDPA 恢复读出方差，破均值池化结构性塌缩；保 Z 连续 §2.6、[B,d] 契约不变）/ mean（attn 均匀权重特例，向后兼容）
     # 图像前端：patch（单层卷积，冒烟）/ siglip2（LLaDA-V 前端：SigLIP-2 + MLP 投影 → 连续 Z）
     image_frontend: str = "patch"
     siglip2_model: str = "google/siglip2-base-patch16-224"
@@ -55,6 +55,7 @@ class MJEPAConfig:
     # 对比 DistributionReg.gaussPenalty_hasDerivAt_collapse 的梯度消失）。
     # 默认 0 = 关闭，向后兼容；开启推荐 0.2~0.3。
     readout_unif_weight: float = 0.0
+    readout_unif_ac_buffer: bool = True  # §2.2.14.16.3：readout_unif 跨 grad_accum microbatch 拼接（与 align_unif 同语义），在 B_eff 上估均匀性；False 退回 per-microbatch（单因子对照）
 
     # —— readout 空间配对跨模态对齐（命题 C，§2.2.8 实现补强第 7 项）——
     # L_pair_readout = mean_k (1 - cos(img_cls_k, txt_cls_k))，在归一化 readout 空间拉近
@@ -90,9 +91,10 @@ class MJEPAConfig:
     # —— 双时间常数（math.md §2.2.14.3 / DS 命题：单一 α 不可能同时最优检测速度与平滑性）——
     # fast（α_f 大）跟当前分布、及时触发逃逸；slow（α_s 小）锚长期、抗单 batch 噪声；
     # Δ = σ_fast − σ_slow 是分布漂移的自参照信号（DS-1），无漂移时趋零（DS-2）。
-    # 两者都 =0（默认）→ 回退 mbar_ema_alpha（=1 瞬时），fast==slow，Δ≡0，等价旧单一 ema，向后兼容。
-    mbar_ema_fast_alpha: float = 0.0   # α_f∈(0,1]；0=回退 mbar_ema_alpha
-    mbar_ema_slow_alpha: float = 0.0   # α_s∈(0,1]；0=回退 mbar_ema_alpha
+    # 两者都 =0 → 回退 mbar_ema_alpha（=1 瞬时），fast==slow，Δ≡0，等价旧单一 ema。
+    # 默认非零（§2.2.14.16.4）：激活 DS 双时间常数诊断（Δ=σ_fast−σ_slow），α_f=0.1 跟当前、α_s=0.01 锚长期。
+    mbar_ema_fast_alpha: float = 0.1   # α_f∈(0,1]；0=回退 mbar_ema_alpha
+    mbar_ema_slow_alpha: float = 0.01  # α_s∈(0,1]；0=回退 mbar_ema_alpha
     # —— Adapt-M5 自适应模态门控（math.md §2.2.14.11，Lean adaptM5_* 已证）——
     # λ_m(t)=λ_min+(λ_max−λ_min)·sigmoid(β·def_m − γ·Δ_m)，调制该模态反塌缩逃逸项强度：
     # 塌缩模态（def 高 / Δ<0）→λ↑→逃逸力倾斜；健康模态→λ≈λ_min 保持基线。λ_min>0 保 M5 逐点成立。
@@ -162,6 +164,7 @@ class MJEPAConfig:
     psi_h_var_weight: float = 0.8    # h 的方差下界 relu(1−σ_j)：σ=0（常数塌缩）处取严格正值 1（Lean 已证 AntiCollapse.lean）。实测 h 塌缩最严重，0.1→0.5→0.8。
     psi_h_cov_weight: float = 0.3    # h 的协方差去相关：防 h 各维度冗余、退化为低秩子空间
     psi_h_ac_buffer: bool = True     # §2.2.8 实现补强第 5 条（命题 B）：h 的反塌缩统计跨 grad_accum microbatch 合并（与对齐投影 AC buffer 同语义），把 h 方差/协方差的有效样本从 B 扩到 grad_accum·B，降低估计噪声、补回组间信号；False 退回 per-microbatch（单因子对照用）
+    psi_var_ac_buffer: bool = True   # §2.2.14.16.1：psi 输出 Z* 的方差正则（防线 3）接入 M̄，在 B_eff 上估（与 token/align/h/pooled 同口径）；False 退回 per-microbatch variance_loss（单因子对照，等价旧行为）
     # —— §2.2.8.1.4 命题 D：打破共模读出塌缩的两个修复（默认 0=关闭，向后兼容）——
     psi_pooled_var_weight: float = 0.0   # 修复 1：逃逸方差损失从归一化后 readout 前移到归一化前 pooled（readout 上 Var=0 逃逸已死，pooled 上方差>0 复活）
     psi_pooled_cov_weight: float = 0.0   # 修复 1：归一化前 pooled 的协方差去相关权重

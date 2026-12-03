@@ -1950,6 +1950,139 @@ $$\lambda_m(t)=\lambda_m^{\min}+(\lambda_m^{\max}-\lambda_m^{\min})\cdot\sigma_{
 
 **Lean 门禁**：[`AntiCollapse/SecondOrder/CalibrationRefresh.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/CalibrationRefresh.lean)（namespace `CalibrationRefresh`，CR1 / CR1' / CR2a / CR2b / CR2），无 sorry / 无新增公理，lake build 全绿。
 
+#### 2.2.14.15 双份 M̄ 可行性审计：私有矩 + 跨模态共享矩（推导 + Lean 验证，否定结论）
+
+> **动机**：在保留每模态私有 $\bar M_m$ 的同时，额外维护一份全模态共享矩 $\bar M_{\text{shared}} = \mathrm{merge}(\bar M_{\text{image}}, \bar M_{\text{text}})$，以期获得（1）小 batch 统计稳定、（2）强制 $Z$ 公共边际、（3）捕获跨模态联合塌缩、（4）新模态迁移。本节只做数学推导与 Lean 可行性验证，**不实现代码**；若 Lean 给出否定结论，按 AGENTS.md 规则 3 停止实施。
+
+##### 2.2.14.15.1 形式化设定
+
+共享矩就是把两模态的充分统计量做 Chan 合并，标量（逐维度）核恰好是仓库已有的 [`pooled_var`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/CumulativeMemory.lean#L372-L373)：对维度 $j$，
+
+$$
+\sigma^2_{\text{shared}}
+= \frac{n_i\,\sigma^2_i + n_t\,\sigma^2_t}{n_i+n_t}
++ \frac{n_i n_t}{(n_i+n_t)^2}\,(\mu_i-\mu_t)^2
+= w_i\sigma^2_i + w_t\sigma^2_t + w_i w_t(\mu_i-\mu_t)^2,
+\qquad w_m=\frac{n_m}{n_i+n_t}.
+$$
+
+末项即全方差公式（law of total variance）的组间项，已由 [`AcBufferH.law_total_variance`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/ReadoutCollapse/AcBufferH.lean#L91-L92) / [`pooled_recovers_between`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/ReadoutCollapse/AcBufferH.lean#L195) 形式化，**不重复证明，直接引用**。健康判据沿用 VICReg 风格：目标 $\tau>0$，模态 $m$ 在维度 $j$ 健康 $\iff \sigma^2_{m,j}\ge\tau$；塌缩 $\iff \exists j,\ \sigma^2_{m,j}<\tau$。
+
+##### 2.2.14.15.2 命题 S1：私有健康时共享必然健康 ⇒ 共享无增量检测信息
+
+**命题 S1**（`s1_shared_healthy_if_private_healthy`）：若 $\sigma^2_i\ge\tau$ 且 $\sigma^2_t\ge\tau$，则 $\sigma^2_{\text{shared}}\ge\tau$。
+
+*证明（纯 $\mathbb R$ 代数）*：组间项 $w_i w_t(\mu_i-\mu_t)^2\ge0$，故
+$\sigma^2_{\text{shared}}\ge w_i\sigma^2_i+w_t\sigma^2_t\ge w_i\tau+w_t\tau=\tau$。$\blacksquare$
+
+**推论（好处 3 证伪）**：只要 per-modality 健康成立，共享健康自动成立——$\bar M_{\text{shared}}$ 对"塌缩与否"提供的信息**不超出**私有矩。用户期望的"图像和文本互相坍缩到一条线、各自 var 健康但跨模态结构退化"是**联合分布**性质（$\mathbb E[(z_i-\mu_i)(z_t-\mu_t)^\top]$ 或 CCA），不是混合边际矩能表达的。混合边际 $\sigma^2_{\text{shared}}$ 对这种模式**不可见**。
+
+##### 2.2.14.15.3 命题 S2：共享能掩盖塌缩 ⇒ 不可作健康判据 / 损失驱动器（核心否定）
+
+**命题 S2**（`s2_shared_masks_collapse`）：存在构型使**两模态完全塌缩**（$\sigma^2_i=\sigma^2_t=0<\tau$），但 $\sigma^2_{\text{shared}}\ge\tau$（共享报告健康）。
+
+*证明（构造性反例）*：取 $\tau>0$，$n_i=n_t=1$，两模态均为常数（$\sigma^2=0$），取 $\mu_i=2\sqrt\tau,\ \mu_t=0$。则
+$\sigma^2_{\text{shared}}=0+0+\tfrac12\cdot\tfrac12\cdot(2\sqrt\tau)^2=\tau\ge\tau$。两模态各自塌缩到常数，共享却达标。$\blacksquare$
+
+这是"两个点质量的混合看起来分散"的失败——与上一轮修掉的 **pad 稀释矩估计同一失败族**（同质/异质污染物让矩统计虚假健康）。
+
+##### 2.2.14.15.4 对四条好处的逐条裁决
+
+| 好处 | 裁决 | 依据 |
+|---|---|---|
+| 1. 小 batch 统计稳定 | **部分成立但对象错误**：$\sigma^2_{\text{shared}}$ 估计量方差更低（样本更多）为真，但它估的是**混合分布**，不是任一模态的真实边际——对 per-modality 反塌缩是错误目标。仅当把它当作与损失解耦的只读监测时，"更稳的监测信号"才有意义 | $\text{Var}(\hat\sigma^2)\propto 1/N$（经典统计，未形式化；不影响否定结论） |
+| 2. 强制 $Z$ 公共边际 | **证伪**：强制 $\sigma^2_{\text{shared}}\ge\tau$ 不蕴含 $\sigma^2_i,\sigma^2_t\ge\tau$（S2 反例：共享 $=\tau$ 而两者 $=0$）。共享边际正则化不能保证各模态健康，反而能掩盖它 | S2 |
+| 3. 捕获跨模态联合塌缩 | **证伪**：S1 表明共享健康被私有健康蕴含，健康区无增量信息；S2 表明塌缩区共享反而误报健康。跨模态联合塌缩需联合统计量（配对样本的跨模态协方差 / CCA），混合边际不可见 | S1 + S2 |
+| 4. 增量训练 / 新模态迁移 | **弱成立**：共享银行模态无关，可作新模态初始种子——属工程便利，非数学必要 | 工程判断，非命题 |
+
+##### 2.2.14.15.5 与命题 M5 的交互 + 可行性结论
+
+命题 M5（`m5_family_excludes_collapse`，§2.2.14.5）的塌缩排除保证依赖**逃逸损失由 per-modality 私有矩驱动**。把 $\bar M_{\text{shared}}$ 加入后：
+
+- 若 $\bar M_{\text{shared}}$ **驱动新增逃逸损失项**：S2 构型下该项损失 $=0$（共享健康）⇒ 不提供逃逸力 ⇒ **不加强**反塌缩保证；
+- 若 $\bar M_{\text{shared}}$ **替换或门控** per-modality 损失 / $\lambda_m$：S2 构型下塌缩被误判健康 ⇒ **破坏** M5 的塌缩排除保证，与 [§8.6](file:///home/simon-ma/JEPA/math.md#L4791) 模态饥饿风险同向。
+
+**可行性结论**：同时维护私有 $\bar M_m$ + 共享 $\bar M_{\text{shared}}$，作为**与损失解耦的只读监测仪**在数学上可行，但：(a) 不提供私有矩之外的塌缩检测信息（S1）；(b) 一旦参与损失或门控就会掩盖塌缩（S2）；(c) 四条好处中 2、3 被证伪，1 仅对错误目标成立，4 为弱工程便利。额外全秩 $C_{[d\times d]}$ 的显存与 DDP 合并复杂度无相应收益支撑。
+
+**按 AGENTS.md 规则 3（否定结论即停止）**：$\bar M_{\text{shared}}$ **不得**作为反塌缩损失驱动器或 $\lambda_m$ 门控信号落地。若确需跨模态联合塌缩监测，正确对象是**配对样本的跨模态协方差** $\Gamma=\mathbb E[(z_i-\mu_i)(z_t-\mu_t)^\top]$（其秩亏/对齐可检出"文本塌到图像流形"，即便边际健康）——这是独立对象，需另开推导 + Lean 门禁，不属于混合边际 $\bar M_{\text{shared}}$，本节不展开。
+
+##### 2.2.14.15.6 Lean 门禁
+
+| 命题 | 内容 | 依赖 | Lean 定理 | 状态 |
+|---|---|---|---|---|
+| **S1**（§2.2.14.15.2） | $\sigma^2_i\ge\tau\land\sigma^2_t\ge\tau\Rightarrow\sigma^2_{\text{shared}}\ge\tau$（共享无增量检测信息） | `pooled_var` 代数 | `SharedMemoryMasking.s1_shared_healthy_if_private_healthy` | ✅ 已证 |
+| **S2**（§2.2.14.15.3） | 存在构型：$\sigma^2_i=\sigma^2_t=0<\tau$ 但 $\sigma^2_{\text{shared}}\ge\tau$（共享掩盖塌缩） | `pooled_var` + `Real.sqrt` | `SharedMemoryMasking.s2_shared_masks_collapse` | ✅ 已证 |
+
+Lean 形式化文件：[`AntiCollapse/SecondOrder/SharedMemoryMasking.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/SharedMemoryMasking.lean)（namespace `SharedMemoryMasking`），无 sorry / 无新增公理，`lake build LeanMath.AntiCollapse.SecondOrder.SharedMemoryMasking` 构建通过。
+
+#### 2.2.14.16 小 batch 鲁棒重构：psi_var 接 M̄ / DINO centering EMA / readout_unif 缓冲 / 默认配置（推导 + Lean 验证，已落地）
+
+> **动机**：前几轮训练在小 batch（microbatch $B=2$、`grad_accum` 默认 1）下统一表现差。审计发现反塌缩统计量的估计口径不一致：token / align / h / pooled 四个空间已走 M̄（$B_{\text{eff}}=\text{grad\_accum}\cdot B$），但 **psi 输出 $Z^*$ 的方差正则（防线 3）仍在纯 per-microbatch 上算**；DINO centering 的每次更新用瞬时 $t.\text{mean}(0)$（仅 $B$ 样本）；`readout_unif` 无缓冲；且默认 `grad_accum=1` 使 M̄ 的 $B_{\text{eff}}$ 扩展完全未生效。本节给出四处改动的数学推导与 Lean 门禁，均不破坏 $Z$ 连续性、不引入语义量化瓶颈、保持 M5 塌缩排除。Lean 形式化文件：[`BatchRobustRefactor.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/BatchRobustRefactor.lean)（namespace `BatchRobustRefactor`），整项目 `lake build` 全绿。
+
+##### 2.2.14.16.1 改动 (A)：psi_var 接入 M̄（新增私有 space "psi"）
+
+当前 `psi_losses` 中 `var_i = variance_loss(img_star)` 直接对当前 microbatch 做 `x.var(dim=0)`（[losses.py](file:///home/simon-ma/JEPA/training/losses.py) 原 L380），与 token / align / h / pooled 四道防线（均 `memory_bank.observe` + `var_from_moments`）口径不一致。$B=2$ 时跨样本方差估计噪声极大，$\mathrm{relu}(1-\sigma)$ 的逃逸梯度方向随机抖动，防线 3 失效。
+
+**改动**：把 `img_star` / `txt_star` 也 `observe` 进 M̄（新增 space `"psi"`），用 `var_from_moments` 在 $B_{\text{eff}}$ 上估计。设历史窗口矩为 $(n_A,\mu_A,C_A)$（detach 常数）、当前 microbatch 为 $(n_B,\mu_B,C_B)$（承载梯度），Chan 合并给出并集矩。
+
+- **命题 A1（M1 实例化，等价性）**：合并矩的中心化 Gram 精确还原「历史 ∪ 当前」的并集 Gram（`m1_matrix_gram`），故 `var_from_moments`（逐维 $\mathrm{relu}(1-\sqrt{C_{jj}/n})$）在合并矩上 $\equiv$ `variance_loss` 在并集上直接计算。psi 与其余四空间走同一合并公式，不是新估计量。
+- **命题 A2（M2 实例化，梯度局部性）**：逃逸梯度只回传当前 microbatch（`m2_grad_wrt_mB2`，导数 $=2(\text{pooled\_var}-\tau)/(n_A+n_B)$，只含历史常数与当前聚合），历史原始样本不出现在导数中——不产生陈旧梯度回传。
+- **命题 A3（M3b 实例化，无陈旧掩盖）**：M̄ 的 ema 尺度是遗忘型 EMA（凸组合，`m3_stays_below`），陈旧高值不会被永久记住掩盖当前塌缩；包络 $c<\tau$ 时每步损失严格正（`m3b_no_stale_masking`）。
+- **命题 A4（M5 实例化，塌缩排除保持）**：psi 是第 5 个**私有**（per-modality / per-space）逃逸项，M5 的塌缩排除不变——任一空间 $\sigma=0\Rightarrow$ 联合逃逸损失 $>0$，正权重门控只改幅度不改零点（`m5_family_excludes_collapse`）。与 §2.2.14.15 否定结论不冲突：psi 是私有矩，不是共享矩。
+
+**前提核对**：$Z$ 保持连续（矩是统计量，不参与变量替换）；不引入语义量化瓶颈；反塌缩约束（M5）保持。✅
+
+##### 2.2.14.16.2 改动 (B)：DINO centering 改为「窗口池化均值 → 跨 step EMA」
+
+当前 `DINOHead.teacher_forward` 每 microbatch 用 $t.\text{mean}(0)$（仅 $B$ 样本）更新 centering，$B=2$ 时均值方差大。虽已有动量 0.9 跨 step 平滑，但每次喂入的仍是 $B$ 样本估计。
+
+**改动**：(1) 每 microbatch 把教师投影 $t$（detach）累积进窗口缓冲；(2) 每 optimizer step 末（梯度累积窗口完整后）用窗口池化均值 $\bar\mu_t$（在 $B_{\text{eff}}$ 上，Chan 合并 = 均匀并集均值）对 centering 做**一次** EMA 更新：
+$$c_{t+1}=m\,c_t+(1-m)\,\bar\mu_t,\qquad m\in[0,1),$$
+$m=0$ 退化为瞬时 centering（旧行为），$m=0.9$（默认 `dino_center_momentum`）跨 step 平滑。教师目标仍用**滞后一步**的 $c_t$（标准 DINO 行为）。
+
+- **命题 B1（互补等价）**：令 $\alpha=1-m$，则 $c_{t+1}=\alpha\bar\mu_t+(1-\alpha)c_t$，即 `EmaVarianceEstimator.ema α`。EMA 估计量的全部既有性质（闭式、初值消失、方差衰减）自动迁移。
+- **命题 B2（平稳偏差闭式）**：若每步 $\bar\mu_t\equiv\bar\mu$（平稳），则 $c_t-\bar\mu=m^t(c_0-\bar\mu)$——偏差按 $m^t$ 几何衰减。
+- **命题 B3（渐近无偏）**：$m\in[0,1)$ 时 $c_t\to\bar\mu$（`init_term_tendsto_zero`，$|m|<1$）。⇒ EMA centering 与「真值 $\bar\mu$ centering」的期望偏差 $\to0$。
+- **命题 B4（信号期望保持 ⇒ 塌缩不动点不变）**：DINO 教师目标依赖 $\mathbb E[t_c-c_t]$；平稳下 $\mathbb E[c_t]=\bar\mu+m^t(c_0-\bar\mu)\to\bar\mu$，故 $\mathbb E[t_c-c_t]\to\mathbb E[t_c]-\bar\mu$——与用真值 centering 的期望结构**相同**。centering EMA 只降噪声、不改目标期望 ⇒ DINO 塌缩不动点（依赖 $\mathbb E[\text{偏差}]=0$ 跨类）不变。
+- **命题 B5（稳态方差降低）**：权重平方和 $\to 1/(1-m^2)=1/((1-m)(1+m))$（`weight_sq_sum_tendsto`）；结合独立观测方差可加性，稳态 $\mathrm{Var}(c_t)\to\frac{1-m}{1+m}\mathrm{Var}(\bar\mu)<\mathrm{Var}(\bar\mu)$（$m\in(0,1)$）——centering 估计方差降到 $\frac{1-m}{1+m}$ 倍，小 batch 噪声被压。
+
+**前提核对**：centering 是教师目标的平移（连续），不改变 $Z$；$B_{\text{eff}}$ 池化是 M1 已验证的 Chan 合并；塌缩不动点保持（B4）。✅
+
+##### 2.2.14.16.3 改动 (C)：readout_unif 接入跨 microbatch 缓冲
+
+当前 `readout_unif` 直接对当前 microbatch 的 readout 做 `uniformity_loss`（无缓冲），$B=2$ 时仅一对、梯度方差极大；而 `align_unif` 已用 `_ac_buf_{i,t}$ 拼到 $B_{\text{eff}}$。
+
+**改动**：新增 `_ac_buf_readout_{i,t}`，把历史 readout（detach）与当前拼接，在 $B_{\text{eff}}$ 上算均匀性（与 `align_unif` 同语义）。
+
+- **命题 C1（缓冲保持逃逸）**：缓冲上 `unifLoss` 在「存在一对不同值」时严格 $<0$（逃逸）、全同时 $=0$（塌缩）（`unifLoss_nonconstant_neg`）。
+- **命题 C2（超集单调）**：当前 batch 非恒定 ⇒ 缓冲（超集）非恒定（非恒定在单射下逆向保持）。⇒ 拼接历史不会把非塌缩当前 batch 误判为塌缩（不掩盖逃逸）；若缓冲全同（历史与当前都塌缩），由 (A) 的 M5 方差项兜底。
+
+**前提核对**：均匀性是逐对距离的连续函数（保 $Z$ 连续，`unifLoss_continuous`），不引入量化；塌缩排除保持（`combined_excludes_collapse`）。✅
+
+##### 2.2.14.16.4 改动 (D)：默认配置切换（激活已验证机制，不新增命题）
+
+- **默认 `readout_pool = "attn"`**：均值池化把跨样本读出方差按 $1/N$（最坏 $1/N^2$）稀释，是结构性塌缩倾向（fresh-init readout_cos≈0.94）；而对抗它的逃逸项全在 batch 维估计，batch 越小逃逸信噪比越低。AttnPool（可学习 query + SDPA）从根上恢复读出方差，命题 A 已证保 $Z$ 连续、$[B,d]$ 契约不变（`ReadoutCollapse/AttentionPooling.lean`）。mean 是 attn 均匀权重的特例，向后兼容。
+- **默认 `grad_accum ≥ 4`**：M̄ 的 window 尺度每 optimizer step 重置（`_reset_ac_buffer`），$B_{\text{eff}}=\text{grad\_accum}\cdot B$。默认 1 时 window 恒只有当前 microbatch，M̄ 的 $B_{\text{eff}}$ 扩展完全未生效。提至 4 让 token / align / h / pooled / psi 全部反塌缩统计在 $B_{\text{eff}}$ 上估计。
+- **默认非零 `mbar_ema_fast_alpha` / `mbar_ema_slow_alpha`**：两者 =0 时 fast==slow、$\Delta_m\equiv0$，DS 双时间常数诊断（§2.2.14.3，`DualTimeScale` 已验证）完全未工作。设 fast=0.1 / slow=0.01 激活分布漂移自参照信号。
+
+##### 2.2.14.16.5 Lean 门禁表
+
+| 命题 | 内容 | 依赖 | Lean 定理 | 状态 |
+|---|---|---|---|---|
+| A1（§.1） | M̄ 合并矩还原并集 Gram（psi_var ≡ 并集方差） | `m1_matrix_gram` | `BatchRobustRefactor.a1_psi_mbar_recovers_union_gram` | ✅ 已证 |
+| A2（§.1） | psi_var 梯度只回传当前 microbatch | `m2_grad_wrt_mB2` | `a2_psi_var_grad_local` | ✅ 已证 |
+| A3（§.1） | ema 尺度无陈旧掩盖 | `m3b_no_stale_masking` | `a3_psi_ema_no_stale_masking` | ✅ 已证 |
+| A4（§.1） | 加 psi 后 M5 塌缩排除保持 | `m5_family_excludes_collapse` | `a4_psi_additive_preserves_collapse_exclusion` | ✅ 已证 |
+| B1（§.2） | centering EMA ≡ `ema(1-m)` | `EmaVarianceEstimator.ema` | `b1_eq_ema` | ✅ 已证 |
+| B2（§.2） | 平稳偏差 $c_t-\bar\mu=m^t(c_0-\bar\mu)$ | 归纳 + ring | `b2_stationary_bias` | ✅ 已证 |
+| B3（§.2） | $m\in[0,1)$ 时 $c_t\to\bar\mu$（渐近无偏） | `init_term_tendsto_zero` | `b3_asymptotically_unbiased` | ✅ 已证 |
+| B4（§.2） | $\lvert c_t-\bar\mu\rvert=\lvert m\rvert^t\lvert c_0-\bar\mu\rvert$（信号期望保持内核） | `abs_pow` / `abs_mul` | `b4_bias_abs_decays` | ✅ 已证 |
+| B5（§.2） | 权重平方和收敛 ⇒ 稳态方差降为 $\frac{1-m}{1+m}$ 倍 | `weight_sq_sum_tendsto` | `b5_weight_sq_sum_converges` | ✅ 已证 |
+| C1（§.3） | 缓冲上非恒定 ⇒ unifLoss<0（逃逸） | `unifLoss_nonconstant_neg` | `c1_buffer_uniformity_escape` | ✅ 已证 |
+| C2（§.3） | 超集嵌入保持非恒定（不掩盖逃逸） | 一阶逻辑 | `c2_superset_preserves_nonconst` | ✅ 已证 |
+
+**结论**：(A)(B)(C) 经 Lean 验证不破坏 $Z$ 连续性、不引入语义量化瓶颈、保持 M5 塌缩排除；(D) 激活已验证机制。按 AGENTS.md 门禁准予落地。
+
 #### 2.2.15 盲区审计：slow-feature collapse 与时间维条件信息塌缩（借鉴 H-JEPA 附录 L / Sobal 2022）
 
 **（Lean 形式化：`AntiCollapse/Temporal/TimeRepulsion.lean`，全部无 sorry / 无新增公理；与 §1.0 对照表一致。本节是**审计 + 推导 + 候选方向**，不含任何代码改动；落地前须通过本节门禁，否定即按 AGENTS.md 规则 3 停止。）**
@@ -2925,6 +3058,73 @@ $B$ 稳健性：$s_m$ 与 $\hat W$ 均沿序列维 $L$ 聚合（`std(dim=1)`）�
 
 **正确性修正（实现 ↔ 命题 C3 前提对齐，无命题变更）**：命题 C3 的投影上升用的 $R_m$ 是**真实**码率。但课程 §3.4.2 的 S1 休眠期（$t<\text{curriculum\_rho\_start}$）`RhoCompressor` 走 `active=False` 分支，返回 $b_t=0$ 占位（`encoder.py`），并非真实码率。若据此更新 $\lambda$，会把 $(0-R_m^\star)<0$ 的假信号灌入对偶上升，使 $\lambda_m$ 在 S1 单调被夹到 $0$，S2 开门后 C 失效（实测：$\lambda_I$ 从 $0.2$ 在 step 20 即被夹到 $0$）。修正：`losses.py` 的 $\lambda$ 更新加门控 `gates["rate"]>0`，仅在 $\rho$ 激活、$R_m$ 为真实码率时上升；S1 冻结 $\lambda_m$ 于初值。这使代码满足命题 C3 的前提（$R_m$ 真实），不改变任何命题或证明，curriculum 旁路（⇒ gate 恒 1）的冒烟仍全绿。
 
+## 2.12 共享/私有架构分解的最优性审计：薄接口 + 厚共享主干的推导与边界（推导 + Lean 验证）
+
+**动机。** 当前实现是「模态特化薄接口 + 全模态共享主干」：图像/文本前端（`patch_embed` / `nn.Embedding`）、各模态解码器、私有记忆 $\bar M_m$ 是每模态独有的；产生 $Z$ 的主干 $E$、潜空间 $Z$、算子 $\Psi$、Flow 速度场与 score 头是全模态共享的（[jepa.py](file:///home/simon-ma/JEPA/model/jepa.py) `share_trunk`、[encoder.py](file:///home/simon-ma/JEPA/model/encoder.py)、[config.py](file:///home/simon-ma/JEPA/model/config.py)）。§3.2 断言这是「正确形态」，并称「统一收益随深度递增」（原 L3085 附近）。用户指出：这个结构「是不是最好」似乎没有经过数学推导。本节审计——**在什么条件下「共享主干产 $Y$ + 私有接口产 $S_m$」是最优的？「越往深共享越好」是否成立？** 只做推导 + Lean 验证，不实现代码；否定 / 有条件结论按 AGENTS.md 规则 3 不落地代码变更。
+
+### 2.12.1 设定：共享因子 $Y$ 与私有残差 $S_m$
+
+沿用 §2.1 的 $Y$（跨模态共享语义因子，L365）。把世界状态 $W$ 对各模态观测的贡献显式拆成两部分：
+
+- $Y$：跨模态共享因子（模态无关，预测目标里的「世界」部分）；
+- $S_m$：模态 $m$ 的私有残差（模态 $m$ 特有、不被其它模态观测到的部分）。
+
+假设 $Y \perp S_m$ 且 $S_m \perp S_{m'}\ (m\ne m')$。各模态观测的渲染为 $x_m = h_m(Y, S_m)$（$h_m$ 是模态前端的物理翻译）。预测目标 $T$（JEPA 目标潜码 / 下一世界状态）一般同时依赖 $Y$ 与相关模态的 $S_m$：跨模态目标（图像↔文本硬对齐、世界状态）主要依赖 $Y$，同模态 JEPA 目标（预测该模态的未来片段）还依赖 $S_m$。
+
+### 2.12.2 预测信息分解
+
+对任意目标 $T$，当 $Y \perp S_m$，互信息分解为
+
+$$I(T; x_m) \;=\; I(T; Y) \;+\; I(T; S_m \mid Y).$$
+
+第一项 $I(T;Y)$ 是**可跨模态迁移**的信息（所有模态的 $x_m$ 都含 $Y$），由共享主干提取、一份参数服务所有模态（正迁移、降低样本复杂度）；第二项 $I(T;S_m\mid Y)$ 是**不可迁移**的私有信息（只有模态 $m$ 的 $x_m$ 含 $S_m$），只能由模态 $m$ 的私有接口提取。架构选择的本质：把有限表征容量 / 参数在「提取 $Y$（共享）」与「提取 $S_m$（私有）」之间如何分配。
+
+### 2.12.3 三种制度（regime）
+
+- **R1（目标只依赖 $Y$）：** $T \perp S_m \mid Y$，则 $I(T;S_m\mid Y)=0$。此时任何编码 $S_m$ 的容量都是冗余——最优（IB-极小 / Bayes 误差最小）编码器只需恢复 $Y$，**全共享**（去掉私有接口）达到相同预测误差且参数更少。⇒ 当前的「薄私有接口」在 R1 下**严格次优**（浪费容量）。
+- **R2（目标同时依赖 $Y$ 与 $S_m$）：** 两项都为正。最优编码器必须同时恢复 $Y$ 与 $S_m$；关键是把二者放进**独立通道**（共享产 $Y$、私有产 $S_m$），而非混进同一条表征（见 2.12.4 反例）。⇒ 「薄私有接口（$S_m$）+ 厚共享主干（$Y$）」在 R2 下**严格最优**（命题 D，Lean 已证）。
+- **R3（无共享因子 / $Y$ 不可辨识）：** 若数据实际不存在可恢复的公共 $Y$（A1 经验前提不成立，L361），共享主干学到的是各模态私有残差的混合，跨模态对齐退化为负迁移；**全私有**最优。⇒ A1 不是无害假设，是整个共享架构的可行性前提。
+
+### 2.12.4 核心命题 D：分解严格支配两个极端（Lean 已证）
+
+用线性-高斯最小模型给出构造性支配证明。设 $Y,S$ 零均值独立，$\sigma_Y^2>0,\ \sigma_S^2>0$，模态观测 $x=Y+S$。两个目标：
+
+- 跨模态目标 $T_\times = Y$（预测另一模态 / 世界共享状态，只用 $Y$）；
+- 同模态目标 $T_= = Y+S$（JEPA 同模态预测目标，用 $Y+S$）。
+
+比较三种架构对联合目标 $\mathrm{MSE}_\times + \mathrm{MSE}_=$ 的 LMMSE 残差：
+
+| 架构 | 表征 | $\mathrm{MSE}_\times$（预测 $Y$） | $\mathrm{MSE}_=$（预测 $Y+S$） | 联合 |
+|---|---|---|---|---|
+| 全共享（只产 $Y$，丢 $S$） | $\hat Y$ | $0$ | $\sigma_S^2>0$ | $\sigma_S^2$ |
+| 全混合（共享产 $Y+S$） | $Y+S$ | $\dfrac{\sigma_Y^2\sigma_S^2}{\sigma_Y^2+\sigma_S^2}>0$ | $0$ | 同上正数 |
+| **分解**（共享产 $Y$、私有产 $S$） | $(\hat Y,\hat S)$ | $0$ | $0$ | $\mathbf{0}$ |
+
+⇒ 分解架构联合误差严格小于两个极端（命题 D，`SharedPrivateSplit.split_dominates_both_extremes`，Lean 已证无 sorry）。其代数核是 LMMSE 残差公式：从表征 $r=\alpha Y+\beta S$ 预测 $Y$ 的残差为
+
+$$\mathrm{Var}\!\big(Y-\hat Y\big) \;=\; \frac{\sigma_Y^2\,\sigma_S^2\,\beta^2}{\alpha^2\sigma_Y^2+\beta^2\sigma_S^2},$$
+
+仅当 $\beta=0$（$S$ 不混入共享通道）时为 $0$，否则严格为正——私有残差一旦混进共享表征，就成为跨模态预测 $Y$ 的噪声。
+
+**推论（否定「统一收益随深度递增」）：** 命题 D 同时给出「深度共享单调更优」的反例——把私有残差 $S$ 推进共享通道（= 共享更深、私有更薄），$\mathrm{MSE}_\times$ 从 $0$ 升到正数（$S$ 污染 $Y$ 的跨模态使用）。**存在 witness 使「更深共享」严格更差**（`SharedPrivateSplit.deeper_sharing_can_hurt`，取 $\sigma_Y^2=\sigma_S^2=1$ 时混合残差 $=1/2>0$）。故 §3.2 的「统一收益随深度递增」不是普遍成立，应改为：**存在最优分解深度，把 $Y$ 留在共享、$S_m$ 留在私有；越过该点继续共享会损害跨模态迁移。**
+
+### 2.12.5 与当前实现的对照 + 可行性结论
+
+- 当前实现的 $Z$ 是共享主干对各模态 $x_m$ 的输出，**实际上混合了 $Y$ 与 $S_m$**（$z_{\text{img}}$ 含该图像的私有内容 $S_{\text{img}}$，不只是 $Y$）；跨模态硬对齐把 $z_{\text{img}}/z_{\text{txt}}$ 拉向共同 $Y$，但未在结构上把 $S_m$ 隔离出共享通道。按命题 D，若能干净辨识 $Y$，把 $Z$ 显式拆成（$Y$ 共享、$S_m$ 私有）两条通道**可严格降低跨模态预测误差**——这是一个候选改进。
+- **但**该改进严格依赖 A1（$Y$ 可辨识）。A1 至今是经验前提（L361），未被跨模态检索 / InfoNCE 检验证实；若 $Y$ 不可干净辨识，硬拆通道会失败甚至更差。按 AGENTS.md 规则 3，**在 A1 被实证检验之前不落地该结构改动**；本节只确立「若 A1 成立则分解严格占优」的数学凭据，候选改进留待 A1 检验通过后的独立门禁周期（届时须另起推导 + Lean + 三档伸缩 / 小 batch 评估）。
+- 当前「薄接口 + 厚共享主干」的**定性选择是有依据的**：本仓库目标同时含跨模态 $Y$ 与同模态 $S_m$（落在 R2），命题 D 证分解在此制度下最优。但 §3.2 把它表述为无条件「正确形态」+「随深度递增收益」是**过强断言**，已由命题 D 修正为有条件最优。
+- 与既有契约无冲突：不改 §2.6（$Z$ 连续）、不改损失 / M5 反塌缩、不引入语义量化瓶颈；候选改进仅是编码器表征通道的组织优化，三档同构、GPU 友善（只是拆分 readout / 投影，无新算子）。
+
+### 2.12.6 Lean 门禁表
+
+| 命题 | 内容 | Lean 定理 | 状态 |
+|---|---|---|---|
+| **D**（§2.12.4） | 分解架构联合误差严格小于全共享 / 全混合两个极端 | `SharedPrivateSplit.split_dominates_both_extremes` | ✅ 已证 |
+| **¬深度单调**（§2.12.4） | $\exists$ witness 使更深共享（$S$ 混入共享通道）的跨模态误差严格更大 | `SharedPrivateSplit.deeper_sharing_can_hurt` | ✅ 已证 |
+| **R1 冗余**（§2.12.3） | 跨模态目标 $\perp S\mid Y$ 时，私有残差混入共享表征只会增大预测残差（$\beta\ne0\Rightarrow$ 残差 $>0$） | `SharedPrivateSplit.private_residual_increases_cross_modal_mse` | ✅ 已证 |
+
+Lean 形式化文件：[`Encoder/SharedPrivateSplit.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/Encoder/SharedPrivateSplit.lean)（namespace `SharedPrivateSplit`），无 sorry / 无新增公理，纯 ℝ 代数，`lake build LeanMath.Encoder.SharedPrivateSplit` 构建通过。
+
 ---
 
 ## 3. 阶段二 · 对齐与推理：表征空间的统一与计算
@@ -2949,7 +3149,7 @@ A\xrightarrow{E^A} Z \xrightarrow{R_A} \hat A.$$
 - **信号拓扑不同**：语音是 1D 高采样波形、图像是 2D 网格、视频是 3D 时空、文字是离散 token，最前端/末端必须模态特化；
 - **损失机制不同**（§2.7 通道谱系）：连续通道（图像/视频 VAE）靠分辨率可逼近无损，离散通道（文字 $g$、语音 RVQ）靠基数撞地板 $D^\star$——这是 A2/A3 不对称（$H(T\mid Z)=0$ 而 $H(Z\mid I)\to0$）的固有后果，统一 encoder 抹不平，前端 codec 的目标函数也无法共用。
 
-因此"一套"的正确形态是**薄接口 + 厚共享主干**：物理信号层与 token/patch 序列层模态特化（薄），$Z$ 与语义层（$P_\phi,v_\psi,\Psi,K$）全模态共享（厚）。统一收益随深度递增——越靠近 $Z$ 共享度越高（图像/视频 decoder 的卷积上采样可共享，各模态 encoder 的 transformer 后段可共享），最前端/末端只是薄薄的"物理翻译层"。
+因此"一套"的正确形态是**薄接口 + 厚共享主干**：物理信号层与 token/patch 序列层模态特化（薄），$Z$ 与语义层（$P_\phi,v_\psi,\Psi,K$）全模态共享（厚）。共享度随深度提高的趋势存在**最优分解深度，而非单调**：把私有残差 $S_m$ 推进共享通道（共享过深）会损害跨模态迁移，推导与反例见 §2.12 命题 D——越靠近 $Z$ 共享度越高（图像/视频 decoder 的卷积上采样可共享，各模态 encoder 的 transformer 后段可共享），最前端/末端只是薄薄的"物理翻译层"。
 
 一句话：**统一发生在 $Z$ 这一层，不是信号这一层**。每个模态保留薄物理编译器/解释器，$Z$ 之上的预测/生成/指令/闭环用同一套参数。这也是多模态大模型（各模态 tokenizer + 投影对齐到共享 LLM）的泛化，区别在于本框架主张硬对齐而非软对齐。
 

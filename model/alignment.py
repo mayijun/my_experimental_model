@@ -80,6 +80,9 @@ class DINOHead(nn.Module):
         for p in self.teacher.parameters():
             p.requires_grad_(False)
         self.register_buffer("center", torch.zeros(proj_dim))
+        # §2.2.14.16.2 (B)：当前 optimizer step 窗口内的教师投影缓冲（detach），由每 step 末
+        # flush_center() 池化为 B_eff 均值后喂给 centering EMA；window 外不更新 center。
+        self._center_buf: list = []
 
     def forward(self, z):
         return self.student(z)
@@ -91,8 +94,24 @@ class DINOHead(nn.Module):
     @torch.no_grad()
     def teacher_forward(self, z):
         t = self.teacher(z)
-        self.center = self.center_momentum * self.center + (1.0 - self.center_momentum) * t.mean(dim=0)
+        # §2.2.14.16.2 (B)：centering 改为「窗口池化均值 → 跨 step EMA」。每 microbatch 只把
+        # 教师投影（detach）累积进窗口缓冲，不在此更新 center；教师目标用滞后一步的当前
+        # center（标准 DINO 行为）。窗口池化均值由每 optimizer step 末 flush_center() 喂给 EMA。
+        self._center_buf.append(t.detach())
         return t - self.center
+
+    @torch.no_grad()
+    def flush_center(self):
+        """每 optimizer step 末调用一次：用本窗口（grad_accum 个 microbatch）教师投影的
+        池化均值 μ̄（B_eff 上）对 centering 做一次 EMA 更新，然后清空缓冲。m=center_momentum。
+        m=0 退化为瞬时 centering（取本窗口均值）。与旧「每 microbatch 用 B 样本均值更新」
+        相比：喂入 EMA 的是 B_eff 均值，估计方差降到 (1−m)/(1+m) 倍（math.md §2.2.14.16.2 B5）。"""
+        if not self._center_buf:
+            return
+        mu_bar = torch.cat(self._center_buf, dim=0).mean(dim=0)
+        m = self.center_momentum
+        self.center = m * self.center + (1.0 - m) * mu_bar
+        self._center_buf.clear()
 
     @torch.no_grad()
     def update_target(self, decay=None):

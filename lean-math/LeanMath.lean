@@ -24,6 +24,8 @@ import LeanMath.AntiCollapse.SecondOrder.Uniformity
 import LeanMath.AntiCollapse.SecondOrder.LowVarianceEquilibrium
 import LeanMath.AntiCollapse.SecondOrder.EmaVarianceEstimator
 import LeanMath.AntiCollapse.SecondOrder.CumulativeMemory
+import LeanMath.AntiCollapse.SecondOrder.SharedMemoryMasking
+import LeanMath.AntiCollapse.SecondOrder.BatchRobustRefactor
 import LeanMath.AntiCollapse.SecondOrder.AllOrdersMoment
 import LeanMath.AntiCollapse.SecondOrder.DualTimeScale
 import LeanMath.AntiCollapse.SecondOrder.AsymmetricEscapeWeighting
@@ -53,6 +55,7 @@ import LeanMath.Encoder.LoopedEncoder
 import LeanMath.Encoder.RhoCompress
 import LeanMath.Encoder.ModalityAlignment
 import LeanMath.Encoder.InferenceCompress
+import LeanMath.Encoder.SharedPrivateSplit
 
 -- 阶段二·对齐与推理 / 算子谱系
 import LeanMath.Reasoning.Affine

@@ -165,23 +165,29 @@ class MultimodalJEPA(nn.Module):
         #    _ac_buf_{i,t}：对齐投影向量，供 align uniformity（两两排斥）在 B_eff 上估计；
         #    _ac_buf_tok_{i,t}：摊平 token [B, N*d]，供 token_rank IPR 的样本 Gram [B_eff,B_eff]
         #      估计（特征 Gram 维度 N*d 过大，无法存 [N*d,N*d] 矩，只能存向量）。
+        #    _ac_buf_readout_{i,t}：归一化 readout 向量，供 readout_unif 在 B_eff 上估计（§2.2.14.16.3）。
         self._ac_buf_i: list = []
         self._ac_buf_t: list = []
         self._ac_buf_tok_i: list = []
         self._ac_buf_tok_t: list = []
+        self._ac_buf_readout_i: list = []
+        self._ac_buf_readout_t: list = []
 
     def _reset_ac_buffer(self):
         """清空跨 microbatch 的反塌缩统计窗口（每个 optimizer step 开始时调用）。
 
-        重置 M̄ 的 window 尺度矩（align/token/pooled/h 各空间），以及保留的向量缓冲
-        （_ac_buf_{i,t} 供 align uniformity、_ac_buf_tok_{i,t} 供 token IPR）：三者同窗口、
-        同语义，B_eff = 窗口内累计样本数。ema / calib 尺度跨 step 持久，不在此重置。
+        重置 M̄ 的 window 尺度矩（align/token/pooled/h/psi 各空间），以及保留的向量缓冲
+        （_ac_buf_{i,t} 供 align uniformity、_ac_buf_tok_{i,t} 供 token IPR、
+        _ac_buf_readout_{i,t} 供 readout_unif）：四者同窗口、同语义，B_eff = 窗口内累计样本数。
+        ema / calib 尺度跨 step 持久，不在此重置。
         """
         self.memory_bank.reset_window()
         self._ac_buf_i = []
         self._ac_buf_t = []
         self._ac_buf_tok_i = []
         self._ac_buf_tok_t = []
+        self._ac_buf_readout_i = []
+        self._ac_buf_readout_t = []
 
     def forward(self, img, txt, pad_id=None, mask_id=None, step=None, total_steps=None, mode="pretrain"):
         """训练前向。mode="pretrain"：编码→对齐/推理→解码（§2-§5）；

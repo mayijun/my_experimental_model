@@ -318,6 +318,11 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         optimizer.step()
         apply_pac_schedule(optimizer, step, steps, cfg)
         update_target(raw, cfg.ema_decay)
+        # §2.2.14.16.2 (B)：DINO centering 用本窗口（grad_accum 个 microbatch）教师投影的
+        # 池化均值做一次 EMA 更新（仅 dino/dinov3 有此头；byol/infonce 无，hasattr 判空）。
+        _align = getattr(raw, "align", None)
+        if _align is not None and hasattr(_align, "flush_center"):
+            _align.flush_center()
         step_time = time.time() - t0
 
         if writer is not None:
@@ -491,9 +496,11 @@ def main():
     parser.add_argument("--attn-layers", type=int, default=None)
     # 读出池化（§2.2.8.1.2 命题 A）+ h 反塌缩有效 batch 统计（§2.2.8 实现补强第 5 条 命题 B）
     parser.add_argument("--readout-pool", choices=["mean", "attn"], default=None,
-                        help="全局读出池化：mean（默认）/ attn（可学习 query + SDPA，恢复读出方差）")
+                        help="全局读出池化：attn（默认，§2.2.14.16.4）/ mean（attn 均匀权重特例）")
     parser.add_argument("--psi-h-ac-buffer", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="h 反塌缩统计跨 grad_accum microbatch 合并（默认开启；传 0 退回 per-microbatch 单因子对照）")
+    parser.add_argument("--psi-var-ac-buffer", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="psi 输出 Z* 方差正则（防线 3）接入 M̄（默认开启；传 0 退回 per-microbatch variance_loss 单因子对照）")
     # 图像前端（§2.2.7）：patch（单层卷积）/ siglip2（LLaDA-V 前端：SigLIP-2 + MLP）
     parser.add_argument("--image-frontend", choices=["patch", "siglip2"], default=None)
     parser.add_argument("--siglip2-model", type=str, default=None)
@@ -505,8 +512,8 @@ def main():
     parser.add_argument("--optim", choices=["adamw", "adafactor", "adamw8bit"], default="adamw8bit")
     parser.add_argument("--max-grad-norm", type=float, default=0.0,
                         help="梯度裁剪阈值（0=不裁剪，仍记录 grad_norm 供诊断爆炸/消失；>0 时裁剪到该范数）")
-    parser.add_argument("--grad-accum", type=int, default=1,
-                        help="梯度累积步数（>1 等效增大有效 batch：micro-batch=batch-size，每 grad-accum 个 micro-batch 累加梯度后 step）")
+    parser.add_argument("--grad-accum", type=int, default=4,
+                        help="梯度累积步数（>1 等效增大有效 batch：micro-batch=batch-size，每 grad-accum 个 micro-batch 累加梯度后 step）。默认 4（§2.2.14.16.4）：让 M̄ window / 向量缓冲的 B_eff 扩展生效，小 batch 下反塌缩统计稳定")
     # 对齐方法（§3.4）：infonce / byol / dino / dinov3（默认：DINO centering + Gram-anchoring）
     parser.add_argument("--alignment-method", choices=["infonce", "byol", "dino", "dinov3"], default=None)
     # 对齐归一化解耦（§2.2.8.2 路径 b / 定理 4）：对齐损失前 L2 归一化，使 align 只看方向不看幅度，
@@ -553,6 +560,8 @@ def main():
     parser.add_argument("--psi-pooled-cov-weight", type=float, default=None)  # 命题 D 修复 1：归一化前 pooled 协方差
     parser.add_argument("--token-rank-weight", type=float, default=None)       # 命题 D 修复 2：token IPR 正则
     parser.add_argument("--readout-unif-weight", type=float, default=None)     # §2.2.8 修复：归一化 readout 均匀性（命中 readout_cos_img，默认 0 关闭）
+    parser.add_argument("--readout-unif-ac-buffer", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="readout_unif 跨 grad_accum microbatch 拼接（默认开启；传 0 退回 per-microbatch 单因子对照）")
     parser.add_argument("--pair-readout-align-weight", type=float, default=None)  # 命题 C：readout 空间配对跨模态对齐（治 cross_cos_sim→0，默认 0 关闭）
     parser.add_argument("--psi-nontriv-weight", type=float, default=None) # 防线 5：轨迹非平凡性惩罚
     parser.add_argument("--psi-nontriv-eps", type=float, default=None)    # 防线 5：首步位移下界阈值
@@ -695,8 +704,10 @@ def main():
         psi_pooled_cov_weight=args.psi_pooled_cov_weight,
         token_rank_weight=args.token_rank_weight,
         readout_unif_weight=args.readout_unif_weight,
+        readout_unif_ac_buffer=args.readout_unif_ac_buffer,
         pair_readout_align_weight=args.pair_readout_align_weight,
         psi_h_ac_buffer=args.psi_h_ac_buffer,
+        psi_var_ac_buffer=args.psi_var_ac_buffer,
         psi_nontriv_weight=args.psi_nontriv_weight,
         psi_nontriv_eps=args.psi_nontriv_eps,
         flow_enabled=args.flow,
