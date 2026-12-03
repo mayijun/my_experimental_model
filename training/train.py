@@ -56,7 +56,9 @@ class StationarityTracker:
 
     def update(self, centroid) -> None:
         if isinstance(centroid, torch.Tensor):
-            centroid = centroid.detach().cpu().numpy()
+            # .float() 先转 fp32：bf16 autocast 下 centroid 为 BFloat16，
+            # torch 不支持 .numpy() 直接转 bf16（TypeError: unsupported ScalarType BFloat16）。
+            centroid = centroid.detach().float().cpu().numpy()
         self._buf.append(np.asarray(centroid, dtype=np.float32))
 
     def drift(self):
@@ -850,6 +852,20 @@ def main():
             cfg.readout_unif_weight = args.readout_unif_weight
         if args.pair_readout_align_weight is not None:
             cfg.pair_readout_align_weight = args.pair_readout_align_weight
+        # —— 对照实验 allowlist：以下均为纯损失标量 / 布尔开关，不影响权重形状，resume 时允许 CLI 覆盖 ——
+        # align_normalize（L2 归一化解耦，math.md §2.2.8.2 路径 b）：旧 ckpt 里为 True，对照需可关
+        if args.align_normalize is not None:
+            cfg.align_normalize = bool(args.align_normalize)
+        # 反塌缩逃逸损失（math.md §2.2.8.3）：旧 ckpt 里 weight=0，对照需可开
+        if args.escape_loss_weight is not None:
+            cfg.escape_loss_weight = args.escape_loss_weight
+        if args.escape_loss_tau is not None:
+            cfg.escape_loss_tau = args.escape_loss_tau
+        # M̄ Δ 合成门控（math.md §3.7）：默认关，对照可开
+        if args.curriculum_use_mbar_delta is not None:
+            cfg.curriculum_use_mbar_delta = bool(args.curriculum_use_mbar_delta)
+        if args.curriculum_mbar_delta_eps is not None:
+            cfg.curriculum_mbar_delta_eps = args.curriculum_mbar_delta_eps
     assert cfg.width % cfg.heads == 0, f"主干宽度 ({cfg.width}) 必须能被 heads ({cfg.heads}) 整除"
     assert cfg.image_size % cfg.vision_patch == 0, "image_size 必须能被前端 patch 边长整除"
 
@@ -957,7 +973,12 @@ def main():
     # —— 优化器：统一在 main 创建（PAC 参数分组）；resume 时恢复 optimizer 状态（moment 等）——
     optimizer = make_optimizer(_unwrap(model), args.lr, args.optim)
     if resume_blob is not None and resume_blob.get("optimizer") is not None:
-        optimizer.load_state_dict(resume_blob["optimizer"])
+        _opt = resume_blob["optimizer"]
+        # ckpt 以 save_dtype=bf16 落盘时，optimizer 的浮点 moment（absmax/qmap/exp_avg* 等）
+        # 被降到 bf16；bitsandbytes 8-bit 内部以 fp32 维护这些反量化关键量，load 前必须
+        # 转回 fp32，否则反量化出 inf/nan，optimizer.step() 把权重更新为 NaN（首步后全崩）。
+        _opt = _cast_floating(_opt, torch.float32)
+        optimizer.load_state_dict(_opt)
 
     train(model, batch_fn, pad_id, mask_id, device, args.steps, args.lr, optim=args.optim,
           rank=rank, writer=writer, optimizer=optimizer, start_step=start_step,

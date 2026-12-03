@@ -687,6 +687,8 @@ def run_train(args, manifest_path, ckpt, logdir):
     for _k, _v in [
         ("--align-ema-weight", args.align_ema_weight),
         ("--align-ema-alpha", args.align_ema_alpha),
+        ("--escape-loss-weight", args.escape_loss_weight),
+        ("--escape-loss-tau", args.escape_loss_tau),
     ]:
         if _v is not None:
             argv += [_k, str(_v)]
@@ -812,6 +814,11 @@ def parse_args():
     # 小 batch 瞬时方差在 σ≈0 处逃逸梯度消失（math.md §2.2.8）时开启，跨 step 平滑保住梯度
     p.add_argument("--align-ema-weight", type=float, default=None)
     p.add_argument("--align-ema-alpha", type=float, default=None)
+    # —— 反塌缩逃逸损失（math.md §2.2.8.3，Lean 已证 G'(0)≠0 + 健康点零贡献）——
+    p.add_argument("--escape-loss-weight", type=float, default=None,
+                   help="L_esc 权重 w_esc（默认 None→cfg 默认 0=关，逐字等价旧行为；对照实验开 0.5）")
+    p.add_argument("--escape-loss-tau", type=float, default=None,
+                   help="L_esc 健康阈值 τ（默认 None→cfg 默认 1.0；σ_j≥τ 判健康、损失恒 0）")
     return p.parse_args()
 
 

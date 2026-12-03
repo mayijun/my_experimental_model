@@ -613,6 +613,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     align_unif = torch.zeros((), device=device)
     align_ema_var = torch.zeros((), device=device)
     escape_loss = torch.zeros((), device=device)  # L_esc（math.md §2.2.8.3）；weight==0 时保持 0，逐字等价旧行为
+    # None-safe：旧 ckpt resume 时 cfg 里这些字段可能为 None（训练时尚未生效），统一回落到默认 → P_esc.3 旁路。
+    _esc_w = float(getattr(cfg, "escape_loss_weight", 0.0) or 0.0)
     if model.align is not None or cfg.alignment_method == "infonce":
         align_rep_i = model.embed(img_cls)
         align_rep_t = model.embed(txt_cls)
@@ -633,8 +635,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         # σ_j 取自 align 空间 M̄ B_eff 矩（与 align_var/gauss 同口径，std_from_moments）；
         # 放进 adapt_avg 集合 → 复用 Adapt-M5 λ_m onset 门控（adapt 关闭时 λ≡1，P_esc.3）。
         # escape_loss_weight==0 时整分支不计算（escape_loss 保持 0，逐字等价旧行为，TR-7.1）。
-        if float(getattr(cfg, "escape_loss_weight", 0.0)) > 0.0:
-            tau = float(getattr(cfg, "escape_loss_tau", 1.0))
+        if _esc_w > 0.0:
+            tau = float(getattr(cfg, "escape_loss_tau", 1.0) or 1.0)
             std_i = std_from_moments(n_i, C_i)
             std_t = std_from_moments(n_t, C_t)
             # B=1 (n<2) 单样本无方差信号 → 安全旁路 0（math.md B=1 边界）；n≥2 或 AC buffer 合并后生效。
@@ -819,7 +821,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + cfg.align_var_weight * align_var
         + cfg.align_cov_weight * align_cov
         + cfg.align_gauss_weight * align_gauss
-        + cfg.escape_loss_weight * escape_loss
+        + _esc_w * escape_loss
         + cfg.align_ema_weight * align_ema_var
         + cfg.uniformity_weight * align_unif
         + cfg.readout_unif_weight * readout_unif
