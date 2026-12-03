@@ -12,20 +12,23 @@
   路径 B（DEQ 隐式微分，式 25/26，未实现）：只关心不动点时只存 Z*、O(1) 内存，
     解伴随线性不动点 g^(k+1) = Jᵀ g^(k) + ∇ℓ。留作大规模 GPU 优化。
 
-对角 A_h 的「更好方案」（未采用，记录）：常数/时变对角系数都可用 cumprod/cumsum
-  闭式 Z_t = P_t ⊙ (Z_0 + Q_t)，P_t=cumprod(a_t)、Q_t=cumsum(b_t/P_t)，比手写
-  Hillis-Steele 更简单且走 CUDA 优化内核；中/大档 GPU 再换 mamba_ssm.selective_scan
-  或 fla（Triton，放 pyproject 可选 extra）。当前先复用 psco.py 已验证的
-  associative_scan（保真、低风险、且是通用非对角情形的正确性参考）。
+对角 A_h 的扫描内核（已采用，model/scan.py）：把渐近段的对角线性递推
+  Z_t=a_h⊙Z_{t-1}+b_h 交给多后端分发 diagonal_scan——有 CUDA 时走 fla
+  （fused_recurrent_hgrn，Triton）或 mamba_ssm.selective_scan（A=-1/Δ=-log a
+  编码精确还原），无 CUDA / 无依赖时回退 psco.associative_scan（手写
+  Hillis-Steele，正确性参考）。三者数学等价（lean-math Reasoning/Affine.lean
+  已证递推=前缀扫描），谱夹层与 Z 连续性契约不变；fla/mamba 为 pyproject 可选
+  extra，第 1 档 CPU 冒烟不依赖。
 
-依赖 psco.py 的纯函数（make_contractive_a / associative_scan / fixed_point）。
+依赖 psco.py 的纯函数（make_contractive_a / fixed_point）+ scan.py 的 diagonal_scan。
 """
 
 import torch
 import torch.nn as nn
 
 from .encoder import AttnPool
-from .psco import make_contractive_a, associative_scan, fixed_point
+from .psco import make_contractive_a, fixed_point
+from .scan import diagonal_scan
 
 
 class PsiLayer(nn.Module):
@@ -37,7 +40,7 @@ class PsiLayer(nn.Module):
     """
 
     def __init__(self, dim, transient_steps=2, scan_steps=16, delta=0.05, gamma=0.10, residual="none",
-                 readout_pool="mean"):
+                 readout_pool="mean", scan_backend="auto"):
         super().__init__()
         self.dim = dim
         # 命题 A（§2.2.8.1.2）：h=H(Z) 的池化默认 mean；readout_pool="attn" 时换可学习 query
@@ -47,6 +50,7 @@ class PsiLayer(nn.Module):
         self.scan_steps = scan_steps             # 渐近段并行扫描步数 N
         self.delta = delta                       # 谱夹层下界 δ
         self.gamma = gamma                       # 谱夹层上界 (1-γ)
+        self.scan_backend = scan_backend         # 渐近段扫描内核：auto/fla/mamba/torch（model/scan.py）
 
         # h = H(Z)：从 Z 推断隐含模式（池化 + 两层 MLP）
         self.h_proj = nn.Sequential(
@@ -122,23 +126,27 @@ class PsiLayer(nn.Module):
         return (g.unsqueeze(1) * inc).norm(dim=-1).mean()  # [B,L]→标量（‖z_1−z_0‖ 均值）
 
     def asymptotic(self, z, a_h, b_h):
-        """渐近段：N 步线性骨架 Z'=a_h⊙Z+b_h 的并行扫描（O(log N)），返回 (Z*, 深度)。"""
+        """渐近段：N 步线性骨架 Z'=a_h⊙Z+b_h 的并行扫描（O(log N)），返回 Z*。
+
+        内核由 self.scan_backend 选择（model/scan.diagonal_scan）：auto/fla/mamba/torch，
+        无 CUDA 或依赖缺失时自动回退 torch，三者数值等价（扫描前已施加谱夹层）。
+        """
         B, L, d = z.shape
         zf = z.reshape(B * L, d)
         af = a_h.unsqueeze(1).expand(B, L, d).reshape(B * L, d)
         bf = b_h.unsqueeze(1).expand(B, L, d).reshape(B * L, d)
         aN = af.unsqueeze(0).expand(self.scan_steps, -1, -1)   # [N, B*L, d] 常数系数
         bN = bf.unsqueeze(0).expand(self.scan_steps, -1, -1)
-        aP, bP, depth = associative_scan(aN, bN)
+        aP, bP = diagonal_scan(aN, bN, backend=self.scan_backend)
         zstar = aP[-1] * zf + bP[-1]                           # a^N Z0 + Σ a^j b
-        return zstar.reshape(B, L, d), depth
+        return zstar.reshape(B, L, d)
 
     def forward(self, z):
         """z: [B, L, d] → Z*: [B, L, d]（不动点近似）。"""
         h = self.infer_h(z)                  # 隐含模式（输入一次性推断）
         a_h, b_h, g = self.linear_coeffs(h)
         z = self.transient(z, a_h, b_h, g)   # 瞬态 m 步
-        zstar, _ = self.asymptotic(z, a_h, b_h)
+        zstar = self.asymptotic(z, a_h, b_h)
         return zstar
 
 

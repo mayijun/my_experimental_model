@@ -144,7 +144,7 @@ class MultimodalJEPA(nn.Module):
         self.psi_layer = (
             PsiLayer(cfg.dim, cfg.psi_transient_steps, cfg.psi_scan_steps,
                      cfg.psi_delta, cfg.psi_gamma, cfg.psi_residual,
-                     readout_pool=cfg.readout_pool)
+                     readout_pool=cfg.readout_pool, scan_backend=cfg.scan_backend)
             if cfg.psi_enabled else None
         )
 

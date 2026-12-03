@@ -194,8 +194,13 @@ def spectral_from_moments(n, C, kind="gauss", eps=1e-6):
         return zero
     cov = C / denom
     cov = 0.5 * (cov + cov.t())                       # 对称化，消除数值误差
-    eye = torch.eye(d, device=cov.device, dtype=cov.dtype)
-    eigs = torch.linalg.eigvalsh(cov + eps * eye)     # [d]，升序；λ≥ε>0
+    in_dtype = cov.dtype
+    # CUDA 未实现 bf16/fp16 的 linalg_eigh kernel（NotImplementedError: linalg_eigh_cuda）：
+    # eigh 前强制 fp32（align 维 d≤1024，单次 eigh 开销可忽略），结果转回原 dtype。
+    # 数学契约不变（仅数值精度提升），M2 梯度局部性仍成立：梯度经 to(in_dtype) 回传 cov_f→cov。
+    cov_f = cov.float() if cov.dtype in (torch.bfloat16, torch.float16) else cov
+    eye = torch.eye(d, device=cov.device, dtype=cov_f.dtype)
+    eigs = torch.linalg.eigvalsh(cov_f + eps * eye).to(in_dtype)  # [d]，升序；λ≥ε>0
     if kind == "gauss":
         pen = (eigs - 1.0) ** 2
     elif kind == "bures":

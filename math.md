@@ -1547,6 +1547,144 @@ $$\mathbb E_{z,z'}[(z^\top z')^r]=\sum_{j_1,\dots,j_r}\bigl(\mathbb E[z_{j_1}\cd
 - **已可用**：`score_anchor`（EBReg，§2.2.9）把 $Z$ 推向解析固定目标 $\mathcal N(0,I)$（score $=-z$），不依赖批统计、也不依赖累积核统计，$B=1$ 有效、塌缩处逃逸梯度非零（`collapse_score_anchor_pos_of_ne_zero`），且现已全程开启（`score_anchor_start` 默认 0.0，与课程阶段解耦，见 [losses.py](file:///home/simon-ma/JEPA/training/losses.py) `curriculum_stage`）。这是当前 S1 最稳健的全分布兜底。
 - **若要核机制进 S1**：需扩展 $\bar M$ 存**随机傅里叶特征（RFF）均值** $\bar\phi=\frac{1}{n}\sum_i\phi(z_i)$（$\phi$ 为 $k$ 的 RFF 映射，固定维 $m$），目标 $\mathbb E_{z\sim\mathcal N(0,I)}[\phi(z)]$ 解析可算；$\bar\phi$ 跨 step 可累积、小 batch 友好。但这是**新存储结构**（既非 $(n,\mu,C)$ 也非边际高阶矩），需新推导（RFF 近似误差界、与 §2.6 $Z$ 连续性契约、小 batch 累积稳定性）+ Lean 验证，目前未做——按 AGENTS.md 门禁，落地前必须先补推导与证明，否定即停止。
 
+##### 2.2.13.6 拉回度量加权的 score 锚（轴 3 推广）
+
+> **【实现状态 · 未实现，仅推导；Lean 待证】** 本节把上一条「`score_anchor` 可作 S1 全分布兜底」的结论沿**度量轴**推广：用解码器拉回度量 $\mathbf{G}=J_D^\top J_D$ 给 score 锚的残差 $z+s_\psi(z)$ 加权，使其只在「解码器可读出的方向」推熵。默认关闭 = 逐字等价当前欧氏行为（向后兼容）。按 AGENTS.md 门禁，本节**只完成推导**；落地前须先完成 §2.2.13.6.7 所列 Lean 证明，否定即停止。本节不含任何代码改动。
+
+###### 2.2.13.6.1 动机：当前欧氏 score 锚浪费了不可解码方向上的容量
+
+当前实现（[flow.py](file:///home/simon-ma/JEPA/model/flow.py) `score_anchor_loss`，§2.2.9 / §2.2.8 L707）：
+
+$$
+\mathcal{L}_{\text{anchor}}(z,s_\psi)=\bigl\|z+s_\psi(z)\bigr\|_2^2,\qquad s^*(z)=-z\ \text{（目标 }\mathcal N(0,I)\text{ 的 score）}.
+$$
+
+Lean 已证（[EBReg.lean](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/EBReg.lean)）：`gauss_score_anchor_zero`（$s=-z\Rightarrow$ 损失 $=0$）、`collapse_score_anchor_pos_of_ne_zero`（$s=0\land z\ne0\Rightarrow$ 损失 $>0$，塌缩处逃逸梯度非零）。
+
+问题：$\|\cdot\|_2^2$ 对 $d$ 个潜方向**一视同仁**。但由 §2.1.1 / §4.1.7，潜空间 $Z$ 中只有 $\mathrm{im}\,J_D^\top=T_z\mathcal M$ 这 $r=\mathrm{rank}(J_D)\le\min(|\mathcal V|,d)$ 维子空间是**解码器可读出**的；正交补 $\ker J_D=(\mathrm{im}\,J_D^\top)^\perp$ 内的任何变化都不影响解码输出 $D(z)$。在 $\ker J_D$ 里推熵是**纯浪费容量**——既不改善下游解码，还可能让该方向无约束漂移。轴 3 的想法：让 score 锚的残差只在可解码方向上被度量。
+
+###### 2.2.13.6.2 定义：拉回度量加权残差
+
+令 $\mathbf{G}(z)=J_D(z)^\top J_D(z)\in\mathbb R^{d\times d}$ 为解码器拉回度量（§2.1.1、§2.2.6 方案 (a)），定义
+
+$$
+\mathcal{L}_{\text{anchor}}^G(z,s_\psi)
+=\bigl\|z+s_\psi(z)\bigr\|_{\mathbf{G}(z)}^2
+=\bigl(z+s_\psi\bigr)^\top\mathbf{G}(z)\,\bigl(z+s_\psi\bigr)
+=\bigl\|J_D(z)\,\bigl(z+s_\psi(z)\bigr)\bigr\|_2^2.
+$$
+
+最后一个等号是 **GPU 友善的 JVP 形式**：只需一次 Jacobian-vector product $J_D(z)\,v$（$v=z+s_\psi$），不必显式构造 $d\times d$ 的 $\mathbf{G}$——与 §2.2.6 L574、§2.2.10.4 同一路径，$O(1)$ 串行深度。
+
+基本性质（复用 [Retraction.lean](file:///home/simon-ma/JEPA/lean-math/LeanMath/Decoder/Retraction.lean)）：
+
+- $\mathbf{G}\succeq0$（半正定，构造即得）；
+- $\mathrm{rank}(\mathbf{G})=\mathrm{rank}(J_D)=r\le\min(|\mathcal V|,d)$（`rank_pullbackMetric_eq_rank`、`rank_pullbackMetric_le_min`、`rank_pullbackMetric_le_vocab`、`rank_pullbackMetric_le_latent`）；
+- 本架构恒有 $|\mathcal V|\gg d$（词表远大于潜维度），故 **generic 下 $r=d$，$\mathbf{G}\succ0$ 满秩**。
+
+###### 2.2.13.6.3 语义：只在可解码方向推熵（与 §4.1.7 软投影的关系）
+
+$\|v\|_{\mathbf{G}}^2=\|J_D v\|^2=0\iff v\in\ker J_D$。于是：
+
+- $v\in\mathrm{im}\,J_D^\top$（可解码方向 = 切空间 $T_z\mathcal M$，§4.1.7）：$\|v\|_{\mathbf{G}}^2>0$，残差被惩罚，逃逸梯度流入此方向；
+- $v\in\ker J_D$（不可解码方向）：权重 $=0$，梯度不流入——不浪费容量在解码器看不见的方向。
+
+与 §4.1.7 软投影 $P_z=J_D^+J_D$ 的**区别**（二者不等价，勿混淆）：
+
+| | $P_z$（§4.1.7 retraction） | $\mathbf{G}$（轴 3） |
+|---|---|---|
+| 性质 | $\mathrm{im}\,J_D^\top$ 上的正交投影，二值权重 $\{0,1\}$ | 按 $J_D$ 奇异值平方 $\sigma_i^2$ 软加权， graded |
+| 几何 | 把向量硬投到可解码子空间，保留像上的欧氏范数 | 在可解码子空间内**再**按奇异值大小分级惩罚弱可解码方向 |
+| 光滑性 | 投影在 $\ker$ 边界有 kink | 关于 $z$ 处处光滑的二次型 |
+| 退化 | $J_D=I\Rightarrow P_z=I$（欧氏） | $J_D=I\Rightarrow \mathbf{G}=I$（欧氏）——**逐字恢复旧行为** |
+
+轴 3 选 $\mathbf{G}$ 而非 $P_z$ 的理由：(i) 光滑二次型，损失无投影扭结；(ii) 自然表达「解码置信度」（$\sigma_i$ 小的方向少推）；(iii) $\mathbf{G}=I$ 时精确退化为欧氏锚，是默认关闭 = 旧行为的数学保证（§2.2.13.6.7 `pullback_metric_recovers_euclidean`）。
+
+###### 2.2.13.6.4 梯度与不动点保持（$\mathbf{G}$ 必须 stop-grad）
+
+按 §2.2.6 L574 工程注记：$\mathbf{G}$ 随解码器 $D$ 训练漂移，若对 $D$ 反传会让损失追逐移动的地面度量、导致不稳定。因此**对 $\mathbf{G}$ 做 stop-gradient**（与 $s_\psi$ 本就 stop-grad 一致），每步把 $\mathbf{G}$ 视为固定度量。此时 $\mathcal{L}^G$ 对 $z$ 的唯一可训练依赖是残差里的显式 $z$：
+
+$$
+\nabla_z\mathcal{L}^G=2\,\mathbf{G}(z)\,\bigl(z+s_\psi(z)\bigr).
+$$
+
+这正是残差 $f(z)=\|z+s_\psi\|^2$ 关于度量 $\mathbf{G}$ 的**黎曼梯度**（自然梯度形式 $\mathrm{grad}_{\mathbf G}f=\mathbf G^{-1}\nabla f$ 的「前向」版本：损失本身是 $v^\top\mathbf G v$，其梯度即 $2\mathbf G v$）。
+
+**不动点保持**（核心：不破坏目标）。驻点 $\nabla_z\mathcal{L}^G=0$：
+
+$$
+\mathbf{G}(z)\,(z+s_\psi(z))=0\iff z+s_\psi(z)\in\ker\mathbf{G}=\ker J_D.
+$$
+
+- **满秩情形**（generic，$|\mathcal V|\gg d$）：$\ker\mathbf{G}=\{0\}$，故 $z+s_\psi(z)=0\iff s_\psi(z)=-z=s^*(z)$。**唯一全局极小元仍是高斯 score，目标 $\mathcal N(0,I)$ 未被移动**——轴 3 只重塑收敛盆地与梯度方向，不改不动点。
+- **秩亏情形**（$r<d$，理论边界）：驻点容许 $z+s_\psi\in\ker J_D$。但这些方向解码器不可见，故**解码可见的残差投影仍被压到零**；$\ker J_D$ 内的残余自由度对下游无影响，与 §4.1.7 retraction「潜变量只约束到可解码投影」的哲学一致。
+
+###### 2.2.13.6.5 塌缩排除（带条件：特性而非 bug）
+
+塌缩区 $s_\psi\approx0$（score 头退化 / 死掉）时：
+
+$$
+\mathcal{L}^G\approx z^\top\mathbf{G}(z)\,z=\|J_D z\|^2.
+$$
+
+- 欧氏锚：$\|z\|^2>0\iff z\ne0$（`collapse_score_anchor_pos_of_ne_zero`，**无条件**），在**所有**方向提供逃逸梯度。
+- 度量加权锚：$\|J_D z\|^2>0\iff z\notin\ker J_D$（**有条件**），只在**可解码方向**提供非零逃逸梯度。
+
+这是**特性不是 bug**：$\ker J_D$ 内的塌缩对解码器不可见、不消耗下游信号，锚无需在那里费力；逃逸力被集中到见效的方向。但代价是 Lean 见证必须携带侧条件 $z\notin\ker J_D$（或满秩假设），不能像欧氏版那样无条件成立——见 §2.2.13.6.7。
+
+**失效边界（诚实）**：若解码器自身塌缩（$J_D\to0$，$\mathbf{G}\to0$），则 $\mathcal{L}^G\to0$ 处处成立，锚失去全部信号。这正是 §2.2.14 Calib-R 校准集与**欧氏锚（默认保留）**必须兜底的 regime——轴 3 是 $\mathbf{G}$ 健康时的**增强 / 补充**，不是替代。
+
+###### 2.2.13.6.6 契约核对（AGENTS.md 门禁逐项）
+
+- **$Z$ 连续性（§2.6）**：$\mathbf{G}(z)=J_D(z)^\top J_D(z)$ 是 $z$ 的光滑函数（解码器为光滑神经网络），损失关于 $z$ 连续。**无量化、无潜空间离散化**——$Z$ 连续契约保持。（对比 §2.2.13.5 RFF 提案需单独论证连续性，本项自动满足。）
+- **反塌缩目标不变**：满秩时唯一极小元仍是 $s=-z$，$\mathcal N(0,I)$ 不动（§2.2.13.6.4）。
+- **不引入语义量化瓶颈**：$\mathbf{G}$ 是连续实值矩阵，无聚类 / 离散化，不破坏 $Z$ 的连续信息流。
+- **小 batch 友善**：score_anchor 本就逐 token 逐样本，不依赖批统计（§2.2.13.5 已述 $B=1$ 有效）；$\mathbf{G}$ 也是逐样本 $J_D$，无批聚合。$B\in\{1,2,4\}$ 下行为不变，不引入大批量统计依赖。
+- **GPU 友善**：JVP 形式 $\|J_D(z)v\|^2$ 一次反向-mode autograd 即得（与 §2.2.10.4 同路径，$O(1)$ 串行深度）；$d$ 小时也可显式构造 $\mathbf{G}$ 后一次 matmul。bf16/AMP、`torch.compile` 友好，无融合 kernel 依赖。三档通用：tiny/small 的 $d$ 小到显式矩阵更省，0.3B–7B 走 JVP。
+- **默认关闭 = 逐字旧行为**：引入开关 `score_anchor_metric` ∈ {`euclidean`(默认), `pullback`}（或混合权重 $w_G$，默认 $0$）。默认时 $\mathcal{L}^G$ 不参与，[flow.py](file:///home/simon-ma/JEPA/model/flow.py) `score_anchor_loss` 路径完全不变，向后兼容。
+- **与既有机制正交、不冗余**：$\mathbf{G}$ 加权是「在 score_anchor 内部给方向加权」，**不是**新增独立正则项；与 var/cov/gauss/spectral（§2.2.8）正交（那些是边缘统计约束，本项是 score 场的度量几何）。收敛后仍由 `score_anchor_target_subsumes_second_order`（§1.0 表）蕴含同空间全部二阶，结论不变。
+
+###### 2.2.13.6.7 Lean 门禁（待证，落地前必须全部通过）
+
+下列命题须在 [EBReg.lean](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/EBReg.lean) 现有标量框架内扩展，或新增 `AntiCollapse/PullbackMetric.lean`（后者可先把 $J_D$、$\mathbf{G}$ 作为抽象引入，复用 [Retraction.lean](file:///home/simon-ma/JEPA/lean-math/LeanMath/Decoder/Retraction.lean) 的 `rank_pullbackMetric_*`）。**任一命题被 Lean 否定，即按 AGENTS.md 规则 3 停止，不得落地代码。**
+
+| 命题 | 陈述 | 作用 | 依赖 |
+|---|---|---|---|
+| `pullback_metric_nonneg` | $\forall v,\ v^\top\mathbf{G}v\ge0$ | $\mathbf{G}$ 半正定，损失良定 | 构造 |
+| `pullback_metric_zero_iff_kernel` | $v^\top\mathbf{G}v=0\iff v\in\ker J_D$ | 可解码方向判据 | `rank_pullbackMetric_eq_rank` |
+| `pullback_metric_anchor_target_zero` | $\mathbf{G}$ 满秩 $\Rightarrow(\mathcal{L}^G=0\iff s=-z)$ | 满秩时不动点唯一 = 目标 | `pullback_metric_zero_iff_kernel` |
+| `pullback_metric_collapse_pos_decodable` | $z\notin\ker J_D\land s=0\Rightarrow\mathcal{L}^G>0$ | 可解码方向塌缩排除（`collapse_score_anchor_pos_of_ne_zero` 的条件化版本） | `pullback_metric_zero_iff_kernel` |
+| `pullback_metric_gradient_formula` | $\mathbf{G}$ 常量（stop-grad）$\Rightarrow\nabla_z\mathcal{L}^G=2\mathbf{G}(z)(z+s)$ | 黎曼梯度形式，训练有效性 | 多元微分 |
+| `pullback_metric_recovers_euclidean` | $\mathbf{G}=I\Rightarrow\mathcal{L}^G=\mathcal{L}_{\text{anchor}}$（欧氏） | 默认关闭 = 旧行为（向后兼容证明） | 定义 |
+
+另需 1D 标量 sanity witness（镜像 EBReg.lean）：取 $J_D=[1]$（$1\times1$），则 $\mathbf{G}=[1]$，$\mathcal{L}^G$ 退化为 `scoreAnchorLoss s z = (s+z)^2`——验证轴 3 是现有已证机制的保守推广而非另起炉灶。
+
+###### 2.2.13.6.8 诚实边界
+
+- **满秩是 generic 而非 guaranteed**：若 $|\mathcal V|\le d$ 或解码器退化，$\ker J_D$ 非平凡，$\mathcal{L}^G$ 只约束可见投影（§2.2.13.6.4 秩亏分支）。本架构 $|\mathcal V|\gg d$ 恒成立，此为理论完备性而非实际风险。
+- **$\mathbf{G}$ stop-grad 是近似**：严格说 $\mathbf{G}$ 随 $D$ 演化，stop-grad 忽略了「度量改善应降低残差代价」的二阶反馈。与 §2.2.6 L574 工程注记一致，是**稳定性换取的近似**；若将来要去掉 stop-grad，须新证「带度量自适应的不动点仍收敛」（新命题，走同一门禁）。
+- **不解决解码器自身塌缩**（$\mathbf{G}\to0$）：需 Calib-R / 欧氏锚兜底（§2.2.13.6.5）。
+- **未证即未实现**：本节为纯推导文档；在 §2.2.13.6.7 全部 Lean 命题通过前，不得修改 `score_anchor_loss`、`losses.py` 或任何 config。
+
+##### 2.2.13.7 score_anchor 推广轴总览与待办（backlog 记录，未推导）
+
+> **【实现状态 · backlog 记录，未推导】** 本节只把 score_anchor 的四条正交推广轴**登记在案**，作为后续工作的索引，**不含任何新推导、不含代码改动**。轴 3 已完成推导（§2.2.13.6）；轴 1 / 轴 2 / 轴 4 均为待办，落地前必须先在 math.md 完成推导 + Lean 核心命题验证（AGENTS.md 门禁），否定即停止。
+
+四条推广轴（来自对当前 $\mathcal{L}_{\text{anchor}}=\|z+s_\psi(z)\|^2$ 形式的逐项泛化分析）：
+
+| 轴 | 推广形式 | 解决 / 作用 | 风险 | 优先级 / 状态 |
+|---|---|---|---|---|
+| **轴 1** | 一般目标分布 → 条件目标 $p^*(z\mid c)$ | 静态塌缩修复的关键 | 中（需先确定 $c$ 的获取） | 高，但应等 §5 自反馈落地时一起做 · 未推导 |
+| **轴 2** | 一般 score-matching 目标形式 → 多尺度 / 切片 score matching | 数值稳定性 | 低 | 中：作为 score_anchor 的数值改进 · 未推导 |
+| **轴 3** | 拉回度量加权（$\mathbf{G}=J_D^\top J_D$ 加权残差） | 只在可解码方向推熵，避免 $\ker J_D$ 方向浪费容量 | 解码器自塌缩（$\mathbf{G}\to0$）时失效，需欧氏锚 / Calib-R 兜底（§2.2.13.6.5） | ✅ 已推导（§2.2.13.6）· Lean 待证（§2.2.13.6.7）· 未实现 |
+| **轴 4** | 核化 MMD 替代路线（核 $\mathrm{MMD}^2$ 对 $\mathcal N(0,I)$，score-free 的全分布匹配） | 全分布匹配的 score-free 替代 | 依赖批统计，小 batch / S1 不友好（见 §2.2.12、§2.2.13.5） | 原始分析优先级待补 · 未推导 |
+
+说明：
+
+- **轴 1 / 轴 2** 的各行措辞逐字录自原始推广分析；**轴 3** 行由 §2.2.13.6 推导结论回填；**轴 4** 的「风险」列由 §2.2.12 / §2.2.13.5 既有结论衔接给出，但其原始分析表中的「优先级」精确措辞未留存，故标注「待补」，不臆造数字。
+- 四轴地位不同：轴 3 已进入「推导完成、待 Lean」阶段；轴 1 依赖 §5 自反馈的条件信号 $c$，不宜提前；轴 2 是数值稳定性改进，风险低但收益中等；轴 4 受小 batch 约束（§2.2.14）限制，短期内不作为 S1 主路径。
+- 任一新轴启动时，须在本节把对应行的「状态」从「未推导」更新为「推导中 → 已推导 / 已 Lean / 已落地」，并在 math.md 新增该轴的推导节（参照 §2.2.13.6 的结构：动机 / 定义 / 语义 / 梯度与不动点 / 塌缩排除 / 契约核对 / Lean 门禁 / 诚实边界），保持代码与数学不脱节。
+
 ### 2.2.14 小 batch 与增量学习：累积记忆 $\bar M$ 架构审计与方向
 
 > **【实现状态 · 未实现，方向文档】** 本节是审计 + 推导 + 设计门禁，**不含任何代码改动**。落地前每条命题必须先 Lean 形式化验证（见 §2.2.14.6 门禁清单），否定即按 AGENTS.md 规则 3 停止。§2.6.1 已把「学习路径的累积记忆 $\bar M$」标注为后续大改动；本节把那个 forward reference 落成具体方向。
@@ -3790,11 +3928,13 @@ def forward(Z0, h, N, eps, m):
 # 谱正则：L_spec = relu(||Ah_tilde||_2 - (1-gamma))^2  钳住收缩
 ```
 
-**PyTorch 落地要点（适配当前 multimodal_jepa.py）。** 现有实现是 `TransformerBlock`（`nn.MultiheadAttention` + MLP，无 SSM/scan 依赖），PSCO 与它正交，作为**算子迭代层**接入：把 §3.5 的 $\Psi_h$ 实现为「线性骨架 + 残差」模块，替换/包裹 `LatentPredictor` 或作为推理专用头。并行扫描在 PyTorch 有三档实现，按序列长度递进：
+**PyTorch 落地要点（`model/scan.py` 多后端分发）。** §3.5 的 $\Psi_h$ 在 `model/operator.py` 的 `PsiLayer` 中实现为「线性骨架 + 残差」算子迭代层；其**渐近段**的仿射幺半群前缀扫描统一走 `model/scan.diagonal_scan`，由配置 `cfg.scan_backend`（`model/config.py`）选择内核。谱夹层 $a\in(\delta,1-\gamma)$ 由 `make_contractive_a` 在扫描前施加，所有后端共享同一数学契约（`lean-math/Reasoning/Affine.lean` 证「递推 = 前缀扫描」，与用哪个内核无关）。按序列长度 / 硬件可选三档：
 
-1. **纯 PyTorch log-depth 扫描**：用 reshape + 逐级组合手写 Blelloch 两趟，零新依赖；配合 `torch.compile` 融合逐元素 op。当前 `dim ≤ 256`、短序列下完全够用，先用它验证正确性。
-2. **chunked scan + `torch.compile`**：把 $N$ 切成 $N/C$ 块，块内串行、块间并行扫描，减少 kernel 启动、提升 occupancy——长序列下的工程折中。
-3. **Triton / `pscan` / `mamba-ssm` 内核**：$L\gtrsim 10^3$（对应 §4.2(g) 的 Mamba 收益区）才需要；对角 $\tilde A_h$ 直接复用 `causal-conv1d` 的关联扫描核。
+1. **纯 PyTorch log-depth 扫描**（`backend="torch"`）：`psco.associative_scan` 手写 Hillis-Steele 两趟，零新依赖，CPU+GPU 通用参考；`dim` 小、短序列下完全够用。
+2. **`fla` Triton 融合扫描**（`backend="fla"`）：`fla.ops.hgrn.fused_recurrent_hgrn`，令 $g=\log a,\ x=b$ 精确还原 $o=\exp(g)\odot o+x$，是对角递推最干净的同构核；需 `pyproject.toml` 的 `fla` extra（拉 triton），仅 CUDA。
+3. **`mamba_ssm` 选择性扫描**（`backend="mamba"`）：`mamba_ssm.selective_scan`，用 $A=-1,\ \Delta=-\log a,\ u=b/\Delta$ 编码精确还原（谱夹层上界 $a\le 1-\gamma$ 保证 $\Delta>0$，故 $b/\Delta$ 除法安全）；需 `mamba` extra，仅 CUDA。
+
+**`scan_backend` 默认行为（`"auto"`，生产默认）。** 无 CUDA 时恒解析为 `torch`（第 1 档 CPU 冒烟零新依赖、永不触碰 fla/mamba）；有 CUDA 时依次尝试 `fla → mamba`，取**首个通过进程内自检**者，两者都不可用则回退 `torch`。每个非 torch 后端在进程内首次使用时跑一次自检（与 `torch` 参考数值对照，`atol=rtol=1e-4`），导入失败 / 运行抛错 / 数值不匹配则自动禁用并回退，防止库版本漂移或形状传错导致静默错误。显式指定 `"fla"` / `"mamba"` 时若自检未过同样回退 `torch` 并告警；`model.scan.resolved_backend()` 可在不执行扫描的情况下查询实际生效后端。fla/mamba 为懒加载且被 `torch.cuda.is_available()` 守卫，故默认依赖闭包保持纯净——只装 `cpu` extra 也能跑通冒烟。
 
 三个工程注意点：(i) **内存**——扫描物化 $O(N)$ 前缀激活，若只出不冻点走 DEQ 路径（$O(1)$），否则对扫描段用 `torch.utils.checkpoint` 重计算；(ii) **精度**——线性骨架 $A_h$ 与 §2.6 的数值精度量化正交，可单独降到 FP8 而不破坏 $Z$ 的连续语义（§2.6 契约）；(iii) **梯度**——对角 $\tilde A_h$ 的扫描是可微的逐元素乘加，`torch.compile` 能自动反向，无需手写 Triton 反传。
 

@@ -177,6 +177,7 @@ class MJEPAConfig:
     psi_delta: float = 0.05          # 谱夹层下界 δ
     psi_gamma: float = 0.10          # 谱夹层上界 (1-γ)
     psi_residual: str = "none"       # 非线性残差 r_h：none（线性骨架）/ mlp
+    scan_backend: str = "auto"       # Ψ 渐近段扫描内核：auto（有 CUDA 则 fla>mamba，否则 torch）/ fla / mamba / torch（model/scan.py；fla/mamba 为 pyproject 可选 extra，CPU 冒烟恒回退 torch）
     psi_readout_weight: float = 0.1  # 读出头锚定损失权重（防线 2）
     psi_var_weight: float = 0.1      # 方差正则权重（防线 3）
     psi_stop_weight: float = 0.1     # §3.7 L_stop 不动点/停止正则：Ψ_h(Z_clean)≈Z_clean（读端退化为恒等）

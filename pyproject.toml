@@ -39,6 +39,14 @@ train = [
 train-gpu = [
     "bitsandbytes>=0.43",
 ]
+# Ψ 渐近段扫描的 GPU 内核（model/scan.py）：不装也能跑（无 CUDA / 缺依赖自动回退 torch 参考实现），
+# 仅 GPU 机器按需装。fla 优先（fused_recurrent_hgrn 与对角递推 z=a⊙z+b 同构，最干净）；
+# mamba 备选（selective_scan 用 A=-1 / Δ=-log a 编码精确还原）。装时需与所选 torch CUDA extra 同机：
+#   uv sync --extra cu126 --extra fla           # 或 --extra mamba / --extra scan-gpu
+# 注意 mamba-ssm 源码构建需要匹配 torch/CUDA 的 nvcc；优先用对应 torch+cuda tag 的预编译 wheel。
+fla = ["fla-core"]
+mamba = ["mamba-ssm", "causal-conv1d"]
+scan-gpu = ["fla-core", "mamba-ssm", "causal-conv1d"]
 
 [tool.uv]
 # 三个 torch extra 两两互斥：同一环境只能装一种 torch，且 --all-extras 不再可用。

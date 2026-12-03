@@ -164,9 +164,12 @@ SSM 主干的成熟化 = **GPU 用 `mamba-ssm`（选择性扫描）+ CPU 保留�
 | 组件 | 归属 | 现状 |
 |---|---|---|
 | `F.scaled_dot_product_attention` / `torch.compile` | torch 内置 | 无需新依赖 |
-| `mamba-ssm` + `causal-conv1d` | 新增 `mamba` extra（GPU-only） | 待加 |
+| `mamba-ssm` + `causal-conv1d` | `mamba` extra（GPU-only） | 已加（pyproject.toml）；当前供 Ψ 渐近段 [model/scan.py](file:///home/simon-ma/JEPA/model/scan.py) 用作备选后端，主干 `build_backbone` 的 mamba-ssm 分支仍待 §11 接入 |
+| `fla-core`（Triton 融合扫描） | `fla` extra（GPU-only） | 已加（pyproject.toml）；[model/scan.py](file:///home/simon-ma/JEPA/model/scan.py) 的优先 GPU 后端（`fused_recurrent_hgrn` 与对角递推 $z=a\odot z+b$ 同构，最干净） |
 | HF `transformers` / `datasets` / `pillow` | 已有 `hf` extra（SigLIP-2 前端、LLaDA tokenizer） | 已存在 |
-| 手写 `SSMBlock` + `psco` 扫描 | 生产路径常驻（纯 PyTorch） | 已存在 |
+| 手写 `SSMBlock` + `psco` 扫描 | 生产路径常驻（纯 PyTorch） | 已存在（`model/scan.py` 的 torch 回退后端） |
+
+Ψ 渐近段扫描的后端由 `cfg.scan_backend` 选择（默认 `"auto"`，见 [math.md §3.7.3](file:///home/simon-ma/JEPA/math.md)）：无 CUDA 恒为 `torch`；有 CUDA 时依次尝试 `fla → mamba`，各过一次进程内数值自检（`atol=rtol=1e-4`），首个通过者生效，否则回退 `torch`。`fla` / `mamba` 懒加载且被 `torch.cuda.is_available()` 守卫，故只装 `cpu` extra 也能跑通冒烟；可用 [dev/check_scan_backends.py](file:///home/simon-ma/JEPA/dev/check_scan_backends.py) 核对实际生效后端。
 
 建议在 [pyproject.toml](file:///home/simon-ma/JEPA/pyproject.toml) 增加：
 
