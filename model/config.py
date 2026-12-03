@@ -209,8 +209,14 @@ class MJEPAConfig:
     curriculum_psi_read_scale: float = 0.3 # S1/S2 期间 Ψ 读端「薄接口」（readout/stop）权重缩放（学拟合 Z 的头，先薄接入）
     curriculum_psi_reg_scale: float = 1.0  # S1/S2 期间 Ψ 纯正则（var/h_var/h_cov）权重缩放：固定阈值、目标不漂移、无需薄接入，给全权重
     curriculum_psi_change_scale: float = 1.0  # S3 起 Ψ 改端（consist/gen）权重缩放（Z_tgt 已 ε-平稳后拉起）
-    curriculum_eps: float = 0.02           # ε-平稳代理阈值（设计断言，见 README 问题 14）：未实装在线 EMA 漂移检测时仅文档化
-    curriculum_stationary_window: int = 200  # 平稳性滑窗步数（设计断言）
+    curriculum_eps: float = 0.02           # 动态门控 drift_t 平稳阈值 ε（设计断言，见 README 问题 14）：
+                                           # drift_t=‖EMA(Z_tgt,t)-EMA(Z_tgt,t-w)‖<ε 判定 Z_tgt 已平稳；由 tiny/CPU 冒烟标定
+    curriculum_stationary_window: int = 200  # 动态门控滑窗步数 w（设计断言）：drift_t 比较当前与 w 步前的 EMA 质心
+    curriculum_dynamic_gating: bool = True   # S1→S3 指标动态门控总开关；True=用 drift_t/回退上界推进（见 math.md §3.4.2 / Lean CurriculumDynamicGating），
+                                           # False=退回固定步数比例 curriculum_s3_start（向后兼容，逐字等价旧行为）
+    curriculum_max_s1_frac: float = 0.6      # 动态门控有界回退上界 t_max：S3 最迟在归一化步数 t≥此时强制开启（前进性，设计断言）
+    curriculum_require_anticollapse: bool = False  # 是否叠加抗塌缩就绪条件才推进 S3；默认 False（LowVarianceEquilibrium 证明 align_gauss 逃逸困难，
+                                           # 硬门槛可能永不推进），仅记录 pooled_std/align_gauss 供观测
 
     @property
     def vision_patch(self) -> int:

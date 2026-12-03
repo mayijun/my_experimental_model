@@ -14,6 +14,7 @@ import json
 import os
 import random
 import time
+from collections import deque
 
 import numpy as np
 import torch
@@ -34,6 +35,38 @@ from evaluation.metrics import evaluate, evaluate_real
 from model import MJEPAConfig, PRESETS, MultimodalJEPA, build_config
 from model.representation import update_target
 from training.losses import curriculum_stage, maybe_autocast, pac_anchor_prob
+
+
+class StationarityTracker:
+    """§3.4.2 指标动态门控的跨步平稳性追踪器（math.md / Lean CurriculumDynamicGating）。
+
+    维护目标编码器输出质心 Z_tgt 的滑窗，每步计算 drift_t = ‖EMA_now − EMA_{t−w}‖
+    的有限窗近似（窗口后段均值 vs 前段均值的 ℓ2 距离）。性质：
+      - O(d) 内存（只存质心向量，不存 batch/token 全量），每步标量更新；
+      - 全部 detach、不建反传图、不做集合通信 → batch=1/2/4 小 batch 可用；
+      - dynamic_gating=False 时不实例化（零开销，逐字等价旧行为）；
+      - 前 2 步 drift 为 None（无历史可比），门控按「未平稳」处理（不误推进）。
+    drift 以 one-step-lag 喂给 curriculum_gates：第 t 步的门控用 <t 的历史 drift，
+    避免自指（不能用本步刚算出的质心给本步门控）。
+    """
+
+    def __init__(self, window: int):
+        self.window = max(2, int(window))
+        self._buf: "deque[np.ndarray]" = deque(maxlen=self.window)
+
+    def update(self, centroid) -> None:
+        if isinstance(centroid, torch.Tensor):
+            centroid = centroid.detach().cpu().numpy()
+        self._buf.append(np.asarray(centroid, dtype=np.float32))
+
+    def drift(self):
+        if len(self._buf) < 2:
+            return None
+        arr = np.stack(self._buf)  # [n, d]
+        half = max(1, len(arr) // 2)
+        recent = arr[-half:].mean(0)
+        past = arr[:half].mean(0)
+        return float(np.linalg.norm(recent - past))
 
 
 def setup_distributed():
@@ -280,6 +313,11 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
     model.train()
     raw = _unwrap(model)
     cfg = raw.cfg
+    # §3.4.2 指标动态门控：仅 dynamic_gating=True 时构建（False 时零开销旁路，逐字等价旧行为）。
+    tracker = (
+        StationarityTracker(cfg.curriculum_stationary_window)
+        if getattr(cfg, "curriculum_dynamic_gating", False) else None
+    )
     if optimizer is None:
         optimizer = make_optimizer(model, lr, optim)
     ema_state = {}
@@ -301,12 +339,20 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         # 有效 batch 反塌缩统计：清空跨 microbatch 的对齐投影缓冲（见 losses.forward_losses
         # 与 math.md §2.2.8）；grad_accum 个 microbatch 的投影在此窗口内累积、共享二阶统计。
         raw._reset_ac_buffer()
+        # §3.4.2 指标门控用 one-step-lag drift（本步门控看 <t 的历史，避免自指）。
+        drift_val = tracker.drift() if tracker is not None else None
         # 梯度累积：grad_accum 个 micro-batch 累加梯度后再 step，等效增大有效 batch。
         for _ in range(grad_accum):
             img, txt = batch_fn()
             with maybe_autocast(device):
                 # 走 model(...)（而非直接调 forward_losses），使 DDP 能同步梯度。
-                micro_loss, parts, stats = model(img, txt, pad_id, mask_id, step=step, total_steps=steps)
+                micro_loss, parts, stats = model(img, txt, pad_id, mask_id, step=step,
+                                                 total_steps=steps, drift=drift_val)
+            # 用本步目标质心更新平稳性追踪器（detach，不影响反传），供下一步门控。
+            if tracker is not None:
+                _c = getattr(raw, "_last_z_tgt_centroid", None)
+                if _c is not None:
+                    tracker.update(_c)
             (micro_loss / grad_accum).backward()
             agg_loss = agg_loss + micro_loss.detach()
         loss = agg_loss / grad_accum
@@ -345,10 +391,16 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                 writer.add_scalar("train/ema_l2", ema_l2, step)
             if cfg.pac_enabled:
                 writer.add_scalar("train/p_anchor", pac_anchor_prob(step, steps, cfg), step)
+            if getattr(cfg, "curriculum_dynamic_gating", False):
+                writer.add_scalar("train/z_drift", drift_val if drift_val is not None else 0.0, step)
+                _stat = 1.0 if (drift_val is not None and drift_val < cfg.curriculum_eps) else 0.0
+                writer.add_scalar("train/stationary", _stat, step)
             if cfg.curriculum_enabled:
                 writer.add_scalar(
                     "train/stage",
-                    {"S1": 1, "S2": 2, "S3": 3}.get(curriculum_stage(step, steps, cfg), 0),
+                    {"S1": 1, "S2": 2, "S3": 3}.get(
+                        curriculum_stage(step, steps, cfg, drift=drift_val), 0
+                    ),
                     step,
                 )
 
@@ -364,8 +416,12 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         if rank == 0 and (step == 1 or step % 25 == 0 or step == steps):
             detail = " ".join(f"{k}={v.item():.3f}" for k, v in parts.items())
             extra = f" | p_anchor={pac_anchor_prob(step, steps, cfg):.3f}" if cfg.pac_enabled else ""
-            stage_str = f" stage={curriculum_stage(step, steps, cfg)}" if cfg.curriculum_enabled else ""
-            print(f"step {step:4d} | loss {loss.item():.4f} | {detail}{extra}{stage_str}", flush=True)
+            stage_str = f" stage={curriculum_stage(step, steps, cfg, drift=drift_val)}" if cfg.curriculum_enabled else ""
+            drift_str = (
+                (f" drift={drift_val:.4f}" if drift_val is not None else " drift=none")
+                if getattr(cfg, "curriculum_dynamic_gating", False) else ""
+            )
+            print(f"step {step:4d} | loss {loss.item():.4f} | {detail}{extra}{stage_str}{drift_str}", flush=True)
     return model
 
 
@@ -592,7 +648,17 @@ def main():
     parser.add_argument("--curriculum-s1-end", type=float, default=None,
                         help="S1→S2 边界（归一化步数）：S1 只写/建 Z（默认 0.45；score_anchor 激活已解耦到 --score-anchor-start）")
     parser.add_argument("--curriculum-s3-start", type=float, default=None,
-                        help="S3 起始（归一化步数），即 Ψ 改端 L_consist/L_gen 激活起点（默认 0.55）")
+                        help="S3 起始（归一化步数），即 Ψ 改端 L_consist/L_gen 激活起点（默认 0.55；动态门控开启时仅作固定比例回退路径的默认值）")
+    parser.add_argument("--curriculum-eps", type=float, default=None,
+                        help="动态门控 drift_t 平稳阈值 ε（默认 0.02，设计断言，tiny 冒烟标定）")
+    parser.add_argument("--curriculum-stationary-window", type=int, default=None,
+                        help="动态门控滑窗步数 w（默认 200，设计断言）")
+    parser.add_argument("--curriculum-dynamic-gating", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="S1→S3 指标动态门控（默认开启；传 0 退回固定步数比例，等价旧行为）")
+    parser.add_argument("--curriculum-max-s1-frac", type=float, default=None,
+                        help="动态门控有界回退上界 t_max（默认 0.6）：S3 最迟在该归一化步数强制开启")
+    parser.add_argument("--curriculum-require-anticollapse", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="是否叠加抗塌缩就绪条件才推进 S3（默认 False）")
     parser.add_argument("--score-anchor-start", type=float, default=None,
                         help="score_anchor 激活起点（归一化步数），与课程阶段解耦（默认 0.0=全程开启）")
     parser.add_argument("--flow-in-pretrain", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
@@ -731,6 +797,11 @@ def main():
         curriculum_psi_reg_scale=args.curriculum_psi_reg_scale,
         curriculum_s1_end=args.curriculum_s1_end,
         curriculum_s3_start=args.curriculum_s3_start,
+        curriculum_eps=args.curriculum_eps,
+        curriculum_stationary_window=args.curriculum_stationary_window,
+        curriculum_dynamic_gating=args.curriculum_dynamic_gating,
+        curriculum_max_s1_frac=args.curriculum_max_s1_frac,
+        curriculum_require_anticollapse=args.curriculum_require_anticollapse,
         score_anchor_start=args.score_anchor_start,
         flow_in_pretrain=args.flow_in_pretrain,
     )

@@ -205,7 +205,82 @@ mamba = ["mamba-ssm>=2.2"]
 
 ---
 
-## 10. 建议落地顺序（供后续实现参考，本文不执行）
+## 10. 分规模选型建议（0.5b / 1b / 3b / 7b，基于 [math.md §2.13](file:///home/simon-ma/JEPA/math.md#L3128-L3209)）
+
+> 本节把 §2.13 的命题 C（复杂度交叉 $L=d$，Lean 已证）、命题 N（无家族无条件最优，Lean 已证）、命题 B（仅局部混合有 reach 驱动的深度下界）落到四个规模的具体选型上。**所有结论均为条件性**：选型取决于目标的内容路由 / 长程压缩结构（命题 N），不存在可推导的"最优 backbone"或"最优 depth"（§2.13.4 诚实区分）。本节是选型建议，**不修改 `PRESETS` / `config.py`**；切换默认值前须先过 §10.5 的实测门禁。
+
+### 10.1 复杂度交叉速查（命题 C）
+
+$L=(\text{image\_size}/\text{patch\_size})^2$，$d=d_{\text{hidden}}$（主干宽度，非潜空间 `dim`）。$L<d\Rightarrow$ attention 主导项更省；$L>d\Rightarrow$ SSM 更省；$L=d$ 持平（`BackboneArch.crossover_attn_eq_ssm_iff`，Lean 已证）。
+
+| 规模 | 状态 | $L$ | $d_{\text{hidden}}$ | $L\lessgtr d$ | 主导项更省者 |
+|---|---|---|---|---|---|
+| 0.5b | 建议新增（未入 PRESETS） | 1024 | 1280 | $<$ | attention |
+| 1b | 已有 preset | 1024 | 2048 | $<$ | attention |
+| 3b | 已有 preset | 4096 | 3072 | $>$ | ssm |
+| 7b | 已有 preset | 4096 | 4096 | $=$ | 持平 |
+
+> **0.5b 建议配置**（未入 PRESETS）：`image_size=256, patch_size=8, hidden_dim=1280, dim=384, depth=24, heads=16`，主干参数 $\approx 12\cdot24\cdot1280^2\approx0.47\text{B}$，与命名同量级；$L=1024<1280$ 故 attention 更省。若把 0.5b 图像扩到 $384$（$L=2304$），则 $L>d\Rightarrow$ 转为 SSM 更省——选型随 $L/d$ 翻转，见 10.2。
+
+### 10.2 逐规模建议
+
+**0.5b（建议新增，$L<d$）—— `hybrid`（`attn_layers=2`）或 `transformer`，无算力压力切 SSM**
+- 命题 C：$L=1024<1280$，attention 主导项更省；SSM 的 $O(L)$ 收益要到 $L\gtrsim d\approx1.3\text{k}$ 才兑现，当前序列长度下 `mamba-ssm` 的常数因子开销可能反而拖慢。
+- 选型：默认沿用 `hybrid` + `attn_layers=2`（与全仓一致的折中）；若实测目标无明显长程压缩需求，**纯 `transformer`（SDPA）在该尺寸算力与成熟度双优**，可省掉 `mamba` extra 与 Δ 谱正则的接入成本。
+- `depth`：24（经验 scaling；§2.13.4 明确全局主干无 reach 瓶颈，depth 是表达力 vs 小 batch 优化代价的 Pareto，无双侧最优证明）。
+
+**1b（$L<d$）—— `hybrid`（`attn_layers=2`），算力上 attention 更省，hybrid 仅为表达力折中**
+- 命题 C：$L=1024<2048$，attention 明确更省（§2.13.2 表）。这是最容易误以为"该上 SSM"但实际上**不该为算力上 SSM** 的尺寸——宽度大、序列短，FFN 项 $O(Ld^2)$ 与 attention 的 $O(L^2d)$ 都不构成 SSM 的胜利区。
+- 选型：`hybrid` + `attn_layers=2` 作为默认（内容路由 + 长程压缩的常见 regime，命题 N 的折中）；若目标长程依赖强，可上调 SSM 层占比，但**算力不会因此下降**（仅改变表达力分配）；若目标纯内容路由，可考虑加多 attn 层甚至纯 `transformer`。
+- `depth`：24（经验值，无推导最优）。
+
+**3b（$L>d$）—— `hybrid` 是最强默认，唯一有清晰算力依据偏向 SSM 的尺寸**
+- 命题 C：$L=4096>3072$，SSM 主导项更省（§2.13.2 表中唯一 $L>d$ 的 preset）。长序列下 attention 的 $O(L^2d)$ 矩阵是真实瓶颈，SSM/hybrid 兑现 $O(L)$ 收益。
+- 命题 N：保留少量 attention（`attn_layers=2`）覆盖内容路由（N1 必需），其余层走 SSM 廉价完成长程压缩（N2 更省）——hybrid 在此同时拿到算力与表达力。
+- 选型：**`hybrid` + `attn_layers=2`（或按内容路由占比调 `attn_layers`）为推荐默认**；GPU 环境应装 `mamba` extra（§4 / §7），SSM 段走 `mamba-ssm`，CPU 回退手写 `SSMBlock`；必须接 Δ 重参数化 + 谱正则兑现 C3 谱夹层契约（§4.3）。若 profiling 确认 attention 非瓶颈，纯 `transformer` 仍可作为更简单基线。
+- `depth`：32（经验 scaling；$L$ 大不要求更深，因全局主干单层 reach 已覆盖全序列，命题 B 不适用）。
+
+**7b（$L=d$）—— `hybrid`（`attn_layers=2`），算力持平，由目标结构决定**
+- 命题 C：$L=4096=4096$，算力持平（§2.13.2 表），复杂度命题不强制任何一族。
+- 选型：`hybrid` + `attn_layers=2` 为对冲默认；纯 `transformer`（无长程压力时更简单）与偏重 `mamba`（长程主导、KV 缓存省显存时）均成立，由实测目标结构决定（命题 N）。$d$ 大时 attention 也重，hybrid 把 SSM 段的线性复杂度换成显存与单步耗时收益（§6.2 / §9 信号 2/3）。
+- `depth`：32（经验值，无推导最优）。
+
+### 10.3 汇总表
+
+| 规模 | $L$ vs $d_{\text{hidden}}$ | 算力倾向 | 推荐 backbone | `attn_layers` | `depth` | 关键理由（§2.13） |
+|---|---|---|---|---|---|---|
+| 0.5b | $L<d$ | attention | `hybrid` 或 `transformer` | 2 | 24 | 未到交叉点，SSM 无算力收益；成熟度 favor SDPA |
+| 1b | $L<d$ | attention | `hybrid` | 2 | 24 | 宽度大序列短，attention 更省；hybrid 仅表达力折中 |
+| 3b | $L>d$ | ssm | `hybrid`（推荐默认） | 2\* | 32 | 唯一 $L>d$，SSM 兑现 $O(L)$；保留 attn 覆盖内容路由 |
+| 7b | $L=d$ | 持平 | `hybrid` | 2 | 32 | 算力不强制；目标结构（N）决定，hybrid 对冲 |
+
+\* `attn_layers=2` 为经验默认，**非推导值**（§2.13.5）；最优 $k$ 取决于内容路由在目标中的占比，需实测。
+
+### 10.4 `mamba` extra 与成熟度落地（按尺寸）
+
+承接 §4 / §7，各尺寸是否值得引入 `mamba` extra（含 Δ 谱正则接入成本）：
+
+| 规模 | `mamba` extra 建议 | 理由 |
+|---|---|---|
+| 0.5b | 可选，默认不装 | $L<d$ 无算力收益；纯 `transformer` 或 CPU 回退 `SSMBlock` 已够 |
+| 1b | 可选，默认不装 | $L<d$；SSM 只为表达力，不为算力 |
+| 3b | 建议装 | $L>d$，长序列 SSM 收益明确，值得接入成本 |
+| 7b | 建议装 | $L$ 大、KV 缓存省显存；长程主导目标收益明显 |
+
+### 10.5 实测门禁（切换默认值前必须，AGENTS 规则 3）
+
+§2.13 只确立**条件**依据。要把某尺寸的默认 `backbone` / `attn_layers` / `depth` 改成上表以外的值，须先实测证明目标落在对应 regime：
+
+1. **内容路由探针**（命题 N1）：构造输入内容触发位置交换的任务，验证 attention 段是否不可替代——若不可替代，`attn_layers` 不得减到 0；
+2. **长程依赖探针**（命题 N2 / C）：验证目标是否要求远距离耦合；若否，SSM 段无收益，可减 SSM 占比甚至纯 `transformer`；
+3. **复杂度 profiling**：确认 attention 矩阵是否为显存 / 耗时瓶颈（§9 三条信号）——仅 3b / 7b 的 $L$ 才可能触发；
+4. **小 batch 深度敏感性扫描**：`depth` 上调时梯度信噪比 $\propto 1/\sqrt{T\cdot B}$ 是否恶化（§2.13.4，本仓库硬约束 $B=1/2/4$），决定 `depth` 上界。
+
+通过上述实测后，走独立门禁周期（先同步 `math.md`、若涉及结构命题再 Lean 验证、最后改 `PRESETS`）。
+
+---
+
+## 11. 建议落地顺序（供后续实现参考，本文不执行）
 
 1. 加 `mamba` extra（[pyproject.toml](file:///home/simon-ma/JEPA/pyproject.toml)）。
 2. `build_backbone` 增加 `mamba-ssm` 分支 + CPU 回退 + Δ 谱正则。

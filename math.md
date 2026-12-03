@@ -92,7 +92,8 @@
 | §3.4.2 引理 1 / 定理 1：仿射回归最优解追踪目标；目标漂移 ⟹ 最优解非 Cauchy 不收敛 | `Reasoning/Curriculum.lean` : `minimizer_tracks_target` / `minimizer_drift_lower_bound` / `minimizer_not_cauchy_of_target_drifts` / `not_cauchy_of_step_ge_eps` | ✅ 已证 |
 | §3.4.2 实例化：$\Psi$ 改端 / Flow / $\rho$ 记忆的回归目标追踪上游表征 | `Reasoning/Curriculum.lean` : `psi_change_side_tracks_target` / `flow_target_tracks_encoder` / `rho_memory_tracks_feature` + 各 `_not_cauchy` 推论 | ✅ 已证 |
 | §3.4.2 定理 5：阶段适定性链 S1→S2→S3→S4（上游非平稳 ⟹ 下游不适定） | `Reasoning/Curriculum.lean` : `stage_chain_well_posedness` / `four_stage_chain_nonstationary_breaks_downstream` | ✅ 已证 |
-| §3.4.2 $\varepsilon$ 阈值 / 滑窗 / 阶段比例 / 梯度方差 / 门控等价性 | — | ⚠️ 设计断言，非 Lean 可形式化，见 §3.4.2 与 README 问题 14 |
+| §3.4.2 指标动态门控安全性质：不误推进（非平稳 ⟹ 不进 S3）+ 前进性（到回退上界强制推进）+ 充要刻画 | `Reasoning/CurriculumDynamicGating.lean` : `no_advance_when_nonstationary` / `eventually_advances` / `not_advance_iff_nonstationary_and_before_max` | ✅ 已证 |
+| §3.4.2 $\varepsilon$ 阈值 / 滑窗 $w$ / $t_{\max}$ 回退上界 / 抗塌缩就绪阈值的**具体取值** | — | ⚠️ 设计断言：门控**规则**的安全性质已证（上一行），但阈值取值依赖表征尺度与 batch 噪声，由 tiny/CPU 冒烟标定，非可形式化定理，见 §3.4.2 与 README 问题 14 |
 | §3.11 慢/快谱分离：持久性 $a^k$ 随 $a$ 单调；快特征 $a\in[0,1)$ 衰减到 $0$；快慢比 $(a/b)^k\to0$ | `Reasoning/TemporalHierarchy.lean` : `persistence_mono` / `fast_decay` / `fast_slow_ratio` | ✅ 已证 |
 | §3.11 跨步 = 算子幂（加法性）：$M^{a+b}=M^a\circ M^b$（层次可组合） | `Reasoning/TemporalHierarchy.lean` : `powL_add` | ✅ 已证 |
 | §3.11 跨步保收缩：严格收缩 $f$ 的 $n$ 次迭代仍是严格收缩（常数 $K^n<1$） | `Reasoning/TemporalHierarchy.lean` : `lipschitz_iterate` / `iterate_still_contracting` | ✅ 已证 |
@@ -3376,6 +3377,25 @@ p_m(t)=\tfrac{1-p_{\text{anchor}}(t)}{K-1}. \tag{21}$$
 | **S4 生成 / Flow** | 主训练结束后（独立 `train_flow_stage`） | 仅 flow + flow_cond | 均衡 | 开 | **开** | **冻结 $E_\xi$ 与 $E_\theta$**，只训 $v_\psi$ | `Curriculum.flow_target_drifts_of_encoder_drifts`：$E$ 冻结后 $v_\psi$ 才适定 |
 
 **门控判据（可计算代理）。** 「$Z_{\text{tgt}}$ $\varepsilon$-平稳」用目标编码器输出的 EMA 漂移量代理：$\text{drift}_t=\|\text{EMA}(Z_{\text{tgt}},t)-\text{EMA}(Z_{\text{tgt}},t-w)\|$（滑窗 $w$，如 100 步），或在线/目标 $Z$ 的余弦 $\cos(Z_{\text{online}},Z_{\text{target}})$ 接近 1；当 $\text{drift}_t<\varepsilon$（如 $10^{-3}$）判定进入下一阶段。**〔设计断言〕** 精确阈值、滑窗长度、是否用余弦替代漂移量，均为工程超参，未形式化；定理 1–5 只保证「非平稳 ⟹ 不适定」的必要性方向，不给出阈值。
+
+**指标动态门控（落地实现）。** 上述 $\text{drift}_t$ 判据此前仅作为设计断言未实现；本节把它落成可运行的调度规则，并形式化其安全性质（见 [`lean-math/LeanMath/Reasoning/CurriculumDynamicGating.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/Reasoning/CurriculumDynamicGating.lean)，命名空间 `CurriculumDynamicGating`，`lake build` 通过、无 sorry/axiom）。令 $t=\text{step}/\text{total\_steps}$，门控规则为
+
+$$\text{advance\_S3}(t)\iff \bigl(\text{drift}_t<\varepsilon\bigr)\;\vee\;\bigl(t\ge t_{\max}\bigr),\qquad \text{before\_S3}(t)=\neg\,\text{advance\_S3}(t),$$
+
+其中 $\text{drift}_t=\|\text{EMA}(Z_{\text{tgt}},t)-\text{EMA}(Z_{\text{tgt}},t-w)\|$ 是目标编码器输出质心在滑窗 $w$ 内的漂移（定理 1「目标漂移」的可计算有限差分近似），$\varepsilon$ 为平稳阈值，$t_{\max}$（`curriculum_max_s1_frac`，默认 0.6）为有界回退上界。含义：$Z_{\text{tgt}}$ 达到 $\varepsilon$-平稳则**提前**进入 S3；若因数值 / 噪声始终未达标，则到 $t_{\max}$ 强制推进，保证训练不卡死。S3 之前 $\Psi$ 改端（$L_{\text{consist}}$/$L_{\text{gen}}$）的门控系数 $\psi_{\text{change}}=0$，即「未平稳 ⟹ 改端不训练」。
+
+两条安全性质已 Lean 形式化：
+
+- **不误推进（`CurriculumDynamicGating.no_advance_when_nonstationary`）。** $\text{drift}_t\ge\varepsilon\,\wedge\,t<t_{\max}\implies\neg\,\text{advance\_S3}$。即在判据不满足（$Z_{\text{tgt}}$ 非平稳）且未到回退上界时，门控绝不开启 S3。这把定理 5 的必要性方向（`Curriculum.four_stage_chain_nonstationary_breaks_downstream`：上游非平稳 $\implies$ 下游不适定）落实到调度层——非平稳时下游目标（$\Psi$ 改端，其最优解随 $Z_{\text{tgt}}$ 漂移，见 `Curriculum.psi_change_not_cauchy_of_target_drifts`）不被训练，故**不会比固定比例课程更早地对着漂移目标回归**。
+- **前进性（`CurriculumDynamicGating.eventually_advances`）。** $t\ge t_{\max}\implies\text{advance\_S3}$。有界回退保证 S1 不会无限停留，与固定比例课程一样必然前进到 S3，避免门控判据因数值噪声永不满足而卡死整个训练。
+
+> **〔设计断言〕** 以下均为工程超参，未形式化，由 tiny/CPU 冒烟标定（默认值见 `model/config.py`）：
+> - 平稳阈值 $\varepsilon$（`curriculum_eps`，默认 $0.02$）与滑窗 $w$（`curriculum_stationary_window`，默认 $200$）：定理 1 只给出「漂移 $\ge\delta\implies$ 不收敛」的**必要性**，不给出足以判定平稳的 $\delta$ 上界；$\varepsilon$/$w$ 的选取依赖表征尺度与 batch 噪声，由 tiny/CPU 冒烟标定（必要时回调默认值，仍为设计断言）。
+> - 回退上界 $t_{\max}$（`curriculum_max_s1_frac`，默认 0.6）：在「给 S1 足够时间建 $Z$」与「不过度拖延 S3」间权衡。
+> - 辅助观测 $\cos(Z_{\text{online}},Z_{\text{tgt}})\to 1$：与 $\text{drift}_t$ 不完全等价（余弦只看方向、漂移看幅度），同时记录供诊断，**不单独作硬判据**。
+> - 抗塌缩就绪条件是否叠加：`align_gauss` 不宜作硬门槛——[`LowVarianceEquilibrium.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/LowVarianceEquilibrium.lean) 证明 `gauss_deriv_zero_at_collapse` 使逃逸梯度在塌缩点消失、`local_min_right_of_collapse` 使 $\sigma=0$ 成为右侧严格局部极小，硬门槛可能永不推进、只能靠回退；默认 `curriculum_require_anticollapse=False` 不叠加，仅记录 `pooled_std`/`align_gauss` 供观测。
+
+**与固定比例课程的关系。** `curriculum_dynamic_gating=False` 时回退到 $\text{before\_S3}=(t<\text{curriculum\_s3\_start})$ 的固定比例行为（当前实现），逐字等价，保证向后兼容（`curriculum_enabled=False` 旁路优先级更高）。阶段表中 S1「0–45%」/ S3「55–100%」在动态门控下应理解为：S3 **最早**可在 $\text{drift}_t<\varepsilon$ 时开启、**最迟**在 $t_{\max}$ 开启；`curriculum_s3_start`(0.55) 不再是硬边界，仅作固定比例回退路径的默认值。
 
 **共享主干下的适配。** `share_trunk=True` 时锚/新模态共享产生 $Z$ 的主干，只有薄前端接口私有。因此 PAC「冻结已有 $Z$」退化为：新模态接入时只新增薄前端接口（高 lr），共享主干与已有薄接口保持低 lr（软锚定），$Z$ 不硬冻结——与「锚定 ≠ 冻结」（§3.2）一致。**〔设计断言〕** 此适配的最优 lr 比例需实验确定。
 

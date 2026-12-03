@@ -189,7 +189,8 @@ class MultimodalJEPA(nn.Module):
         self._ac_buf_readout_i = []
         self._ac_buf_readout_t = []
 
-    def forward(self, img, txt, pad_id=None, mask_id=None, step=None, total_steps=None, mode="pretrain"):
+    def forward(self, img, txt, pad_id=None, mask_id=None, step=None, total_steps=None,
+                mode="pretrain", drift=None):
         """训练前向。mode="pretrain"：编码→对齐/推理→解码（§2-§5）；
         mode="flow"：只训速度场 v_ψ（§4.2(e)），冻结 E_ξ/E_θ，仅 velocity 产生梯度。
 
@@ -201,7 +202,8 @@ class MultimodalJEPA(nn.Module):
             return self._forward_flow(img, txt)
         from training.losses import forward_losses
 
-        return forward_losses(self, img, txt, pad_id, mask_id, step=step, total_steps=total_steps)
+        return forward_losses(self, img, txt, pad_id, mask_id, step=step,
+                              total_steps=total_steps, drift=drift)
 
     def embed(self, cls):
         """检索 / 评测用的对齐嵌入：byol/dino 用在线投影器输出 g_θ(CLS)（训练过的头），

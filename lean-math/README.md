@@ -90,6 +90,7 @@
 | `LeanMath/Reasoning/DiscreteOperator.lean` | §3.15 离散算子：$Z$ 空间算子是否支持离散变换——消歧三种「离散」（瓶颈 / 模式开关 / 软松弛）；形式化 Kind 1 有限像必非单射（量化=瓶颈，命题 1 算子内推广）、Kind 2 开关复合成 $\Omega$ 子幺半群且胞内单射（无瓶颈）、Kind 3 有限软混合保连续、Lipschitz⇒连续的逆否给硬开关非收缩边界 |
 | `LeanMath/Reasoning/TemporalHierarchy.lean` | §3.11–§3.14 时间分层与隐式时间轴：慢 / 快谱分离单调性、跨步幂加法性、跨步保收缩、不动点跨步不变性、序列输入注入递推闭式（$Z$ 隐式时间轴）、慢特征保护 / 快特征自反馈、ZHierarchy 逐维软门控（GPU 并行 + 保收缩 + 保谱夹层） |
 | `LeanMath/Reasoning/Curriculum.lean` | §3.4.2 平稳性门控的多阶段课程：仿射回归最优解追踪目标（引理 1）、目标漂移 ⟹ 最优解非 Cauchy 不收敛（定理 1）、实例化到 Ψ 改端 / Flow / ρ 记忆、阶段适定性链 S1→S2→S3→S4（定理 5） |
+| `LeanMath/Reasoning/CurriculumDynamicGating.lean` | §3.4.2 指标动态门控的安全性质：把 S1→S3 推进判据 `advance_S3 ⟺ drift_t<ε ∨ t≥t_max` 形式化——不误推进（非平稳 ⟹ 不进 S3，`no_advance_when_nonstationary`）、前进性（到回退上界强制推进，`eventually_advances`）、充要刻画（`not_advance_iff_nonstationary_and_before_max`）；门控**规则**的安全性质已证，阈值 ε / 滑窗 w / t_max **取值**仍为设计断言 |
 | `LeanMath/Reasoning/StreamingFeedback.lean` | §3.6 / §5 流式反馈（滚动不动点重规划）：算子迭代半路收到新指令/反馈 → 创新修正状态 → 以修正态为新初值重规划目标不动点；命题 A 任意切换序列一致有界（共享收缩上界 ρ 下轨迹锁在 |z₀|+B/(1-ρ) 球内，不发散）、命题 B dwell-time 精度界（残差 ≤ ρᴺ·2M，给定 ε 存在驻留步数 N）；仅覆盖对角仿射骨架，非线性一致收缩切换有界性为 prose 边界 |
 | `LeanMath/Reasoning/LiquidTransient.lean` | §3.16 液态时间常数：把 LNN / CfC 连续时间 LTC ODE 经指数欧拉离散化为逐时变系数仿射递推 $Z^{(t+1)}=\alpha_t Z^{(t)}+\beta_t$；形式化连续→离散 $\lambda=1-e^{-\Delta t/\tau}\in(0,1)$、变系数闭式（推广 §3.12，恒定 $M$ 为特例）、逐点上界 ⇒ 前缀积→0（变系数仍收敛，无需恒定 $\alpha$）、逐点下界 ⇒ 单步单射（反单步塌缩）、液态映射 Lipschitz 常数 $=(1-\lambda)+\lambda L_f$ 及严格收缩、液态瞬态段 ∘ 恒定 $M$ 渐近段复合仍收缩；标注状态依赖 $\lambda_t(Z)$ 破坏 PSCO 结合律扫描的死胡同 |
 | `LeanMath/Reasoning/SpectralSandwich.lean` | §3.7.3：**谱夹层严格强于谱半径收缩** $\rho<1$（`sandwich_strictly_stronger_than_rho_lt_one`，需 `[Nonempty ι]`）：夹层 $\delta\le a_i\le1-\gamma$（$\delta>0$）⟹ 迭代 $\to0$（`contracting_implies_iterates_tendsto_zero`），但存在 $\rho(A)<1$ 却不满足夹层的有限 witness（`exists_contracting_not_sandwich`，负特征值 / 过小收缩被夹层排除）；澄清 §3.7.1 与 §3.7.3 条件不可混用 |
@@ -956,15 +957,15 @@ $H(T)=I(T;Y)+H(T\mid Y)$——指向以下效率方向：
 
 ### 问题 14（§3.4.2 平稳性门控课程：$\varepsilon$ 阈值 / 阶段比例 / 梯度方差 / 门控等价性为设计断言，未形式化）
 
-`LeanMath/Reasoning/Curriculum.lean` 机械化的是多阶段课程的**代数适定性根基**——目标漂移 ⟹ 最优解漂移 ⟹ 非 Cauchy（定理 1），及其对 $\Psi$ 改端 / Flow / $\rho$ 记忆的实例化和阶段链（定理 5），纯实代数，对任意漂移量 $\delta>0$ 成立。但以下断言**未在 Lean 中形式化**，属统计估计 / 优化动力学 / 工程实现，需实测：
+`LeanMath/Reasoning/Curriculum.lean` 机械化的是多阶段课程的**代数适定性根基**——目标漂移 ⟹ 最优解漂移 ⟹ 非 Cauchy（定理 1），及其对 $\Psi$ 改端 / Flow / $\rho$ 记忆的实例化和阶段链（定理 5），纯实代数，对任意漂移量 $\delta>0$ 成立。此外，`LeanMath/Reasoning/CurriculumDynamicGating.lean` 已把动态门控**规则**的安全性质（不误推进 / 前进性，见 math.md §3.4.2「指标动态门控（落地实现）」）形式化；下面未形式化的是门控的**阈值取值**与其它工程断言，而非规则本身。但以下断言**未在 Lean 中形式化**，属统计估计 / 优化动力学 / 工程实现，需实测：
 
 1. **$\varepsilon$ 平稳阈值与滑窗**：用 EMA 漂移量 $\|\text{EMA}(Z_{\text{tgt}},t)-\text{EMA}(Z_{\text{tgt}},t-w)\|<\varepsilon$ 判定「$Z_{\text{tgt}}$ 已平稳」，$\varepsilon$ 与 $w$ 是超参；统计估计误差与有限样本下方差未形式化。
-2. **阶段比例最优值**：S1/S2/S3 的步数比例（默认 45% / 75% / 55%–100%）是经验设定，最优比例依赖数据规模与收敛速度，未形式化。
+2. **阶段比例 / 回退上界最优值**：固定比例课程的 S1/S2/S3 步数比例是经验设定；动态门控下 S3 起点由 `drift_t<ε` 触发、最迟由回退上界 `t_max`（`curriculum_max_s1_frac`，默认 0.6）兜底，最优 `t_max` 依赖数据规模与收敛速度，未形式化。
 3. **梯度方差与收敛速率**：定理 1 只证「非平稳 ⟹ 不适定（不收敛）」的必要性，不给出平稳后门控目标的收敛速率或梯度方差界；同时训练 vs 分阶段训练的 sample complexity 对比未形式化。
 4. **损失权重门控与跳前向的梯度等价性**：实现上用 $p_{\text{anchor}}$ 缩放损失权重近似「单模态投喂」，与真正跳过某模态前向在梯度上的等价性未形式化（张量形状约束下的工程妥协）。
 5. **共享主干下的 lr 比例**：`share_trunk=True` 时「锚低 lr / 新薄接口高 lr」的最优比例依赖实验，未形式化。
 
-形式化与未形式化的边界在 math.md §3.4.2 与 §1.0 对照表中如实标注（定理 1–5 与三实例化是已证结论；阈值 / 比例 / 方差 / 等价性均标为〔设计断言〕），不把设计断言伪装成定理。
+形式化与未形式化的边界在 math.md §3.4.2 与 §1.0 对照表中如实标注（定理 1–5、三实例化、以及动态门控规则的安全性质 `CurriculumDynamicGating` 是已证结论；阈值 / 比例 / 方差 / 等价性均标为〔设计断言〕），不把设计断言伪装成定理。
 
 ### 问题 15（§3.15 离散算子：算子族此前隐含「全连续」；胞内 Banach 已形式化补全）
 

@@ -71,6 +71,7 @@ import LeanMath.Reasoning.TemporalHierarchy
 import LeanMath.Reasoning.LiquidTransient
 import LeanMath.Reasoning.Curriculum
 import LeanMath.Reasoning.CurriculumGating
+import LeanMath.Reasoning.CurriculumDynamicGating
 import LeanMath.Reasoning.StreamingFeedback
 
 -- 阶段三·解码 / 生成
