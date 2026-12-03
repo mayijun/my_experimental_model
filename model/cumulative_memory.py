@@ -24,21 +24,30 @@
 
 import torch
 
-__all__ = ["CumulativeMemoryBank", "aggregate", "chan_merge", "var_from_moments",
-           "cov_from_moments", "gauss_from_moments", "spectral_from_moments"]
+__all__ = ["CumulativeMemoryBank", "aggregate", "chan_merge", "chan_merge_higher",
+           "var_from_moments", "cov_from_moments", "gauss_from_moments",
+           "spectral_from_moments", "higher_order_from_moments"]
 
 
 def aggregate(x):
-    """x: [N, D] → (n, μ, C)，C 为未缩放居中 Gram (x−μ)ᵀ(x−μ)。
+    """x: [N, D] → (n, μ, C, M3, M4)。
 
-    x 带梯度则 n/μ/C 都带梯度（n 是常量张量）。D 由 x.size(-1) 决定。
+    C 为未缩放居中 Gram (x−μ)ᵀ(x−μ)；M3/M4 为**边际**未缩放中心矩的求和
+    （math.md §2.2.14.8，Lean `m3On`/`m4On`）：M3_j = Σ_i (x_ij−μ_j)³，
+    M4_j = Σ_i (x_ij−μ_j)⁴，均为 [D]。M2 边际即 C.diagonal()，不单独存。
+
+    x 带梯度则所有返回量都带梯度（n 是常量张量）。D 由 x.size(-1) 决定。
+    M3/M4 的逐元素 pow+sum 为 O(Nd)，与 C 的 matmul O(Nd²) 相比开销可忽略，
+    故始终计算（调用方按需取用）。
     """
     x = x.reshape(-1, x.size(-1))
     n = torch.tensor(float(x.size(0)), device=x.device, dtype=x.dtype)
     mu = x.mean(dim=0)
     xc = x - mu
     C = xc.t() @ xc
-    return n, mu, C
+    M3 = (xc * xc * xc).sum(dim=0)
+    M4 = (xc * xc * xc * xc).sum(dim=0)
+    return n, mu, C, M3, M4
 
 
 def chan_merge(ns, mus, Cs, nb, mub, Cb):
@@ -54,6 +63,38 @@ def chan_merge(ns, mus, Cs, nb, mub, Cb):
     cross = (ns * nb / denom) * (delta.unsqueeze(1) * delta.unsqueeze(0))  # δδᵀ [D,D]
     C = Cs + Cb + cross
     return n, mu, C
+
+
+def chan_merge_higher(ns, mus, Cs, M3s, M4s, nb, mub, Cb, M3b, M4b):
+    """Chan 精确合并两组矩到三阶 / 四阶边际中心矩（math.md §2.2.14.8 A2，
+    Lean `a2_m3_batch_welford` / `a2_m4_batch_welford`，无 sorry）。
+
+    输入 (ns, μs, Cs, M3s, M4s) 与 (nb, μb, Cb, M3b, M4b) → (n, μ, C, M3, M4)。
+    M2 边际由各自 C 的对角元给出（不单独传）。δ = μs − μb，N = ns + nb：
+
+      M3 = M3s+M3b + (3δ/N)(nb·M2s − ns·M2b) + δ³·ns·nb·(nb−ns)/N²
+      M4 = M4s+M4b + (4δ/N)(nb·M3s − ns·M3b) + (6δ²/N²)(nb²·M2s + ns²·M2b)
+                                                 + δ⁴·ns·nb·(ns²−ns·nb+nb²)/N³
+
+    不做 detach，梯度按输入透传——调用方负责把历史侧 detach（M2 高阶：梯度只
+    回传当前 microbatch，Lean AllOrdersMoment `mk_aggregate_invariance`）。
+    任一侧 n=0 时该侧 M2/M3/M4=0，公式逐字退化为另一侧（安全）。
+    """
+    n, mu, C = chan_merge(ns, mus, Cs, nb, mub, Cb)
+    denom = n.clamp_min(torch.tensor(1.0, device=n.device, dtype=n.dtype))
+    delta = mus - mub                              # [D]
+    M2s = Cs.diagonal()                            # [D] 边际二阶求和
+    M2b = Cb.diagonal()
+    d2 = delta * delta
+    M3 = (M3s + M3b
+          + (3.0 * delta / denom) * (nb * M2s - ns * M2b)
+          + d2 * delta * ns * nb * (nb - ns) / (denom * denom))
+    ns2, nb2 = ns * ns, nb * nb
+    M4 = (M4s + M4b
+          + (4.0 * delta / denom) * (nb * M3s - ns * M3b)
+          + (6.0 * d2 / (denom * denom)) * (nb2 * M2s + ns2 * M2b)
+          + d2 * d2 * ns * nb * (ns2 - ns * nb + nb2) / (denom * denom * denom))
+    return n, mu, C, M3, M4
 
 
 def _ema_merge(ne, mue, Ce, nb, mub, Cb, alpha):
@@ -72,15 +113,30 @@ def _ema_merge(ne, mue, Ce, nb, mub, Cb, alpha):
     return n, mu, C
 
 
+def _ema_merge_higher(ne, mue, Ce, M3e, M4e, nb, mub, Cb, M3b, M4b, alpha):
+    """高阶版 EMA 合并（与 :func:`_ema_merge` 同口径）：把旧矩权重 (1−α)、新矩 α，
+    两侧矩先缩放到有效计数（旧 C/M3/M4 ×wa、新 ×α），再走精确 Pébay 合并。α=1 或旧为空
+    → 直接取新矩。"""
+    alpha = float(alpha)
+    if alpha >= 1.0 or ne.item() == 0:
+        return nb.clone(), mub.clone(), Cb.clone(), M3b.clone(), M4b.clone()
+    wa = 1.0 - alpha
+    return chan_merge_higher(wa * ne, mue, wa * Ce, wa * M3e, wa * M4e,
+                             alpha * nb, mub, alpha * Cb, alpha * M3b, alpha * M4b)
+
+
 # —— 从矩还原反塌缩损失（A 类：矩型，可由 M̄ 精确还原；与旧批级估计数值一致）——
 
-def var_from_moments(n, C):
-    """VICReg 方差约束：mean_j relu(1 − σ_j)，σ_j² = C_jj / n（population，匹配旧 .std(unbiased=False)）。"""
-    var = C.diagonal() / n.clamp_min(torch.tensor(1.0, device=n.device, dtype=n.dtype))
-    # eps 防止某维度跨 batch 恰好零方差时 sqrt(0) 反向导数 +inf → 梯度爆炸/NaN（h 空间塌缩初始化时常见）。
-    # 不改变前向语义：var≥1 时无影响；var≈0 时 std≈√ε→0，relu(1−std)≈1，与原值一致，仅把反向导数截断到 1/(2√ε)。
-    std = (var.clamp_min(0.0) + 1e-6).sqrt()
-    return torch.nn.functional.relu(1.0 - std).mean()
+def var_from_moments(n, C, tau=1.0):
+    """逐维方差下界 hinge：mean_j relu(τ − σ_j)，σ_j = sqrt(C_jj / n)（population）。
+
+    τ=1（默认）即 VICReg 方差约束（§2.2.4(b)）；τ 可配时复用为 L_esc 逃逸损失（§2.2.8.3），
+    与 align_var 同口径——二者是同一个 hinge，仅阈值不同，故共享 σ 计算（std_from_moments）与
+    relu(τ−σ) 逻辑，避免重复实现 / 重复求 σ。σ=0 时 sqrt 反向导数 → inf 的防护由
+    std_from_moments 的 eps=1e-6 统一承担（var≥1 无影响；var≈0 时 relu(τ−√ε)≈τ，仅截断导数到 1/(2√ε)）。
+    """
+    std = std_from_moments(n, C)
+    return torch.nn.functional.relu(tau - std).mean()
 
 
 def cov_from_moments(n, C):
@@ -151,10 +207,29 @@ def spectral_from_moments(n, C, kind="gauss", eps=1e-6):
     return pen.mean()
 
 
+def higher_order_from_moments(n, M4, eps=1e-8):
+    """边际四阶矩（峰度）残差：mean_j (M4_j/n − 3)²。
+
+    M4 为边际未缩放四阶中心矩求和 [D]（math.md §2.2.14.8 A3，Lean
+    `kurtosisResidual`：Σ_j (m4_j − 3)²，其中 m4_j = M4_j/n）。目标 3 = 标准正态
+    𝔼[z⁴]，与 gauss/cov 的 σ²→1 目标一致，同属各向同性 𝒩(0,I) 目标族。
+
+    用 mean（除以 d）而非 Lean 的 sum，仅差正因子 1/d：A4 的非负 / 零集 / 单侧
+    严格正性在正缩放下逐字保持；mean 口径与 gauss/cov/spectral 一致，便于权重
+    调参。M2 边际（C.diagonal()）已由 gauss/cov 覆盖 σ²→1，本项专门闭合 M6 的
+    边际四阶缺口，二者叠加而非互替（math.md §2.2.14.8 诚实边界）。
+    """
+    n_safe = n.clamp_min(eps)
+    m4 = M4 / n_safe                     # [D] 边际均值四阶中心矩
+    return ((m4 - 3.0) ** 2).mean()
+
+
 class CumulativeMemoryBank:
     """M̄：按 (modality, space) 索引的增量矩记忆。
 
-    每个条目维护四套尺度的 (n, μ, C)（float32，与权重精度解耦）：
+    每个条目维护四套尺度的 (n, μ, C, M3, M4)（float32，与权重精度解耦）：
+    M3/M4 为**边际**未缩放中心矩求和 [D]（math.md §2.2.14.8 方向 A，Lean a1–a4 已证，
+    无 sorry）；M2 边际由 C.diagonal() 给出，不单独存。
       - ``window``：精确 Chan 累积，每个 optimizer step 由 :meth:`reset_window` 清空
         （替换旧 ``_ac_buf_*`` 拼接对 var/cov/gauss 的矩估计）。
       - ``ema_fast`` / ``ema_slow``：跨 step 持久的双时间常数矩 EMA（math.md §2.2.14.3 / DS；
@@ -163,7 +238,7 @@ class CumulativeMemoryBank:
       - ``calib``：可选校准集新鲜聚合矩（Calib-R；为空时不参与）。
     """
 
-    _FIELDS = ("n", "mu", "C")
+    _FIELDS = ("n", "mu", "C", "M3", "M4")
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -192,6 +267,8 @@ class CumulativeMemoryBank:
                 ent[f"{scale}_n"] = torch.zeros((), device=device, dtype=torch.float32)
                 ent[f"{scale}_mu"] = torch.zeros(D, device=device, dtype=torch.float32)
                 ent[f"{scale}_C"] = torch.zeros(D, D, device=device, dtype=torch.float32)
+                ent[f"{scale}_M3"] = torch.zeros(D, device=device, dtype=torch.float32)
+                ent[f"{scale}_M4"] = torch.zeros(D, device=device, dtype=torch.float32)
             self._entries[key] = ent
             self._device = device
         return ent
@@ -204,19 +281,29 @@ class CumulativeMemoryBank:
         ent[f"{scale}_mu"] = mu.to(torch.float32)
         ent[f"{scale}_C"] = C.to(torch.float32)
 
+    # 边际高阶矩（方向 A）：与三元组 slot 分离存取，避免扰动 query_ema / health_diagnostics 的旧解包。
+    def _slot_higher(self, ent, scale):
+        return ent[f"{scale}_M3"], ent[f"{scale}_M4"]
+
+    def _set_slot_higher(self, ent, scale, M3, M4):
+        ent[f"{scale}_M3"] = M3.to(torch.float32)
+        ent[f"{scale}_M4"] = M4.to(torch.float32)
+
     # ---------- 对外：观测与查询 ----------
 
     def observe(self, modality, space, x, training=True, use_history=True):
         """合并历史矩（window + calib，全部 detach）与当前 microbatch x（带梯度）。
 
-        返回 (n, μ, C) 供矩型反塌缩损失计算；梯度只回传 x（M2）。
-        同时把 detach(x) 提交给 window（Chan）与 ema（指数遗忘）尺度。
+        返回 (n, μ, C, M3, M4) 供矩型反塌缩损失计算；梯度只回传 x（M2 高阶：
+        历史侧全 detach，当前 microbatch 带梯度，Lean `mk_aggregate_invariance`）。
+        M3/M4 为历史⊕当前合并矩的边际高阶（math.md §2.2.14.8）。
+        同时把 detach(x) 提交给 window（Chan/Pébay）与 ema（指数遗忘）尺度。
 
         - ``training=False``（M4 eval 旁路）：只返回 x 自身矩，不读不写历史。
         - ``use_history=False``：退回 per-microbatch 矩（单因子对照用，等价旧 ``psi_h_ac_buffer=False``），
           但仍提交 ema（保持跨 step 估计连续）。
         """
-        nb, mub, Cb = aggregate(x)
+        nb, mub, Cb, M3b, M4b = aggregate(x)
         key = self._key(modality, space)
 
         # resume 载入的矩可能在 CPU 上：首次 observe 时整体迁到 x.device
@@ -226,37 +313,45 @@ class CumulativeMemoryBank:
         if (not self.enabled) or (not training) or (not use_history):
             # 旁路：损失用当前 microbatch 矩；仍把 detach 矩喂给 ema（若训练中），保持估计连续。
             if training and self.enabled:
-                self._commit_ema(key, nb.detach(), mub.detach(), Cb.detach())
-            return nb, mub, Cb
+                self._commit_ema(key, nb.detach(), mub.detach(), Cb.detach(),
+                                 M3b.detach(), M4b.detach())
+            return nb, mub, Cb, M3b, M4b
 
         ent = self._ensure(key, Cb.size(0), x.device)
 
         # 历史 = calib ⊕ window（都 detach）。calib 优先（CR：新鲜历史），window 补充同 step 累积。
-        hist_n, hist_mu, hist_C = self._merged_history(ent)
+        hn, hmu, hC, hM3, hM4 = self._merged_history(ent)
 
-        if hist_n.item() == 0:
-            n, mu, C = nb, mub, Cb
+        if hn.item() == 0:
+            n, mu, C, M3, M4 = nb, mub, Cb, M3b, M4b
         else:
-            n, mu, C = chan_merge(hist_n, hist_mu, hist_C, nb, mub, Cb)
+            n, mu, C, M3, M4 = chan_merge_higher(
+                hn, hmu, hC, hM3, hM4, nb, mub, Cb, M3b, M4b)
 
         # 提交 detach 后的当前矩到 window 与 ema
-        self._commit_window(key, nb.detach(), mub.detach(), Cb.detach())
-        self._commit_ema(key, nb.detach(), mub.detach(), Cb.detach())
-        return n, mu, C
+        self._commit_window(key, nb.detach(), mub.detach(), Cb.detach(),
+                            M3b.detach(), M4b.detach())
+        self._commit_ema(key, nb.detach(), mub.detach(), Cb.detach(),
+                         M3b.detach(), M4b.detach())
+        return n, mu, C, M3, M4
 
     def _merged_history(self, ent):
-        """把 calib 与 window 两个 detach 聚合矩 Chan 合并为单一历史矩。"""
+        """把 calib 与 window 两个 detach 聚合矩（含边际高阶）合并为单一历史矩。"""
         cn, cmu, cC = self._slot(ent, "calib")
+        cM3, cM4 = self._slot_higher(ent, "calib")
         wn, wmu, wC = self._slot(ent, "window")
+        wM3, wM4 = self._slot_higher(ent, "window")
         cn0, wn0 = cn.item() == 0, wn.item() == 0
         if cn0 and wn0:
-            return cn, cmu, cC  # 全零
+            return cn, cmu, cC, cM3, cM4  # 全零
         if cn0:
-            return wn.detach(), wmu.detach(), wC.detach()
+            return wn.detach(), wmu.detach(), wC.detach(), wM3.detach(), wM4.detach()
         if wn0:
-            return cn.detach(), cmu.detach(), cC.detach()
-        return chan_merge(cn.detach(), cmu.detach(), cC.detach(),
-                          wn.detach(), wmu.detach(), wC.detach())
+            return cn.detach(), cmu.detach(), cC.detach(), cM3.detach(), cM4.detach()
+        return chan_merge_higher(cn.detach(), cmu.detach(), cC.detach(),
+                                 cM3.detach(), cM4.detach(),
+                                 wn.detach(), wmu.detach(), wC.detach(),
+                                 wM3.detach(), wM4.detach())
 
     def query_ema(self, modality, space, scale="slow"):
         """返回指定 EMA 尺度的 (n, μ, C)（detach）；scale ∈ {fast, slow}，默认 slow（旧行为兼容）。
@@ -304,31 +399,50 @@ class CumulativeMemoryBank:
 
     # ---------- 提交 ----------
 
-    def _commit_window(self, key, nb, mub, Cb):
+    def _commit_window(self, key, nb, mub, Cb, M3b, M4b):
         ent = self._entries[key]
         ns, mus, Cs = self._slot(ent, "window")
+        M3s, M4s = self._slot_higher(ent, "window")
         if ns.item() == 0:
             n, mu, C = nb.clone(), mub.clone(), Cb.clone()
+            M3, M4 = M3b.clone(), M4b.clone()
         else:
-            n, mu, C = chan_merge(ns, mus, Cs, nb, mub, Cb)
+            n, mu, C, M3, M4 = chan_merge_higher(ns, mus, Cs, M3s, M4s,
+                                                 nb, mub, Cb, M3b, M4b)
         self._set_slot(ent, "window", n, mu, C)
+        self._set_slot_higher(ent, "window", M3, M4)
 
-    def _commit_ema(self, key, nb, mub, Cb):
-        """提交当前矩到 fast 与 slow 两个 EMA 尺度（DS 双时间常数，math.md §2.2.14.3）。"""
+    def _commit_ema(self, key, nb, mub, Cb, M3b, M4b):
+        """提交当前矩到 fast 与 slow 两个 EMA 尺度（DS 双时间常数，math.md §2.2.14.3），
+        含边际高阶矩的指数遗忘合并（方向 A，Pébay EMA）。"""
         ent = self._ensure(key, Cb.size(0), Cb.device)
         for scale, alpha in (("ema_fast", self.ema_fast_alpha),
                              ("ema_slow", self.ema_slow_alpha)):
             ne, mue, Ce = self._slot(ent, scale)
-            n, mu, C = _ema_merge(ne, mue, Ce, nb, mub, Cb, alpha)
+            M3e, M4e = self._slot_higher(ent, scale)
+            n, mu, C, M3, M4 = _ema_merge_higher(ne, mue, Ce, M3e, M4e,
+                                                 nb, mub, Cb, M3b, M4b, alpha)
             self._set_slot(ent, scale, n, mu, C)
+            self._set_slot_higher(ent, scale, M3, M4)
 
     # ---------- Calib-R：校准集刷新 ----------
 
-    def set_calibration(self, modality, space, n, mu, C):
-        """注入（或覆盖）校准集新鲜聚合矩（Calib-R）。矩应已 detach。"""
+    def set_calibration(self, modality, space, n, mu, C, M3=None, M4=None):
+        """注入（或覆盖）校准集新鲜聚合矩（Calib-R）。矩应已 detach。
+
+        M3/M4（边际未缩放求和 [D]）无法由 (n, μ, C) 恢复（math.md §2.2.13.5），须显式
+        传入；缺省置零——表示该校准集不提供边际高阶信息，observe 合并时高阶项退化为
+        仅 window 累积。
+        """
         key = self._key(modality, space)
         ent = self._ensure(key, C.size(0), C.device)
+        D = C.size(0)
         self._set_slot(ent, "calib", n.detach(), mu.detach(), C.detach())
+        if M3 is None:
+            M3 = torch.zeros(D, device=C.device, dtype=torch.float32)
+        if M4 is None:
+            M4 = torch.zeros(D, device=C.device, dtype=torch.float32)
+        self._set_slot_higher(ent, "calib", M3.detach(), M4.detach())
 
     def clear_calibration(self, modality=None, space=None):
         for k, ent in self._entries.items():
@@ -338,6 +452,8 @@ class CumulativeMemoryBank:
                 ent["calib_n"] = torch.zeros((), device=dev, dtype=torch.float32)
                 ent["calib_mu"] = torch.zeros(D, device=dev, dtype=torch.float32)
                 ent["calib_C"] = torch.zeros(D, D, device=dev, dtype=torch.float32)
+                ent["calib_M3"] = torch.zeros(D, device=dev, dtype=torch.float32)
+                ent["calib_M4"] = torch.zeros(D, device=dev, dtype=torch.float32)
 
     # ---------- step / device / checkpoint ----------
 
@@ -350,6 +466,8 @@ class CumulativeMemoryBank:
                 ent["window_n"] = torch.zeros((), device=dev, dtype=torch.float32)
                 ent["window_mu"] = torch.zeros(D, device=dev, dtype=torch.float32)
                 ent["window_C"] = torch.zeros(D, D, device=dev, dtype=torch.float32)
+                ent["window_M3"] = torch.zeros(D, device=dev, dtype=torch.float32)
+                ent["window_M4"] = torch.zeros(D, device=dev, dtype=torch.float32)
 
     def to(self, device):
         for ent in self._entries.values():
@@ -379,6 +497,16 @@ class CumulativeMemoryBank:
                 ent["ema_slow" + suffix] = val
             else:
                 ent[field] = val
+        # 旧 ckpt（方向 A 落地前）无 {scale}_M3 / {scale}_M4：补零，冷启动等价
+        # （高阶矩从当前数据开始累积，不影响已存二阶矩的数值）。
+        for ent in self._entries.values():
+            for scale in ("window", "ema_fast", "ema_slow", "calib"):
+                muf = f"{scale}_mu"
+                if muf in ent and f"{scale}_M3" not in ent:
+                    D = ent[muf].numel()
+                    dev = ent[muf].device
+                    ent[f"{scale}_M3"] = torch.zeros(D, device=dev, dtype=torch.float32)
+                    ent[f"{scale}_M4"] = torch.zeros(D, device=dev, dtype=torch.float32)
         if self._entries:
             self._device = next(iter(next(iter(self._entries.values())).values())).device
 
@@ -400,6 +528,13 @@ class CumulativeMemoryBank:
                 nmu = mu * ent[f"{scale}_n"]  # 用旧 n 加权
                 torch.distributed.all_reduce(nmu, group=process_group)
                 torch.distributed.all_reduce(C, group=process_group)
+                # M3/M4 是未缩放求和量（与 C 同口径），跨 rank 直接求和等价全局拼接。
+                M3 = ent[f"{scale}_M3"].clone()
+                M4 = ent[f"{scale}_M4"].clone()
+                torch.distributed.all_reduce(M3, group=process_group)
+                torch.distributed.all_reduce(M4, group=process_group)
                 ent[f"{scale}_n"] = n
                 ent[f"{scale}_mu"] = nmu / n.clamp_min(torch.tensor(1.0, device=n.device))
                 ent[f"{scale}_C"] = C
+                ent[f"{scale}_M3"] = M3
+                ent[f"{scale}_M4"] = M4

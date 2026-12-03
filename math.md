@@ -122,7 +122,7 @@
 | §2.2.8 冗余链 1（同空间）：gauss=0 ⟹ var=0，但 var=0 ⇏ gauss=0（witness σ=2：var=0、gauss≠0）⟹ 对齐空间 `align_gauss` 已隐含 `align_var` 的零集约束，最优处 `align_var` 冗余 | `AntiCollapse/SecondOrder/AntiCollapseRedundancy.lean` : `gaussLoss_zero_implies_varianceLoss_zero` / `var_not_imply_gauss_witness` | ✅ 已证 |
 | §2.2.4(b)(b′)(c) 等价：gauss=0 ∧ cov=0 ⟺ C=I（各向同性协方差），且 ⟹ var=0；「对角全 1 + 非对角全 0」精确刻画各向同性 | `AntiCollapse/SecondOrder/AntiCollapseRedundancy.lean` : `gauss_cov_zero_iff_isotropic` / `isotropic_implies_all_zero` / `isotropic_implies_var_zero` | ✅ 已证 |
 | §2.2.8 不可过度简化（防误删）：gauss ⇏ cov（witness C=[[1,1],[1,1]]）、cov ⇏ gauss/var（witness 常数塌缩 C=0）⟹ gauss 管对角、cov 管非对角，互补不可互替 | `AntiCollapse/SecondOrder/AntiCollapseRedundancy.lean` : `gauss_not_imply_cov_witness` / `cov_not_imply_gauss_witness` | ✅ 已证 |
-| §2.2.8/§2.2.9 score_anchor 主正则：$\mathcal N(0,I)$ 协方差为 I ⟹ 同空间 var/gauss/cov 全归零；score_anchor 收敛后蕴含全部二阶正则，var/cov/gauss 为其二阶近似与 S1 门控关闭时的早期兜底 | `AntiCollapse/SecondOrder/AntiCollapseRedundancy.lean` : `score_anchor_target_subsumes_second_order` | ✅ 已证 |
+| §2.2.8/§2.2.9 score_anchor 主正则：$\mathcal N(0,I)$ 协方差为 I ⟹ 同空间 var/gauss/cov 全归零；score_anchor 收敛后蕴含全部二阶正则，var/cov/gauss 为其二阶近似与 score 头冷启动最初几步的早期兜底 | `AntiCollapse/SecondOrder/AntiCollapseRedundancy.lean` : `score_anchor_target_subsumes_second_order` | ✅ 已证 |
 | §2.2.8.1 编码器初始化退化（B″）诊断：余弦主引理 $\cos(u,v)\ge 1-\|u-v\|^2/(2\|u\|\|v\|)$ 统一三条根因——① patch_embed 非零 bias 给所有 patch 加输入无关常数，差分与 bias 无关但范数被其主导 ⇒ 余弦→1；② 深层残差激活范数爆炸、差分有界 ⇒ 余弦→1；③ CLS 结构饥饿；证伪 warmup 假说（align_w≈0.02 时 align_gauss 仍钉 ~0.99），评估去 CLS + token 池化读出方向 | `AntiCollapse/SecondOrder/InitCollapse.lean` : `cosine_lower_bound` / `bias_preserves_differences` / `bias_inflates_cosine` / `residual_norm_growth` / `bounded_diff_large_norm_collapse` | ✅ 已证 |
 | §2.2.8.2 `align_gauss` 钉死 0.9x 的代数根因：gauss 在塌缩点 σ=0 导数=0 ⟹ 总损失 L=αA+βG 在 0 处导数=αA'(0)，与反塌缩权重 β 无关（解释 fix7 权重×2.5 无效）；A'(0)<0 ⟹ σ=0 是右侧严格局部极小（低位锁死）；var 在 0 处导数=−1≠0 但需 β≈1560α 追平不现实；余弦对齐对正缩放不变（归一化解耦使 A 对幅度分量不敏感，是更根本修复路径） | `AntiCollapse/SecondOrder/LowVarianceEquilibrium.lean` : `totalLoss_deriv_at_collapse` / `collapse_is_descent_direction` / `local_min_right_of_collapse` / `varPenalty_deriv_at_collapse` / `var_needs_huge_weight` / `cosineAlignLoss_scale_invariant` | ✅ 已证 |
 | §2.2.8.3 反塌缩逃逸损失（onset-gated hinge：$\mathcal L_{\mathrm{esc}}=w\,\lambda\,\mathbb E_j\mathrm{relu}(\tau-\sigma_j)$）：P_esc.1 塌缩点 $\sigma=0$ 导数 $=-w\lambda\neq0$（绕开 gauss $G'(0)=0$ 的 1560× 陷阱，反塌缩权重终于有效）+ P_esc.2 健康点 $\sigma\ge\tau$ ⇒ 损失与导数恒 $0$（不干扰已收敛流形，绕开 var 需 $\beta\approx1560\alpha$ 的巨大权重）+ P_esc.3 $\lambda=0$ 或 $w=0$ ⇒ 旁路惰性；聚合：$w>0\wedge\lambda>0\wedge\tau>0$ 时 $\mathcal L_{\mathrm{esc}}=0\Leftrightarrow\forall j,\sigma_j\ge\tau$，全塌缩 $\sigma\equiv0$ 时严格为正 | `AntiCollapse/SecondOrder/EscapeLoss.lean` : `escape_deriv_at_collapse` / `escape_deriv_neg_at_collapse` / `escape_zero_when_healthy` / `escape_deriv_zero_when_healthy` / `escape_inert_when_gate_off` / `escape_inert_when_weight_off` / `escapeMean_zero_iff_healthy` / `escapeMean_positive_at_collapse` | ✅ 已证 |
@@ -704,20 +704,20 @@ $$\{\mathcal L_{\mathrm{var}}=0\}=\{\forall j,\,\sigma_j\ge 1\}\quad(\mathrm{rel
 
 $$C=I \iff \bigl(\mathcal L_{\mathrm{gauss}}=0\;\wedge\;\mathcal L_{\mathrm{cov}}=0\bigr) \implies \mathcal L_{\mathrm{var}}=0.$$
 
-即「对角全 1（gauss）∧ 非对角全 0（cov）」**精确刻画**各向同性协方差（`gauss_cov_zero_iff_isotropic`）。而 EBReg `score_anchor` 的目标分布是 $\mathcal N(0,I)$，其协方差恰为 $I$；故当 score_anchor 在某空间收敛到 $\mathcal N(0,I)$ 时，该空间上 **var / gauss / cov 同时归零**（`score_anchor_target_subsumes_second_order`）。⟹ **`score_anchor` 是「主」正则**：收敛后在同一空间上蕴含全部二阶正则；`var`/`cov`/`gauss` 是它的二阶近似与**早期兜底**——score_anchor 在 S1 阶段门控为 0（`curriculum_s1_end` 前不启用，避免零初始化 score 头把 $Z$ 拉向 0 加剧塌缩，见 [losses.py](file:///home/simon-ma/JEPA/training/losses.py) 的 `score_anchor_gate`），S1 期间靠二阶正则守住表征健康度。
+即「对角全 1（gauss）∧ 非对角全 0（cov）」**精确刻画**各向同性协方差（`gauss_cov_zero_iff_isotropic`）。而 EBReg `score_anchor` 的目标分布是 $\mathcal N(0,I)$，其协方差恰为 $I$；故当 score_anchor 在某空间收敛到 $\mathcal N(0,I)$ 时，该空间上 **var / gauss / cov 同时归零**（`score_anchor_target_subsumes_second_order`）。⟹ **`score_anchor` 是「主」正则**：收敛后在同一空间上蕴含全部二阶正则；`var`/`cov`/`gauss` 是它的二阶近似与**早期兜底**——score_anchor 现由独立参数 `score_anchor_start` 控制（默认 0.0=全程开启，与课程阶段解耦，见 [losses.py](file:///home/simon-ma/JEPA/training/losses.py) 的 `score_anchor_gate`）；score 头改小非零初始化后最初几步 $s\approx O(0.02)$、score_anchor 梯度尚弱，此窗口靠二阶正则守住表征健康度。
 
 **不可过度简化（证伪反向蕴含，防误删）。** gauss（管对角）与 cov（管非对角）**互补、不可互替**：
 
 - gauss ⇏ cov：witness $C=\bigl[\begin{smallmatrix}1&1\\1&1\end{smallmatrix}\bigr]$（对角全 1 ⇒ gauss=0，但非对角=1 ⇒ cov=1≠0，`gauss_not_imply_cov_witness`）；
 - cov ⇏ gauss / var：常数塌缩 batch 的 $C=0$（cov=0，但 $v_j=0$ ⇒ var=gauss=1≠0，`cov_not_imply_gauss_witness`）。
 
-故**唯一安全删减是被 gauss 蕴含的 `align_var`（对齐空间）**；`align_cov` 必须保留，`align_gauss` 必须保留；token 序列 $Z$ 上的 `var`/`cov` 也必须保留——那里没有对齐空间的 `align_unif`/`cls_readout` 等非二阶逃逸项，且 score_anchor S1 关闭，二阶正则是唯一的早期兜底，加之小 batch（$B\le 3$）下二阶统计估计噪声大，不能再减。
+故**唯一安全删减是被 gauss 蕴含的 `align_var`（对齐空间）**；`align_cov` 必须保留，`align_gauss` 必须保留；token 序列 $Z$ 上的 `var`/`cov` 也必须保留——那里没有对齐空间的 `align_unif`/`cls_readout` 等非二阶逃逸项，且 score 头冷启动最初几步 score_anchor 梯度尚弱，二阶正则是早期兜底，加之小 batch（$B\le 3$）下二阶统计估计噪声大，不能再减。
 
 > **梯度动力学 caveat：零集冗余 ≠ 优化冗余。** 上述蕴含是**零集**（$\{\cdot=0\}$）层面的结论，描述全局最优处的关系。但 gauss $(\sigma^2-1)^2$ 在 $\sigma\approx0$ 处梯度 $\approx 0$（平坦，$\partial_\sigma\mathcal L_{\mathrm{gauss}}\propto 4\sigma(\sigma^2-1)\to0$），而 var `relu(1-σ)` 在 $\sigma<1$ 处梯度恒为 $-1$（强逃逸信号）——故若对齐空间发生**深度塌缩**（所有维度 $\sigma\to0$），仅靠 gauss 拉不回。**实测（jepa_fix5，3B，batch=2/grad_accum=3）已复现此症**：`align_gauss` 钉在 1.0、`align_std` 卡在 ~0.01 长达 100+ 步。据此把 `align_var_weight` 从 0.0 调回与 gauss 并用：fix6 默认 0.2（jepa_fix6 实测 3B 真机仍塌缩，`align_std` 卡在 ~0.02、`align_gauss` 钉 ~0.998 不动）⇒ fix7 提至 0.5 加强逃逸，验证是否纯逃逸强度不足（gauss 收敛到 $\sigma=1$ + var 逃逸），并由 `align_unif`（均匀性，`uniformity_weight=0.1`）、`cls_readout`（锚定冻结 f₀，`cls_readout_weight=0.3`）与 dinov3 centering 提供非二阶逃逸通道。
 
 > **实现补强（2026-11-30，针对实测塌缩复发，与本 caveat 直接对应）。**
 > 1. **有效 batch 统计合并**（[losses.py](file:///home/simon-ma/JEPA/training/losses.py) `forward_losses` + [jepa.py](file:///home/simon-ma/JEPA/model/jepa.py) `_ac_buf_i/_ac_buf_t` + [train.py](file:///home/simon-ma/JEPA/training/train.py) `_reset_ac_buffer`）：per-microbatch 的 micro-batch $B$ 受显存限制常为 2–3，二阶统计估计噪声极大；`grad_accum` 只累加梯度、不合并统计，有效 batch 并未真正变大。现把同一 accum 窗口内**先前** microbatch 的对齐投影（detach，不回传梯度）与当前投影（带梯度）拼接，在 $B_{\mathrm{eff}}=$ 窗口累计样本数上估计 var/gauss/cov/uniformity，当前样本获得基于更大样本的反塌缩梯度（与 BatchNorm 同语义：统计量跨样本共享、梯度只回传当前样本）。窗口由 train.py 每 optimizer step 重置；`grad_accum=1` 时缓冲恒空，退化为原行为（向后兼容）。
-> 2. **score 头冷启动修复**（[flow.py](file:///home/simon-ma/JEPA/model/flow.py) `VelocityField.score_head`）：零初始化时 `score_head.weight=0$，共享主干通过它拿到的梯度 $=W^\top\!\cdot\,\text{upstream}=0$；主预训 `flow_in_pretrain=False` 时主干唯一梯度来源是 `score_dsm`，故零初始化下主干与 score 头都学不动（实测 `score_dsm` 钉在 init 地板 $\mathbb E\|\varepsilon\|^2\approx2.0$、112 步不降）。改为小非零初始化 $\mathcal N(0,0.02^2)$，从 step 0 给主干非零梯度；`score_anchor` 在 S1 门控为 0（`curriculum_s1_end` 前），故初始 $s\approx O(0.02)$ 的小偏置不影响早期，S2 启用前 DSM 已能训出非零 score，避免 S2 启用时零 score 把 $Z$ 推向 0 加剧塌缩。
+> 2. **score 头冷启动修复**（[flow.py](file:///home/simon-ma/JEPA/model/flow.py) `VelocityField.score_head`）：零初始化时 `score_head.weight=0$，共享主干通过它拿到的梯度 $=W^\top\!\cdot\,\text{upstream}=0$；主预训 `flow_in_pretrain=False` 时主干唯一梯度来源是 `score_dsm`，故零初始化下主干与 score 头都学不动（实测 `score_dsm` 钉在 init 地板 $\mathbb E\|\varepsilon\|^2\approx2.0$、112 步不降）。改为小非零初始化 $\mathcal N(0,0.02^2)$，从 step 0 给主干非零梯度；`score_anchor` 现全程开启（`score_anchor_start` 默认 0.0，与课程阶段解耦），初始 $s\approx O(0.02)$ 的小偏置使 score_anchor 从 step 0 即给主干非零梯度，DSM 几步内训出非零 score，「拉向 0」窗口极短、被 var 正则抵消（实测全程开启未加剧塌缩，见 [losses.py](file:///home/simon-ma/JEPA/training/losses.py) `curriculum_stage` 注释）。
 > 3. **软对齐权重 warmup（fix8，针对实测梯度失衡）**（[losses.py](file:///home/simon-ma/JEPA/training/losses.py) `align_weight_schedule` + [config.py](file:///home/simon-ma/JEPA/model/config.py) `align_warmup_steps`）：fix7 把 `align_var_weight` 0.2→0.5 后 3B 真机仍零改善，梯度诊断定位了真因——**`align`（DINO 软对齐）对投影器/编码器的梯度范数是 `align_var` 的 ~1560× / 是 `align_gauss` 的 ~5100×**（0.3b，batch=2 实测：‖∇align‖_proj=3.60e2 vs ‖∇align_var‖_proj=2.31e-1），且**编码器初始化即退化**：两个不同随机输入的 CLS 余弦 ≈0.93、投影跨 batch std≈0.06。故训练首步对齐梯度过强，直接把起步退化的表征锁死在塌缩盆地，逃逸项即便权重 ×2.5 也被完全淹没（权重调节需 ~1000× 才能追平，会毁掉对齐任务）。fix8 给 `align_weight` 加线性 warmup：前 `align_warmup_steps`（默认 500）步从 0 ramp 到 0.1，让反塌缩（var/gauss/uniformity/cls_readout）先把表征铺开，再逐步介入对齐——直接攻击测得的梯度失衡。`align_warmup_steps=0` 退回旧行为（向后兼容）；有效权重 `align_w` 记入 TensorBoard 统计 `train/align_w` 可观测。判定：若 warmup 期 `align_std` 上升、`align_gauss` 跌破 0.99，则逃逸足以克服 init 退化、梯度失衡是主因；若 `align` 介入后又塌缩，则 init 退化是硬伤，须进一步修编码器初始化（方案 B″）。
 > 4. **编码器初始化退化的数学诊断（B″，Lean 验证）**：fix8 已证伪 warmup 假说（`align_w≈0.02` 时 `align_gauss` 仍钉 ~0.99、`align_std` 卡 0.02–0.04，`cross_cos_sim`/`z_std_img` 反退化），真因是**编码器初始化即退化**。逐层追踪 + Lean 形式化（`lean-math/LeanMath/AntiCollapse/SecondOrder/InitCollapse.lean`，无 sorry、整项目 `lake build` 0 错误）证明三条根因统一服从余弦主引理 $\cos(u,v)\ge 1-\|u-v\|^2/(2\|u\|\|v\|)$（`InitCollapse.cosine_lower_bound`）：① `patch_embed` 非零 Conv2d bias 给所有 patch 加输入无关常数 $c$，配对差分与 $c$ 无关但范数被 $c$ 主导 → 余弦→1（`InitCollapse.bias_inflates_cosine`；实测 patch meanpool cos 0.83→−0.08 当 bias 置零）；② 32 层残差主干激活范数爆炸（|cls| 1.6→188），差分有界而范数增长 → 余弦→1（`InitCollapse.residual_norm_growth` + `InitCollapse.bounded_diff_large_norm_collapse`）；③ CLS 结构饥饿（仅 2 层 attn 喂信息、30 层因果 SSM 不刷新位置 0）。评估：B″-1（`patch_embed` `bias=False`，零成本单因子）必要且合理；B″-2（激活范数有界化）必要但朴素残差缩放会冻死 CLS/文本（已实测证伪），须保留 readout 对输入扰动的访问；**去 CLS、改用 token 池化读出**可同时消除根因③并简化 Z 前结构、GPU 友善（少一参数、无新算子、$Z$ 仍连续 §2.6），是推荐的协同方向。完整推导与方案评估见 §2.2.8.1。
 > 5. **把 AC buffer 扩展到 $h$ 空间（命题 B，Lean 验证）**（对应 [jepa.py](file:///home/simon-ma/JEPA/model/jepa.py) `_ac_buf_i/_ac_buf_t` + [train.py](file:///home/simon-ma/JEPA/training/train.py) `_reset_ac_buffer` + [losses.py](file:///home/simon-ma/JEPA/training/losses.py) `psi_losses`）：第 1 条的有效 batch 合并目前只覆盖 `align_*` 投影，**不覆盖算子层的 $h$**。防线 4（`psi_h_var`/`psi_h_cov`，权重 0.8/0.3，§3.7.3）的逃逸梯度因此建立在 microbatch $B=2$ 的方差估计上，噪声极大。把同一 accum 窗口内先前 microbatch 的 $h$（detach，不回传梯度）与当前 $h$（带梯度）合并，在 $n=\mathrm{grad\_accum}\cdot B$ 上估计方差/协方差，与第 1 条同语义。形式化见 [`lean-math/LeanMath/AntiCollapse/ReadoutCollapse/AcBufferH.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/ReadoutCollapse/AcBufferH.lean)（有限 batch、纯 $\mathbb R$ 代数，`lake build` 通过、无 `sorry`/`axiom`）：
@@ -1523,6 +1523,30 @@ $$
 - **与核 MMD（§2.2.12）**：互补，不互推。MMD 是核 Gram 上的二次型，看核均值嵌入的距离（分布的**均值**摘要）；核谱势看中心化核 Gram 的**谱**（分布形状的**谱**摘要）。谱匹配 ≠ 均值匹配：存在均值相同但谱不同的分布，也可能反之——二者是全分布的两种不同摘要，可 config 切换或叠加，都保 $Z$ 连续。
 - **谱是摘要，不是全分布本身**：即使核为特征核，$K_c^k$ 的谱也只是分布的一个谱摘要（中心化 Gram 的谱），不等价于分布本身；「谱区分 witness」机器验证了它比二阶强，但「谱是否完备区分所有不同分布」不在本节范围内。
 
+##### 2.2.13.5 核统计与 $\bar M$ 累积记忆的兼容性（S1 可用性推导）
+
+**问题**：§2.2.12 / §2.2.13 的核 MMD 与核谱势都基于**当前 batch 的核 Gram** $K^k$，在小 batch（$B\le 3$，S1 典型）下 $K^k$ 秩亏、高阶信息几乎为零（与二阶协方差 $B=2$ 秩亏同病，§2.2.8 项目 9）。能否像二阶矩那样，把核统计量交给累积记忆 $\bar M$ 跨 step 累积，使核机制在 S1 可用？
+
+**结论（推导）：不能从 $\bar M$ 的现有矩存储恢复，除非新增存储结构。**
+
+$\bar M$ 存二阶充分统计量 $(n,\mu,C)$（[`cumulative_memory.py`](file:///home/simon-ma/JEPA/model/cumulative_memory.py) `_FIELDS`）；方向 A/A+（§2.2.14.8）把它扩展到**边际**高阶矩 $M^k_j=\mathbb E[z_j^k]$（每维）。核机制需要的量是核均值嵌入 $\mu_{\mathbb P}(z')=\mathbb E_{z\sim\mathbb P}[k(z,z')]$ 或 MMD² 自项 $\mathbb E_{z,z'\sim\mathbb P}k(z,z')$。对独立同分布 $z,z'$，多项式核 $k(z,z')=(z^\top z'+c)^p$ 展开为 $\sum_{r=0}^p\binom{p}{r}c^{p-r}(z^\top z')^r$，而
+
+$$\mathbb E_{z,z'}[(z^\top z')^r]=\sum_{j_1,\dots,j_r}\bigl(\mathbb E[z_{j_1}\cdots z_{j_r}]\bigr)^2,$$
+
+即由 $r$ 阶**联合**矩张量决定。据此分档：
+
+- **$r\le 2$（$p\le 2$ 多项式核 / 线性核）**：$\mathbb E[z_j z_l]=C_{jl}+\mu_j\mu_l$ 完全由 $(\mu,C)$ 恢复；但线性核 MMD 只看均值（`mmd2_lin_eq_mean_dist_sq`，≤1 阶），$p=2$ 核 MMD 等价于二阶约束（中心化后 $\|C\|_F^2\to d$，与 $\lambda(C)\to 1$ 等价），**不超出谱势族 / GSP 已覆盖的二阶范围**，不提供新信息。
+- **$r\ge 3$（$p\ge 3$ 多项式核）**：需 $r$ 阶**联合**矩（如 $\mathbb E[z_j z_l z_m]$，含不同指标）。方向 A 只存**边际** $M^r_j=\mathbb E[z_j^r]$，不含交叉高阶矩；存 $r$ 阶联合矩张量需 $[d^r]$ 存储（$d=768,\ r=4$ 时 $\sim 3.5\times 10^{11}$，不可行）。故 $\bar M$（含 A+ 边际扩展）**不能**恢复 $p\ge 3$ 多项式核 MMD。
+- **Gaussian RBF 核**：$k=\exp(-\|z-z'\|^2/2\sigma^2)=\sum_{r\ge 0}\frac{(-1)^r}{r!(2\sigma^2)^r}\|z-z'\|^{2r}$ 含**任意阶**项，有限阶矩无法精确恢复。
+- **核谱势**（中心化核 Gram $K_c^k$ 的谱）：是样本级算子谱，依赖 $\{z_i\}$ 的两两结构，不是分布矩的函数——即使全阶矩也不能从矩恢复（非线性映射）。
+
+已有 Lean witness 直接佐证二阶矩不足以决定核量：`witness_equal_second_order`（§2.2.12）构造了均值 $=0$、方差 $=1$ 但 Gaussian 核 MMD² $>0$ 的两个分布（`equal_second_order_but_gaussian_mmd2_pos`）。
+
+**推论：S1 的全分布 / 高阶约束路径。**
+
+- **已可用**：`score_anchor`（EBReg，§2.2.9）把 $Z$ 推向解析固定目标 $\mathcal N(0,I)$（score $=-z$），不依赖批统计、也不依赖累积核统计，$B=1$ 有效、塌缩处逃逸梯度非零（`collapse_score_anchor_pos_of_ne_zero`），且现已全程开启（`score_anchor_start` 默认 0.0，与课程阶段解耦，见 [losses.py](file:///home/simon-ma/JEPA/training/losses.py) `curriculum_stage`）。这是当前 S1 最稳健的全分布兜底。
+- **若要核机制进 S1**：需扩展 $\bar M$ 存**随机傅里叶特征（RFF）均值** $\bar\phi=\frac{1}{n}\sum_i\phi(z_i)$（$\phi$ 为 $k$ 的 RFF 映射，固定维 $m$），目标 $\mathbb E_{z\sim\mathcal N(0,I)}[\phi(z)]$ 解析可算；$\bar\phi$ 跨 step 可累积、小 batch 友好。但这是**新存储结构**（既非 $(n,\mu,C)$ 也非边际高阶矩），需新推导（RFF 近似误差界、与 §2.6 $Z$ 连续性契约、小 batch 累积稳定性）+ Lean 验证，目前未做——按 AGENTS.md 门禁，落地前必须先补推导与证明，否定即停止。
+
 ### 2.2.14 小 batch 与增量学习：累积记忆 $\bar M$ 架构审计与方向
 
 > **【实现状态 · 未实现，方向文档】** 本节是审计 + 推导 + 设计门禁，**不含任何代码改动**。落地前每条命题必须先 Lean 形式化验证（见 §2.2.14.6 门禁清单），否定即按 AGENTS.md 规则 3 停止。§2.6.1 已把「学习路径的累积记忆 $\bar M$」标注为后续大改动；本节把那个 forward reference 落成具体方向。
@@ -1554,7 +1578,7 @@ $$
 
 **非 batch 敏感（对照）**：
 - **DSM score 匹配** [flow.py](file:///home/simon-ma/JEPA/model/flow.py) `denoising_score_loss`：逐样本加噪回归 $-\varepsilon/\sigma$，目标是解析的（不依赖批统计），$B=1$ 也有效。这是「目标固定 = 解析」优于「目标 = 批统计」的活例子。
-- **score_anchor** [flow.py](file:///home/simon-ma/JEPA/model/flow.py) `score_anchor_loss`：把 $Z$ 推向固定 $\mathcal N(0,I)$（score $=-z$ 是解析锚），不依赖批统计、塌缩处逃逸梯度非零（`collapse_score_anchor_pos_of_ne_zero`）。**这是当前最稳健的反塌缩通道**，但被课程门控在 S1 关闭（零初始化 score 头冷启动，§2.2.8 项目 4）。
+- **score_anchor** [flow.py](file:///home/simon-ma/JEPA/model/flow.py) `score_anchor_loss`：把 $Z$ 推向固定 $\mathcal N(0,I)$（score $=-z$ 是解析锚），不依赖批统计、塌缩处逃逸梯度非零（`collapse_score_anchor_pos_of_ne_zero`）。**这是当前最稳健的反塌缩通道**；现由独立参数 `score_anchor_start` 控制（默认 0.0=全程开启，与课程阶段解耦），仅 score 头冷启动最初几步梯度尚弱（小非零初始化 $\mathcal N(0,0.02^2)$ 后几步内学到非零值，被 var 抵消，见 [losses.py](file:///home/simon-ma/JEPA/training/losses.py) `curriculum_stage` 注释）。
 - **冻结锚 $f_0$** [jepa.py](file:///home/simon-ma/JEPA/model/jepa.py) `anchor_image/anchor_text`：`cls_readout` / `gram_anchor` 对照冻结初始化锚，固定外部参考，$B=1$ 也有效。
 - **谱夹层** [psco.py](file:///home/simon-ma/JEPA/model/psco.py) `make_contractive_a`：逐样本对角系数，无批统计。
 
@@ -1711,7 +1735,7 @@ $$\bar M_t=\{\bar M_t^{(I)},\ \bar M_t^{(T)}\},$$
 
 #### 2.2.14.8 替代训练记忆压缩方向的推理验证（A / C / D）
 
-> **【实现状态 · 未实现，方向门禁】** 本节是 M1–M6 之后对「训练记忆压缩是否有别的设计方向」的**推理验证**：先用数学推导 + Lean 形式化验证 A / C / D 三个方向是否成立、是否满足仓库契约（AGENTS.md「先数学推导 + Lean 验证，否定即停止」），再决定是否落地。**不含任何代码改动**。方向 E（MoCo 式 target 表征队列）预期重蹈项目 9「陈旧掩盖」死路，已排除（见 §2.2.14.2 规避清单与下文 E 说明），不进入 Lean。
+> **【实现状态 · 部分落地】** 本节是 M1–M6 之后对「训练记忆压缩是否有别的设计方向」的**推理验证**：先用数学推导 + Lean 形式化验证 A / C / D 三个方向是否成立、是否满足仓库契约（AGENTS.md「先数学推导 + Lean 验证，否定即停止」），再决定是否落地。**方向 A 已落地**（见下「实现状态」块：M̄ 扩展携带边际 M3/M4，align 空间接入 `higher_order` 损失，默认 `higher_order_weight=0` 逐字等价旧行为）；方向 C / D 仍为推理验证、未落地。方向 E（MoCo 式 target 表征队列）预期重蹈项目 9「陈旧掩盖」死路，已排除（见 §2.2.14.2 规避清单与下文 E 说明），不进入 Lean。
 >
 > **状态**：推导完成，Lean 形式化见 [`AntiCollapse/SecondOrder/CumulativeMemory.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/CumulativeMemory.lean)（namespace `CumulativeMemory`，M1–M6 + A–D）与 [`AntiCollapse/SecondOrder/AllOrdersMoment.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/AllOrdersMoment.lean)（方向 A+ 的全阶推广，在 A–D 之后）。✅ 已证（无 sorry / 无新增公理，lake build 全绿）。
 
@@ -1729,6 +1753,14 @@ M6（`m6_second_order_full_rank_not_sufficient`）刚证：二阶满秩 $C=I$ �
 ##### 方向 A：边际高阶在线累积量（补 M6 缺口）
 
 把 Welford 在线等价从二阶矩推广到三阶 / 四阶**边际**中心矩（Pébay 2008 在线累积量公式），使 $\bar M$ 能携带边际偏度 / 峰度信息，直接闭合 M6 暴露的「$C=I$ 但高阶退化」缺口。
+
+> **【实现状态 · 已落地】** 方向 A 已接入代码（默认 `higher_order_weight=0` = 逐字等价旧行为，向后兼容；M̄ 始终累积 M3/M4，weight 只控制是否取用）：
+> - **`model/cumulative_memory.py`**：`aggregate` 返回五元组 $(n,\mu,C,M3,M4)$（M3/M4 为边际未缩放中心矩求和 $[D]$，$O(Nd)$，与 $C$ 的 matmul 比可忽略，始终计算）；新增 `chan_merge_higher`（A2 Pébay 批合并到四阶，调用方负责历史侧 detach）、`_ema_merge_higher`（两侧矩预缩放 $w_a/\alpha$ 后走精确 Pébay，与二阶 `_ema_merge` 同口径）、`higher_order_from_moments(n,M4)=\mathrm{mean}_j(M4_j/n-3)^2$；M̄ 四尺度（window/ema_fast/ema_slow/calib）各存 `{scale}_M3`/`{scale}_M4` $[D]$ 零张量（与二阶 `_ensure` 同结构，用独立 `_slot_higher`/`_set_slot_higher` 与旧三元组 `_slot` 分离，`query_ema`/`health_diagnostics` 零修改）；`observe`/`_commit_window`/`_commit_ema`/`set_calibration`（M3/M4 缺省置零，因无法由 $(n,\mu,C)$ 恢复，§2.2.13.5）/`reset_window`/`load_state_dict`（旧 ckpt 缺键补零，冷启动等价）/`merge_for_ddp`（M3/M4 为求和量，直接 `all_reduce` 求和，与 $C$ 同口径）同步。
+> - **`training/losses.py`**：align 空间在 `escape_loss` 分支后加 `if _higher_w > 0.0`，复用 observe 已返回的 `M4_i`/`M4_t` 计算 `higher_order_from_moments`，经 `adapt_avg` 跨模态组合（与 spectral 同口径），total 加 `_higher_w · align_higher`，parts 日志记 `align_higher`；其余 10 处 observe 三元组解包改五元组（丢弃 M3/M4）。
+> - **配置 / CLI**：`model/config.py` 加 `higher_order_weight: float = 0.0`；`training/train.py` 加 `--higher-order-weight`（`build_config` fresh 路径 + resume allowlist 双路径覆盖）。
+> - **口径选择（mean vs sum）**：实现用 $\mathrm{mean}_j$（除以 $d$），与 `gauss`/`cov`/`spectral`/`escape` 同口径，便于调参；Lean A3/A4 证的是 $\sum_j$，二者仅差正因子 $1/d$，非负性、零集、严格正性在正缩放下逐字保持，A4 结论不变。三阶只递推备用、不进损失（与 M6 witness 对称 ⇒ 边际偏度恒 0 绑定，见下文档决策 1）。
+> - **梯度局部性**：`observe` 历史侧（calib⊕window）全 detach，当前 $x$ 带梯度 ⇒ M3/M4 梯度只回传当前 microbatch（M2 高阶，Lean `mk_aggregate_invariance`）。
+> - **数值验证**：Pébay 在线累积 / 合并 vs 全量直接计算逐元素吻合（fp32 误差 $\sim10^{-4}$）；M6 witness 上二阶损失 $=0$、高阶损失 $=1.0$（精确闭合缺口）；tiny 冒烟 weight=0 逐字等价旧行为、weight=0.5 高阶项生效且 loss 下降不崩。
 
 **为什么只做边际**：满三阶累积量张量 $O(d^3)$，$d=768$ 时 ≈ 450MB（fp32），违反显存 / 规模契约；故 A 只存**边际**三阶 / 四阶矩（每维标量，$O(d)$），放弃跨维三阶结构。这是诚实的信息边界，在 math.md 显式标注，不假装完备。
 
@@ -1782,7 +1814,7 @@ $$M_k(s_1\cup s_2)=\sum_{j=0}^{k}\binom{k}{j}\!\left[\sum_{i\in s_1}(x_i-\mu)^{k
 **两处文档决策（锁定，不与代码脱节）**：
 
 1. **偏度（三阶）只做递推备用、不进损失**：A 已证三阶在线递推（`a1_m3_eq`）与批组合（`a2_m3_batch_welford`），A+ 更把它推广到任意阶；但 `higherOrderLoss` $=\sum_j(m4_j-3)^2$（= `GeneralizedSpectralAntiCollapse.kurtosisResidual`）**只含四阶**，三阶不进入。原因与 M6 witness 的对称性直接绑定：M6 的 witness 为 $(\pm\sqrt2,0),(0,\pm\sqrt2)$，每维边际分布关于均值**对称** ⇒ 边际偏度（三阶中心矩 / 标准差³）恒为 $0$，对该退化**无检测力**；而四阶峰度残差 $>0$（A3，`witness_kurtosis_pos`）有检测力。故三阶递推仅作为数学与 Lean 中的备用 / 未来扩展保留，不进入当前损失。这不是遗漏，是与 M6 witness 对称性绑定的诚实决策。
-2. **边际 vs 联合职责边界（A 上线后不能关闭 B）**：A / A+ 只检测**边际**退化（每维形状）。跨维度联合退化（copula 高阶结构）由**已实现的核谱势 / `score_anchor`**（全分布匹配，方向 B）兜底。A+ 上线后**不得关闭方向 B**——两者职责正交：A 补边际高阶缺口（M6），B 保跨维联合；缺一不可。这与 M6 的职责分离一致，A+ 只是把 $\bar M$ 边际表达力提到任意阶，不宣称完备、不替代 B。
+2. **边际 vs 联合职责边界（A 上线后不能关闭 B）**：A / A+ 只检测**边际**退化（每维形状）。跨维度联合退化（copula 高阶结构）由**已实现的 `score_anchor` 与已形式化待落地的核谱势**（全分布匹配，方向 B）兜底。A+ 上线后**不得关闭方向 B**——两者职责正交：A 补边际高阶缺口（M6），B 保跨维联合；缺一不可。这与 M6 的职责分离一致，A+ 只是把 $\bar M$ 边际表达力提到任意阶，不宣称完备、不替代 B。
 
 ---
 
@@ -2243,7 +2275,7 @@ $$\mathcal L_{\text{repel}}^{\text{hinge}}(Z):=\frac{1}{n(T-1)}\sum_{i,t}\max\!\
 | 1 | math.md 推导完成（本节） | ✅ |
 | 2 | Lean 形式化验证 SFC-1（边缘不可区分）/ SFC-2（repel 区分）/ hinge 性质，无 sorry，`lake build` 通过 | ✅（`AntiCollapse/Temporal/TimeRepulsion.lean`，hinge 部分为本次新增） |
 | 3 | 实验验证：hinge 在小 batch 下不引入不稳定、表征信息含量（探针 / 下游任务）改善 | ⏳ 未做；否定即停止，不得落地 |
-| 4 | 与现有课程门控（§3.4.2 四阶段）的兼容性：S1（先写 / 建 Z）阶段是否应关闭 repel hinge（避免在建 Z 期惩罚必要的慢启动） | ⏳ 待设计，参照 score_anchor 的 S1 门控（§2.2.8 项目 4） |
+| 4 | 与现有课程门控（§3.4.2 四阶段）的兼容性：S1（先写 / 建 Z）阶段是否应关闭 repel hinge（避免在建 Z 期惩罚必要的慢启动） | ⏳ 待设计，参照 score_anchor 的「全程开启 + 冷启动小非零初始化」策略（score 头 $\mathcal N(0,0.02^2)$ 初始化 + `score_anchor_start` 默认 0.0 与课程解耦） |
 
 ### 2.3 纤维几何与数据处理不等式（验证有损性）
 
@@ -3467,7 +3499,7 @@ $$\text{advance\_S3}(t)\iff \bigl(\text{drift}_t<\varepsilon\;\wedge\;|\Delta_m(
 >
 > 结论：**loss U 型回升是课程门控的预期行为**（PAC 把权重从锚定模态均衡到新模态，叠加 psi/align 的阶段 ramp），不是塌缩或发散的征兆；所有分量本身在持续下降。判定「是否塌缩」应看 `readout_cos_img`/`align_std`/`token_ipr` 等结构量，而非总损绝对值。
 
-> **实现注记（L1，不改变本节任何命题）：** 门控 $g_i(t)=0$ 的分支在总损失中贡献恒为 $0\cdot c_i=0$，故实现层可在 $g_i(t)=0$ 时**跳过该分支前向**（不构建计算图 ⇒ 反向也不遍历），损失值与梯度与「算出 $c_i$ 再乘 0」**逐元素等价**。[`training/losses.py`](file:///home/simon-ma/JEPA/training/losses.py) 已对两支做此守护：(1) $\Psi$ 生成的 decoder 前向 $D(\Psi(Z^*))$（§3.9 $L_{\text{gen}}$，`gates["psi_change"]=0` 覆盖 S1/S2，$t<$`curriculum_s3_start`$=0.55$）；(2) score 锚前向（§2.2.9 $L_{\text{anchor}}$，`gates["score_anchor"]=0` 覆盖 S1，$t<$`curriculum_s1_end`$=0.45$）。两者的损失张量已初始化为 $0$，跳过后保持 $0$，与乘 $g_i=0$ 同值。`flow` 分支此前已被 `gates["flow"]>0` 守护（同一等价原理）。Profile 实测（3B，B=2，N=1024，synthetic，bf16）：S1 全步时从 5121ms 降至 4652ms，**节省 ≈9.2%/step**（A/B 区间不重叠，统计显著）；tiny/CPU 跨 S1→S3 冒烟确认 gate 切换两端数值与改动前逐位一致。长训练（万步级）中 S1+S2 占前 55% 步数，累计可观。
+> **实现注记（L1，不改变本节任何命题）：** 门控 $g_i(t)=0$ 的分支在总损失中贡献恒为 $0\cdot c_i=0$，故实现层可在 $g_i(t)=0$ 时**跳过该分支前向**（不构建计算图 ⇒ 反向也不遍历），损失值与梯度与「算出 $c_i$ 再乘 0」**逐元素等价**。[`training/losses.py`](file:///home/simon-ma/JEPA/training/losses.py) 已对两支做此守护：(1) $\Psi$ 生成的 decoder 前向 $D(\Psi(Z^*))$（§3.9 $L_{\text{gen}}$，`gates["psi_change"]=0` 覆盖 S1/S2，$t<$`curriculum_s3_start`$=0.55$）；(2) score 锚前向（§2.2.9 $L_{\text{anchor}}$，`gates["score_anchor"]=0` 当 $t<$`score_anchor_start`；该参数默认 0.0=全程开启、与课程阶段解耦，故默认配置下此守护不触发跳过，仅当用户显式设 `score_anchor_start`$>0$ 时才跳过）。两者的损失张量已初始化为 $0$，跳过后保持 $0$，与乘 $g_i=0$ 同值。`flow` 分支此前已被 `gates["flow"]>0` 守护（同一等价原理）。Profile 实测（3B，B=2，N=1024，synthetic，bf16，测于 score_anchor 亦覆盖 S1 的旧配置）：S1 全步时从 5121ms 降至 4652ms，**节省 ≈9.2%/step**（A/B 区间不重叠，统计显著）；当前默认配置下 score_anchor 不再跳过、仅 psi_change 跳过，单步节省会相应减小，但数值等价性不受影响。tiny/CPU 跨 S1→S3 冒烟确认 gate 切换两端数值与改动前逐位一致。长训练（万步级）中 S1+S2 占前 55% 步数，累计可观。
 
 §3.1–3.4 讨论多模态如何对齐到同一 $Z$；从本节起讨论 $Z$ 内的转换与计算。二者并置在同一阶段的原因见 §1——文字把「描述（对齐）」与「推理（预测）」用同一种符号混写，靠网络自推断的隐含模式 $h$ 分辨，故对齐目标与推理目标在表征空间上交织、不可切分。
 

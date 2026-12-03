@@ -383,7 +383,7 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | 不可过度简化：var ⇏ gauss（witness σ=2：var=0、gauss≠0） | `var_not_imply_gauss_witness` | §2.2.8 |
 | 不可过度简化：gauss ⇏ cov（witness C=[[1,1],[1,1]]）；cov ⇏ gauss/var（witness 常数塌缩 C=0） | `gauss_not_imply_cov_witness` / `cov_not_imply_gauss_witness` | §2.2.8 |
 
-关键：两条蕴含链给出**唯一安全删减**——对齐投影空间上的 `align_var`（被 `align_gauss` 在零集层面严格蕴含），已在 `config.py` 默认置零；gauss（管对角）与 cov（管非对角）互补、不可互替；token 序列 $Z$ 上的 `var`/`cov` 作为 `score_anchor`（S1 门控关闭时）的早期兜底必须保留。详见 math.md §2.2.8「防塌缩机制的冗余性分析」。注意：**零集冗余 ≠ 优化冗余**——gauss 在 $\sigma\approx0$ 处梯度平坦，深度塌缩的恢复依赖 `align_unif` / `cls_readout` / dinov3 centering 等非二阶逃逸项（见该节 caveat）。
+关键：两条蕴含链给出**唯一安全删减**——对齐投影空间上的 `align_var`（被 `align_gauss` 在零集层面严格蕴含），已在 `config.py` 默认置零；gauss（管对角）与 cov（管非对角）互补、不可互替；token 序列 $Z$ 上的 `var`/`cov` 作为 `score_anchor`（score 头冷启动最初几步）的早期兜底必须保留。详见 math.md §2.2.8「防塌缩机制的冗余性分析」。注意：**零集冗余 ≠ 优化冗余**——gauss 在 $\sigma\approx0$ 处梯度平坦，深度塌缩的恢复依赖 `align_unif` / `cls_readout` / dinov3 centering 等非二阶逃逸项（见该节 caveat）。
 
 ### 14. 离散算子：Z 空间的算子是否支持离散变换（§3.15）
 

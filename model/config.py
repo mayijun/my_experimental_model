@@ -97,6 +97,13 @@ class MJEPAConfig:
     # 放进 adapt_avg 集合复用 Adapt-M5 λ_m onset 门控（adapt 关 ⇒ λ≡1）。w=0 关闭 = 旧行为（TR-7.1）。
     escape_loss_weight: float = 0.0  # w_esc；0=关闭（默认，逐字等价旧行为）
     escape_loss_tau: float = 1.0     # τ 阈值（设计断言）：σ_j≥τ 判健康，与 gauss/var 目标 σ=1 一致
+    # —— 方向 A：边际高阶矩（峰度）反塌缩（math.md §2.2.14.8，Lean a1–a4 已证无 sorry）——
+    # M̄ 扩展存边际 M3/M4（未缩放求和 [D]），Pébay 在线递推 / Chan 合并与二阶同架构，小 batch 友好。
+    # L_higher = w·mean_j (M4_j/n − 3)²：目标 m4=3（标准正态 E[z⁴]，与 gauss/cov 的 σ²→1 同目标族），
+    # 闭合 M6 缺口——二阶损失=0 但边际四阶残差>0 的退化（witness (±√2,0),(0,±√2)）。作用于 align 空间，
+    # 经 adapt_avg 跨模态组合，与 spectral 同口径。w=0 关闭 = 旧行为（矩仍累积但不计损失，开销可忽略）。
+    # 诚实边界：A 只补**边际**高阶，不替代 score_anchor / 核（跨维联合），二者须叠加（math.md §2.2.14.8）。
+    higher_order_weight: float = 0.0   # w_higher；0=关闭（默认，逐字等价旧行为）
     # —— 增量记忆 M̄（math.md §2.2.14）：跨 microbatch/step 的矩 (n,μ,C) 累积，提供 B_eff 反塌缩估计 ——
     # window 尺度每 step 由 _reset_ac_buffer 重置（替代旧 _ac_buf_* 拼接对矩的估计）；
     # ema 尺度跨 step 持久（替代旧 _ema_var_buf_*）。mbar_enabled=False 退回 per-microbatch 矩（单因子对照）。

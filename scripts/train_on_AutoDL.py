@@ -689,6 +689,7 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--align-ema-alpha", args.align_ema_alpha),
         ("--escape-loss-weight", args.escape_loss_weight),
         ("--escape-loss-tau", args.escape_loss_tau),
+        ("--attn-layers", args.attn_layers),
     ]:
         if _v is not None:
             argv += [_k, str(_v)]
@@ -747,6 +748,8 @@ def parse_args():
     p.add_argument("--holdout", type=int, default=20, help="无 val 目录时每类切出的评测张数")
     p.add_argument("--preset", type=str, default="3b",
                    help="模型预设（tiny/small/base/0.3b/1b/3b/7b；默认 3b）")
+    p.add_argument("--attn-layers", type=int, default=None,
+                   help="hybrid 主干前 N 层为注意力、其余为 SSM（覆盖 preset 默认；不传走 cfg 默认 2）")
     p.add_argument("--steps", type=int, default=10000)
     p.add_argument("--flow-steps", type=int, default=1000)
     p.add_argument("--batch-size", type=int, default=4)

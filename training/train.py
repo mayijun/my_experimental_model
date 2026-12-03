@@ -688,6 +688,8 @@ def main():
                         help="反塌缩逃逸损失 L_esc 权重 w_esc（默认 0=关闭，逐字等价旧行为；math.md §2.2.8.3，Lean 已证 G'(0)≠0）")
     parser.add_argument("--escape-loss-tau", type=float, default=None,
                         help="L_esc 健康阈值 τ（默认 1.0，设计断言；σ_j≥τ 判健康、损失恒 0，绕开 1560× 陷阱）")
+    parser.add_argument("--higher-order-weight", type=float, default=None,
+                        help="方向 A 边际高阶矩（峰度）反塌缩权重 w_higher（默认 0=关闭，逐字等价旧行为；math.md §2.2.14.8，Lean a1–a4 无 sorry）")
     parser.add_argument("--score-anchor-start", type=float, default=None,
                         help="score_anchor 激活起点（归一化步数），与课程阶段解耦（默认 0.0=全程开启）")
     parser.add_argument("--flow-in-pretrain", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
@@ -837,6 +839,7 @@ def main():
         curriculum_mbar_delta_eps=args.curriculum_mbar_delta_eps,
         escape_loss_weight=args.escape_loss_weight,
         escape_loss_tau=args.escape_loss_tau,
+        higher_order_weight=args.higher_order_weight,
         score_anchor_start=args.score_anchor_start,
         flow_in_pretrain=args.flow_in_pretrain,
     )
@@ -870,7 +873,10 @@ def main():
             cfg.spectral_reg = args.spectral_reg
         if args.spectral_weight is not None:
             cfg.spectral_weight = args.spectral_weight
-        # M̄ Δ 合成门控（math.md §3.7）：默认关，对照可开
+        # 方向 A 边际高阶矩反塌缩（math.md §2.2.14.8）：纯损失标量，不影响权重形状，resume 对照需可开
+        if args.higher_order_weight is not None:
+            cfg.higher_order_weight = args.higher_order_weight
+        # M̄ Δ 合成门控（math.md §3.4.2）：默认关，对照可开
         if args.curriculum_use_mbar_delta is not None:
             cfg.curriculum_use_mbar_delta = bool(args.curriculum_use_mbar_delta)
         if args.curriculum_mbar_delta_eps is not None:

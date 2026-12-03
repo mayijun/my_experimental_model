@@ -16,8 +16,8 @@ from model.cumulative_memory import (
     var_from_moments,
     cov_from_moments,
     gauss_from_moments,
-    std_from_moments,
     spectral_from_moments,
+    higher_order_from_moments,
 )
 
 
@@ -425,9 +425,9 @@ def psi_losses(model, img_z, txt_z, img_ctx, txt_ctx, img_tgt, txt_tgt, txt_vali
     # （与 token/align/h/pooled 四道防线同口径，小 batch 下逃逸梯度稳定）。
     # psi_var_ac_buffer=False 退回 per-microbatch variance_loss（单因子对照，等价旧行为）。
     use_hist_psi = bool(getattr(model.cfg, "psi_var_ac_buffer", True))
-    n_psi_i, _, C_psi_i = model.memory_bank.observe(
+    n_psi_i, _, C_psi_i, _, _ = model.memory_bank.observe(
         "image", "psi", img_star, training=model.training, use_history=use_hist_psi)
-    n_psi_t, _, C_psi_t = model.memory_bank.observe(
+    n_psi_t, _, C_psi_t, _, _ = model.memory_bank.observe(
         "text", "psi", txt_star, training=model.training, use_history=use_hist_psi)
     out["var_i"] = var_from_moments(n_psi_i, C_psi_i)
     out["var_t"] = var_from_moments(n_psi_t, C_psi_t)
@@ -444,9 +444,9 @@ def psi_losses(model, img_z, txt_z, img_ctx, txt_ctx, img_tgt, txt_tgt, txt_vali
     # 使 ψ_h_var/ψ_h_cov 的逃逸梯度在小 B 下也稳定（定理 B2：单样本杠杆 ~1/n）。
     # psi_h_ac_buffer=False 时退回 per-microbatch 矩（单因子对照），但 ema 仍持续更新。
     use_hist = bool(getattr(model.cfg, "psi_h_ac_buffer", True))
-    n_h_i, _, C_h_i = model.memory_bank.observe(
+    n_h_i, _, C_h_i, _, _ = model.memory_bank.observe(
         "image", "h", h_i, training=model.training, use_history=use_hist)
-    n_h_t, _, C_h_t = model.memory_bank.observe(
+    n_h_t, _, C_h_t, _, _ = model.memory_bank.observe(
         "text", "h", h_t, training=model.training, use_history=use_hist)
     out["h_var_i"] = var_from_moments(n_h_i, C_h_i)
     out["h_var_t"] = var_from_moments(n_h_t, C_h_t)
@@ -593,14 +593,14 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     # token 序列 Z 的反塌缩（方差 + 协方差去相关，§2.2.4(c)）：从 M̄ 在 B_eff 上估计（A 类），
     # 替代旧 per-microbatch 估计（小 B 下噪声大）；样本 = B*N 个 token 向量（d 维），梯度只回传
     # 当前 microbatch（M2）。方差管「每维度有足够方差」、协方差管「维度间不冗余」，合为完整 VICReg。
-    n_tok_i, _, C_tok_i = model.memory_bank.observe(
+    n_tok_i, _, C_tok_i, _, _ = model.memory_bank.observe(
         "image", "token", img_tokens.reshape(-1, img_tokens.size(-1)), training=model.training)
     # 文本 token 空间：排除 pad 位（图像无 pad，天然全内容）；全 pad 极端情况兜底退化为全量。
     flat_txt = txt_tokens.reshape(-1, txt_tokens.size(-1))
     sel_t = valid_t.reshape(-1)
     if sel_t.any():
         flat_txt = flat_txt[sel_t]
-    n_tok_t, _, C_tok_t = model.memory_bank.observe(
+    n_tok_t, _, C_tok_t, _, _ = model.memory_bank.observe(
         "text", "token", flat_txt, training=model.training)
     var_i = var_from_moments(n_tok_i, C_tok_i)
     var_t = var_from_moments(n_tok_t, C_tok_t)
@@ -615,9 +615,11 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     align_unif = torch.zeros((), device=device)
     align_ema_var = torch.zeros((), device=device)
     escape_loss = torch.zeros((), device=device)  # L_esc（math.md §2.2.8.3）；weight==0 时保持 0，逐字等价旧行为
+    align_higher = torch.zeros((), device=device)  # L_higher（方向 A，math.md §2.2.14.8）；weight==0 保持 0
     # None-safe：旧 ckpt resume 时 cfg 里这些字段可能为 None（训练时尚未生效），统一回落到默认 → P_esc.3 旁路。
     _esc_w = float(getattr(cfg, "escape_loss_weight", 0.0) or 0.0)
     _spec_w = float(getattr(cfg, "spectral_weight", 0.0) or 0.0)
+    _higher_w = float(getattr(cfg, "higher_order_weight", 0.0) or 0.0)
     _spec_kind = str(getattr(cfg, "spectral_reg", "none") or "none")
     if model.align is not None or cfg.alignment_method == "infonce":
         align_rep_i = model.embed(img_cls)
@@ -626,8 +628,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         # observe 合并 window 历史（detach）+ 当前 microbatch（带梯度），梯度只回传当前 microbatch
         # （math.md M2；与旧 _ac_buf 拼接数值等价，但只存 (n,μ,C) 不存全量样本）。eval 旁路（M4）。
         is_training = model.training
-        n_i, _, C_i = model.memory_bank.observe("image", "align", align_rep_i, training=is_training)
-        n_t, _, C_t = model.memory_bank.observe("text", "align", align_rep_t, training=is_training)
+        # 五元组 (n, μ, C, M3, M4)：M4 供方向 A 高阶损失取用（weight=0 时仅计算不使用，开销可忽略）。
+        n_i, _, C_i, _, M4_i = model.memory_bank.observe("image", "align", align_rep_i, training=is_training)
+        n_t, _, C_t, _, M4_t = model.memory_bank.observe("text", "align", align_rep_t, training=is_training)
         # A 类矩型逃逸项：按模态拆分后经 adapt_avg 组合（开启 Adapt-M5 时乘 λ_m，关闭=0.5(a+b)）。
         _av_i, _av_t = var_from_moments(n_i, C_i), var_from_moments(n_t, C_t)
         _ac_i, _ac_t = cov_from_moments(n_i, C_i), cov_from_moments(n_t, C_t)
@@ -643,17 +646,23 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             _sp_t = spectral_from_moments(n_t, C_t, _spec_kind)
             align_spectral = adapt_avg(_sp_i, _sp_t)
         # —— 反塌缩逃逸损失 L_esc（math.md §2.2.8.3）：onset-gated hinge ——
-        # σ_j 取自 align 空间 M̄ B_eff 矩（与 align_var/gauss 同口径，std_from_moments）；
-        # 放进 adapt_avg 集合 → 复用 Adapt-M5 λ_m onset 门控（adapt 关闭时 λ≡1，P_esc.3）。
-        # escape_loss_weight==0 时整分支不计算（escape_loss 保持 0，逐字等价旧行为，TR-7.1）。
+        # 即 var_from_moments 的 τ 可配版（同一 relu(τ−σ) hinge，σ 取自 align 空间 M̄ B_eff 矩，
+        # 与 align_var 共享实现、同口径）；放进 adapt_avg 集合 → 复用 Adapt-M5 λ_m onset 门控
+        # （adapt 关闭时 λ≡1，P_esc.3）。escape_loss_weight==0 时整分支不计算（保持 0，逐字等价旧行为，TR-7.1）。
         if _esc_w > 0.0:
             tau = float(getattr(cfg, "escape_loss_tau", 1.0) or 1.0)
-            std_i = std_from_moments(n_i, C_i)
-            std_t = std_from_moments(n_t, C_t)
             # B=1 (n<2) 单样本无方差信号 → 安全旁路 0（math.md B=1 边界）；n≥2 或 AC buffer 合并后生效。
-            _esc_i = torch.nn.functional.relu(tau - std_i).mean() * (n_i >= 2.0)
-            _esc_t = torch.nn.functional.relu(tau - std_t).mean() * (n_t >= 2.0)
+            _esc_i = var_from_moments(n_i, C_i, tau=tau) * (n_i >= 2.0)
+            _esc_t = var_from_moments(n_t, C_t, tau=tau) * (n_t >= 2.0)
             escape_loss = adapt_avg(_esc_i, _esc_t)
+        # —— 方向 A：边际高阶矩（峰度）反塌缩（math.md §2.2.14.8，Lean a1–a4 无 sorry）——
+        # 复用 observe 已返回的 M4_i/M4_t（M2 高阶：梯度只回传当前 microbatch），闭合 M6 缺口
+        # （二阶损失=0 但边际四阶残差>0 的退化）。经 adapt_avg 跨模态组合，与 spectral 同口径。
+        # weight==0 时整分支不计算（保持 0，逐字等价旧行为，TR-7.1）。
+        if _higher_w > 0.0:
+            _ah_i = higher_order_from_moments(n_i, M4_i)
+            _ah_t = higher_order_from_moments(n_t, M4_t)
+            align_higher = adapt_avg(_ah_i, _ah_t)
         # EMA 方差反塌缩（命题 9/P3）：从 M̄ 的 ema 尺度还原（替代旧 _ema_var_buf_* 逐维方差 EMA）。
         # w=0 关闭（默认）；α 由 cfg.mbar_ema_alpha（缺省回退 align_ema_alpha）。
         ema_w = float(getattr(cfg, "align_ema_weight", 0.0))
@@ -790,13 +799,13 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     # 修复 1：归一化前 pooled 的逃逸方差/协方差（命题 D）。从 M̄ 在 B_eff 上估计（A 类），
     # 替代旧 per-microbatch 估计；梯度只回传当前 microbatch（M2）。
     if img_pooled is not None:
-        n_p_i, _, C_p_i = model.memory_bank.observe("image", "pooled", img_pooled, training=model.training)
+        n_p_i, _, C_p_i, _, _ = model.memory_bank.observe("image", "pooled", img_pooled, training=model.training)
         pooled_var_i = var_from_moments(n_p_i, C_p_i)
         pooled_cov_i = cov_from_moments(n_p_i, C_p_i)
     else:
         pooled_var_i = pooled_cov_i = torch.zeros((), device=device)
     if txt_pooled is not None:
-        n_p_t, _, C_p_t = model.memory_bank.observe("text", "pooled", txt_pooled, training=model.training)
+        n_p_t, _, C_p_t, _, _ = model.memory_bank.observe("text", "pooled", txt_pooled, training=model.training)
         pooled_var_t = var_from_moments(n_p_t, C_p_t)
         pooled_cov_t = cov_from_moments(n_p_t, C_p_t)
     else:
@@ -834,6 +843,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + cfg.align_gauss_weight * align_gauss
         + _spec_w * align_spectral
         + _esc_w * escape_loss
+        + _higher_w * align_higher
         + cfg.align_ema_weight * align_ema_var
         + cfg.uniformity_weight * align_unif
         + cfg.readout_unif_weight * readout_unif
@@ -864,7 +874,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "align_var": align_var, "align_cov": align_cov,
         "align_gauss": align_gauss, "align_spectral": align_spectral,
         "align_ema_var": align_ema_var, "align_unif": align_unif,
-        "escape_loss": escape_loss,
+        "escape_loss": escape_loss, "align_higher": align_higher,
         "readout_unif": readout_unif,
         "pair_readout_align": pair_readout_align,
         "gram_anchor": gram_i + gram_t,
