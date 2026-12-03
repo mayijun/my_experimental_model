@@ -690,6 +690,10 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--escape-loss-weight", args.escape_loss_weight),
         ("--escape-loss-tau", args.escape_loss_tau),
         ("--attn-layers", args.attn_layers),
+        ("--depth", args.depth),
+        ("--spectral-reg", args.spectral_reg),
+        ("--spectral-weight", args.spectral_weight),
+        ("--higher-order-weight", args.higher_order_weight),
     ]:
         if _v is not None:
             argv += [_k, str(_v)]
@@ -822,6 +826,16 @@ def parse_args():
                    help="L_esc 权重 w_esc（默认 None→cfg 默认 0=关，逐字等价旧行为；对照实验开 0.5）")
     p.add_argument("--escape-loss-tau", type=float, default=None,
                    help="L_esc 健康阈值 τ（默认 None→cfg 默认 1.0；σ_j≥τ 判健康、损失恒 0）")
+    # —— 谱势反塌缩（math.md §2.2.10）：单一损失统一 gauss+cov，作 align_gauss+align_cov 并行对照 ——
+    p.add_argument("--depth", type=int, default=None,
+                   help="覆盖主干层数（默认 None→preset；1b=24 配 --attn-layers 18 即 18attn+6ssm）")
+    p.add_argument("--spectral-reg", type=str, default=None, choices=["none", "gauss", "bures", "logdet"],
+                   help="谱势反塌缩（默认 None→cfg 默认 none 关闭；gauss 与 align_gauss+align_cov 同零集）")
+    p.add_argument("--spectral-weight", type=float, default=None,
+                   help="谱势损失权重（默认 None→0 关闭；对照实验开 0.3，与 align_gauss 0.3 同量级）")
+    # —— 方向 A 边际高阶矩（math.md §2.2.14.8，Lean a1–a4 无 sorry）：闭合二阶矩 M6 缺口 ——
+    p.add_argument("--higher-order-weight", type=float, default=None,
+                   help="M4 峰度残差反塌缩权重 w_higher（默认 None→0 关闭，逐字等价旧行为；对照开 0.5）")
     return p.parse_args()
 
 
