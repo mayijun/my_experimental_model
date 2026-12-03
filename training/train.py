@@ -616,7 +616,7 @@ def main():
     parser.add_argument("--image-frontend", choices=["patch", "siglip2"], default=None)
     parser.add_argument("--siglip2-model", type=str, default=None)
     parser.add_argument("--freeze-vision", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
-    # 训练编排默认值集中在 training/train_config.py（单一事实源）；以下一律 default=None，
+    # 训练编排默认值集中在 model/config.py（单一事实源；training/train_config.py 为兼容 re-export）；以下一律 default=None，
     # parse 后由 DEFAULTS 回填。不要在这里写死数值，避免与入口脚本漂移。
     parser.add_argument("--steps", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
@@ -748,7 +748,7 @@ def main():
     parser.add_argument("--adapt-gate-gamma", type=float, default=None, help="Δ_m 系数 γ（默认 1.0）")
     parser.add_argument("--adapt-gate-space", choices=["token", "align", "pooled"], default=None,
                         help="def/Δ 取自哪个空间的 M̄（默认 token，估计最干净）")
-    # 以下编排默认值均集中在 training/train_config.py（default=None → parse 后回填）
+    # 以下编排默认值均集中在 model/config.py（default=None → parse 后回填；training/train_config.py 为兼容 re-export）
     parser.add_argument("--flow-stage-steps", type=int, default=None)  # >0 时主训练后进入 Flow 阶段（§4.2(e)）
     parser.add_argument("--dataset-size", type=int, default=None)
     parser.add_argument("--eval-samples", type=int, default=None)
@@ -784,7 +784,7 @@ def main():
     parser.add_argument("--hf-endpoint", type=str, default=None)
     args = parser.parse_args()
 
-    # 训练编排默认值集中在 training/train_config.py（单一事实源）；argparse 一律 default=None，
+    # 训练编排默认值集中在 model/config.py（单一事实源；training/train_config.py 为兼容 re-export）；argparse 一律 default=None，
     # 此处 None 回填 DEFAULTS，避免 train.py 与入口脚本各自维护默认导致漂移。
     for _f in dataclasses.fields(DEFAULTS):
         if getattr(args, _f.name, None) is None:

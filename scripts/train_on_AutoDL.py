@@ -60,6 +60,10 @@ TEMPLATES = [
     "a picture of a {}.",
 ]
 
+# —— AutoDL 环境 / 规模特异常量（集中默认之外，仅此一处定义；其余一律不传 → model.config 接管）——
+AUTODL_IMAGE_SIZE = 256      # 单卡 A800 3b 的 L=1024 计算量选择（3b preset 默认 512 超显存）
+AUTODL_SAVE_DTYPE = "bf16"   # 大规模 checkpoint（model.config 默认 fp32 是冒烟安全值）
+
 # 数据源优先级：AutoDL「公开数据」→「共享数据」→ 公网下载。
 PUBLIC_DATA_ROOTS = ("/root/autodl-pub",)   # 控制台「公开数据」，只读挂载
 SHARE_DATA_ROOTS = (                        # 「共享数据」转存到网盘/数据盘后的常见落点
@@ -541,7 +545,8 @@ def prepare_imagenet(root, imagenet_root=None, share_roots=(), download_urls=(),
 
 def build_manifest(train_dir, val_dir, classes_file, holdout, manifest_path,
                    flickr_root=None, flickr_weight=1.0, imagenet_weight=1.0,
-                   coco_root=None, coco_weight=1.0):
+                   coco_root=None, coco_weight=1.0,
+                   preset="3b", image_size=AUTODL_IMAGE_SIZE):
     """构建中档 manifest：ImageNet-1K（类名模板）+ Flickr30k + COCO（真实图文对）加权混合。
 
     Flickr30k / COCO 的 parquet 列：image（HF Image 懒加载）/ caption（Flickr 为 list[str]
@@ -589,9 +594,12 @@ def build_manifest(train_dir, val_dir, classes_file, holdout, manifest_path,
             })
     if not train_specs:
         raise SystemExit("manifest 为空：未找到 ImageNet / Flickr30k / COCO。")
+    # manifest 头从 model.config 集中默认派生，不再硬编码 3b/256/1024/llada
+    from model.config import DEFAULTS, build_config
+    cfg = build_config(preset, image_size=image_size)
     manifest = {
-        "preset": "3b", "image_size": 256, "text_len": 1024,
-        "tokenizer": "llada", "llada_model": "GSAI-ML/LLaDA-8B-Instruct",
+        "preset": preset, "image_size": cfg.image_size, "text_len": cfg.text_len,
+        "tokenizer": DEFAULTS.tokenizer, "llada_model": DEFAULTS.llada_model,
         "train": train_specs, "eval": eval_specs,
     }
     manifest_path = Path(manifest_path)
@@ -645,20 +653,24 @@ def run_train(args, manifest_path, ckpt, logdir):
     optim = "adamw8bit" if _bnb_ok() else "adafactor"
     argv = [
         "train_on_AutoDL",
-        # —— AutoDL 特殊标注项：环境/规模特异，不等于集中默认；其余一律不传 → config / train_config 默认接管 ——
-        "--preset", args.preset,                    # 生产规模 3b（集中默认 0.3b）
-        "--image-size", "256",                       # L=1024 计算量选择（3b preset 默认 512）
+        # —— AutoDL 特殊标注项：环境/规模特异，不等于 model.config 集中默认；其余一律不传 → 集中默认接管 ——
+        "--preset", args.preset,                          # 生产规模 3b（集中默认 0.3b）
+        "--image-size", str(AUTODL_IMAGE_SIZE),           # L=1024 计算量（3b preset 默认 512 超显存）
         "--data", "real", "--data-config", str(manifest_path),  # 真实数据 + manifest（集中默认 synthetic）
-        "--embed-factor", "128",                     # LLaDA 大词表低秩分解，单卡 3b 显存（config 默认 0=关）
-        "--flow-steps", "20",                        # Flow 离散步数，生产生成质量（config 默认 8）
-        "--optim", optim,                            # GPU 检测：adamw8bit 可用则用，否则 adafactor
-        "--batch-size", str(args.batch_size), "--lr", str(args.lr),
+        "--optim", optim,                                  # GPU 检测：adamw8bit 可用则用，否则 adafactor
+        "--batch-size", str(args.batch_size),
         "--steps", str(args.steps), "--flow-stage-steps", str(args.flow_steps),
-        "--save", str(ckpt), "--save-dtype", "bf16",  # bf16 省显存/磁盘（集中默认 fp32）
-        "--eval-samples", str(args.eval_samples), "--seed", str(args.seed),
-        "--logdir", str(logdir),                     # AutoDL /root/tf-logs（集中默认 runs/tensorboard）
+        "--save", str(ckpt), "--save-dtype", AUTODL_SAVE_DTYPE,  # 大规模 bf16（集中默认 fp32）
+        "--eval-samples", str(args.eval_samples),
+        "--logdir", str(logdir),                           # AutoDL /root/tf-logs（集中默认 runs/tensorboard）
     ]
-    # —— 以下均为可选覆盖：未指定（None）时不传 → config / train_config 默认（单一事实源）——
+    # —— lr / seed：与 model.config 集中默认一致时不传（None → 集中接管）；仅显式指定时转发 ——
+    # （embed_factor=128 / flow_steps=20 已下沉到生产 preset 默认，不再在此硬编码）
+    if args.lr is not None:
+        argv += ["--lr", str(args.lr)]
+    if args.seed is not None:
+        argv += ["--seed", str(args.seed)]
+    # —— 以下均为可选覆盖：未指定（None）时不传 → model.config 集中默认（单一事实源）——
     for _k, _v in [
         ("--readout-pool", args.readout_pool),          # config 默认 attn（§2.2.14.16.4）
         ("--align-normalize", args.align_normalize),     # config 默认 False（§2.2.8.2，3B 验证前保守关）
@@ -719,15 +731,17 @@ def run_eval(args, manifest_path, ckpt):
     from data_prepare.hf_datasets import mixture_iterator
     from evaluation.metrics import evaluate_real
     from inference.run import load_checkpoint
+    from model.config import DEFAULTS
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, cfg, tokenizer = load_checkpoint(str(ckpt), device)
     if tokenizer is None:
         raise SystemExit("checkpoint 未保存 tokenizer，无法解码。")
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    seed = args.seed if args.seed is not None else DEFAULTS.seed
     gen = mixture_iterator(
         manifest["eval"], tokenizer, tokenizer.pad_id, cfg.text_len, cfg.image_size,
-        seed=args.seed, shuffle_buffer=0,
+        seed=seed, shuffle_buffer=0,
     )
     print(f"\n[eval] ImageNet-1K holdout | L={cfg.text_len} d={cfg.dim} n={args.eval_samples}")
     evaluate_real(model, gen, tokenizer, tokenizer.pad_id, device, num=args.eval_samples)
@@ -756,9 +770,11 @@ def parse_args():
     p.add_argument("--steps", type=int, default=10000)
     p.add_argument("--flow-steps", type=int, default=1000)
     p.add_argument("--batch-size", type=int, default=4)
-    p.add_argument("--lr", type=float, default=2e-4)
+    p.add_argument("--lr", type=float, default=None,
+                   help="学习率（不传=model.config 集中默认 2e-4）")
     p.add_argument("--eval-samples", type=int, default=64)
-    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--seed", type=int, default=None,
+                   help="随机种子（不传=model.config 集中默认 42；训练与评测共享）")
     p.add_argument("--ckpt", type=str, default="")
     p.add_argument("--manifest", type=str, default="")
     p.add_argument("--logdir", type=str, default="",
@@ -900,7 +916,8 @@ def main():
     build_manifest(train_dir, val_dir, classes_file, args.holdout, manifest_path,
                    flickr_root=flickr_root, flickr_weight=args.flickr_weight,
                    imagenet_weight=args.imagenet_weight,
-                   coco_root=coco_root, coco_weight=args.coco_weight)
+                   coco_root=coco_root, coco_weight=args.coco_weight,
+                   preset=args.preset, image_size=AUTODL_IMAGE_SIZE)
 
     ckpt = Path(args.ckpt) if args.ckpt else root / "runs" / "jepa_3b_l1024.pt"
     ckpt.parent.mkdir(parents=True, exist_ok=True)
