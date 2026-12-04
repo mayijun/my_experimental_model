@@ -378,6 +378,39 @@ def _extract_archive(archive, out_dir):
     return out
 
 
+def _extract_all_archives(found, root):
+    """依次处理 found 目录中的所有 ImageNet 归档，返回最终布局。
+
+    旧实现只解压 ``_layout`` 返回的第一个 archive；同时提供 train/val 两个
+    压缩包时会漏掉另一个。每解压一个就重新扫描，直到找到 train 或没有归档。
+    """
+    out = Path(root) / "data" / "imagenet"
+    pending = []
+    for p in Path(found).iterdir():
+        if p.is_file() and p.name.lower().endswith((".tar", ".zip", ".tar.gz")):
+            pending.append(p)
+    extracted_root = out
+    for archive in sorted(pending):
+        extracted_root = _extract_archive(archive, out)
+    train, val, _ = _layout(extracted_root)
+    if not train:
+        # 某些布局把类别目录直接展开到 out，但 train/val 位于子目录。
+        train, val, _ = _layout(out)
+    return train, val, extracted_root
+
+
+def select_coco_train_files(coco_root):
+    """只选择 COCO 训练分片，避免 validation/test 混入训练集。
+
+    优先文件名含 ``train`` 的 parquet；没有训练分片时返回空列表，由调用方
+    明确跳过 COCO，而不是把目录下全部 parquet 当作训练数据。
+    """
+    root = Path(coco_root)
+    files = sorted(str(p) for p in root.glob("*.parquet"))
+    train = [p for p in files if "train" in Path(p).name.lower()]
+    return train
+
+
 def _find_classes_file(*roots):
     for root in roots:
         if not root:
@@ -527,12 +560,11 @@ def prepare_imagenet(root, imagenet_root=None, share_roots=(), download_urls=(),
         found, source = _download_dataset(root, download_urls, download_limit), "公网下载"
     print(f"[ImageNet] 数据来源: {source} -> {found}")
     train, val, archive = _layout(found)
-    if archive and not train:
-        out = _extract_archive(archive, Path(root) / "data" / "imagenet")
-        train, val, _ = _layout(out)
-        found = out
+    if archive:
+        train, val = _extract_all_archives(found, root)
+        found = Path(root) / "data" / "imagenet"
         if not train:
-            raise SystemExit(f"[ImageNet] 解压后仍未找到 train/n0xxxxxxxx 目录: {out}")
+            raise SystemExit(f"[ImageNet] 全部归档解压后仍未找到 train/n0xxxxxxxx 目录: {found}")
     if not train:
         raise SystemExit(f"[ImageNet] {found} 既不是 ImageFolder 结构，也没有可解压的 tar/zip。")
 
@@ -583,8 +615,7 @@ def build_manifest(train_dir, val_dir, classes_file, holdout, manifest_path,
             "image_key": "image", "text_key": "caption", "weight": float(flickr_weight),
         })
     if coco_root:
-        coco_root = Path(coco_root)
-        coco_files = sorted(str(p) for p in coco_root.glob("*.parquet"))
+        coco_files = select_coco_train_files(coco_root)
         if coco_files:
             train_specs.append({
                 "name": "coco-train",
@@ -592,6 +623,8 @@ def build_manifest(train_dir, val_dir, classes_file, holdout, manifest_path,
                 "image_key": "image", "text_key": "caption", "split": "train",
                 "weight": float(coco_weight),
             })
+        else:
+            print(f"[COCO] {coco_root} 未找到 train-*.parquet，跳过训练集（validation/test 不混入）")
     if not train_specs:
         raise SystemExit("manifest 为空：未找到 ImageNet / Flickr30k / COCO。")
     # manifest 头从 model.config 集中默认派生，不再硬编码 3b/256/1024/llada

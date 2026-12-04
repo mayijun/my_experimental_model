@@ -12,7 +12,6 @@ from model.flow import (
     score_anchor_loss,
 )
 from model.cumulative_memory import (
-    aggregate as _mbar_aggregate,
     var_from_moments,
     cov_from_moments,
     gauss_from_moments,
@@ -94,9 +93,19 @@ def mask_text(ids, mask_id, ratio, device, pad_id=None):
     return out
 
 
-def cosine_loss(a, b):
-    """潜空间余弦距离，JEPA 预测目标。"""
-    return (1.0 - F.cosine_similarity(a, b, dim=-1)).mean()
+def cosine_loss(a, b, valid=None):
+    """潜空间余弦距离，JEPA 预测目标。
+
+    ``valid`` 为可选的 ``[B,L]`` bool 掩码；文本 pad 等无效位置不参与平均。
+    没有有效位置时返回与 a 相连的零，避免 NaN 或无意义的 pad 目标。
+    """
+    per_pos = 1.0 - F.cosine_similarity(a, b, dim=-1)  # [B,L]
+    if valid is None:
+        return per_pos.mean()
+    mask = valid.to(dtype=per_pos.dtype)
+    denom = mask.sum()
+    zero = a.sum() * 0.0
+    return torch.where(denom > 0, (per_pos * mask).sum() / denom.clamp_min(1.0), zero)
 
 
 def variance_loss(z):
@@ -467,6 +476,31 @@ def psi_losses(model, img_z, txt_z, img_ctx, txt_ctx, img_tgt, txt_tgt, txt_vali
     return out
 
 
+def ddp_world_size():
+    """当前 DDP world size；非分布式返回 1。"""
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        return torch.distributed.get_world_size()
+    return 1
+
+
+def global_vector_pool(pool):
+    """跨 rank 合并逐样本向量池，保留本 rank 项的梯度。
+
+    各 rank 的 microbatch 数和 batch size 必须一致（常规 DDP 训练前提）。
+    其他 rank 的向量已 detach；本 rank 最后一项可带梯度。返回的全局池用于
+    uniformity 等 B 类统计，调用方需乘 ``ddp_world_size()`` 补偿 DDP 的梯度平均。
+    """
+    world = ddp_world_size()
+    if world == 1:
+        return pool
+    rank = torch.distributed.get_rank()
+    local = pool
+    gathered = [torch.empty_like(local) for _ in range(world)]
+    torch.distributed.all_gather(gathered, local.detach())
+    gathered[rank] = local
+    return torch.cat(gathered, dim=0)
+
+
 def maybe_autocast(device):
     if device.type == "cuda":
         return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
@@ -568,7 +602,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     img_pred = model.image_predictor(img_ctx)
     txt_pred = model.text_predictor(txt_ctx)
     jepa_i = cosine_loss(img_pred, img_tgt)
-    jepa_t = cosine_loss(txt_pred, txt_tgt)
+    jepa_t = cosine_loss(txt_pred, txt_tgt, valid=valid_t)
 
     # —— 解码：自重建 ——
     img_self = model.image_decoder(img_tokens)
@@ -698,9 +732,11 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         buf_t = getattr(model, "_ac_buf_t", None) or []
         pool_i = torch.cat([*buf_i, align_rep_i], dim=0) if buf_i else align_rep_i
         pool_t = torch.cat([*buf_t, align_rep_t], dim=0) if buf_t else align_rep_t
+        world = ddp_world_size()
+        pool_i, pool_t = global_vector_pool(pool_i), global_vector_pool(pool_t)
         # Wang-Isola 均匀性（§2.2.9）：超球面铺开排斥，补方差/协方差之外的「样本级」防塌缩。
-        align_unif = 0.5 * (uniformity_loss(pool_i, cfg.uniformity_temp)
-                            + uniformity_loss(pool_t, cfg.uniformity_temp))
+        align_unif = world * 0.5 * (uniformity_loss(pool_i, cfg.uniformity_temp)
+                                    + uniformity_loss(pool_t, cfg.uniformity_temp))
         # 累积当前 microbatch（detach）供同窗口后续 microbatch 的 uniformity 估计使用
         model._ac_buf_i = buf_i + [align_rep_i.detach().clone()]
         model._ac_buf_t = buf_t + [align_rep_t.detach().clone()]
@@ -719,8 +755,10 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         ro_buf_t = getattr(model, "_ac_buf_readout_t", None) or []
         pool_ro_i = torch.cat([*ro_buf_i, img_cls], dim=0) if ro_buf_i else img_cls
         pool_ro_t = torch.cat([*ro_buf_t, txt_cls], dim=0) if ro_buf_t else txt_cls
-        readout_unif = 0.5 * (uniformity_loss(pool_ro_i, cfg.uniformity_temp)
-                              + uniformity_loss(pool_ro_t, cfg.uniformity_temp))
+        world = ddp_world_size()
+        pool_ro_i, pool_ro_t = global_vector_pool(pool_ro_i), global_vector_pool(pool_ro_t)
+        readout_unif = world * 0.5 * (uniformity_loss(pool_ro_i, cfg.uniformity_temp)
+                                      + uniformity_loss(pool_ro_t, cfg.uniformity_temp))
         model._ac_buf_readout_i = ro_buf_i + [img_cls.detach().clone()]
         model._ac_buf_readout_t = ro_buf_t + [txt_cls.detach().clone()]
     else:
@@ -752,7 +790,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         _, cm_txt_ctx = model.text_online(cm_txt_masked, pad_id=pad_id)
         cm_pred_img, cm_pred_txt = model.cross_mask_predictor(cm_img_ctx, cm_txt_ctx)
         cross_pred_i = cosine_loss(cm_pred_img, img_tgt)
-        cross_pred_t = cosine_loss(cm_pred_txt, txt_tgt)
+        cross_pred_t = cosine_loss(cm_pred_txt, txt_tgt, valid=valid_t)
 
     # —— PSCO 算子（§3.7.3 + §3.7）：防塌缩五道 + 推理两目标（L_stop / L_consist）——
     psi_readout_i = psi_readout_t = torch.zeros((), device=device)
@@ -860,10 +898,12 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         # token_spectral（backbone Z）+ align_spectral（投影），零集 {C=I} 等价覆盖已删的
         # var/cov/align_gauss/align_cov/align_ema_var/token_rank，且塌缩点逃逸梯度非消失。
         # escape_loss 保留作 onset 放大器（用户决策）。
-        + _spec_w * align_spectral
-        + _tok_spec_w * token_spectral
-        + _esc_w * escape_loss
-        + _higher_w * align_higher
+        + ddp_world_size() * (
+            _spec_w * align_spectral
+            + _tok_spec_w * token_spectral
+            + _esc_w * escape_loss
+            + _higher_w * align_higher
+        )
         + _ssm_spec_w * ssm_spec
         + cfg.uniformity_weight * align_unif
         + cfg.readout_unif_weight * readout_unif
@@ -873,11 +913,13 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + cfg.cross_mask_weight * mscale(cross_pred_i, cross_pred_t)
         + cfg.psi_readout_weight * mscale(psi_readout_i, psi_readout_t) * gates["psi_read"]
         + cfg.psi_stop_weight * mscale(psi_stop_i, psi_stop_t) * gates["psi_read"]
-        + cfg.psi_var_weight * escale(psi_var_i, psi_var_t) * gates["psi_reg"]
-        + cfg.psi_h_var_weight * escale(psi_h_var_i, psi_h_var_t) * gates["psi_reg"]
-        + cfg.psi_h_cov_weight * escale(psi_h_cov_i, psi_h_cov_t) * gates["psi_reg"]
-        + cfg.psi_pooled_var_weight * escale(pooled_var_i, pooled_var_t) * gates["psi_reg"]
-        + cfg.psi_pooled_cov_weight * escale(pooled_cov_i, pooled_cov_t) * gates["psi_reg"]
+        + ddp_world_size() * gates["psi_reg"] * (
+            cfg.psi_var_weight * escale(psi_var_i, psi_var_t)
+            + cfg.psi_h_var_weight * escale(psi_h_var_i, psi_h_var_t)
+            + cfg.psi_h_cov_weight * escale(psi_h_cov_i, psi_h_cov_t)
+            + cfg.psi_pooled_var_weight * escale(pooled_var_i, pooled_var_t)
+            + cfg.psi_pooled_cov_weight * escale(pooled_cov_i, pooled_cov_t)
+        )
         + cfg.psi_consist_weight * mscale(psi_consist_i, psi_consist_t) * gates["psi_change"]
         + cfg.psi_nontriv_weight * mscale(psi_nontriv_i, psi_nontriv_t) * gates["psi_change"]
         + cfg.psi_gen_weight * mscale(psi_gen_i, psi_gen_t) * gates["psi_change"]
@@ -907,7 +949,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "psi_h_cov": (psi_h_cov_i + psi_h_cov_t) * gates["psi_reg"],
         "psi_pooled_var": (pooled_var_i + pooled_var_t) * gates["psi_reg"],
         "psi_pooled_cov": (pooled_cov_i + pooled_cov_t) * gates["psi_reg"],
-        "token_rank": (token_rank_i + token_rank_t) * gates["psi_reg"],
+        "token_rank": token_rank_i + token_rank_t,
         "psi_stop": psi_stop_i + psi_stop_t,
         # 改端（consist/nontriv/gen）记入阶段门控后的值：S1/S2 为 0，S3 起非 0（课程可观测）
         "psi_consist": (psi_consist_i + psi_consist_t) * gates["psi_change"],
@@ -946,7 +988,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         zt = F.normalize(at, dim=-1)
         stats["cross_cos_sim"] = (zi * zt).sum(-1).mean()
         # 对齐投影空间实际标准差：直接观测 CLS 投影是否塌缩（escape_loss≈0.98 ⟹ std≈0.02）。
-        stats["align_std"] = 0.5 * (ai.std(dim=0).mean() + at.std(dim=0).mean())
+        stats["align_std"] = 0.5 * (ai.float().std(dim=0, unbiased=False).mean()
+                                    + at.float().std(dim=0, unbiased=False).mean())
         # 软对齐有效权重（warmup 后）：观测 ramp 是否按预期从 0 升到 align_weight。
         stats["align_w"] = float(align_w)
         # EMA 方差估计量均值(命题 9):观测 v_ema 是否被拉向目标 1(塌缩→0,健康→1)。
@@ -980,9 +1023,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                     B * (B - 1)
                 )
         if img_pooled is not None:
-            stats["pooled_std_img"] = img_pooled.detach().std(dim=0).mean()
+            stats["pooled_std_img"] = img_pooled.detach().float().std(dim=0, unbiased=False).mean()
         if txt_pooled is not None:
-            stats["pooled_std_txt"] = txt_pooled.detach().std(dim=0).mean()
+            stats["pooled_std_txt"] = txt_pooled.detach().float().std(dim=0, unbiased=False).mean()
         # 命题 D 修正：监控的 IPR 须与损失同口径（pooled B_eff），否则 B=2 时恒为 ~1
         # （centered_two_gram_ipr_one），指标无意义。同时保留 raw per-microbatch B=2 值作对照。
         stats["token_ipr_img"] = token_rank_i.detach()

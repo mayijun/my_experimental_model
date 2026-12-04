@@ -323,6 +323,22 @@ def build_config(preset="1b", **overrides):
     return cfg
 
 
+def config_from_checkpoint(raw_cfg):
+    """从 checkpoint 的原始 cfg 字典恢复配置，统一处理旧字段迁移。
+
+    训练 resume、推理和诊断工具必须共用此入口：已删除字段直接忽略；历史
+    ``align_var_weight`` 在 escape 未显式设置时迁移到 ``escape_loss_weight``。
+    只做与权重结构无关的损失字段迁移，不根据当前 CLI 覆盖 checkpoint。
+    """
+    known = set(MJEPAConfig.__dataclass_fields__)
+    values = dict(raw_cfg or {})
+    if values.get("escape_loss_weight") in (None, 0.0, 0):
+        old_var = values.get("align_var_weight")
+        if old_var not in (None, 0.0, 0):
+            values["escape_loss_weight"] = old_var
+    return MJEPAConfig(**{k: v for k, v in values.items() if k in known})
+
+
 @dataclass(frozen=True)
 class TrainDefaults:
     """训练编排默认值（单一事实源，与模型超参同驻本文件）。

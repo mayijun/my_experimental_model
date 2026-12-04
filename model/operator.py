@@ -27,7 +27,7 @@ import torch
 import torch.nn as nn
 
 from .encoder import AttnPool
-from .psco import make_contractive_a, fixed_point
+from .psco import make_contractive_a
 from .scan import diagonal_scan
 
 

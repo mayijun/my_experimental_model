@@ -13,7 +13,8 @@
 1. Bures-Wasserstein 协方差匹配（首选，度量 + GPU 友好）：
    d_B(Σ,I)² = tr(Σ) + d - 2 tr(Σ^{1/2}) = Σ_i (√λ_i - 1)²。
    命题 `bures_penalty_nonneg` / `bures_penalty_zero_iff_identity` / `bures_penalty_collapse`：
-   正定度量、等号 ⟺ Σ=I、塌缩（λ_i=0）时惩罚 ≥ 1（有界、梯度稳定）。
+   正定度量、等号 ⟺ Σ=I、塌缩（λ_i=0）时惩罚值 ≥ 1。
+   注意：损失值在 λ=0 处有界，不代表梯度有界；`(√λ−1)²` 在 λ→0⁺ 的导数无界。
 
 2. log-det 协方差惩罚（SACReg 风格，防低秩强正则）：
    -log det Σ = -Σ log λ_i。
@@ -71,7 +72,8 @@ theorem bures_penalty_zero_iff_identity {d : ℕ} (lam : Fin d → ℝ) (hlam : 
     simp [h]
 
 /-- 塌缩（存在特征值 = 0，即低秩）⟹ Bures 惩罚 ≥ 1。
-    对比 log-det 的无界发散（λ→0 时 -log λ→+∞），Bures 惩罚在 λ=0 处 = 1（有界、梯度稳定）。 -/
+    对比 log-det 的无界发散（λ→0 时 -log λ→+∞），Bures 惩罚值在 λ=0 处 = 1；
+    但这不是“梯度有界”的证明：√λ 在 0 处不可微，λ→0⁺ 时导数无界。 -/
 theorem bures_penalty_collapse {d : ℕ} (lam : Fin d → ℝ) (hcollapse : ∃ i, lam i = 0) :
     1 ≤ buresPenalty lam := by
   unfold buresPenalty
@@ -89,6 +91,26 @@ theorem logdet_penalty_identity {d : ℕ} :
     logDetPenalty (fun _ : Fin d => (1 : ℝ)) = 0 := by
   unfold logDetPenalty
   simp [Real.log_one]
+
+/-- **否定零点唯一性**：`-log det` 只强制 `det Σ = 1`，并不强制每个特征值为 1。
+    二维谱 `(2, 1/2)` 的乘积为 1，故 log-det 为零，但 `Σ ≠ I`。
+    因此 log-det 不满足 `SpectralPotential.zero_iff_one`，除非另加迹约束
+    （例如 `tr Σ = d`）或其它各向同性尺度前提。 -/
+theorem logdet_zero_not_imply_all_one :
+    logDetPenalty (fun i : Fin 2 => if i = 0 then (2 : ℝ) else 1 / 2) = 0 ∧
+      ¬ ∀ i : Fin 2, (if i = 0 then (2 : ℝ) else 1 / 2) = 1 := by
+  constructor
+  · unfold logDetPenalty
+    rw [Fin.sum_univ_two]
+    have h0 : (fun i : Fin 2 => if i = 0 then (2 : ℝ) else 1 / 2) 0 = 2 := by simp
+    have h1 : (fun i : Fin 2 => if i = 0 then (2 : ℝ) else 1 / 2) 1 = 1 / 2 := by simp
+    rw [h0, h1]
+    have hhalf : (1 / 2 : ℝ) = (2 : ℝ)⁻¹ := by norm_num
+    rw [hhalf, Real.log_inv]
+    ring
+  · intro h
+    have h0 := h 0
+    simp at h0
 
 /-- log-det 下界：-log x ≥ 1 - x（x>0），故 log-det 惩罚 ≥ d - tr(λ)。
     当尺度约束 tr(λ)=d（各维方差和 = 维度）时 log-det ≥ 0，且 λ_i 偏离 1 越远惩罚越大、

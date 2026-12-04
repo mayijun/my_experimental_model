@@ -6,7 +6,8 @@
 import json
 import torch
 
-from model import MJEPAConfig, MultimodalJEPA
+from model import MultimodalJEPA
+from model.config import config_from_checkpoint
 from data_prepare.hf_datasets import mixture_iterator, real_batch_fn, LLaDATokenizer
 from data_prepare.synthetic import CharTokenizer
 
@@ -40,13 +41,13 @@ def step_of(blob):
 
 def build_model(blob, device, *, readout_pool=None, strict=False, eval_mode=True):
     """从 ckpt blob 构建并加载模型（覆盖 cfg.readout_pool 可选）。返回 (cfg, tok, model)。"""
-    cfg = MJEPAConfig(**blob["cfg"])
+    cfg = config_from_checkpoint(blob["cfg"])
     if readout_pool is not None:
         cfg.readout_pool = readout_pool
     tok = restore_tok(blob)
     model = MultimodalJEPA(cfg, blob["vocab_size"]).to(device)
-    model.load_state_dict(blob["model"], strict=strict)
-    model.init_target_from_online()
+    model.load_state_dict_for_restore(blob["model"], strict=strict)
+    model.restore_missing_targets_from_online(blob["model"])
     if eval_mode:
         model.eval()
     return cfg, tok, model

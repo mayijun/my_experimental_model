@@ -13,9 +13,10 @@
 1. **线性核恢复 GSP**：k 取线性核时，中心化线性 Gram K_c^lin 的非零谱 = 协方差 C 的谱
    （Sylvester 恒等式 `Matrix.charpoly_mul_comm'`；迹层面由一般恒等式给出
    K_c^lin/n 的迹 = 方差），故 L_ρ^lin 退化为二阶 GSP。
-2. **严格强于二阶**：存在两 batch，均值、方差（=全部二阶统计）完全相同，故任何二阶谱势
-   取值相同；但中心化 **Gaussian** 核 Gram 的迹不同 ⇒ 核谱势可区分。核为特征核时，K_c
-   谱携带全分布信息，故这是从二阶到全分布的谱形式推广。
+2. **目前只证明核迹可区分，未证明合法谱势损失严格更强**：原 X2/Y6 的均值、方差相同，
+   未归一化 Gaussian 核迹不同；但样本数不同，且“取迹”不满足谱势唯一零点公理。
+   新增 X6/Y6 同 n 反例显示归一化迹方向也不能由原比较推出。因此“核谱势族严格强于二阶”
+   仍需对具体 ρ、`K_c/n` 的实际谱损失另证；MMD 的严格强弱由 KernelFullDistribution 独立支持。
 3. **GPU 友善**：K_c = (I−J)K(I−J) 由一次 matmul + 逐元素 op 得到；谱势只需一次
    `eigvalsh`（与 GSP 同路径）；连续核保 Z 连续，不引入量化瓶颈。
 
@@ -170,7 +171,8 @@ theorem linear_gram_covariance_charpoly_same_nonzero
   exact Matrix.charpoly_mul_comm' A_c A_c.transpose
 
 /- ======================================================================== -/
--- 5. Witness：二阶谱势相同，但核谱势（迹）不同 ⇒ 核谱势族严格强于二阶
+-- 5. Witness：二阶归一化线性核迹相同，但 Gaussian 未归一化核迹不同。
+--    这不是合法谱势 ρ 的损失比较，也不证明核谱势族严格强于二阶。
 /- ======================================================================== -/
 
 /-- 复用 §2.2.12 的 witness：X={−1,1}，Y={−2,1,1,0,0,0}，二者均值 0、方差 1。
@@ -225,12 +227,95 @@ theorem witness_gauss_trace_X_lt_Y :
     linarith
   linarith
 
-/-- 综合：X 与 Y 二阶谱迹（/n）相同，但 Gaussian 核谱迹不同。 -/
-theorem witness_kernel_spectral_strictly_stronger :
+/-- 综合：X 与 Y 二阶谱迹（/n）相同，但 Gaussian 核谱迹不同。
+    注意：这里的 Gaussian 比较是**未除以 n 的迹**，不是 `K_c/n` 的谱势损失。 -/
+theorem witness_kernel_spectral_trace_distinction :
     kernelGramTrace KernelFullDistribution.linKer witnessX / (2 : ℝ) =
       kernelGramTrace KernelFullDistribution.linKer witnessY / (6 : ℝ) ∧
     kernelGramTrace KernelFullDistribution.gaussKer witnessX ≠
       kernelGramTrace KernelFullDistribution.gaussKer witnessY := by
   exact ⟨witness_second_order_trace_equal, ne_of_lt witness_gauss_trace_X_lt_Y⟩
+
+/-- 兼容旧名，但名称中的 “strictly_stronger” 只表示上述迹区分；
+    它不是合法谱势 ρ 的损失不等式，也不是 `K_c/n` 口径下的严格强弱证明。 -/
+theorem witness_kernel_spectral_strictly_stronger :
+    kernelGramTrace KernelFullDistribution.linKer witnessX / (2 : ℝ) =
+      kernelGramTrace KernelFullDistribution.linKer witnessY / (6 : ℝ) ∧
+    kernelGramTrace KernelFullDistribution.gaussKer witnessX ≠
+      kernelGramTrace KernelFullDistribution.gaussKer witnessY :=
+  witness_kernel_spectral_trace_distinction
+
+/- ======================================================================== -/
+-- 6. 同 n 与 K_c/n 口径：重复 X 构造及归一化迹方向检查
+/- ======================================================================== -/
+
+/-- 将二点 witness 各重复三次，得到与 Y 相同样本数 n=6 的 batch。 -/
+def witnessX6 : Fin 6 → ℝ := fun i => if i.val < 3 then -1 else 1
+
+theorem witnessX6_mean_zero : KernelFullDistribution.mean1D 6 witnessX6 = 0 := by
+  simp [KernelFullDistribution.mean1D, witnessX6, Fin.sum_univ_six] <;> norm_num
+
+theorem witnessX6_variance_one : KernelFullDistribution.variance1D 6 witnessX6 = 1 := by
+  simp [KernelFullDistribution.variance1D, witnessX6, KernelFullDistribution.mean1D,
+    Fin.sum_univ_six] <;> norm_num
+
+/-- 重复样本不改变均值/方差；X6 与 Y6 的一阶、二阶矩相同。 -/
+theorem witnessX6_Y_same_mean_variance :
+    KernelFullDistribution.mean1D 6 witnessX6 = KernelFullDistribution.mean1D 6 witnessY ∧
+    KernelFullDistribution.variance1D 6 witnessX6 =
+      KernelFullDistribution.variance1D 6 witnessY := by
+  rw [witnessX6_mean_zero, witnessX6_variance_one,
+    KernelFullDistribution.witnessY_mean_zero, KernelFullDistribution.witnessY_variance_one]
+  exact ⟨rfl, rfl⟩
+
+/-- 重复三次使核 Gram 迹恰为原二点 batch 的三倍。 -/
+theorem witness_gauss_trace_X6 :
+    kernelGramTrace KernelFullDistribution.gaussKer witnessX6 =
+      3 * (1 - Real.exp (-2)) := by
+  rw [kernelGramTrace_eq KernelFullDistribution.gaussKer witnessX6 (by norm_num)]
+  simp only [KernelFullDistribution.gaussKer]
+  simp [witnessX6, Fin.sum_univ_six]
+  <;> ring
+
+/-- 同 n=6 时，重复 X 的未归一化 Gaussian 迹严格大于 Y。
+    这与原二点 `X2 < Y6` 的方向不同，说明直接比较不同 n 的未归一化迹会产生误导。 -/
+theorem witness_gauss_trace_Y_lt_X6 :
+    kernelGramTrace KernelFullDistribution.gaussKer witnessY <
+      kernelGramTrace KernelFullDistribution.gaussKer witnessX6 := by
+  rw [witness_gauss_trace_X6, witness_gauss_trace_Y]
+  have hc := KernelFullDistribution.exp_ge_bernoulli (-1 / 2) 10 (by norm_num) (by norm_num)
+  have hc' : (19 / 20 : ℝ) ^ 10 ≤ Real.exp (-1 / 2) := by
+    convert hc using 1 <;> norm_num
+  have hc59 : (59 / 100 : ℝ) ≤ Real.exp (-1 / 2) :=
+    le_trans (by norm_num) hc'
+  have he2 := KernelFullDistribution.exp_ge_bernoulli 2 4 (by norm_num) (by norm_num)
+  have he2' : (3 / 2 : ℝ) ^ 4 ≤ Real.exp 2 := by
+    convert he2 using 1 <;> norm_num
+  have h5 : (5 : ℝ) < Real.exp 2 := lt_of_lt_of_le (by norm_num) he2'
+  have hb : Real.exp (-2) < 1 / 5 := by
+    rw [Real.exp_neg]
+    have hepos : 0 < Real.exp 2 := Real.exp_pos 2
+    have h := one_div_lt_one_div_of_lt (by norm_num : (0 : ℝ) < 5) h5
+    simpa using h
+  have ha : 0 < Real.exp (-(9 / 2 : ℝ)) := Real.exp_pos _
+  linarith
+
+/-- 同 n=6 的归一化迹：Y 的 `tr(K_c)/6` 严格小于 X6。
+    原 X2/Y6 的未归一化方向是 X2<Y6；统一 n 后为 Y<X6。故不能用原 witness
+    的迹方向推断同一个 `K_c/n` 谱势损失的大小或严格强弱。 -/
+theorem witness_normalized_gauss_trace_Y_lt_X6 :
+    kernelGramTrace KernelFullDistribution.gaussKer witnessY / (6 : ℝ) <
+      kernelGramTrace KernelFullDistribution.gaussKer witnessX6 / (6 : ℝ) := by
+  have hpos : (0 : ℝ) < 6 := by norm_num
+  exact (div_lt_div_iff_of_pos_right hpos).mpr witness_gauss_trace_Y_lt_X6
+
+/-- 二阶线性核的归一化迹在 X6 与 Y 上相同（都等于方差 1）。 -/
+theorem witness_second_order_trace_X6_Y_equal :
+    kernelGramTrace KernelFullDistribution.linKer witnessX6 / (6 : ℝ) =
+      kernelGramTrace KernelFullDistribution.linKer witnessY / (6 : ℝ) := by
+  rw [linear_kernel_trace_eq_n_variance 6 witnessX6 (by norm_num),
+      linear_kernel_trace_eq_n_variance 6 witnessY (by norm_num),
+      witnessX6_variance_one, KernelFullDistribution.witnessY_variance_one]
+  <;> norm_num
 
 end KernelSpectralPotential

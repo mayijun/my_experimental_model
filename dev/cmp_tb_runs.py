@@ -35,7 +35,6 @@ for r in RUNS:
         print(f"  {t}: {cands[:3]}")
 
 # align on common steps
-import collections
 series = {}
 for r in RUNS:
     ea = eas[r]

@@ -1,0 +1,133 @@
+import dataclasses
+import unittest
+
+import torch
+
+from model.config import build_config, config_from_checkpoint
+from model.jepa import MultimodalJEPA, normalize_state_dict_keys
+from model.representation import update_target
+from training.train import compile_for_training
+
+
+def tiny_cfg(**overrides):
+    return build_config(
+        "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
+        patch_size=8, flow_heads=2, flow_depth=1, psi_enabled=False,
+        anchor_frozen=False, cross_mask=False, **overrides,
+    )
+
+
+class CheckpointTests(unittest.TestCase):
+    def test_compiled_state_dict_roundtrip_shared_and_separate(self):
+        for share in (False, True):
+            with self.subTest(share=share):
+                cfg = tiny_cfg(share_trunk=share)
+                model = MultimodalJEPA(cfg, 11)
+                compile_for_training(model, True, torch.device("cpu"))
+                saved = model.state_dict_for_save()
+                self.assertFalse(any("_orig_mod" in k or k.startswith("module.") for k in saved))
+                restored = MultimodalJEPA(cfg, 11)
+                result = restored.load_state_dict_for_restore(saved)
+                self.assertEqual(result.unexpected_keys, [])
+                self.assertTrue(torch.equal(
+                    model.image_online._orig_mod.patch_embed.weight,
+                    restored.image_online.patch_embed.weight,
+                ))
+
+    def test_unexpected_key_is_not_silently_ignored(self):
+        cfg = tiny_cfg()
+        model = MultimodalJEPA(cfg, 11)
+        saved = model.state_dict_for_save()
+        saved["not_a_real_parameter"] = torch.zeros(1)
+        with self.assertRaisesRegex(RuntimeError, "unexpected"):
+            model.load_state_dict_for_restore(saved)
+
+    def test_old_compiled_duplicate_aliases_normalize(self):
+        cfg = tiny_cfg(share_trunk=True)
+        model = MultimodalJEPA(cfg, 11)
+        saved = model.state_dict_for_save()
+        # 模拟旧产物：shared_online 与 image_online._orig_mod.encoder 重复且同值。
+        for key, value in model.state_dict().items():
+            if key.startswith("image_online.encoder."):
+                alias = key.replace("image_online.", "image_online._orig_mod.", 1)
+                saved[alias] = value
+        normalized = normalize_state_dict_keys(saved)
+        self.assertIn("image_online.encoder.blocks.0.norm1.weight", normalized)
+        restored = MultimodalJEPA(cfg, 11)
+        restored.load_state_dict_for_restore(saved)
+
+    def test_shared_trunk_ema_updates_once_after_compile(self):
+        cfg = tiny_cfg(share_trunk=True, alignment_method="infonce")
+        model = MultimodalJEPA(cfg, 11)
+        compile_for_training(model, True, torch.device("cpu"))
+        with torch.no_grad():
+            for p in model.shared_online.parameters():
+                p.fill_(1.0)
+            for p in model.shared_target.parameters():
+                p.fill_(0.0)
+        update_target(model, 0.9)
+        values = {round(p.flatten()[0].item(), 6) for p in model.shared_target.parameters()}
+        self.assertEqual(values, {0.1})
+
+    def test_target_and_anchor_are_restored_not_reinitialized(self):
+        cfg = tiny_cfg(share_trunk=True)
+        cfg.anchor_frozen = True
+        model = MultimodalJEPA(cfg, 11)
+        # 将 target/anchor 设为与 online 明显不同的固定值。
+        with torch.no_grad():
+            for p in model.image_target.parameters():
+                p.fill_(0.25)
+            for p in model.shared_target.parameters():
+                p.fill_(0.25)
+            for p in model.anchor_image.parameters():
+                p.fill_(0.75)
+        saved = model.state_dict_for_save()
+        self.assertTrue(any(k.startswith("image_target.") for k in saved))
+        self.assertTrue(any(k.startswith("anchor_image.") for k in saved))
+        restored = MultimodalJEPA(cfg, 11)
+        restored.load_state_dict_for_restore(saved)
+        restored.restore_missing_targets_from_online(saved)
+        target_value = next(p for n, p in restored.image_target.named_parameters()
+                            if n == "patch_embed.weight")
+        anchor_value = next(p for n, p in restored.anchor_image.named_parameters()
+                            if n == "patch_embed.weight")
+        self.assertTrue(torch.allclose(target_value, torch.full_like(target_value, 0.25)))
+        self.assertTrue(torch.allclose(anchor_value, torch.full_like(anchor_value, 0.75)))
+
+    def test_old_config_fields_migrated_everywhere(self):
+        raw = dataclasses.asdict(build_config("tiny"))
+        raw.update(align_var_weight=0.5, rho_removed=123)
+        cfg = config_from_checkpoint(raw)
+        self.assertEqual(cfg.escape_loss_weight, 0.5)
+        self.assertFalse(hasattr(cfg, "rho_removed"))
+
+
+class VisualGridTests(unittest.TestCase):
+    def test_siglip_config_uses_16px_decoder_grid(self):
+        # 构造时拦截 from_pretrained，避免任何公网请求；只验证网格契约。
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        class DummyVision(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = SimpleNamespace(hidden_size=16)
+
+            def forward(self, pixel_values):
+                return SimpleNamespace(
+                    last_hidden_state=pixel_values.new_zeros(pixel_values.size(0), 4, 16))
+
+        cfg = build_config("tiny", image_frontend="siglip2", dim=16, hidden_dim=16,
+                           depth=1, heads=4, flow_heads=2, psi_enabled=False,
+                           cross_mask=False, anchor_frozen=False)
+        self.assertEqual(cfg.n_patches, 4)
+        with patch("transformers.Siglip2VisionModel.from_pretrained",
+                   return_value=DummyVision()):
+            model = MultimodalJEPA(cfg, 11)
+        self.assertEqual(model.image_decoder.n_patches, 4)
+        image = model.image_decoder(torch.randn(2, 4, 16))
+        self.assertEqual(tuple(image.shape), (2, 3, 32, 32))
+
+
+if __name__ == "__main__":
+    unittest.main()

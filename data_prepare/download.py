@@ -15,10 +15,11 @@
     export HF_ENDPOINT=https://hf-mirror.com
     python -m data_prepare.download
 """
+import argparse
 import concurrent.futures
-import glob
 import os
 import shutil
+import sys
 import time
 
 import requests
@@ -58,8 +59,12 @@ def _download_range(u, start, end, part):
     last_err = None
     for attempt in range(RETRIES):
         written = os.path.getsize(part) if os.path.exists(part) else 0
+        if written > expected:
+            raise RuntimeError(f"临时分片过大: {part} ({written} > {expected})，请删除后重试")
         cur = start + written
         if cur > end:
+            return
+        if written == expected:
             return
         try:
             r = requests.get(
@@ -88,16 +93,16 @@ def _fetch(u):
     if os.path.exists(dest) and os.path.getsize(dest) > 0:
         return k, os.path.getsize(dest), "缓存命中"
 
-    # 清理可能残留的半成品临时文件
-    for stale in glob.glob(dest + ".part*"):
-        os.remove(stale)
-
     total = _size(u)
+    if total <= 0:
+        raise RuntimeError(f"无法获得有效 content-length: {u}")
     seg = (total + CHUNKS - 1) // CHUNKS
-    ranges = [(i * seg, min((i + 1) * seg, total) - 1) for i in range(CHUNKS)]
-    parts = [f"{dest}.part{i}" for i in range(CHUNKS)]
+    ranges = [(i * seg, min((i + 1) * seg, total) - 1)
+              for i in range(CHUNKS) if i * seg < total]
+    parts = [f"{dest}.part{i}" for i in range(len(ranges))]
 
-    with concurrent.futures.ThreadPoolExecutor(CHUNKS) as ex:
+    # 保留已有 .part 以支持断点续传；_download_range 会拒绝超过预期长度的分片。
+    with concurrent.futures.ThreadPoolExecutor(min(CHUNKS, len(ranges))) as ex:
         futures = [
             ex.submit(_download_range, u, s, e, p)
             for (s, e), p in zip(ranges, parts)
@@ -105,30 +110,60 @@ def _fetch(u):
         for fut in futures:
             fut.result()  # 任一失败会抛出，届时 .part 残留、dest 未生成
 
-    with open(dest, "wb") as out:
+    tmp_dest = dest + ".tmp"
+    with open(tmp_dest, "wb") as out:
         for p in parts:
+            if not os.path.exists(p):
+                raise RuntimeError(f"缺少分段临时文件: {p}")
             with open(p, "rb") as f:
                 shutil.copyfileobj(f, out)
+    actual = os.path.getsize(tmp_dest)
+    if actual != total:
+        os.remove(tmp_dest)
+        raise RuntimeError(f"拼接后长度错误: {actual} != {total}（{u}）；保留 .part 供重试")
+    os.replace(tmp_dest, dest)
     for p in parts:
         os.remove(p)
 
     return k, os.path.getsize(dest), "下载完成"
 
 
-def main():
+def main(argv=None):
+    global CACHE
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cache-dir", default=CACHE,
+                        help="parquet 缓存目录（默认 $JEPA_CACHE 或 /root/autodl-tmp/cache）")
+    parser.add_argument("--max-shards", type=int, default=0,
+                        help="每个数据集最多下载多少分片（0=全部，调试用）")
+    args = parser.parse_args(argv)
+    CACHE = args.cache_dir
+    os.makedirs(CACHE, exist_ok=True)
+
     tasks = []
     for ns, name, cfg, split in DATASETS:
-        for u in _urls(ns, name, cfg, split):
-            tasks.append(u)
+        urls = _urls(ns, name, cfg, split)
+        if args.max_shards > 0:
+            urls = urls[:args.max_shards]
+        tasks.extend(urls)
     print(f"共 {len(tasks)} 个分片待下载到 {CACHE}")
 
     grand = 0
+    failures = []
     for u in tasks:
-        k, size, status = _fetch(u)
+        try:
+            k, size, status = _fetch(u)
+        except Exception as exc:
+            failures.append((u, exc))
+            print(f"  [FAILED] {u}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            continue
         grand += size
         print(f"  [{status}] {k}: {size / 1e6:.1f} MB", flush=True)
+    if failures:
+        print(f"=== {len(failures)} 个分片失败；已保留 .part 供重试 ===", file=sys.stderr)
+        return 1
     print(f"=== 全部完成，缓存合计 {grand / 1e9:.2f} GB ===")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

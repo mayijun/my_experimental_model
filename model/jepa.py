@@ -23,6 +23,28 @@ def _decoder_heads(dim, head_dim=64):
     return heads
 
 
+def normalize_state_dict_key(key):
+    """去除 DDP / torch.compile 包装产生的模块前缀。"""
+    if key.startswith("module."):
+        key = key[len("module."):]
+    return key.replace("._orig_mod.", ".").replace("_orig_mod.", "")
+
+
+def normalize_state_dict_keys(state_dict):
+    """规范化 checkpoint 的全部键；重复规范键保留首个值并检查冲突。"""
+    out = {}
+    for key, value in state_dict.items():
+        normalized = normalize_state_dict_key(key)
+        if normalized in out and out[normalized] is not value:
+            # state_dict 中共享参数通常是同一 Tensor 对象；若旧 checkpoint 把
+            # 重复别名保存成不同值，不能静默选择其中一个。
+            if torch.is_tensor(value) and torch.is_tensor(out[normalized]):
+                if value.shape != out[normalized].shape or not torch.equal(value, out[normalized]):
+                    raise RuntimeError(f"checkpoint 规范键 {normalized} 存在冲突的重复值")
+        out[normalized] = value
+    return out
+
+
 class MultimodalJEPA(nn.Module):
     """图像 + 文本共享 Z 的完整模型：双在线/目标编码器 + 预测器 + 共享双解码器。"""
 
@@ -85,8 +107,8 @@ class MultimodalJEPA(nn.Module):
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_target,
             readout_pool=cfg.readout_pool, **ssm_kw,
         )
-        self.image_target.load_state_dict(self.image_online.state_dict())
-        self.text_target.load_state_dict(self.text_online.state_dict())
+        self.image_target.load_state_dict(normalize_state_dict_keys(self.image_online.state_dict()))
+        self.text_target.load_state_dict(normalize_state_dict_keys(self.text_online.state_dict()))
         # 目标编码器（含 share_trunk 时的共享目标主干）全部冻结：只被 EMA 更新、仅在
         # no_grad 下前向。冻结 shared_target 还避免 DDP 因「requires_grad 但无梯度」报错。
         target_modules = [self.image_target, self.text_target]
@@ -119,7 +141,7 @@ class MultimodalJEPA(nn.Module):
         # —— 解码（共享，双向可还原）——
         dec_heads = _decoder_heads(cfg.dim)
         self.image_decoder = ImageDecoder(
-            cfg.image_size, cfg.patch_size, cfg.image_channels, cfg.dim,
+            cfg.image_size, cfg.vision_patch, cfg.image_channels, cfg.dim,
             dec_heads, cfg.depth, cfg.mlp_ratio,
             backbone=cfg.backbone, attn_layers=cfg.attn_layers, grad_checkpoint=cfg.grad_checkpoint,
         )
@@ -235,20 +257,79 @@ class MultimodalJEPA(nn.Module):
         # 与 pretrain 分支一致返回三元组 (loss, parts, stats)；flow 阶段暂无额外诊断统计。
         return loss, {"flow": flow, "flow_cond": flow_cond}, {}
 
+    def load_state_dict_for_restore(self, state_dict, *, strict=True):
+        """恢复在线权重，兼容 compile / DDP 与旧版重复共享主干 checkpoint。
+
+        ``torch.compile`` 会给被编译子模块加 ``_orig_mod.``，DDP 会在最外层加
+        ``module.``。保存时统一规范化，加载旧产物时也先规范化。旧 checkpoint
+        可能省略 target/anchor，这些键允许缺失并由调用方重建；share_trunk 下
+        各模态的 ``encoder.*`` 是共享主干别名，也允许缺失。其余键必须匹配。
+        """
+        normalized = normalize_state_dict_keys(state_dict)
+        # 旧的 compiled checkpoint 可能同时含 shared_online.* 与两个模态的
+        # image_online._orig_mod.encoder.* 重复项。丢弃别名，避免同一参数多值冲突。
+        if self.cfg.share_trunk:
+            normalized = {
+                k: v for k, v in normalized.items()
+                if not k.startswith(("image_online.encoder.", "text_online.encoder."))
+            }
+        result = self.load_state_dict(normalized, strict=False)
+        allowed_missing = ("image_target.", "text_target.", "shared_target.",
+                           "anchor_image.", "anchor_text.")
+        if self.cfg.share_trunk:
+            allowed_missing += ("image_online.encoder.", "text_online.encoder.")
+        missing = [k for k in result.missing_keys if not k.startswith(allowed_missing)]
+        unexpected = list(result.unexpected_keys)
+        if missing or unexpected:
+            details = []
+            if missing:
+                details.append(f"missing({len(missing)}): {missing[:12]}")
+            if unexpected:
+                details.append(f"unexpected({len(unexpected)}): {unexpected[:12]}")
+            message = "checkpoint 与当前模型结构不匹配；请检查 preset/cfg/vocab_size。" + "；".join(details)
+            if strict:
+                raise RuntimeError(message)
+            # 显式 strict=False 是只读诊断工具的兼容通道；普通推理/resume 不使用它。
+            print(f"[warn] {message}")
+        return result
+
     def state_dict_for_save(self):
         """去重后的落盘 state_dict（§2.8 共享 E）。
 
         share_trunk 下 `image_online.encoder` / `text_online.encoder` 与 `shared_online`
         是同一主干对象，`state_dict()` 会把主干参数序列化三份；目标编码器
         （shared_target/image_target/text_target）是 EMA 副本，落盘也属重复。
-        这里只保留唯一在线参数：共享主干一份 + 各模态薄接口 + 解码器/速度场/对齐/预测器。
-        目标编码器 resume 时由 init_target_from_online() 从在线重新初始化。
+        在线共享主干只保留一份；target/anchor 也保留各自的唯一副本，确保 resume
+        不改变 EMA 目标、Flow 固定目标分布和冻结 f0。旧 checkpoint 若省略它们，
+        加载时仍可从在线初始化以保持兼容。
         """
         full = self.state_dict()
-        skip = ("shared_target.", "image_target.", "text_target.", "anchor_image.", "anchor_text.")
+        skip = ()
         if self.cfg.share_trunk:
-            skip += ("image_online.encoder.", "text_online.encoder.")
-        return {k: v for k, v in full.items() if not k.startswith(skip)}
+            skip += ("image_online.encoder.", "text_online.encoder.",
+                     "image_target.encoder.", "text_target.encoder.",
+                     "anchor_text.encoder.")
+        out = {}
+        for key, value in full.items():
+            if key.startswith(skip):
+                continue
+            out[normalize_state_dict_key(key)] = value
+        return out
+
+    def restore_missing_targets_from_online(self, state_dict):
+        """旧 checkpoint 缺 target/anchor 时才重建；新 checkpoint 的值保持原样。"""
+        normalized = normalize_state_dict_keys(state_dict)
+        if not any(k.startswith("image_target.") for k in normalized):
+            self.init_target_from_online()
+        elif getattr(self, "anchor_image", None) is not None and not any(
+                k.startswith("anchor_image.") for k in normalized):
+            self.reset_anchor_from_online()
+
+    def reset_anchor_from_online(self):
+        """仅旧 checkpoint 缺少 anchor 时，从当前 online 重建冻结 f0。"""
+        if getattr(self, "anchor_image", None) is not None:
+            self.anchor_image.load_state_dict(normalize_state_dict_keys(self.image_online.state_dict()))
+            self.anchor_text.load_state_dict(normalize_state_dict_keys(self.text_online.state_dict()))
 
     def init_target_from_online(self):
         """目标编码器从在线编码器重新初始化（EMA 冷启动），resume 时恢复被省略的目标副本。
@@ -256,9 +337,9 @@ class MultimodalJEPA(nn.Module):
         image_target.load_state_dict(image_online.state_dict()) 会把在线共享主干
         一并复制进 shared_target（经 image_target.encoder 引用），故无需单独处理 shared_target。
         """
-        self.image_target.load_state_dict(self.image_online.state_dict())
-        self.text_target.load_state_dict(self.text_online.state_dict())
+        self.image_target.load_state_dict(normalize_state_dict_keys(self.image_online.state_dict()))
+        self.text_target.load_state_dict(normalize_state_dict_keys(self.text_online.state_dict()))
         # 冻结锚点 f₀ 也从在线编码器重新初始化（resume 时锚点不在 checkpoint 中）。
         if getattr(self, "anchor_image", None) is not None:
-            self.anchor_image.load_state_dict(self.image_online.state_dict())
-            self.anchor_text.load_state_dict(self.text_online.state_dict())
+            self.anchor_image.load_state_dict(normalize_state_dict_keys(self.image_online.state_dict()))
+            self.anchor_text.load_state_dict(normalize_state_dict_keys(self.text_online.state_dict()))

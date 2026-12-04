@@ -237,7 +237,7 @@ def make_projection(readout_weight, eps=1e-6):
 
 
 @torch.no_grad()
-def euler_sample(velocity, z_0, n_steps, projection=None, solver="euler"):
+def euler_sample(velocity, z_0, n_steps, projection=None, solver="euler", c=None):
     """潜空间采样（§4.1.4）：欧氏 OT 直线基线的 ODE 积分，可选软投影 retraction（§4.1.7）。
 
     solver 控制数值积分器：
@@ -246,6 +246,9 @@ def euler_sample(velocity, z_0, n_steps, projection=None, solver="euler"):
       - "heun"：二阶 Heun（改进 Euler），z_{t+dt} = z_t + (k1 + k2)/2 · dt。
     高阶求解器同一步数下截断误差更小，等价于间接减少所需步数；但每步要评估速度场两次，
     单步成本约 ×2，仅在步数敏感（低步数）时更划算。
+
+    ``c`` 为可选条件 latent ``[B,L,d]``；Euler/midpoint/Heun 的每一次速度求值
+    都使用同一条件，不能只在第一步或无条件分支传入。
     """
     device = z_0.device
     b = z_0.size(0)
@@ -254,23 +257,23 @@ def euler_sample(velocity, z_0, n_steps, projection=None, solver="euler"):
     for i in range(n_steps):
         t = torch.full((b,), i * dt, device=device)
         if solver == "euler":
-            v = velocity(z, t)
+            v = velocity(z, t, c=c)
             if projection is not None:
                 v = projection(v)
             z = z + v * dt
         elif solver == "midpoint":
-            k1 = velocity(z, t)
+            k1 = velocity(z, t, c=c)
             if projection is not None:
                 k1 = projection(k1)
-            k2 = velocity(z + 0.5 * k1 * dt, t + 0.5 * dt)
+            k2 = velocity(z + 0.5 * k1 * dt, t + 0.5 * dt, c=c)
             if projection is not None:
                 k2 = projection(k2)
             z = z + k2 * dt
         elif solver == "heun":
-            k1 = velocity(z, t)
+            k1 = velocity(z, t, c=c)
             if projection is not None:
                 k1 = projection(k1)
-            k2 = velocity(z + k1 * dt, t + dt)
+            k2 = velocity(z + k1 * dt, t + dt, c=c)
             if projection is not None:
                 k2 = projection(k2)
             z = z + 0.5 * (k1 + k2) * dt

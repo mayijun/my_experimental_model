@@ -2,13 +2,17 @@
 用法: python dev/compare_runs.py <events1> <events2> [name1 name2]
 只读分析，不改代码。用于归档诊断 / 反塌缩判定 / 梯度有效性。
 """
-import sys, bisect
-import numpy as np
+import argparse
+import bisect
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
-e1, e2 = sys.argv[1], sys.argv[2]
-n1 = sys.argv[3] if len(sys.argv) > 3 else "run1"
-n2 = sys.argv[4] if len(sys.argv) > 4 else "run2"
+_ap = argparse.ArgumentParser(description=__doc__)
+_ap.add_argument("events1", help="第一个 tfevents 文件或目录")
+_ap.add_argument("events2", help="第二个 tfevents 文件或目录")
+_ap.add_argument("name1", nargs="?", default="run1", help="第一个 run 的显示名")
+_ap.add_argument("name2", nargs="?", default="run2", help="第二个 run 的显示名")
+_args = _ap.parse_args()
+e1, e2, n1, n2 = _args.events1, _args.events2, _args.name1, _args.name2
 
 def load(p):
     ea = EventAccumulator(p, size_guidance={"scalars": 0}); ea.Reload()
@@ -20,6 +24,8 @@ def load(p):
 
 d1, t1 = load(e1); d2, t2 = load(e2)
 s1 = sorted({s for dd in d1.values() for s in dd}); s2 = sorted({s for dd in d2.values() for s in dd})
+if not s1 or not s2:
+    raise SystemExit("至少一个事件文件没有标量 step，无法比较")
 print(f"=== {n1}: {len(s1)} steps [{s1[0]}..{s1[-1]}] | {n2}: {len(s2)} steps [{s2[0]}..{s2[-1]}] ===")
 
 # 对比指标（反塌缩 + 梯度 + ABCD）
@@ -67,7 +73,7 @@ for s in sample:
 print(f"\n(格式: {n1}/{n2}，-- 表示该 run 无此标签)")
 
 # 首尾趋势对比（各自范围内）
-print(f"\n=== 首尾趋势（各自全程）===")
+print("\n=== 首尾趋势（各自全程）===")
 print(f"{'metric':22s}  {n1:>10s}->{n1+'_end':>10s} (Δ)   |   {n2:>10s}->{n2+'_end':>10s} (Δ)")
 for m in metrics:
     def endpoints(d, steps):
@@ -81,7 +87,7 @@ for m in metrics:
     print(f"{short(m):22s}  {fmt(a,b)}   |   {fmt(c,dd)}")
 
 # 反塌缩 & 梯度有效性快速判定
-print(f"\n=== 反塌缩 / 梯度有效性判定 ===")
+print("\n=== 反塌缩 / 梯度有效性判定 ===")
 def last(d, m, steps):
     return d[m][steps[-1]] if m in d and steps else None
 for m, target, direction in [

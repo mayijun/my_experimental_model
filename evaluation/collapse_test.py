@@ -11,6 +11,7 @@
 """
 
 import argparse
+import sys
 
 import torch
 
@@ -20,12 +21,19 @@ from training.losses import cosine_loss, mask_patches, mask_text
 
 
 @torch.no_grad()
-def cross_mask_loss(model, img, txt, mask_id, ratio=0.5, collapse_text=False, pad_id=None):
-    """计算交叉掩码损失；collapse_text=True 时把文本上下文替换为常数（模拟坍缩）。"""
+def cross_mask_loss(model, img, txt, mask_id, ratio=0.5, collapse_text=False, pad_id=None,
+                    img_mask=None, txt_masked=None):
+    """计算交叉掩码损失；collapse_text=True 时把文本上下文替换为常数（模拟坍缩）。
+
+    正常/坍缩对照应传入同一对预生成的 ``img_mask`` 与 ``txt_masked``，避免两次
+    前向使用不同随机掩码而污染对照。未传入时保留旧行为，各自随机生成掩码。
+    """
     batch = img.size(0)
     device = img.device
-    img_mask = mask_patches(batch, model.cfg.n_patches, ratio, device)
-    txt_masked = mask_text(txt, mask_id, ratio, device, pad_id=pad_id)
+    if img_mask is None:
+        img_mask = mask_patches(batch, model.cfg.n_patches, ratio, device)
+    if txt_masked is None:
+        txt_masked = mask_text(txt, mask_id, ratio, device, pad_id=pad_id)
     _, img_ctx = model.image_online(img, mask=img_mask)
     _, txt_ctx = model.text_online(txt_masked)
     if collapse_text:
@@ -36,13 +44,13 @@ def cross_mask_loss(model, img, txt, mask_id, ratio=0.5, collapse_text=False, pa
     return (cosine_loss(pred_img, img_tgt) + cosine_loss(pred_txt, txt_tgt)).item()
 
 
-def main():
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preset", choices=list(PRESETS), default="tiny")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--dataset-size", type=int, default=64)
     parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     torch.manual_seed(args.seed)
     cfg = build_config(args.preset, cross_mask=True, alignment_method="byol")
@@ -61,8 +69,17 @@ def main():
 
     assert model.cross_mask_predictor is not None, "交叉掩码未启用（cross_mask=True 应为真）"
 
-    normal = cross_mask_loss(model, img, txt, mask_id, collapse_text=False, pad_id=pad_id)
-    collapsed = cross_mask_loss(model, img, txt, mask_id, collapse_text=True, pad_id=pad_id)
+    # 只采样一次掩码，正常与坍缩前向完全复用，确保唯一变量是文本上下文是否坍缩。
+    img_mask = mask_patches(img.size(0), cfg.n_patches, 0.5, device)
+    txt_masked = mask_text(txt, mask_id, 0.5, device, pad_id=pad_id)
+    normal = cross_mask_loss(
+        model, img, txt, mask_id, collapse_text=False, pad_id=pad_id,
+        img_mask=img_mask, txt_masked=txt_masked,
+    )
+    collapsed = cross_mask_loss(
+        model, img, txt, mask_id, collapse_text=True, pad_id=pad_id,
+        img_mask=img_mask, txt_masked=txt_masked,
+    )
 
     ratio = collapsed / (normal + 1e-8)
     print(f"交叉掩码损失 | 正常文本: {normal:.4f} | 坍缩文本(常数): {collapsed:.4f} "
@@ -70,9 +87,11 @@ def main():
 
     if collapsed > normal:
         print("PASS：文本坍缩使交叉掩码损失上升，交叉掩码能惩罚单模态坍缩（命题 6）。")
-    else:
-        print("FAIL：交叉掩码未惩罚坍缩，需检查跨模态交互是否建立。")
+        return 0
+
+    print("FAIL：交叉掩码未惩罚坍缩，需检查跨模态交互是否建立。")
+    return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

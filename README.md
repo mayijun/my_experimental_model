@@ -107,19 +107,21 @@ lean-math/       math.md 核心命题的 Lean 4 形式化验证（lake build 通
 
 ## 反塌缩：本仓库的工程重心
 
-小 batch（microbatch $B=2$，有效 batch $B_{\text{eff}}=\text{grad\_accum}\cdot B$）是硬约束。经验协方差在 $B\ll d$ 时秩亏、gauss 惩罚在 $\sigma\to0$ 处梯度消失、mean-pool 读出的结构性共模塌缩——任何单一项都压不住，故当前实现是一套**纵深防御**，全部默认配置可在 `model/config.py` 切换、三档（tiny→7b）同构：
+小 batch（microbatch $B=2$，单卡有效 batch $B_{\text{eff}}=\text{grad\_accum}\cdot B$；DDP 下再乘 world size）是硬约束。经验协方差在 $B\ll d$ 时秩亏、gauss 惩罚在 $\sigma\to0$ 处梯度消失、mean-pool 读出的结构性共模塌缩——任何单一项都压不住，故当前实现是一套**纵深防御**，全部默认配置可在 `model/config.py` 切换、三档（tiny→7b）同构：
 
 | 层 | 损失 / 机制 | 作用空间 | math.md | 默认 |
 |---|---|---|---|---|
-| token 序列 | VICReg 方差 `var` + 协方差去相关 `cov` | $Z\in\mathbb R^{L\times d}$ | §2.2.4(c) | 开 |
-| 对齐投影 | `align_var` + `align_cov` + 高斯 $\chi^2$ `align_gauss` $(\sigma^2-1)^2$ | CLS 投影 | §2.2.4(b) | 开 |
-| 样本级铺开 | Wang-Isola 均匀性 `uniformity`（投影后）+ `readout_unif`（归一化 readout 上，默认关） | 超球面 | §2.2.9 | 开/关 |
+| token 序列 | `token_spectral` 谱势；旧 `var/cov` 仅作诊断，不再进入总损失 | $Z\in\mathbb R^{L\times d}$ | §2.2.10.6–7 | 开 |
+| 对齐投影 | `align_spectral` + `escape_loss` + 边际高阶矩；旧 `align_var/align_cov/align_gauss` 仅作诊断 | CLS 投影 | §2.2.8.3 §2.2.10 | 开 |
+| 样本级铺开 | Wang-Isola 均匀性 `uniformity`（投影后）+ `readout_unif`（归一化 readout 上，默认关）；跨 grad-accum 与 DDP rank 收集 | 超球面 | §2.2.9 | 开/关 |
 | 冻结锚点 | `cls_readout` 锚定 $f_0$ + DINOv3 `gram_anchor`（dense Gram 锚到冻结 teacher） | CLS / dense | §2.2.4(d) §3.4 | 开 |
 | 最大熵 | EBReg `score_anchor` $\|z+s_\psi(z)\|^2$（推向 $\mathcal N(0,I)$）+ DSM 训 score 头 | $Z$ | §2.2.9 | 开 |
 | 算子层 | `PsiLayer` 五道：读出头 / 方差 / $h$ 信息量（var+cov）/ 轨迹非平凡性 + $L_{\text{stop}}$ | $Z,h$ | §3.7.3 | 开 |
-| 共模修复 | 逃逸损失前移 `psi_pooled_var/cov`（归一化前 pooled）+ token 有效秩 `token_rank` IPR | pooled / token | §2.2.8.1.4 命题 D | 关（向后兼容） |
-| 统计底座 | `CumulativeMemoryBank` $\bar M$：window（per-step）+ ema（跨-step）+ 双时间常数 + Adapt-M5 模态门控 | 全部矩型项 | §2.2.14 | 开 |
-| 诊断备用 | EMA 方差估计量 `align_ema_var`（目标固定 =1，小 batch 平滑，默认关） | align | §2.2.8 命题 9 | 关 |
+| 共模修复 | 逃逸损失前移 `psi_pooled_var/cov`（归一化前 pooled，默认关）；`token_ipr_*` 保留为诊断，`token_rank` 不再进入损失 | pooled / token | §2.2.8.1.4 命题 D | 关（向后兼容） |
+| 统计底座 | `CumulativeMemoryBank` $\bar M$：window（per-step）+ ema（每 optimizer step 提交，跨-step）+ 双时间常数 + Adapt-M5 模态门控；DDP 用完整 Chan/Pébay 合并全局当前矩 | 全部矩型项 | §2.2.14 | 开 |
+| 诊断备用 | 旧 `align_ema_var` 字段仅为兼容/诊断保留，默认不参与总损失 | align | §2.2.8 命题 9 | 关 |
+
+文本 JEPA 与交叉掩码的余弦损失对全部**有效非 pad 位置**求均值，pad 不贡献预测误差；这不是 masked-only 目标。
 
 > **已验证的死路**（不再作为主修复方向，见 math.md / 项目记忆）：仅靠加大反塌缩权重、EMA 平滑（3b 真机负结果）、跨模态 InfoNCE、标量幅度锚、冻结参考集、持久环形 AC buffer（陈旧掩盖）、非对称逃逸加权（方案 D，破坏对齐对称性）、注意力池化单独使用（位置共模 regime 下归一化读出与 mean-pool 恒等，命题 C）。
 

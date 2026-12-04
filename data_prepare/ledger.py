@@ -158,6 +158,11 @@ class Ledger:
                             sample_count=None, content_hash=None, skipped=False) -> str:
         """标记一个分片已消费（或跳过），并累加数据集的分片计数。"""
         sid = sha256_bytes(f"{dataset_id}||{shard_uri}".encode("utf-8"))
+        new_status = "skipped" if skipped else "consumed"
+        row = self.conn.execute(
+            "SELECT status FROM shards WHERE shard_id = ?", (sid,)
+        ).fetchone()
+        old_status = row[0] if row else None
         self.conn.execute(
             """
             INSERT INTO shards (shard_id, dataset_id, shard_uri, shard_index, status,
@@ -165,14 +170,16 @@ class Ledger:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(shard_id) DO UPDATE SET status=excluded.status
             """,
-            (sid, dataset_id, shard_uri, shard_index,
-             "skipped" if skipped else "consumed", sample_count, content_hash, now_iso()),
+            (sid, dataset_id, shard_uri, shard_index, new_status,
+             sample_count, content_hash, now_iso()),
         )
-        self.conn.execute(
-            "UPDATE datasets SET consumed_shards = consumed_shards + 1, "
-            "last_trained_at = ? WHERE dataset_id = ?",
-            (now_iso(), dataset_id),
-        )
+        # 只有首次消费或 skipped→consumed 才增加计数；重复 consumed 不重复累加。
+        if not skipped and old_status != "consumed":
+            self.conn.execute(
+                "UPDATE datasets SET consumed_shards = consumed_shards + 1, "
+                "last_trained_at = ? WHERE dataset_id = ?",
+                (now_iso(), dataset_id),
+            )
         self.conn.commit()
         return sid
 

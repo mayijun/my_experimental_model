@@ -52,11 +52,24 @@ def _ema_params(online, target, decay):
         t.mul_(decay).add_(o, alpha=1.0 - decay)
 
 
+def _clean_param_name(name):
+    """去掉 torch.compile 的 _orig_mod 包装，保留模块内相对名称。"""
+    return name.replace("._orig_mod.", ".").replace("_orig_mod.", "")
+
+
 def _ema_thin_params(online, target, decay):
-    """EMA 薄接口参数（跳过共享主干 encoder.*，主干单独 EMA 一次）。"""
-    for (no, o), (nt, t) in zip(online.named_parameters(), target.named_parameters()):
-        if no.startswith("encoder."):
+    """EMA 薄接口参数（跳过共享主干 encoder.*，主干单独 EMA 一次）。
+
+    必须按规范化名称匹配：compile 后在线参数名会变成 ``_orig_mod.encoder.*``，
+    直接 ``startswith("encoder.")`` 会让共享主干被 image/text 各多更新一次。
+    """
+    online_params = {_clean_param_name(n): p for n, p in online.named_parameters()}
+    for nt, t in target.named_parameters():
+        if nt.startswith("encoder."):
             continue
+        o = online_params.get(nt)
+        if o is None:
+            raise RuntimeError(f"EMA 薄接口参数 {nt} 在在线编码器中不存在")
         t.mul_(decay).add_(o, alpha=1.0 - decay)
 
 

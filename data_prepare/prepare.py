@@ -54,11 +54,22 @@ def _download(url, dest):
         shutil.copyfile(cached, dest)
         print(f"      缓存命中 {_cache_key(url)}", flush=True)
         return
-    with requests.get(url, stream=True, timeout=(60, 1800)) as r:
-        r.raise_for_status()
-        with open(cached, "wb") as f:
-            for chunk in r.iter_content(chunk_size=1 << 20):
-                f.write(chunk)
+    tmp_cached = cached + ".tmp"
+    try:
+        with requests.get(url, stream=True, timeout=(60, 1800)) as r:
+            r.raise_for_status()
+            expected = int(r.headers.get("content-length", 0) or 0)
+            with open(tmp_cached, "wb") as f:
+                for chunk in r.iter_content(chunk_size=1 << 20):
+                    f.write(chunk)
+        if expected > 0 and os.path.getsize(tmp_cached) != expected:
+            raise IOError(
+                f"下载长度不匹配: {os.path.getsize(tmp_cached)} != {expected} ({url})")
+        # 只有完整下载才发布为缓存，避免中断/磁盘满留下非空半成品。
+        os.replace(tmp_cached, cached)
+    finally:
+        if os.path.exists(tmp_cached):
+            os.remove(tmp_cached)
     shutil.copyfile(cached, dest)
 
 

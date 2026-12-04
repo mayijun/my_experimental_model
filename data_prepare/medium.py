@@ -87,7 +87,7 @@ def build_manifest(preset, quick=False):
 
 
 def cache_dataset(spec, max_shards):
-    """把单个数据集 spec 的 parquet 分片并行缓存到 $JEPA_CACHE（复用 download.py 的下载逻辑）。"""
+    """下载单个 spec 的 parquet，并返回实际缓存文件路径列表。"""
     from data_prepare import download as dl
 
     ns, name = spec["name"].split("/", 1)
@@ -98,11 +98,13 @@ def cache_dataset(spec, max_shards):
         urls = urls[:max_shards]
     print(f"  {spec['name']}/{split}: {len(urls)} 个分片", flush=True)
     total = 0
+    paths = []
     for u in urls:
-        _, size, status = dl._fetch(u)
+        key, size, status = dl._fetch(u)
         total += size
-        print(f"    [{status}] {dl._key(u)}: {size / 1e6:.1f} MB", flush=True)
-    return total
+        paths.append(os.path.join(dl.CACHE, key))
+        print(f"    [{status}] {key}: {size / 1e6:.1f} MB", flush=True)
+    return paths
 
 
 def main():
@@ -133,13 +135,21 @@ def main():
     if args.download:
         print("缓存下载（train）...")
         for spec in manifest["train"]:
-            cache_dataset(spec, args.max_shards)
+            paths = cache_dataset(spec, args.max_shards)
+            if paths:
+                spec["data_files"] = paths
         print("缓存下载（eval）...")
         for spec in manifest["eval"]:
-            cache_dataset(spec, args.max_shards)
+            paths = cache_dataset(spec, args.max_shards)
+            if paths:
+                spec["data_files"] = paths
+        # data_files 在下载后才确定，必须重新写 manifest。
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False, indent=2)
+        print(f"本地 parquet 路径已写入 manifest: {out_path}")
 
     print("\n训练命令（GPU，中档）:")
-    print(f"  export HF_ENDPOINT=https://hf-mirror.com")
+    print("  export HF_ENDPOINT=https://hf-mirror.com")
     print(f"  uv run python -m training.train --preset {args.preset} --data real "
           f"--tokenizer llada --backbone hybrid --data-config {out_path}")
     print("  （--data-config 会按 manifest 加权混合 train 数据集，并用独立 eval 集评测）")

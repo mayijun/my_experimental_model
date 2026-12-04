@@ -108,7 +108,6 @@ def run_modality(name, enc, batches, device, capture_blocks=True):
     print(f"\n=== {name} 逐层表征（{len(batches)} 个 batch；block 指标为各 batch 均值）===")
     rows = []
     handles = []
-    state = {"prev": None}
 
     def make_hook(i):
         def hook(module, args, out):

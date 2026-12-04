@@ -80,6 +80,17 @@ def check_health(stats, checks=None, expect_collapse=False):
             lines.append(f"  SKIP  {key:<16}（stats 缺失，对应模块未启用）")
             continue
         val = stats[key]
+        # NaN/Inf 永远不是有效健康证据；尤其不能在 expect_collapse 反转后
+        # 把 NaN 的 False 取反成 True。
+        if isinstance(val, torch.Tensor):
+            finite = bool(torch.isfinite(val).all())
+        else:
+            import math
+            finite = math.isfinite(float(val))
+        if not finite:
+            all_ok = False
+            lines.append(f"  FAIL  {key:<16} = {val}  非有限值（NaN/Inf），不参与塌缩反转")
+            continue
         healthy = (val < bound) if op == "<" else (val > bound)
         if expect_collapse:
             healthy = not healthy

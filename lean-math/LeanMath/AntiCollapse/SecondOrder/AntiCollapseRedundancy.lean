@@ -50,6 +50,88 @@ noncomputable def center (X : Fin n → Fin d → ℝ) : Fin n → Fin d → ℝ
 noncomputable def covMatrix (X : Fin n → Fin d → ℝ) (j1 j2 : Fin d) : ℝ :=
   (∑ i : Fin n, center X i j1 * center X i j2) / (n : ℝ)
 
+/-- 样本协方差矩阵：与当前实现 `cov_from_moments` 的 `C/(n−1)` 同口径。
+    注意：下面的 gaussLoss / covarianceLoss / 谱势桥接使用总体 `1/n`；
+    两者只在非对角零集上等价，不能混用“C=I”的零点目标。 -/
+noncomputable def sampleCovMatrix (X : Fin n → Fin d → ℝ) (j1 j2 : Fin d) : ℝ :=
+  (∑ i : Fin n, center X i j1 * center X i j2) / ((n - 1 : ℕ) : ℝ)
+
+/-- 中心化对加法是线性的。 -/
+theorem center_add (X Y : Fin n → Fin d → ℝ) :
+    center (fun i j => X i j + Y i j) = fun i j => center X i j + center Y i j := by
+  funext i j
+  unfold center
+  simp only [Finset.sum_add_distrib]
+  ring
+
+/-- 中心化对标量乘法是线性的。 -/
+theorem center_smul (t : ℝ) (X : Fin n → Fin d → ℝ) :
+    center (fun i j => t * X i j) = fun i j => t * center X i j := by
+  funext i j
+  unfold center
+  simp only [Pi.mul_apply]
+  rw [← Finset.mul_sum]
+  ring
+
+/-- **精确塌缩处没有一阶协方差扰动**：若 `X` 已中心化到 0（例如所有样本完全相同），
+    则沿任意方向 `V`、任意步长 `t` 扰动后，协方差恰为 `t² cov(V)`，没有 `t` 的线性项。
+    因而 `C(X+tV)` 在 `t=0` 的导数为 0。这里证明的是 `dC=0`，不是 `∂ρ/∂λ`。 -/
+theorem covMatrix_constant_add_smul_eq_sq (X V : Fin n → Fin d → ℝ)
+    (hX : center X = 0) (t : ℝ) (j1 j2 : Fin d) :
+    covMatrix (fun i j => X i j + t * V i j) j1 j2 = t ^ 2 * covMatrix V j1 j2 := by
+  have hc : center (fun i j => X i j + t * V i j) = fun i j => t * center V i j := by
+    rw [center_add, center_smul, hX]
+    funext i j
+    simp
+  unfold covMatrix
+  rw [hc]
+  simp only [Finset.mul_sum]
+  have hsum : (∑ i : Fin n, (t * center V i j1) * (t * center V i j2)) =
+      t ^ 2 * ∑ i : Fin n, center V i j1 * center V i j2 := by
+    rw [Finset.mul_sum]
+    apply Finset.sum_congr rfl
+    intro i _
+    ring
+  rw [hsum]
+  ring
+
+/-- 上述二阶扰动公式的直接导数形式：任意矩阵元在精确塌缩路径上的一阶导数为 0。 -/
+theorem covMatrix_constant_path_hasDerivAt_zero (X V : Fin n → Fin d → ℝ)
+    (hX : center X = 0) (j1 j2 : Fin d) :
+    HasDerivAt (fun t : ℝ => covMatrix (fun i j => X i j + t * V i j) j1 j2) 0 0 := by
+  have hfun : (fun t : ℝ => covMatrix (fun i j => X i j + t * V i j) j1 j2) =
+      fun t : ℝ => t ^ 2 * covMatrix V j1 j2 := by
+    funext t
+    exact covMatrix_constant_add_smul_eq_sq X V hX t j1 j2
+  rw [hfun]
+  have hd := (hasDerivAt_pow 2 (0 : ℝ)).mul_const (covMatrix V j1 j2)
+  simpa using hd
+
+/-- 总体与样本协方差只差正标量 `n/(n−1)`（n>1）。因此非对角元素是否为零不受影响，
+    但若要求样本协方差为 I，则总体协方差为 `(n−1)/n • I`，不是 I。 -/
+theorem sampleCovMatrix_eq_ratio_mul_population (X : Fin n → Fin d → ℝ)
+    (hn : 1 < n) (j1 j2 : Fin d) :
+    sampleCovMatrix X j1 j2 = (n : ℝ) / ((n - 1 : ℕ) : ℝ) * covMatrix X j1 j2 := by
+  unfold sampleCovMatrix covMatrix
+  have hn0 : (n : ℝ) ≠ 0 := by exact_mod_cast (ne_of_gt (Nat.lt_trans Nat.zero_lt_one hn))
+  have hn1 : ((n - 1 : ℕ) : ℝ) ≠ 0 := by
+    exact_mod_cast (Nat.sub_ne_zero_of_lt hn)
+  field_simp [hn0, hn1]
+
+/-- 若样本协方差为单位阵，则总体协方差为 `(n−1)/n • I`。
+    这直接说明 `n−1` 与 `n` 口径下“谱势零点 = C=I”不能逐字复用。 -/
+theorem populationCov_eq_scale_of_sampleCov_id (X : Fin n → Fin d → ℝ)
+    (hn : 1 < n) (hid : ∀ j1 j2, sampleCovMatrix X j1 j2 = if j1 = j2 then 1 else 0) :
+    ∀ j1 j2, covMatrix X j1 j2 = ((n - 1 : ℕ) : ℝ) / (n : ℝ) * (if j1 = j2 then 1 else 0) := by
+  intro j1 j2
+  have hr := sampleCovMatrix_eq_ratio_mul_population X hn j1 j2
+  have hn0 : (n : ℝ) ≠ 0 := by
+    exact_mod_cast (ne_of_gt (Nat.lt_trans Nat.zero_lt_one hn))
+  have hn1 : ((n - 1 : ℕ) : ℝ) ≠ 0 := by exact_mod_cast (Nat.sub_ne_zero_of_lt hn)
+  rw [hid j1 j2] at hr
+  rw [hr]
+  field_simp [hn0, hn1]
+
 /-- 边际方差 v_j = C[j,j] = σ_j²（总体方差）。 -/
 noncomputable def marginVar (X : Fin n → Fin d → ℝ) (j : Fin d) : ℝ :=
   covMatrix X j j

@@ -24,7 +24,7 @@
 | `LeanMath/InfoTheory/Numeric.lean` | 位计数常量的 `norm_num` 精确校验与 `Float` 近似 |
 | `LeanMath/InfoTheory/Lossy.lean` | 命题 1/2/10 的**离散核心**：鸽笼原理下的有损性（`card β < card α ⟹ 非单射`）、碰撞 ⟹ 解码器不可逆、非单射 ⟹ 反馈创新非零 |
 | `LeanMath/InfoTheory/DataProcessing.lean` | 式 (5) / 命题 12 边际版：**数据处理不等式** `I(X;f(Y))\le I(X;Y)$（有限确定信道，`data_processing_inequality`）；互信息非负 `I(X;Y)\ge0`、`I(X;Y)\le H(X)/H(Y)`、条件熵粗化 `H(X|Y)\le H(X|f(Y))`（$-x\log x$ 凹性 + Jensen）；纯代数，无测度论 |
-| `LeanMath/InfoTheory/ConditionalDPI.lean` | 命题 12 精确版（§8.4 式 55）：**条件数据处理不等式**——在条件独立 $X\!\perp\!\!\!\perp C\mid(Y,Z)$（式 51）下 $I(X;Y\mid Z,C)\le I(X;Y\mid Z)$（`conditional_data_processing_with_context`，3 变量版 `conditional_data_processing`）；给出 XOR 反例说明条件独立前提不可省（$X,Y$ 独立、$C=X\oplus Y$ 时 $I(X;Y)=0<I(X;Y\mid C)=1$）；有限字母表，连续测度论 MI 仍属问题 4 |
+| `LeanMath/InfoTheory/ConditionalDPI.lean` | 命题 12 的有限字母表条件 DPI：直接假设 $I(X;C\mid Y,Z)=0$，即 $X\!\perp\!\!\!\perp C\mid(Y,Z)$，才得 $I(X;Y\mid Z,C)\le I(X;Y\mid Z)$（`conditional_data_processing_with_context` / `conditional_data_processing`）。**式 (51) 的 $X_m\perp X_{m'}\mid W$ 不自动桥接到这个前提**；XOR 仅为文件/README 注释中的反例，未形式化。严格收益、$L_{\mathrm{kept}}$ 缩短和连续 MI 均未证 |
 
 ### `LeanMath/AntiCollapse/SecondOrder/` — 二阶反塌缩族（§2.2.4 / §2.2.8 / §2.2.9）
 
@@ -38,8 +38,13 @@
 | `LeanMath/AntiCollapse/SecondOrder/EscapeLoss.lean` | §2.2.8.3 反塌缩逃逸损失（onset-gated hinge）：绕开 `LowVarianceEquilibrium` 的 1560× 陷阱——$\sigma=0$ 处导数 $=-w\lambda\neq0$（P_esc.1，gauss 在此导数为 0）、健康点 $\sigma\ge\tau$ 损失与导数恒 0（P_esc.2，不干扰已收敛流形）、$\lambda=0$ 或 $w=0$ 旁路（P_esc.3）；聚合零集 $\Leftrightarrow$ 所有维度 $\sigma_j\ge\tau$，全塌缩严格为正 |
 | `LeanMath/AntiCollapse/SecondOrder/EBReg.lean` | §2.2.9 EBReg：OT 直线路径速度–分数对偶 $(1-t)\,s=t\,u-z_t$（Flow 速度场 $\Leftrightarrow$ score 场仿射等价）、高斯 score 针在 $\mathcal N(0,I)$ 处归零、塌缩 score（$s=0$）非原点处 $>0$、均匀性两两距离：塌缩 $\Rightarrow 0$ / 存在不同样本 $\Rightarrow >0$ |
 | `LeanMath/AntiCollapse/SecondOrder/IConE.lean` | §2.2.9 IConE：instance anchor 表塌缩 $\Rightarrow$ 多样性距离 $=0$、存在不同实例 $\Rightarrow >0$、anchor 表参数 $n\cdot d$ 严格大于无参数均匀性 |
-| `LeanMath/AntiCollapse/SecondOrder/CovarianceReg.lean` | §2.2.9 全协方差升级：Bures–Wasserstein 惩罚非负 / 零 $\Leftrightarrow\Sigma=I$ / 塌缩 $(\lambda_i=0)$ 惩罚 $\ge 1$（有界梯度）；log-det 惩罚全 $1$ 时 $=0$、下界 $d-\mathrm{tr}(\lambda)$（$\lambda\to 0$ 无界防低秩） |
+| `LeanMath/AntiCollapse/SecondOrder/CovarianceReg.lean` | §2.2.9 全协方差升级：Bures–Wasserstein 惩罚非负 / 零 $\Leftrightarrow\Sigma=I$ / 塌缩 $(\lambda_i=0)$ 时惩罚**值** $\ge 1$（不是“梯度有界”）；log-det 全 $1$ 时 $=0$、下界 $d-\mathrm{tr}(\lambda)$（$\lambda\to 0$ 无界防低秩），并用 `logdet_zero_not_imply_all_one` 证明其零集不唯一（$(2,1/2)$ 也为 0） |
 | `LeanMath/AntiCollapse/SecondOrder/Uniformity.lean` | §2.2.9 Wang–Isola 均匀性：均匀性损失塌缩时 $=0$（最大值）、非塌缩时 $<0$；对齐损失塌缩时 $=0$（对齐单独无法检测塌缩，均匀性不可省） |
+| `AllOrdersMoment.lean` / `CumulativeMemory.lean` | §2.2.14 M1–M6、方向 A/C：Welford/Chan 均值、二阶 Gram、三阶/四阶及任意 $k$ 阶中心矩的在线等价、梯度局部性、固定目标不陈旧掩盖、训练–推理解耦、模态正门控、高阶职责分离和多尺度记忆；均为有限批代数，不是随机梯度收敛证明 |
+| `DirectionGuidance.lean` / `DualTimeScale.lean` | §2.2.14.9–.11、DS-1–DS-3：梯度落样本张成子空间与小 batch 盲区、EMA 容量/塑性、sigmoid 正门控；快慢 EMA 阶跃差、无漂移趋零、检测/噪声权衡及可分离 α |
+| `EmaVarianceEstimator.lean` / `AsymmetricEscapeWeighting.lean` | §2.2.8 项目 9/11：EMA 方差估计的代数性质与真机死路边界；正标量非对称 escape 不改变零集、不反转方向。原 `..._safe_remark : True` 占位已删除，不作为组合定理 |
+| `BatchRobustRefactor.lean` / `SharedMemoryMasking.lean` | §2.2.14.15–.16：小 batch 重构的实例化；共享私有+跨模态矩的 S1/S2，其中 S2 给出“合并矩掩盖单侧塌缩”的否定反例 |
+| `CalibrationRefresh.lean` | §2.2.14 Calib-R：当前编码器重编码校准块与 Chan 合并的精确性，以及“重编码可检出、旧编码缓存会掩盖”的有限代数 witness |
 
 ### `LeanMath/AntiCollapse/Spectral/` — 谱势族推广（§2.2.10 / §2.2.11）
 
@@ -53,7 +58,7 @@
 | 文件 | 内容 |
 |------|------|
 | `LeanMath/AntiCollapse/Kernel/KernelFullDistribution.lean` | §2.2.12 **从二阶谱到全分布（核技巧 / 核均值嵌入 / MMD）**：线性核 Gram 谱 = 协方差谱（Sylvester）⇒ 协方差 / 谱势族 / GSP 只到二阶；换非线性特征核（Gaussian RBF 为特征核 ⇒ 均值嵌入单射 ⇒ 匹配核均值 = 匹配全分布，Bochner + Fourier 唯一性为 prose）；MMD² 为核 Gram 上纯二次型，GPU 友善（一次 matmul + 逐元素 exp，无需 SVD）、连续核保 $Z$ 连续。Lean 核心：线性核 MMD 只看均值；存在均值与方差都相同（=0/1）但 Gaussian 核 MMD²>0 的 witness——核机制严格强于二阶，闭式经 Bernoulli 有理界归约到 `norm_num` |
-| `LeanMath/AntiCollapse/Kernel/KernelSpectralPotential.lean` | §2.2.13 **从二阶谱到全分布谱（核 Gram 谱势族）**：把**同一个**谱势 $\rho$（`SpectralAntiCollapse.SpectralPotential`）从协方差谱搬到中心化核 Gram $K_c=(I-J)K(I-J)$ 的谱上，得 $L_\rho^k=\sum_i\rho(\lambda_i(K_c^k/n))$。机器验证两层恢复：迹层面 $\operatorname{tr}(K_c^{\text{lin}})=n\cdot\operatorname{Var}$（一般 $n$，`linear_kernel_trace_eq_n_variance`），特征多项式层面 Sylvester `charpoly_mul_comm'` 给出 $A_cA_c^\top$ 与 $A_c^\top A_c$ 非零谱相同（一般 $d$，`linear_gram_covariance_charpoly_same_nonzero`）⇒ 线性核退化为 GSP / 二阶。witness（均值 0 方差 1 相同）：二阶谱迹（/n）相同（`witness_second_order_trace_equal`）但 Gaussian 核谱迹不同（`witness_gauss_trace_X_lt_Y`，仅需 `Real.exp_lt_one_iff`，无需 Bernoulli 界）⇒ 核谱势族严格强于二阶谱势族；谱势只依赖谱多重集（`kernelSpectralPenalty_permutation_invariant`）；GPU 与 GSP 同路径（一次 matmul + 逐元素 op + 一次 eigvalsh），连续核保 $Z$ 连续 |
+| `LeanMath/AntiCollapse/Kernel/KernelSpectralPotential.lean` | §2.2.13 **从二阶谱到全分布谱（核 Gram 谱势族）**：把**同一个**谱势 $\rho$（`SpectralAntiCollapse.SpectralPotential`）从协方差谱搬到中心化核 Gram $K_c=(I-J)K(I-J)$ 的谱上，得 $L_\rho^k=\sum_i\rho(\lambda_i(K_c^k/n))$。机器验证两层恢复：迹层面 $\operatorname{tr}(K_c^{\text{lin}})=n\cdot\operatorname{Var}$（一般 $n$，`linear_kernel_trace_eq_n_variance`），特征多项式层面 Sylvester `charpoly_mul_comm'` 给出 $A_cA_c^\top$ 与 $A_c^\top A_c$ 非零谱相同（一般 $d$，`linear_gram_covariance_charpoly_same_nonzero`）⇒ 线性核退化为 GSP / 二阶。witness：二阶归一化线性核迹相同，Gaussian **未归一化**迹不同；同 n=6 的 `witnessX6_Y_same_mean_variance` / `witness_normalized_gauss_trace_Y_lt_X6` 进一步检查归一化迹，但均未计算具体合法 ρ 的谱损失，故“核谱势严格强于二阶”未证；谱势只依赖谱多重集（`kernelSpectralPenalty_permutation_invariant`）；GPU 与 GSP 同路径（一次 matmul + 逐元素 op + 一次 eigvalsh），连续核保 $Z$ 连续 |
 
 ### `LeanMath/AntiCollapse/ReadoutCollapse/` — 读出塌缩与修复 命题 A/B/C/D（§2.2.8.1.x）
 
@@ -68,7 +73,7 @@
 
 | 文件 | 内容 |
 |------|------|
-| `LeanMath/AntiCollapse/Temporal/TimeRepulsion.lean` | §2.2.15 **盲区审计**：现有反塌缩（var / gauss / cov / Bures / 谱势 / GSP / 核 MMD / 核谱势 / 累积记忆 $\bar M$）全部作用在**边缘** $p(Z)$ 或由边缘多重集决定的谱，无法排除 slow-feature collapse（$Z_{t+1}=Z_t$ 但边缘健康）。形式化帧间差分能量 $\mathcal L_{\mathrm{repel}}=\sum_t\|z_{t+1}-z_t\|^2$ 作为**时间维联合律** barrier（对应 H-JEPA 附录 L.6，无动作标签）：非负（`roughness_nonneg`）、零集 = 时间退化（`roughness_eq_zero_iff_const`）、含时变即严格正（`roughness_pos_of_variation`）、$\lambda<0$ 时含时变严格优于塌缩（`barrier_prefers_variation`）；**SFC-1** 有限 witness：边缘多重集相同但 $\mathcal L_{\mathrm{repel}}$ 不同（`witness_same_marginal_diff_roughness` / `witness_d1_diff_roughness`，witA/witB 闭式经 `norm_num`），以及批量盲区分离（每条样本时间恒定但交叉样本方差 >0 ⇒ 边缘正则判健康，`cross_sample_blind_spot`）——证「边缘（含核）不可区分但时间维可区分」；hinge 下界 $\sum\max(0,\tau-\|\Delta\|^2)$：退化 $\Rightarrow T\tau>0$ 检出（`hingeRoughness_pos_when_const`）、健康慢变 $\ge\tau\Rightarrow 0$ 不惩罚（`hingeRoughness_zero_above_threshold`，与 §3.13 慢特征保护兼容）、非负连续保 $Z$ 连续无量化瓶颈（`hingeRoughness_nonneg` / `hingeRoughnessFinD_continuous`）；小 batch 友善（`batchRoughness_zero_iff`，塌缩 floor 不随 batch 缩小）。纯 $\mathbb R$ 代数 / 有限 witness，无测度论 |
+| `LeanMath/AntiCollapse/Temporal/TimeRepulsion.lean` | §2.2.15 **盲区审计**：现有反塌缩（var / gauss / cov / Bures / 谱势 / GSP / 核 MMD / 核谱势 / 累积记忆 $\bar M$）全部作用在**边缘** $p(Z)$ 或由边缘多重集决定的谱，无法排除 slow-feature collapse（$Z_{t+1}=Z_t$ 但边缘健康）。形式化帧间差分能量 $\mathcal L_{\mathrm{repel}}=\sum_t\|z_{t+1}-z_t\|^2$ 作为**时间维联合律** barrier（对应 H-JEPA 附录 L.6，无动作标签）：非负（`roughness_nonneg`）、零集 = 时间退化（`roughness_eq_zero_iff_const`）、含时变即严格正（`roughness_pos_of_variation`）、$\lambda<0$ 时含时变严格优于塌缩（`barrier_prefers_variation`）；**SFC-1** 有限 witness：边缘多重集相同但 $\mathcal L_{\mathrm{repel}}$ 不同（`witness_same_marginal_diff_roughness` / `witness_d1_diff_roughness`，witA/witB 闭式经 `norm_num`），以及批量盲区分离（每条样本时间恒定但交叉样本方差 >0 ⇒ 交叉样本有变异；不等于 gauss/cov 已判健康，`cross_sample_blind_spot`）——证「边缘（含核）不可区分但时间维可区分」；hinge 下界 $\sum\max(0,\tau-\|\Delta\|^2)$：退化 $\Rightarrow T\tau>0$ 检出（`hingeRoughness_pos_when_const`）、健康慢变 $\ge\tau\Rightarrow 0$ 不惩罚（`hingeRoughness_zero_above_threshold`，与 §3.13 慢特征保护兼容）、非负连续保 $Z$ 连续无量化瓶颈（`hingeRoughness_nonneg` / `hingeRoughnessFinD_continuous`）；小 batch 友善（`batchRoughness_zero_iff`，塌缩 floor 不随 batch 缩小）。纯 $\mathbb R$ 代数 / 有限 witness，无测度论 |
 
 ### `LeanMath/Encoder/` — 阶段一·编码结构（§2.6 / §2.9 / §2.10）
 
@@ -77,7 +82,10 @@
 | `LeanMath/Encoder/AssociativeMemory.lean` | §2.9 CARO 替代结构（门控结合扫描态）的代数核心：更新是仿射（复用 `PSCO.Aff` 幺半群 ⇒ 并行扫描）、内容可寻址读出恒等式、残差⇔被历史重建、不动点/误差/收敛、反塌缩 |
 | `LeanMath/Encoder/LoopedEncoder.lean` | §2.10 Looped Encoder 替代结构：把 $E$ 主干→$Z$ 的前馈链折叠为权重共享循环；形式化表达力包含（回环=同深度前馈的权重绑定对角）、参数计数、仿射误差恒等式、反输入塌缩、梯度衰减界 |
 | `LeanMath/Encoder/RhoCompress.lean` | §2.6 token 层 ρ 残差压缩与自适应码率控制：ρ 的几何（非负/零⇔重建/正交能量分解）、keep 与码率 R 关于 z/ρ 的单调性、率失真约束 min{D:R≤R*} 的拉格朗日 KKT 充分性、对偶超梯度方向、投影更新 λ←max(0,λ+η(R−R*)) 的不动点 ⟹ 互补松弛 |
-| `LeanMath/Encoder/ModalityAlignment.lean` | §2.11 跨模态训练速率对齐：方向 A 模态前端可逆仿射统计标定（保秩、$C^\infty$、方差谱匹配压缩 Bures 距离）；方向 B $Z$ 序列级健康信号调制 $\rho$ 阈值（$\rho$ 作用于 token 输入而非 $Z$、调制保 KKT 代数结构、反馈符号一致）；方向 C per-modality 自适应 $\lambda$（共享单 $\lambda$ 一般不可行的有限 witness、块对角 KKT、投影更新不动点⇒互补松弛）。复用 `RhoCompress` 的 KKT / 对偶超梯度定理 |
+| `LeanMath/Encoder/ModalityAlignment.lean` | §2.11（实现已移除，证明归档）：方向 A 可逆仿射标定、B 健康调制、C per-modality λ 的有限代数核心；“共享 λ 一般不可行”只有具体 witness，不证明 genericity；A3 的 Lean 界不含 math.md 中额外的 $\sqrt H$ 因子 |
+| `LeanMath/Encoder/InferenceCompress.lean` | §2.6.1（实现已移除，证明归档）：训练–推理开关在决策空间投影下的 KKT 不变性，以及有损推理 keep 对批内统计依赖的 witness；恒等推理的 batch 不变性 |
+| `LeanMath/Encoder/SharedPrivateSplit.lean` | §2.12：理想精确恢复 S、等权联合 MSE 下，分解的联合误差为 0，严格小于全共享 $v_S$ 与全混合 LMMSE 残差；另证私有混入增加跨模态残差。不是一般最优编码器定理 |
+| `LeanMath/Encoder/BackboneArchitecture.lean` | §2.13：$L^2d$ 与 $Ld^2$ 的交叉/preset 代数、固定线性映射不能实现指定内容交换、局部层 reach 复合与深度下界；完整主干成本、attention 唯一性和深度经验最优未证 |
 
 ### `LeanMath/Reasoning/` — 阶段二·对齐与推理 / 算子谱系（§3.4 / §3.7 / §3.9–§3.16）
 
@@ -90,12 +98,14 @@
 | `LeanMath/Reasoning/LoopedZReasoner.lean` | §3.10 Looped Z-Reasoner 替代结构：把 Z 内 N 步算子复合折叠为单一权重共享算子迭代到不动点；形式化表达力三层包含、参数计数、反算子塌缩、Neumann 级数极限、收缩约束代价、串行深度 big-O、DEQ 极限 |
 | `LeanMath/Reasoning/DiscreteOperator.lean` | §3.15 离散算子：$Z$ 空间算子是否支持离散变换——消歧三种「离散」（瓶颈 / 模式开关 / 软松弛）；形式化 Kind 1 有限像必非单射（量化=瓶颈，命题 1 算子内推广）、Kind 2 开关复合成 $\Omega$ 子幺半群且胞内单射（无瓶颈）、Kind 3 有限软混合保连续、Lipschitz⇒连续的逆否给硬开关非收缩边界 |
 | `LeanMath/Reasoning/TemporalHierarchy.lean` | §3.11–§3.14 时间分层与隐式时间轴：慢 / 快谱分离单调性、跨步幂加法性、跨步保收缩、不动点跨步不变性、序列输入注入递推闭式（$Z$ 隐式时间轴）、慢特征保护 / 快特征自反馈、ZHierarchy 逐维软门控（GPU 并行 + 保收缩 + 保谱夹层） |
-| `LeanMath/Reasoning/Curriculum.lean` | §3.4.2 平稳性门控的多阶段课程：仿射回归最优解追踪目标（引理 1）、目标漂移 ⟹ 最优解非 Cauchy 不收敛（定理 1）、实例化到 Ψ 改端 / Flow / ρ 记忆、阶段适定性链 S1→S2→S3→S4（定理 5） |
+| `LeanMath/Reasoning/Curriculum.lean` | §3.4.2：固定非零系数下仿射最优解追踪与非 Cauchy（定理 1）、Ψ/Flow/ρ 的代数目标追踪；定理 5 仅为相邻阶段在等距追踪下的抽象，Ψ 单阶段推论为 `psi_change_noncauchy_under_target_drift`。完整 S1→S2→S3→S4 链未证；原 ρ 收敛 `True` 占位已删除 |
+| `LeanMath/Reasoning/CurriculumGating.lean` | §3.4.2 loss U 型回升：单项/两项门控加权的代数分解，以及“分量非增、贡献上升 ⇒ 门控必上升”的限定条件；不是对真实训练因果的完整识别 |
 | `LeanMath/Reasoning/CurriculumDynamicGating.lean` | §3.4.2 指标动态门控的安全性质：把 S1→S3 推进判据 `advance_S3 ⟺ drift_t<ε ∨ t≥t_max` 形式化——不误推进（非平稳 ⟹ 不进 S3，`no_advance_when_nonstationary`）、前进性（到回退上界强制推进，`eventually_advances`）、充要刻画（`not_advance_iff_nonstationary_and_before_max`）；门控**规则**的安全性质已证，阈值 ε / 滑窗 w / t_max **取值**仍为设计断言。同文件新增**合成门控**：把 M̄ 方差尺度漂移 Δ=σ_fast−σ_slow 的平稳性（|Δ|<δ，依据 DS-2）合取进判据，证明合成更严（`combined_stricter_than_base`：合成推进⟹基础推进，只延迟不误推进）、不误推进（`combined_no_advance_when_nonstationary`）、前进性（`combined_eventually_advances`）、Δ≡0 回退等价（`combined_reduces_to_base_when_delta_zero`）——兑现 M̄ 重构价值；δ 取值仍为设计断言 |
-| `LeanMath/Reasoning/StreamingFeedback.lean` | §3.6 / §5 流式反馈（滚动不动点重规划）：算子迭代半路收到新指令/反馈 → 创新修正状态 → 以修正态为新初值重规划目标不动点；命题 A 任意切换序列一致有界（共享收缩上界 ρ 下轨迹锁在 |z₀|+B/(1-ρ) 球内，不发散）、命题 B dwell-time 精度界（残差 ≤ ρᴺ·2M，给定 ε 存在驻留步数 N）；仅覆盖对角仿射骨架，非线性一致收缩切换有界性为 prose 边界 |
-| `LeanMath/Reasoning/LiquidTransient.lean` | §3.16 液态时间常数：把 LNN / CfC 连续时间 LTC ODE 经指数欧拉离散化为逐时变系数仿射递推 $Z^{(t+1)}=\alpha_t Z^{(t)}+\beta_t$；形式化连续→离散 $\lambda=1-e^{-\Delta t/\tau}\in(0,1)$、变系数闭式（推广 §3.12，恒定 $M$ 为特例）、逐点上界 ⇒ 前缀积→0（变系数仍收敛，无需恒定 $\alpha$）、逐点下界 ⇒ 单步单射（反单步塌缩）、液态映射 Lipschitz 常数 $=(1-\lambda)+\lambda L_f$ 及严格收缩、液态瞬态段 ∘ 恒定 $M$ 渐近段复合仍收缩；标注状态依赖 $\lambda_t(Z)$ 破坏 PSCO 结合律扫描的死胡同 |
+| `LeanMath/Reasoning/StreamingFeedback.lean` | §3.6 / §5 流式反馈：标量仿射骨架中 $0\le a_n\le\rho<1$、$|b_n|\le B$ 时切换轨迹有界；状态与不动点均在 $M$ 球内且 $a\le\rho$ 时 dwell 残差 $\le\rho^N2M$；`exists_dwell` 要求 $0<\varepsilon<2M$，未组合成完整追踪定理，非线性/多维未证 |
+| `LeanMath/Reasoning/LiquidTransient.lean` | §3.16 液态时间常数：连续→离散系数区间、已知时变仿射递推闭式、$\alpha_t\le c<1$ 时齐次前缀积→0、$\alpha_t\ge\delta>0$ 时单步单射、液态映射 Lipschitz/严格收缩及复合收缩；不证明时变输入下完整轨迹收敛，λ/α 区间需换算；状态依赖系数不可并行扫描 |
 | `LeanMath/Reasoning/SpectralSandwich.lean` | §3.7.3：**谱夹层严格强于谱半径收缩** $\rho<1$（`sandwich_strictly_stronger_than_rho_lt_one`，需 `[Nonempty ι]`）：夹层 $\delta\le a_i\le1-\gamma$（$\delta>0$）⟹ 迭代 $\to0$（`contracting_implies_iterates_tendsto_zero`），但存在 $\rho(A)<1$ 却不满足夹层的有限 witness（`exists_contracting_not_sandwich`，负特征值 / 过小收缩被夹层排除）；澄清 §3.7.1 与 §3.7.3 条件不可混用 |
-| `LeanMath/Reasoning/CellBanach.lean` | §3.15.5：**胞内 Banach 不动点**——胞不变迭代 + 各分支在各自胞内严格收缩 ⟹ 每个收缩分支在其胞内有唯一不动点（`cell_fixedPoint_of_continuous_sel`，及 `cell_fixedPoint` 纯度量版），补全 `DiscreteOperator.lean` 遗留的胞内版本 prose 声明 |
+| `LeanMath/Reasoning/CellBanach.lean` | §3.15.5：**胞内 Banach 不动点存在性**——胞前向不变、胞完备且分支收缩 ⟹ 胞内存在不动点（`cell_fixedPoint_of_continuous_sel` / `cell_fixedPoint`）；当前 theorem 未返回唯一性。连续选择子版本不直接适用于一般硬开关，开胞需另证完备 |
+| `LeanMath/Reasoning/SelectiveScanSpectral.lean` | §3.7.4：ZOH 系数逐点 $(0,1)$、有界 Δ/A 的指数区间与谱夹层、统一上界下的齐次收缩、常数退化和单系数满射；不证明完整 SSMBlock 等价或时变输入轨迹收敛 |
 
 ### `LeanMath/Decoder/` — 阶段三·解码 / 生成（§4.1.7）
 
@@ -147,7 +157,7 @@ lemma entropy_marginalX_eq_mutualInformation_add_condEntropyYX (p : α × β →
 
 ### 4. 有损性的离散核心（命题 1 / 2 / 10）
 
-命题 1（有损性）、命题 2（失真地板）、命题 10（软反馈创新恒非零）的**连续版本**依赖微分熵
+命题 1（有损性）、命题 2（失真地板）、命题 10（软反馈创新存在性）的**连续版本**依赖微分熵
 与率失真测度论（mathlib 暂缺），但其共同核心是同一个**离散鸽笼事实**，已在
 `LeanMath/InfoTheory/Lossy.lean` 机械化：
 
@@ -164,9 +174,7 @@ theorem non_injective_implies_feedback_nonzero (g : α → β) (E : β → α)
     ∃ a, E (g a) ≠ a
 ```
 
-即：码本严格小于源集 ⟹ 必有碰撞 ⟹ 任意解码/重编码 `d`/`E` 都无法同时还原碰撞点 ⟹ 软反馈
-创新 $e = \hat Z - E(g Z)$ 恒非零。**正确方向是单向鸽笼**；反方向（非单射 ⟹ 码本更小）为
-假（`Bool` 上 `const false` 是反例，见「问题 5」）。
+即：码本严格小于源集 ⟹ 必有碰撞 ⟹ 任意解码/重编码 `d`/`E` 都无法同时还原碰撞点 ⟹ **存在某个源点**使软反馈创新非零。它不保证当前样本、所有样本或几乎处处非零；“恒非零/不竭/当且仅当”需要额外概率与不动点集前提。**正确方向是单向鸽笼**；反方向（非单射 ⟹ 码本更小）为假（`Bool` 上 `const false` 是反例，见「问题 5」）。
 
 ### 5. PSCO 仿射幺半群与线性递推闭式（§3.7.3）
 
@@ -280,9 +288,9 @@ softmax 核近似、「超越 Mamba」经验断言）见「问题 10」。
 | 反输入塌缩：$M$ 单射 $\Rightarrow e_1\neq e_2\Rightarrow$ 不动点不同（输入注入守住反塌缩契约） | `mrLoop_no_input_collapse` | §2.10.2 / 契约 2 |
 | 梯度衰减：$\|M^n v\|\le\|M\|^n\|v\|\le K^n\|v\|$（权重共享的优化代价，仅依赖 `le_opNorm`） | `gradient_decay` / `gradient_decay_with_K` | (LE-7) |
 | 留存轨迹长度 $=T+1$；朴素激活显存 $=O(T)$ 且无界（故非 $O(1)$，线性 vs 常数对比严格） | `length_trajectory` / `baseline_memory_isBigO_T` / `baseline_memory_unbounded` | §2.10.3 |
-| 检查点 / DEQ 激活显存 $=O(1)$（mathlib `Asymptotics.IsBigO`） | `checkpoint_memory_isBigO_one` / `deq_memory_isBigO_one` | §2.10.3 |
-| 前向算力 $=O(T)$；检查点总 $2T=O(T)$（常数 2 重算换显存，渐进持平） | `eval_isBigO_T` / `checkpoint_eval_isBigO_T` | §2.10.3 |
-| 轨迹由 $(f,h_0,T)$ 唯一确定 ⇒ 只存检查点即可反向重建，不丢信息 | `trajectory_determined` | §2.10.3 |
+| 检查点 / DEQ 计数直接定义为 1，故 $O(1)$；不是实际显存算法验证 | `checkpoint_memory_isBigO_one` / `deq_memory_isBigO_one` | §2.10.3 |
+| 求值计数定义为 $T$ / $2T$，故 $O(T)$；不是真实 FLOPs | `eval_isBigO_T` / `checkpoint_eval_isBigO_T` | §2.10.3 |
+| 相同 $(f,h_0,T)$ 给出相同轨迹；未形式化检查点重建算法 | `trajectory_determined` | §2.10.3 |
 | $\|M\|<1$ 时迭代态按范数 $\to$ 不动点 $fp$（DEQ 极限只需留存 $fp$，$O(1)$ 激活的根因） | `mrLoop_tendsTo_fixedPoint` | §2.10.2 / §2.10.3 |
 
 关键：MR-Loop 的线性骨架 $h\mapsto Mh+Me$ 与 §3.7.3 PSCO / §2.9 CARO 是**同一个仿射不动点迭代**
@@ -365,10 +373,10 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | 定理 1：目标持续漂移 ⟹ 最优解序列非 Cauchy（不收敛） | `minimizer_not_cauchy_of_target_drifts` | §3.4.2 定理 1 |
 | $\Psi$ 改端最优偏移 $b^*=z_{\text{tgt}}-az$ 漂移 $=z_{\text{tgt}}$ 漂移 | `psi_change_side_tracks_target` / `psi_change_not_cauchy_of_target_drifts` | §3.4.2 $\Psi$ 实例化 |
 | Flow 目标 $z_1-z_0$ 漂移 $=z_1$ 漂移 | `flow_target_tracks_encoder` / `flow_target_drifts_of_encoder_drifts` | §3.4.2 Flow 实例化 |
-| $\rho$ 记忆 $M^*=v/k$ 追踪特征 $v$（结合 `AssociativeMemory` delta-rule 收敛要求输入平稳） | `rho_memory_tracks_feature` / `rho_memory_convergence_requires_stationary_input` | §3.4.2 $\rho$ 实例化 |
-| 定理 5：阶段偏序 S1→S2→S3→S4，上游非平稳 ⟹ 下游目标最优解非 Cauchy | `stage_chain_well_posedness` / `four_stage_chain_nonstationary_breaks_downstream` | §3.4.2 定理 5 |
+| $\rho$ 记忆 $M^*=v/k$ 追踪特征 $v$（仅代数追踪；原 `..._requires_stationary_input` 为 `True` 占位，已删除，不能证明收敛） | `rho_memory_tracks_feature` | §3.4.2 $\rho$ 历史实例（实现已移除） |
+| 定理 5（仅相邻阶段）：上游漂移 ≥δ 且下游等距追踪 ⟹ 下游最优解非 Cauchy；四阶段链和“所有下游”未证 | `stage_chain_well_posedness` / `psi_change_noncauchy_under_target_drift`（旧名 `four_stage_chain...` 仅为 Ψ 单阶段兼容别名） | §3.4.2 定理 5 |
 
-关键：定理 1 给出「对着持续漂移的回归目标训练，参数没有稳定不动点」的统一判据；$\Psi$/Flow/$\rho$ 三实例化把它落到当前架构的具体损失上；定理 5 把单实例化串成阶段链，证明阶段排序 S1→S2→S3→S4 不是经验拍脑袋，而是优化适定性的必要顺序。仍未形式化的部分（$\varepsilon$ 阈值与滑窗、梯度方差收敛速率、平稳性代理的统计估计误差、阶段比例最优值、损失权重门控与跳前向的梯度等价性、共享主干下 lr 比例）见「问题 14」。
+关键：定理 1 给出「固定系数的回归目标持续逐步漂移时，确定性最优解序列非 Cauchy」的统一判据；$\Psi$/Flow/$\rho$ 的代数追踪分别成立，但 Flow 与 $\rho$ 的完整收敛/非 Cauchy 结论并未全部证明；定理 5 只是一对相邻阶段在等距追踪下的抽象，不是完整 S1→S2→S3→S4 链，也不足以单独推出课程顺序的普遍必要性。仍未形式化的部分（完整四阶段链、移动目标收敛、$\varepsilon$ 阈值与滑窗、梯度方差、统计估计误差、阶段比例、门控等价性、共享主干 lr 比例）见「问题 14」。
 
 ### 13. 防塌缩机制的冗余性分析（§2.2.4 / §2.2.8）
 
@@ -383,7 +391,7 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | 不可过度简化：var ⇏ gauss（witness σ=2：var=0、gauss≠0） | `var_not_imply_gauss_witness` | §2.2.8 |
 | 不可过度简化：gauss ⇏ cov（witness C=[[1,1],[1,1]]）；cov ⇏ gauss/var（witness 常数塌缩 C=0） | `gauss_not_imply_cov_witness` / `cov_not_imply_gauss_witness` | §2.2.8 |
 
-关键：两条蕴含链给出**唯一安全删减**——对齐投影空间上的 `align_var`（被 `align_gauss` 在零集层面严格蕴含），已在 `config.py` 默认置零；gauss（管对角）与 cov（管非对角）互补、不可互替；token 序列 $Z$ 上的 `var`/`cov` 作为 `score_anchor`（score 头冷启动最初几步）的早期兜底必须保留。详见 math.md §2.2.8「防塌缩机制的冗余性分析」。注意：**零集冗余 ≠ 优化冗余**——gauss 在 $\sigma\approx0$ 处梯度平坦，深度塌缩的恢复依赖 `align_unif` / `cls_readout` / dinov3 centering 等非二阶逃逸项（见该节 caveat）。
+关键：两条蕴含链只给出**理想总体协方差模型下的零集关系**——`align_var` 被 gauss 的零集包含，gauss（管对角）与 cov（管非对角）不能由单独一方的零集替代。它们不是当前 $n/(n-1)+\varepsilon I$ 实现的完整等价证明，也不证明优化冗余。后续谱势可在**联合零集**上统一 gauss+cov，但 $\rho'(0)\ne0$ 不等于 $dL/dX\ne0$：精确常数批上 $dC/dt=0$ 已由 `covMatrix_constant_path_hasDerivAt_zero` 证明。深度塌缩恢复仍需真实 $X$/编码器梯度分析和训练验证；math.md §2.2.10.7 已撤回“逃逸能力等价”的过强表述。
 
 ### 14. 离散算子：Z 空间的算子是否支持离散变换（§3.15）
 
@@ -475,10 +483,10 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 
 | 断言 | 定理 | math.md |
 |------|------|---------|
-| Bures–Wasserstein 惩罚 $d_B(\Sigma,I)^2=\sum_i(\sqrt{\lambda_i}-1)^2$ 非负 / 零 $\iff\Sigma=I$ / 塌缩 $(\lambda_i=0)$ 惩罚 $\ge1$（有界梯度） | `bures_penalty_nonneg` / `bures_penalty_zero_iff_identity` / `bures_penalty_collapse` | §2.2.9 |
-| log-det 惩罚 $-\log\det\Sigma=-\sum_i\log\lambda_i$：全 $1$ 时 $=0$；下界 $d-\mathrm{tr}(\lambda)$（$\lambda_i\to0$ 无界发散，防低秩） | `logdet_penalty_identity` / `logdet_penalty_ge_trace_gap` | §2.2.9 |
+| Bures–Wasserstein 惩罚 $d_B(\Sigma,I)^2=\sum_i(\sqrt{\lambda_i}-1)^2$ 非负 / 零 $\iff\Sigma=I$ / 塌缩 $(\lambda_i=0)$ 时惩罚值 $\ge1$；**不声称梯度有界**，$\sqrt\lambda$ 在 0 处不可微且 $\lambda\to0^+$ 时导数无界 | `bures_penalty_nonneg` / `bures_penalty_zero_iff_identity` / `bures_penalty_collapse` | §2.2.9 |
+| log-det 惩罚 $-\log\det\Sigma=-\sum_i\log\lambda_i$：全 $1$ 时 $=0$；**零点不唯一**，$(2,1/2)$ 也为 $0$；下界 $d-\mathrm{tr}(\lambda)$（$\lambda_i\to0$ 无界发散，防低秩） | `logdet_penalty_identity` / `logdet_zero_not_imply_all_one` / `logdet_penalty_ge_trace_gap` | §2.2.9 |
 
-关键：VICReg 的方差 + 协方差不能保证 $\Sigma\to I$（可能对角元 $=1$ 但特征值退化低秩）；Bures 是正定度量且塌缩时有界（首选），log-det 在低秩处无界（强正则）。两者都 per batch 作用于单个 $d\times d$ 矩阵（$O(d^3)$，$d=768$ GPU ~ms），可用 Newton-Schulz 迭代替代 SVD。
+关键：VICReg 的方差 + 协方差不能保证 $\Sigma\to I$（可能对角元 $=1$ 但特征值退化低秩）；Bures 是正定度量且塌缩时损失值有界（首选），log-det 在低秩处无界（强正则），但零集包含所有 $\det\Sigma=1$ 的正谱，并非只有 $I$。两者都 per batch 作用于单个 $d\times d$ 矩阵（$O(d^3)$，$d=768$ GPU ~ms），可用 Newton-Schulz 迭代替代 SVD。
 
 ### 21. Wang–Isola 均匀性（§2.2.9）
 
@@ -503,11 +511,11 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | 全部塌缩（$\forall i,\lambda_i=0$，常数表征 $C=0$）$\Rightarrow L_\rho=d\cdot\rho(0)>0$ | `spectralPenalty_full_collapse` | §2.2.10.2 |
 | **Bures 是特例**：取 $\rho(s)=(\sqrt s-1)^2$，$L_\rho=$ `CovarianceReg.buresPenalty` | `bures_eq_spectralPenalty` | §2.2.10.3 |
 | **谱高斯是特例**：取 $\rho(s)=(s-1)^2$，零集 $\{\forall i,\lambda_i=1\}$ | `gaussSpectralPenalty_zero_iff_isotropic` | §2.2.10.3 |
-| **log-det 同族（更强）**：$\rho(s)=-\log s$ 在全 $1$ 谱处 $=0$，$\lambda\to0^+$ 时无界防低秩 | `logdet_zero_at_isotropic`（复用 CovarianceReg 下界） | §2.2.10.3 |
+| **log-det 同族，但非唯一零点**：$\rho(s)=-\log s$ 在全 $1$ 谱处 $=0$，$\lambda\to0^+$ 时无界防低秩；$(2,\tfrac12)$ 也使总和为 0，故不满足 `zero_iff_one` | `logdet_zero_at_isotropic` / `logdet_zero_not_imply_all_one` | §2.2.10.3 |
 | **主桥接**：可对角化矩阵 $M=I \iff$ 全部特征值 $=1$（协方差对称半正定恒可对角化） | `diagonalizable_matrix_eq_one_iff_spectrum_isotropic` | §2.2.10.3 |
-| **统一二阶族**：$L_\rho=0 \iff$ gauss$=0\land$cov$=0$ $\Rightarrow$ var$=0$（零集与 gauss+cov 完全一致，严格加强） | `spectralPenalty_zero_iff_gauss_cov_zero` / `spectralPenalty_zero_implies_all_second_order_zero` | §2.2.10.3 |
+| **统一二阶族（理想总体协方差 $1/n$）**：$L_\rho=0 \iff$ gauss$=0\land$cov$=0$ $\Rightarrow$ var$=0$（零集与 gauss+cov 完全一致，严格加强）；不适用于当前未统一的 $1/(n-1)+\varepsilon I$ 实现口径 | `spectralPenalty_zero_iff_gauss_cov_zero` / `spectralPenalty_zero_implies_all_second_order_zero` / `sampleCovMatrix_eq_ratio_mul_population` | §2.2.10.3 |
 
-关键：所有现行反塌缩正则都是「惩罚经验协方差谱 $\lambda(C)$ 偏离均匀谱 $(1,\dots,1)$」的不同标量化。谱势族是二阶闭合下的最一般形式——单一谱损失即可统一「对角 gauss + 非对角 cov」的分工；Bures / log-det 是同族中更强的低秩惩罚；全分布匹配（MMD，§2.2.9 改进 1）是其向高阶矩的下一步超越。GPU 落地：每 batch 一次 `eigvalsh` 或 Newton–Schulz 迭代（$O(d^3)$，per batch 可忽略），完全 batch 并行、无跨样本串行依赖。
+关键：上述统一结论针对 Lean 的总体协方差 $1/n$ 模型。当前代码的谱项使用 $1/(n-1)+\varepsilon I$，而 gauss 使用 $1/n$，故“零集完全等价”尚不是当前实现的定理。谱势族是二阶闭合下标量惩罚的一般模板；Bures 可精确还原，log-det 的零点不唯一；全分布匹配（MMD，§2.2.9 改进 1）是其向高阶矩的下一步超越。GPU 落地：每 batch 一次 `eigvalsh` 或 Newton–Schulz 迭代（$O(d^3)$，per batch 可忽略），完全 batch 并行、无跨样本串行依赖。
 
 ### 23. 反塌缩分类、可替代性边界与更一般机制：广义谱势族 GSP（§2.2.11）
 
@@ -523,7 +531,7 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | **GSP 真推广**：点目标与区间目标零集互不蕴含（$\lambda=0.475$ / $\lambda=1$ 两个 witness） | `interval_zero_not_point_zero` / `point_zero_not_interval_zero` | §2.2.11.3 |
 | **不可替代 witness**：$C=I$ 但 4 阶矩残差 $>0$，故谱势族（及任何单矩阵谱机制）不能替代全分布 / 高阶矩匹配 | `spectral_family_cannot_substitute_higher_moment` / `witness_isotropic` / `witness_kurtosis_pos` | §2.2.11.2 |
 
-关键：反塌缩机制沿**作用对象 / 统计阶数 / 健康目标集 / 所防塌缩类型**四轴分类；谱势族只占「对象 = 表征协方差谱、目标 = 点 $\{1\}$」一格，可替代 var/gauss/cov/Bures/log-det（零集等价或蕴含），不能替代全分布匹配 / 算子谱夹层 / 锚点 / 结构。GSP 同时推广**对象轴**（任意对称 PSD 健康矩阵 $M$）与**目标轴**（任意健康集 $S$），把谱势族（点目标）与算子夹层（区间目标）统一为特例，且两实例零集互不蕴含 ⇒ GSP 是不可塌缩回谱势族的真推广。GPU 落地与谱势族完全一致：每 batch 一次 `eigvalsh` / Newton–Schulz（$O(d^3)$），连续 $\varphi$ 保持 $Z$ 连续性契约；GSP 之外的全分布 / 锚点 / 结构机制需各自框架（诚实边界见 §2.2.11.4）。
+关键：反塌缩机制沿**作用对象 / 统计阶数 / 健康目标集 / 所防塌缩类型**四轴分类；谱势族只占「对象 = 表征协方差谱、目标 = 点 $\{1\}$」一格；在理想总体协方差口径下可替代 var/gauss/cov/Bures，但不能声称与 log-det 零集等价，也不能替代全分布匹配 / 算子谱夹层 / 锚点 / 结构。GSP 同时推广**对象轴**（任意对称 PSD 健康矩阵 $M$）与**目标轴**（任意健康集 $S$），把谱势族（点目标）与算子夹层（区间目标）统一为特例，且两实例零集互不蕴含 ⇒ GSP 是不可塌缩回谱势族的真推广。GPU 落地与谱势族完全一致：每 batch 一次 `eigvalsh` / Newton–Schulz（$O(d^3)$），连续 $\varphi$ 保持 $Z$ 连续性契约；GSP 之外的全分布 / 锚点 / 结构机制需各自框架（诚实边界见 §2.2.11.4）。
 
 ### 24. 从二阶谱到全分布：核技巧、核均值嵌入与 MMD（§2.2.12）
 
@@ -557,9 +565,11 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | witness 二阶谱迹（/n）相同：$\operatorname{tr}(K_c^{\text{lin}})(X)/2=\operatorname{tr}(K_c^{\text{lin}})(Y)/6=1$ | `witness_second_order_trace_equal` | §2.2.13.2 |
 | witness Gaussian 核谱迹闭式：$\operatorname{tr}(K_c^{\text{gauss}})(X)=1-e^{-2}$，$\operatorname{tr}(K_c^{\text{gauss}})(Y)=\tfrac{11}{3}-\tfrac23 e^{-9/2}-e^{-2}-2e^{-1/2}$ | `witness_gauss_trace_X` / `witness_gauss_trace_Y` | §2.2.13.2 |
 | 关键严格不等式：$e^{-9/2}+3e^{-1/2}<4$（仅需 `Real.exp_lt_one_iff`，**无需** Bernoulli 界） | `exp_bound_for_trace` | §2.2.13.2 |
-| **主结论**：二阶谱迹相同但 Gaussian 核谱迹不同 ⇒ 核谱势族严格强于二阶谱势族 / GSP | `witness_gauss_trace_X_lt_Y` / `witness_kernel_spectral_strictly_stronger` | §2.2.13.2 |
+| **迹区分（非谱势严格强弱）**：二阶归一化线性核迹相同，但 Gaussian **未归一化**迹不同；不能取“迹”作满足唯一零点公理的 ρ，也不能直接比较不同 n 的 `K_c/n` 损失 | `witness_gauss_trace_X_lt_Y` / `witness_kernel_spectral_trace_distinction` | §2.2.13.2 |
+| **同 n=6 检查**：X6 为二点各重复三次；X6/Y 的均值、方差相同，线性核归一化迹相同；Gaussian 归一化迹为 `Y < X6`，方向与原 X2/Y6 未归一化比较不同 | `witnessX6_Y_same_mean_variance` / `witness_second_order_trace_X6_Y_equal` / `witness_gauss_trace_Y_lt_X6` / `witness_normalized_gauss_trace_Y_lt_X6` | §2.2.13.2 |
+| **未证边界**：尚未对具体合法 ρ 计算 `K_c/n` 的实际谱损失，故“核谱势族严格强于二阶 / GSP”不能标记为已证 | — | §2.2.13.2 |
 
-与 §2.2.12 的分工：§2.2.12 用 **MMD**（核 Gram 的二次型 = 核均值嵌入距离，分布的**均值**摘要）证明核机制强于二阶；本节用**核 Gram 的谱**（分布形状的**谱**摘要）证明同一个谱势模板本身可以从二阶谱推广到全分布谱。两层恢复（迹 + 特征多项式）把「线性核 ⇒ 退化为 GSP」从 prose 落到了 Lean 里。证明技巧上，本节 witness 的严格不等式只需 `Real.exp_lt_one_iff`（$a>0\Rightarrow e^{-a}<1$）+ `linarith`，比 §2.2.12 的 MMD 证明（需 Bernoulli 有理界）更简单。诚实边界：特征核 ⇒ 谱携带全分布信息仍为 prose（Bochner，同问题 4 口径）；核谱势与核 MMD 是全分布的两种不同摘要，互补不互推，都保 $Z$ 连续；GPU 与 GSP 同路径（一次 matmul + 逐元素 op + 一次 eigvalsh），切换核 / $\rho$ 只是 config，三档共用实现。
+与 §2.2.12 的分工：§2.2.12 用 **MMD**（核 Gram 的二次型 = 核均值嵌入距离）证明核机制强于二阶；本节定义**核 Gram 的谱势模板**并证明线性核恢复二阶谱统计，但“具体核谱势严格强于二阶”仍缺同 n、同归一化、具体合法 ρ 的损失 witness，不能沿用旧的 `strictly_stronger` 名称作为结论。两层恢复（迹 + 特征多项式）把「线性核 ⇒ 退化为 GSP」从 prose 落到了 Lean 里。原 X2/Y6 迹不等式只需 `Real.exp_lt_one_iff` + `linarith`；新增 X6/Y6 的反向比较使用了 Bernoulli 下界与 $\exp2>5$ 的有理界。诚实边界：特征核 ⇒ 谱携带全分布信息仍为 prose（Bochner，同问题 4 口径）；核谱势与核 MMD 是全分布的两种不同摘要，互补不互推，都保 $Z$ 连续；GPU 与 GSP 同路径（一次 matmul + 逐元素 op + 一次 eigvalsh），切换核 / $\rho$ 只是 config，三档共用实现。
 
 ### 26. 共模低秩读出 / attn_pool 失效的对偶条件（§2.2.8.1.3，命题 C）
 
@@ -608,7 +618,7 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | **命题 B · dwell-time 精度界**：$z_{\text{start}},z^*\in$ 半径 $M$ 球 ⇒ 切换后迭代 $N$ 步残差 $\le\rho^N\!\cdot 2M$ | `dwell_precision` | §3.6 / §5 |
 | **驻留步数存在性**：任意容差 $0<\varepsilon<2M$，$\exists N$ 使 $\rho^N\!\cdot 2M<\varepsilon$（由 $\rho^N\to0$，`TemporalHierarchy.fast_decay`）⇒ 切换间隔 $\ge N$ 时追踪精度 $\le\varepsilon$ | `exists_dwell` | §3.6 / §5 |
 
-**边界（诚实标注）**：仅覆盖 PSCO 的对角仿射线性骨架（$a$ 为常数）。$\Psi_h$ 瞬态段可选的非线性残差使 $a$ 依赖 $Z$，命题 A 的归纳界需推广到非线性一致收缩（全局 Lipschitz 常数 $\le\rho<1$），是 Banach 不动点的标准结果，但切换系统的非线性一致收缩有界性尚未在本项目形式化。全程在连续 $\mathbb{R}$ 上推导，$Z$ 连续性（命题 1 / §3.15）保持，无量化。
+**边界（诚实标注）**：仅覆盖标量仿射骨架，命题 A 要求 $0\le a_n\le\rho<1$、$|b_n|\le B$；命题 B 还要求 $a\le\rho$ 和两个状态均在半径 $M$ 的球内，`exists_dwell` 要求 $0<\varepsilon<2M$。`exists_dwell` 未与 `dwell_precision` 组合成任意反馈序列的完整追踪定理，状态修正有界性也须另设。非线性/多维一致收缩切换的有界性尚未形式化。全程在连续 $\mathbb{R}$ 上推导，$Z$ 连续性（命题 1 / §3.15）保持，无量化。
 
 ### 29. 编码器初始化退化诊断（§2.2.8.1，B″）
 
@@ -670,7 +680,7 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | 液态映射 $F(z)=(1-\lambda)z+\lambda f(z)$ Lipschitz 常数 $=(1-\lambda)+\lambda L_f$；$\lambda>0\land L_f<1$ ⇒ 严格收缩 | `liquid_map_lipschitz` / `liquid_map_strictly_contracting` | §3.16.7 命题 4 / 4b |
 | 液态瞬态段（收缩）∘ 恒定 $M$ 渐近段（收缩）仍收缩（复合常数 $K_tK_a<1$） | `transient_asymptotic_composition` | §3.16.8 命题 5 |
 
-**结论**：变系数下逐点谱夹层 $\lambda_t\in(\delta,1-\gamma)$ 足以保收敛（命题 2）与反单步塌缩（命题 3），是 §3.12 恒定-$M$ 闭式的严格推广（命题 1），且液态瞬态段与恒定-$M$ 渐近段复合仍收缩（命题 5）。**落地形态**：$\lambda_t$ 取输入依赖但状态独立（扫描兼容），局限在瞬态段。**诚实边界（死胡同留档）**：状态依赖 $\lambda_t(Z)$ 破坏 PSCO `associative_scan` 的「元固定」假设与命题 1 的前缀积闭式，退化为串行、无加速（§3.16.6），故不能放进渐近段；CfC 替换编码器主干、连续时间优化 PSCO 速度均已排除（§3.16.10）。仅数学推导 + Lean 验证，未落地模型代码。完整推导见 math.md §3.16。
+**结论（限定）**：对 $\alpha_t=1-\lambda_t$，一致上界 $\alpha_t\le c<1$ 保证齐次前缀积→0，下界 $\alpha_t\ge\delta>0$ 保证单步单射；不能把同一区间直接套到 $\lambda_t$。时变输入下完整仿射轨迹收敛未证；液态段与恒定 $M$ 段的复合收缩要求液态段本身 Lipschitz $K_t<1$。**落地形态**：$\lambda_t$ 取输入依赖但状态独立（扫描兼容），局限在瞬态段。**诚实边界（死胡同留档）**：状态依赖 $\lambda_t(Z)$ 破坏 PSCO `associative_scan` 的「元固定」假设与命题 1 的前缀积闭式，退化为串行、无加速（§3.16.6），故不能放进渐近段；CfC 替换编码器主干、连续时间优化 PSCO 速度均已排除（§3.16.10）。仅数学推导 + Lean 验证，未落地模型代码。完整推导见 math.md §3.16。
 
 ### 33. slow-feature collapse 盲区与时间维 barrier：time repulsion（§2.2.15）
 
@@ -706,9 +716,9 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 
 ## 发现的问题
 
-### 问题 1（数值笔误）：`150.85` 应为 `150.40`
+### 问题 1（数值笔误）：`150.85` 应为 `150.40` — ✅ 已于 2026-12-04 核实解决
 
-math.md 第 258 行：
+当前 math.md 已统一为 `150.40`，下引旧段落仅保留为历史记录，行号也已随文档变化：
 
 > 例如 $\delta = 10^{-2}$ 时 $Ld\log_2 100 \approx 5102$ bit，远超 (2) 的 **150.85** bit。
 
@@ -829,12 +839,11 @@ retraction 表述，而不是合并成一句：**
 并已用 `linearProjectionRetraction_fderiv` / `linearProjection_idOnImage` /
 `linearProjectionRetraction_eq_euclidean_of_id` 三条定理机械化：
 
-1. **连续流的 retraction（软、一阶精确、GPU 友好）**：`R_z(v)=z+P_z v`，其中
-   `P_z=J_D^+J_D` 是拉回度量 `G=J_D^TJ_D` 的像空间（token 区分方向 = `T_zM`）正交投影。
-   它是**线性（C^∞）、一阶精确（无 o 项）、每步 O(1)、秩 ≤ min(|𝒱|,d)**。
-   `linearProjectionRetraction_fderiv` 证明其导数恰为 `P_z`；`linearProjection_idOnImage`
-   证明 `P_z` 在 `im J_Dᵀ` 上恒等——二者合起来即「在切空间 `T_zM=im J_Dᵀ` 上是一阶一致的
-   retraction」，且它是 §4.1.7 梯度 3「低秩度量利用」的精确形式。
+1. **连续流的候选软投影（代数核心已证，真实 retraction 桥接未证）**：Lean 的
+   `R_z(v)=z+P_zv` 只假设任意连续线性幂等 `P`，证明导数为 `P` 且在 `P` 自身像上恒等。
+   若进一步设定并证明 `P_z=J_D^+J_D`、`T_zM=im J_Dᵀ`，并把 `v` 限制到该像空间，才能称为
+   token 区分切空间上的一阶 retraction；这些矩阵伪逆、秩/切空间和真实流形前提未在 Lean 中完成。
+   秩界 `rank(JᵀJ)≤min(|𝒱|,d)` 另由 `rank_pullbackMetric_le_min` 证明。
 2. **硬 decode–reencode 的职责**：`E(g(z+v))` 是**离散读出/锚定**（snap-to-codebook），保证
    落在可解码点上，但它是分段常值（胞内 `dR=0`、胞界跳变），**不是** retraction；应定位为
    「最终生成 token 的离散化」（§4.2(f) 的 argmax/FSQ），而非连续流的每步映射。

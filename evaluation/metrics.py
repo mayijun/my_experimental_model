@@ -5,20 +5,26 @@ import torch.nn.functional as F
 
 
 @torch.no_grad()
-def evaluate(model, images, caption_ids, captions, tokenizer, device, num=16):
+def evaluate(model, images, caption_ids, captions, tokenizer, device, num=16, pad_id=None):
     model.eval()
+    if images.size(0) == 0:
+        print("评测集为空，跳过检索与重建。")
+        return 0.0, 0.0
     idx = torch.randperm(images.size(0))[:num]
+    k = int(idx.numel())
     img = images[idx].to(device)
     txt = caption_ids[idx].to(device)
-
+    if pad_id is None:
+        pad_id = getattr(tokenizer, "pad_id", None)
     # —— 检索：图像 [CLS] ↔ 文本 [CLS] 余弦最近邻 ——
     img_cls, img_tokens = model.image_online(img)
-    txt_cls, txt_tokens = model.text_online(txt)
+    txt_cls, txt_tokens = model.text_online(txt, pad_id=pad_id)
     zi = F.normalize(model.embed(img_cls), dim=-1)
     zt = F.normalize(model.embed(txt_cls), dim=-1)
-    sim = zi @ zt.t()  # [num,num]
-    i2t = (sim.argmax(dim=1) == torch.arange(num, device=device)).float().mean().item()
-    t2i = (sim.argmax(dim=0) == torch.arange(num, device=device)).float().mean().item()
+    sim = zi @ zt.t()  # [k,k]
+    labels = torch.arange(k, device=device)
+    i2t = (sim.argmax(dim=1) == labels).float().mean().item()
+    t2i = (sim.argmax(dim=0) == labels).float().mean().item()
 
     # —— 双向重建 ——
     img_self = model.image_decoder(img_tokens)
@@ -26,13 +32,13 @@ def evaluate(model, images, caption_ids, captions, tokenizer, device, num=16):
     img_cross = model.image_decoder(txt_tokens)
     txt_cross = model.text_decoder(img_tokens).argmax(-1)
 
-    print(f"\n=== 跨模态检索（{num} 对）===")
+    print(f"\n=== 跨模态检索（{k} 对）===")
     print(f"  图像→文本 top-1 = {i2t*100:.1f}% | 文本→图像 top-1 = {t2i*100:.1f}%")
-    print(f"\n=== 重建误差（越低越好）===")
+    print("\n=== 重建误差（越低越好）===")
     print(f"  图像自重建 MSE = {F.mse_loss(img_self, img).item():.4f} | "
           f"文本→图像 MSE = {F.mse_loss(img_cross, img).item():.4f}")
-    print(f"\n=== 样例（真值 / 文本自重建 / 图像→文本）===")
-    for i in range(min(4, num)):
+    print("\n=== 样例（真值 / 文本自重建 / 图像→文本）===")
+    for i in range(min(4, k)):
         truth = captions[idx[i].item()]
         self_dec = tokenizer.decode(txt_self[i].tolist())
         cross_dec = tokenizer.decode(txt_cross[i].tolist())
@@ -62,7 +68,7 @@ def evaluate_real(model, gen, tokenizer, pad_id, device, num=16):
     txt = torch.tensor(ids, dtype=torch.long).to(device)
 
     img_cls, img_tokens = model.image_online(img)
-    txt_cls, _ = model.text_online(txt)
+    txt_cls, _ = model.text_online(txt, pad_id=pad_id)
     zi = F.normalize(model.embed(img_cls), dim=-1)
     zt = F.normalize(model.embed(txt_cls), dim=-1)
     sim = zi @ zt.t()

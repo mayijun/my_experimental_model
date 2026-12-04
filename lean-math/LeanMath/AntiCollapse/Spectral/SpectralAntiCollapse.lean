@@ -257,14 +257,17 @@ theorem gaussSpectralPenalty_collapse_pos {d : ℕ} (lam : Fin d → ℝ)
 log-det 损失 Σ_i (−log λ_i) 的标量势 ρ_L(s) = −log s 在 s=0 处为 +∞（Lean 把 log 0 全化为 0，
 故 ρ_L(0)=0 不满足有限形式的 (ρ3)）。它属于同一「惩罚谱偏离均匀」模板，但比 (ρ3) 更强：
 λ_i → 0⁺ 时 −log λ_i → +∞，无界防低秩。其反塌缩保证由 CovarianceReg 已证：
-logdet_penalty_identity（全 1 时 = 0，即各向同性为零点）与
-logdet_penalty_ge_trace_gap（λ_i → 0 无界发散）。这里补一个「全 1 ⟺ 零损失」的谱势视角。 -/
+logdet_penalty_identity（全 1 时 = 0，即各向同性是一个零点）与
+logdet_penalty_ge_trace_gap（λ_i → 0 无界发散）。
+注意：它不是满足 `zero_iff_one` 的谱势；`(2,1/2)` 给出零损失但非全 1 的反例
+`CovarianceReg.logdet_zero_not_imply_all_one`。只有另加 `tr λ = d` 等尺度条件，
+才可能把零集收紧到全 1。 -/
 
 /-- log-det 势（仅在 s > 0 上有真实意义；Lean 的 Real.log 在 s ≤ 0 时取 0，故此处对 s ≤ 0
     视为 +∞ 的全化近似，反塌缩强度由 CovarianceReg 的下界定理刻画）。 -/
 noncomputable def logdetρ (s : ℝ) : ℝ := -Real.log s
 
-/-- log-det 在各向同性点 s = 1 处取 0（零损失点 = 各向同性）。 -/
+/-- log-det 在各向同性点 s = 1 处取 0（各向同性是零点之一，并非唯一零点）。 -/
 theorem logdetρ_one_zero : logdetρ 1 = 0 := by
   unfold logdetρ
   simp [Real.log_one]
@@ -275,7 +278,7 @@ theorem logdetρ_pos_of_lt_one (s : ℝ) (hpos : 0 < s) (hlt : s < 1) : 0 < logd
   have hlog : Real.log s < 0 := Real.log_neg hpos hlt
   linarith
 
-/-- log-det 损失在全 1 谱处 = 0（各向同性是零点）。实例化 CovarianceReg.logdet_penalty_identity。 -/
+/-- log-det 损失在全 1 谱处 = 0（各向同性是零点，非唯一零点）。 -/
 theorem logdet_zero_at_isotropic {d : ℕ} :
     CovarianceReg.logDetPenalty (fun _ : Fin d => (1 : ℝ)) = 0 :=
   CovarianceReg.logdet_penalty_identity
@@ -425,26 +428,20 @@ theorem spectralPenalty_zero_implies_all_second_order_zero
     (AntiCollapseRedundancy.gauss_cov_zero_iff_isotropic X hn hd).mp ⟨hg, hc⟩
   exact AntiCollapseRedundancy.isotropic_implies_all_zero X hn hd hiso
 
-/-! ## 8. 逃逸动力学：谱高斯势在塌缩点的非消失梯度（加速逃逸的代数根因）
+/-! ## 8. 谱变量导数：ρ_G'(0)=−2（不是 dL/dX 或编码器梯度定理）
 
-§2.2.8.2 LowVarianceEquilibrium 证明：gauss 惩罚 G(σ)=(σ²−1)² 在塌缩点 σ=0 的导数为 0
-（JEPAAntiCollapse.gaussPenalty_hasDerivAt_collapse），故调大其权重无法在塌缩点产生逃逸梯度
-（「放大零仍为零」）。谱势族改用协方差**谱** λ 作变量：谱高斯势 ρ_G(s)=(s−1)² 在 s=0 处
-导数 = −2 ≠ 0，因此每个趋于 0 的特征值都受到一个严格指向「增大 λ」的非零梯度。这是谱势族
-能**加速逃逸**（相对 gauss 的梯度消失停滞）的代数根因——且是标量函数性质，与协方差秩 /
-batch 大小无关，故下放到 backbone token Z（小 batch 下可能秩亏）后逃逸梯度仍不消失。 -/
+§2.2.8.2 的 gauss 结论是 G(σ)=(σ²−1)² 对 σ 的导数在 0 处为 0；本节对应的是 ρ_G(s)=(s−1)²
+对**谱变量 s** 的导数在 0 处为 −2。两者变量不同，不能直接比较强弱，也不能由此声称精确常数
+塌缩批上的 dL/dX 非零或训练加速。下面第 8b 节反而证明：X 精确中心化到 0 时 dC/dt=0。 -/
 
 /-- 谱高斯势 ρ_G(s)=(s−1)² 是 s 的多项式，处处可微。 -/
 theorem gaussSpectralρ_differentiable : Differentiable ℝ gaussSpectralρ := by
   unfold gaussSpectralρ
   fun_prop
 
-/-- **逃逸梯度非消失（核心命题）**：谱高斯势在塌缩点 s=0 的导数 = −2 ≠ 0。
-    对比 JEPAAntiCollapse.gaussPenalty_hasDerivAt_collapse（gauss 惩罚 (σ²−1)² 在 σ=0 导数 = 0）：
-    gauss 放大零仍为零、无法从深度塌缩逃逸；谱高斯每个塌缩特征值 λ→0 都受 −2 方向的非零梯度
-    推动，把 λ 推离 0、推向健康目标 1。导数是标量函数性质、与协方差秩无关，故小 batch 秩亏
-    regime（短文本 / B=1）下逃逸梯度仍存在（配合 spectral_from_moments 的 εI 平移与 M̄ 累积）。
-    这是把谱势族用作「加速逃逸」反塌缩项、并下放到 backbone 的形式化依据。 -/
+/-- 谱高斯势对谱变量 s 在 0 处的导数 = −2 ≠ 0。
+    这不是 `dL/dX`、`dL/dθ` 或“精确塌缩时编码器有非零梯度”的证明；完整链式法则还需
+    特征值对 X 的导数，而精确常数批上的一阶协方差扰动为 0（见下文）。 -/
 theorem gaussSpectralρ_hasDerivAt_collapse : HasDerivAt gaussSpectralρ (-2) 0 := by
   have hd : DifferentiableAt ℝ gaussSpectralρ 0 := gaussSpectralρ_differentiable.differentiableAt
   have hder : deriv gaussSpectralρ 0 = -2 := by
@@ -470,6 +467,37 @@ theorem gaussSpectralρ_deriv_neg_below_one (s : ℝ) (hs : s < 1) :
     simp [deriv_pow, deriv_sub, deriv_const]
   rw [hder]
   linarith
+
+/-- 若一个可微谱势在 `s=0` 处有非零标量导数，也不能由此声称 `dL/dX ≠ 0`：
+    在精确常数塌缩批上，协方差矩阵元沿任意 X 扰动方向的导数均为 0。
+    本定理进一步证明任意固定矩阵权重与 C 的双有限和，其路径导数仍为 0；
+    这是链式法则中 `dC=0` 的关键事实，但尚未形式化完整的特征值导数或编码器参数梯度。 -/
+theorem spectral_covariance_chain_has_zero_derivative_at_constant_batch
+    {n d : ℕ} (X V : Fin n → Fin d → ℝ) (W : Fin d → Fin d → ℝ)
+    (hX : AntiCollapseRedundancy.center X = 0) :
+    HasDerivAt
+      (fun t : ℝ => ∑ j1 : Fin d, ∑ j2 : Fin d,
+        W j1 j2 * AntiCollapseRedundancy.covMatrix
+          (fun i j => X i j + t * V i j) j1 j2) 0 0 := by
+  have hinner : ∀ j1 : Fin d,
+      HasDerivAt
+        (fun t : ℝ => ∑ j2 : Fin d, W j1 j2 * AntiCollapseRedundancy.covMatrix
+          (fun i j => X i j + t * V i j) j1 j2) 0 0 := by
+    intro j1
+    have h := HasDerivAt.fun_sum (u := Finset.univ)
+      (A := fun j2 t => W j1 j2 * AntiCollapseRedundancy.covMatrix
+        (fun i j => X i j + t * V i j) j1 j2)
+      (A' := fun _ => (0 : ℝ)) (x := (0 : ℝ)) (by
+        intro j2 _
+        simpa using
+          (AntiCollapseRedundancy.covMatrix_constant_path_hasDerivAt_zero X V hX j1 j2).const_mul
+            (W j1 j2))
+    simpa using h
+  have h := HasDerivAt.fun_sum (u := Finset.univ)
+    (A := fun j1 t => ∑ j2 : Fin d, W j1 j2 * AntiCollapseRedundancy.covMatrix
+      (fun i j => X i j + t * V i j) j1 j2)
+    (A' := fun _ => (0 : ℝ)) (x := (0 : ℝ)) (fun j1 _ => hinner j1)
+  simpa using h
 
 /-! ## 9. 契约下放到任意空间：backbone token Z 的反塌缩零集不变
 

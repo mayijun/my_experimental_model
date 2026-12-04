@@ -32,7 +32,8 @@ from data_prepare.hf_datasets import (
 from data_prepare.synthetic import CharTokenizer, build_dataset, synthetic_batch_fn
 from evaluation.health import assert_health, collect_health_stats
 from evaluation.metrics import evaluate, evaluate_real
-from model import MJEPAConfig, PRESETS, MultimodalJEPA, build_config
+from model import PRESETS, MultimodalJEPA, build_config
+from model.config import config_from_checkpoint
 from model.representation import update_target
 from training.losses import curriculum_stage, maybe_autocast, pac_anchor_prob
 from training.train_config import DEFAULTS
@@ -378,6 +379,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             trainable_params, max_grad_norm if max_grad_norm > 0 else float("inf")
         )
         optimizer.step()
+        raw.memory_bank.commit_step_ema()
         apply_pac_schedule(optimizer, step, steps, cfg)
         update_target(raw, cfg.ema_decay)
         # §2.2.14.16.2 (B)：DINO centering 用本窗口（grad_accum 个 microbatch）教师投影的
@@ -451,7 +453,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
 
 
 def train_flow_stage(model, batch_fn, device, steps, lr, optim="adamw", rank=0, writer=None,
-                     max_grad_norm=0.0):
+                     max_grad_norm=0.0, start_step=0, optimizer=None, save_callback=None):
     """Flow 阶段（§4.2(e)）：冻结 E_ξ/E_θ 与解码器，只训速度场 v_ψ，不 update_target。
 
     p_1（冻结目标 latent 分布）静止是 Flow Matching 运输映射 well-posed 的前提；
@@ -460,13 +462,13 @@ def train_flow_stage(model, batch_fn, device, steps, lr, optim="adamw", rank=0, 
     find_unused_parameters=True 跳过，只同步 velocity 梯度（该参数会强制 use_orig_params）。
     """
     raw = _unwrap(model)
-    cfg = raw.cfg
     if raw.velocity is None:
         raise ValueError("Flow 阶段需要 flow_enabled=True（模型未启用速度场 v_ψ）。")
     model.train()
-    optimizer = build_optimizer(
-        [p for p in raw.velocity.parameters() if p.requires_grad], lr, optim
-    )
+    if optimizer is None:
+        optimizer = build_optimizer(
+            [p for p in raw.velocity.parameters() if p.requires_grad], lr, optim
+        )
     ema_state = {}
 
     def _log_scalar(tag, val, step):
@@ -477,7 +479,7 @@ def train_flow_stage(model, batch_fn, device, steps, lr, optim="adamw", rank=0, 
         writer.add_scalar(tag + "_ema", cur, step)
 
     flow_params = [p for p in raw.velocity.parameters() if p.requires_grad]
-    for step in range(1, steps + 1):
+    for step in range(start_step + 1, steps + 1):
         t0 = time.time()
         img, txt = batch_fn()
         with maybe_autocast(device):
@@ -499,7 +501,9 @@ def train_flow_stage(model, batch_fn, device, steps, lr, optim="adamw", rank=0, 
         if rank == 0 and (step == 1 or step % 25 == 0 or step == steps):
             print(f"flow-stage {step:4d} | flow {parts['flow'].item():.4f} "
                   f"| flow_cond {parts['flow_cond'].item():.4f}", flush=True)
-    return model
+        if rank == 0 and step < steps and save_callback is not None:
+            save_callback(step, optimizer)
+    return model, optimizer
 
 
 def _cast_floating(obj, dtype):
@@ -514,7 +518,8 @@ def _cast_floating(obj, dtype):
 
 
 def save_checkpoint(path, model, cfg, vocab_size, tokenizer_meta=None, save_dtype="fp32",
-                    optimizer=None, step=0, rng_state=None):
+                    optimizer=None, step=0, rng_state=None, flow_optimizer=None,
+                    flow_step=0, flow_target_steps=0):
     """落盘模型权重 + 续训所需完整状态（供 inference 加载与 training --resume 续训）。
 
     tokenizer_meta：字符级为 {"type": "char", "itos": [...]}，
@@ -535,6 +540,7 @@ def save_checkpoint(path, model, cfg, vocab_size, tokenizer_meta=None, save_dtyp
     # 增量记忆 M̄ 的矩以 fp32 单独落盘（不参与 _cast_floating，统计量需精度），resume 时恢复。
     memory_bank_state = model.memory_bank.state_dict() if hasattr(model, "memory_bank") else None
     optimizer_state = optimizer.state_dict() if optimizer is not None else None
+    flow_optimizer_state = flow_optimizer.state_dict() if flow_optimizer is not None else None
     if save_dtype == "bf16":
         # 逐张量转到 CPU 再降精度，避免在 GPU 上额外驻留一份权重。
         state = _cast_floating(state, torch.bfloat16)
@@ -551,6 +557,12 @@ def save_checkpoint(path, model, cfg, vocab_size, tokenizer_meta=None, save_dtyp
                 },
                 "param_groups": optimizer_state["param_groups"],
             }
+        if flow_optimizer_state is not None:
+            flow_optimizer_state = _cast_floating(flow_optimizer_state, torch.bfloat16)
+            # 与主 optimizer 相同：step 不降到 bf16。
+            for pstate in flow_optimizer_state.get("state", {}).values():
+                if "step" in pstate and torch.is_tensor(pstate["step"]):
+                    pstate["step"] = pstate["step"].float()
     torch.save(
         {
             "model": state,
@@ -559,6 +571,9 @@ def save_checkpoint(path, model, cfg, vocab_size, tokenizer_meta=None, save_dtyp
             "tokenizer_meta": tokenizer_meta,
             "step": step,
             "optimizer": optimizer_state,
+            "flow_optimizer": flow_optimizer_state,
+            "flow_step": int(flow_step),
+            "flow_target_steps": int(flow_target_steps),
             "rng_state": rng_state,
             "memory_bank": memory_bank_state,
         },
@@ -922,16 +937,9 @@ def main():
     if resume_blob is not None:
         # resume：cfg 以 checkpoint 为准，忽略本次 CLI 覆盖项（保证权重形状一致）。
         # 过滤掉已删除/未知字段（如历史 ckpt 中的压缩配置 rho_*），兼容旧 ckpt resume。
-        _known_cfg = set(MJEPAConfig.__dataclass_fields__.keys())
-        # —— 字段迁移：align_var_weight（已删除）→ escape_loss_weight ——
-        # 旧 ckpt 训练时 align_var 开（默认 0.5）、escape 关（0.0）；resume 若直接用 ckpt 的 escape=0.0
-        # 会丢失方差逃逸。把旧 align_var_weight 迁移到 escape_loss_weight（τ 默认 1.0 = 旧行为），
-        # 仅当 ckpt 未显式设 escape 时才迁移，避免覆盖用户已开 escape 的对照 run。
-        _raw_cfg = dict(resume_blob["cfg"])
-        _esc_in_ckpt = _raw_cfg.get("escape_loss_weight")
-        if (_esc_in_ckpt in (None, 0.0, 0)) and _raw_cfg.get("align_var_weight") not in (None, 0.0, 0):
-            _raw_cfg["escape_loss_weight"] = _raw_cfg["align_var_weight"]
-        cfg = MJEPAConfig(**{k: v for k, v in _raw_cfg.items() if k in _known_cfg})
+        # 旧 ckpt 的未知字段过滤与 align_var_weight → escape_loss_weight 迁移
+        # 统一由 config_from_checkpoint 完成，推理/诊断共用同一入口。
+        cfg = config_from_checkpoint(resume_blob["cfg"])
         # 命题 D 修复：纯损失标量不影响权重形状，resume 时显式重覆盖（旧 ckpt 的 cfg 里这些字段=0）。
         if args.psi_pooled_var_weight is not None:
             cfg.psi_pooled_var_weight = args.psi_pooled_var_weight
@@ -1072,8 +1080,10 @@ def main():
     model = MultimodalJEPA(cfg, vocab_size).to(device)
     if resume_blob is not None:
         raw = _unwrap(model)
-        raw.load_state_dict(resume_blob["model"], strict=False)
-        raw.init_target_from_online()
+        raw.load_state_dict_for_restore(resume_blob["model"])
+        # 新 checkpoint 保存完整 target/anchor；旧 checkpoint 缺这些键时才从
+        # online 重建，避免无条件覆盖已恢复的 EMA 目标与冻结 f0。
+        raw.restore_missing_targets_from_online(resume_blob["model"])
         # 恢复增量记忆 M̄ 的矩（window/ema/calib），旧 checkpoint 无此键时跳过。
         if resume_blob.get("memory_bank") and hasattr(raw, "memory_bank"):
             raw.memory_bank.load_state_dict(resume_blob["memory_bank"])
@@ -1124,11 +1134,47 @@ def main():
           vocab_size=vocab_size, tokenizer_meta=tokenizer_meta,
           max_grad_norm=args.max_grad_norm, grad_accum=args.grad_accum)
 
+    flow_optimizer = None
+    flow_step = int(resume_blob.get("flow_step", 0)) if resume_blob else 0
+    flow_target_steps = int(resume_blob.get("flow_target_steps", 0)) if resume_blob else 0
+    # 即使本次跳过 Flow，也保留 checkpoint 中已有的 optimizer 状态，供以后延长阶段。
+    if resume_blob and resume_blob.get("flow_optimizer") is not None and _unwrap(model).velocity is not None:
+        flow_optimizer = build_optimizer(
+            [p for p in _unwrap(model).velocity.parameters() if p.requires_grad],
+            args.lr, args.optim)
+        flow_opt_state = _cast_floating(resume_blob["flow_optimizer"], torch.float32)
+        flow_optimizer.load_state_dict(flow_opt_state)
     if args.flow_stage_steps > 0:
-        if rank == 0:
-            print(f"\n=== Flow 阶段（§4.2(e)）：冻结 E_ξ/E_θ，只训 v_ψ，{args.flow_stage_steps} 步 ===")
-        train_flow_stage(model, batch_fn, device, args.flow_stage_steps, args.lr, optim=args.optim,
-                         rank=rank, writer=writer, max_grad_norm=args.max_grad_norm)
+        if flow_step >= args.flow_stage_steps and flow_target_steps == args.flow_stage_steps:
+            if rank == 0:
+                print(f"\n=== Flow 阶段已完成（{flow_step}/{flow_target_steps} 步），跳过，不重复训练 ===")
+        else:
+            if rank == 0:
+                print(f"\n=== Flow 阶段（§4.2(e)）：冻结 E_ξ/E_θ，只训 v_ψ，"
+                      f"{flow_step}→{args.flow_stage_steps} 步 ===")
+            if flow_optimizer is None:
+                flow_optimizer = build_optimizer(
+                    [p for p in _unwrap(model).velocity.parameters() if p.requires_grad],
+                    args.lr, args.optim)
+
+            def _save_flow_progress(step, opt):
+                if not args.save:
+                    return
+                tmp = args.save + ".tmp"
+                save_checkpoint(tmp, _unwrap(model), cfg, vocab_size,
+                                tokenizer_meta=tokenizer_meta, save_dtype=args.save_dtype,
+                                optimizer=optimizer, step=max(start_step, args.steps),
+                                rng_state=_capture_rng(), flow_optimizer=opt,
+                                flow_step=step, flow_target_steps=args.flow_stage_steps)
+                os.replace(tmp, args.save)
+
+            _, flow_optimizer = train_flow_stage(
+                model, batch_fn, device, args.flow_stage_steps, args.lr, optim=args.optim,
+                rank=rank, writer=writer, max_grad_norm=args.max_grad_norm,
+                start_step=flow_step, optimizer=flow_optimizer,
+                save_callback=_save_flow_progress)
+            flow_step = args.flow_stage_steps
+            flow_target_steps = args.flow_stage_steps
 
     if rank == 0 and args.save:
         # DDP 下 state_dict 键带 "module." 前缀，落盘前解包回裸模型，供 inference 直接加载。
@@ -1140,7 +1186,8 @@ def main():
         save_checkpoint(tmp, _unwrap(model), cfg, vocab_size,
                         tokenizer_meta=tokenizer_meta, save_dtype=args.save_dtype,
                         optimizer=optimizer, step=max(start_step, args.steps),
-                        rng_state=_capture_rng())
+                        rng_state=_capture_rng(), flow_optimizer=flow_optimizer,
+                        flow_step=flow_step, flow_target_steps=flow_target_steps)
         os.replace(tmp, args.save)
 
     # —— 健康断言门控（冒烟真实度优化）：保存后、评测前检查塌缩指标，失败 exit 1 ——
@@ -1170,7 +1217,7 @@ def main():
                                      args.eval_samples)
         else:
             i2t, t2i = evaluate(_unwrap(model), images, caption_ids, captions, tokenizer, device,
-                                args.eval_samples)
+                                args.eval_samples, pad_id=pad_id)
         if writer is not None:
             writer.add_scalar("eval/i2t_top1", i2t, args.steps)
             writer.add_scalar("eval/t2i_top1", t2i, args.steps)

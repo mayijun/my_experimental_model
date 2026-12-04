@@ -100,12 +100,4 @@ theorem joint_asymmetric_excludes_unilateral_collapse (c1 c2 : ℝ) (hc1 : 0 < c
   have hn2 : 0 ≤ c2 * varPenalty σ₂ := mul_nonneg (le_of_lt hc2) (varPenalty_nonneg σ₂)
   linarith
 
-/-- **推论（与项目 7 的对照）**：非对称加权与「配对对齐 + 均匀性」组合仍排除塌缩。
-    由 `Uniformity.combined_excludes_collapse`（正系数组合排除塌缩）与
-    `weighted_collapse_pos`（正系数不消除塌缩惩罚）直接得：对任意 c_img, c_txt ≥ 0，
-    塌缩都不是 `c_img·L_esc_img + c_txt·L_esc_txt + 配对对齐 + 均匀性` 的极小。
-    此处记录为设计断言引用，正式组合证明见 Uniformity.lean。 -/
-theorem asymmetric_escape_safe_remark (c_img c_txt : ℝ) (_ : 0 ≤ c_img) (_ : 0 ≤ c_txt) :
-    True := by trivial
-
 end AsymmetricEscapeWeighting

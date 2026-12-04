@@ -48,7 +48,7 @@ $$|z_n|\le |z_0|+\frac{B}{1-\rho}\qquad\forall n\in\mathbb N.$$
 | 产物 | 位置 | 状态 |
 |---|---|---|
 | 数学推导 + 契约核对 + 边界 | [math.md §3.16](../math.md) | ✅ 已写入 |
-| Lean 形式化（命题 A/B，无 sorry） | [lean-math/LeanMath/StreamingFeedback.lean](../lean-math/LeanMath/StreamingFeedback.lean) | ✅ 已创建 |
+| Lean 形式化（命题 A/B，无 sorry） | [lean-math/LeanMath/StreamingFeedback.lean](../lean-math/LeanMath/Reasoning/StreamingFeedback.lean) | ✅ 已创建 |
 | 主入口注册 | [lean-math/LeanMath.lean](../lean-math/LeanMath.lean) | ✅ 已 import |
 | 构建验证 | `cd lean-math && lake build` | ✅ 通过（0 errors，18310 jobs） |
 
@@ -108,6 +108,6 @@ $$|z_n|\le |z_0|+\frac{B}{1-\rho}\qquad\forall n\in\mathbb N.$$
 ## 6. 恢复速查
 
 - 数学依据：[math.md §3.16](../math.md)
-- Lean 证明：[lean-math/LeanMath/StreamingFeedback.lean](../lean-math/LeanMath/StreamingFeedback.lean)
+- Lean 证明：[lean-math/LeanMath/StreamingFeedback.lean](../lean-math/LeanMath/Reasoning/StreamingFeedback.lean)
 - 算子现状：[model/operator.py](../model/operator.py) `PsiLayer.forward`（开环，需加可中断接口）
 - 构建命令：`cd lean-math && lake build`

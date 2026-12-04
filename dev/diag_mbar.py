@@ -7,7 +7,9 @@
 
 远程：scp 到 /tmp 后 /root/JEPA/.venv/bin/python /tmp/diag_mbar.py <ckpt>
 """
+import argparse
 import sys
+from pathlib import Path
 
 import torch
 
@@ -33,15 +35,23 @@ def stats(n, C):
                 eff_rank_ratio=eff / d, rank=rank)
 
 
-def main():
-    path = sys.argv[1]
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Dump checkpoint 中增量记忆 M̄ 的矩状态")
+    parser.add_argument("ckpt", help="checkpoint 路径")
+    args = parser.parse_args(argv)
+
+    path = Path(args.ckpt)
+    if not path.is_file():
+        print(f"error: checkpoint 文件不存在: {path}", file=sys.stderr)
+        return 1
+
     ck = torch.load(path, map_location="cpu", weights_only=False)
     mb = ck.get("memory_bank")
     step = ck.get("step")
     print(f"== {path}  step={step}  memory_bank entries: {0 if mb is None else len(mb)}")
     if not mb:
         print("  (no memory_bank in ckpt)")
-        return
+        return 0
 
     groups = {}
     for full in mb:
@@ -72,7 +82,8 @@ def main():
 
     print("\n(no NaN/Inf in memory_bank)" if not any_nan
           else "\n*** NaN/Inf detected in memory_bank ***")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

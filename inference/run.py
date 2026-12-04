@@ -11,22 +11,51 @@ import numpy as np
 import torch
 
 from data_prepare.synthetic import CharTokenizer
-from model import MJEPAConfig, MultimodalJEPA
+from model import MultimodalJEPA
+from model.config import config_from_checkpoint
 from model.flow import euler_sample, make_projection
 from training.losses import mask_patches, block_mask_patches
+
+
+def _model_device_dtype(model):
+    """返回在线参数的 device 与浮点 dtype（CUDA 推理可能为 bf16）。"""
+    param = next(model.parameters())
+    return param.device, param.dtype
+
+
+def prepare_image(model, image):
+    """把 numpy/tensor 图像校验并转换到模型的 device/dtype。
+
+    支持单张 ``[C,H,W]`` 或 batch ``[B,C,H,W]``；H/W 必须与 cfg.image_size
+    一致。文本 id 是 long，不能走这个浮点转换。
+    """
+    if not torch.is_tensor(image):
+        image = torch.from_numpy(np.asarray(image))
+    if image.ndim == 3:
+        image = image.unsqueeze(0)
+    cfg = model.cfg
+    expected = (cfg.image_channels, cfg.image_size, cfg.image_size)
+    if image.ndim != 4 or tuple(image.shape[1:]) != expected:
+        raise ValueError(
+            f"图像 shape 必须为 [B,{cfg.image_channels},{cfg.image_size},{cfg.image_size}]，"
+            f"实际为 {tuple(image.shape)}"
+        )
+    device, dtype = _model_device_dtype(model)
+    return image.to(device=device, dtype=dtype)
 
 
 @torch.no_grad()
 def encode_image(model, image):
     """图像 [B,C,H,W] → 潜 token Z [B,L,d]。"""
+    image = prepare_image(model, image)
     _, tokens = model.image_online(image)
     return tokens
 
 
 @torch.no_grad()
-def encode_text(model, ids):
-    """字符 id [B,L] → 潜 token Z [B,L,d]。"""
-    _, tokens = model.text_online(ids)
+def encode_text(model, ids, pad_id=None):
+    """文本 id [B,L] → 潜 token Z [B,L,d]；pad-aware 池化与训练一致。"""
+    _, tokens = model.text_online(ids, pad_id=pad_id)
     return tokens
 
 
@@ -56,8 +85,8 @@ def generate_text(model, n_samples, n_steps, temperature=1.0, solver="euler"):
     """无条件生成文本：噪声 →（软投影）采样 → 文本采样（§4.1.4 + §4.1.7 + §4.2(f)）。"""
     if model.velocity is None:
         raise ValueError("该模型未启用 Flow（flow_enabled=False），无法生成。")
-    device = next(model.parameters()).device
-    z_0 = torch.randn(n_samples, model.cfg.text_len, model.dim, device=device)
+    device, dtype = _model_device_dtype(model)
+    z_0 = torch.randn(n_samples, model.cfg.text_len, model.dim, device=device, dtype=dtype)
     proj = make_projection(model.text_decoder.head.weight)
     z_1 = euler_sample(model.velocity, z_0, n_steps, projection=proj, solver=solver)
     return sample_logits(model.text_decoder(z_1), temperature)  # [n, L]
@@ -68,11 +97,41 @@ def generate_image(model, n_samples, n_steps, solver="euler"):
     """无条件生成图像：噪声 →（软投影）采样 → 图像（§4.1.4 + §4.1.7）。"""
     if model.velocity is None:
         raise ValueError("该模型未启用 Flow（flow_enabled=False），无法生成。")
-    device = next(model.parameters()).device
-    z_0 = torch.randn(n_samples, model.cfg.text_len, model.dim, device=device)
+    device, dtype = _model_device_dtype(model)
+    z_0 = torch.randn(n_samples, model.cfg.text_len, model.dim, device=device, dtype=dtype)
     proj = make_projection(model.image_decoder.head.weight)
     z_1 = euler_sample(model.velocity, z_0, n_steps, projection=proj, solver=solver)
     return model.image_decoder(z_1)  # [n, C, H, W]
+
+
+@torch.no_grad()
+def conditional_generate(model, source, n_steps, *, modality, pad_id=None,
+                         solver="euler", temperature=1.0):
+    """从源模态编码 c，条件生成另一模态。
+
+    ``modality="text"`` 时 source 为文本 id，生成图像；``modality="image"``
+    时 source 为图像张量/numpy，生成文本 id。返回值与对应无条件生成一致。
+    """
+    if model.velocity is None:
+        raise ValueError("该模型未启用 Flow，无法条件生成。")
+    if modality == "text":
+        ids = source.long()
+        c = encode_text(model, ids, pad_id=pad_id)
+        target = "image"
+    elif modality == "image":
+        c = encode_image(model, source)
+        target = "text"
+    else:
+        raise ValueError("modality 必须为 text 或 image")
+    device, dtype = _model_device_dtype(model)
+    z_0 = torch.randn(c.size(0), model.cfg.text_len, model.dim, device=device, dtype=dtype)
+    decoder_weight = (model.image_decoder if target == "image"
+                      else model.text_decoder).head.weight
+    z_1 = euler_sample(model.velocity, z_0, n_steps,
+                       projection=make_projection(decoder_weight), solver=solver, c=c)
+    if target == "image":
+        return model.image_decoder(z_1)
+    return sample_logits(model.text_decoder(z_1), temperature)
 
 
 @torch.no_grad()
@@ -88,9 +147,10 @@ def predict_masked_image(model, image, mask_ratio, block_mask=False):
     返回 (completed_image [B,C,H,W], mask [B,N] bool，True=被掩)。
     """
     cfg = model.cfg
+    image = prepare_image(model, image)
     device = image.device
     B = image.size(0)
-    n_patches = (cfg.image_size // cfg.patch_size) ** 2
+    n_patches = cfg.n_patches
     _, img_tokens = model.image_online(image)                       # [B,L,d] 干净（可见位真实表征）
     mask = (block_mask_patches(B, n_patches, mask_ratio, device) if block_mask
             else mask_patches(B, n_patches, mask_ratio, device))   # [B,N] bool
@@ -129,11 +189,13 @@ def load_checkpoint(path, device):
       2. CUDA 下把权重转 bf16，进一步减半显存并利用 Tensor Core 提速。
     """
     blob = torch.load(path, map_location=device, weights_only=False)
-    cfg = MJEPAConfig(**blob["cfg"])
+    cfg = config_from_checkpoint(blob["cfg"])
     model = MultimodalJEPA(cfg, blob["vocab_size"]).to(device)
-    model.load_state_dict(blob["model"], strict=False)
+    model.load_state_dict_for_restore(blob["model"])
     model.eval()
-    for attr in ("image_target", "text_target", "shared_target"):
+    # 推理只使用在线编码器、解码器和 velocity；EMA target 与冻结 anchor 均不参与。
+    for attr in ("image_target", "text_target", "shared_target",
+                 "anchor_image", "anchor_text"):
         if getattr(model, attr, None) is not None:
             delattr(model, attr)
     if device.type == "cuda":
@@ -231,7 +293,7 @@ def main():
         if tokenizer is None:
             raise ValueError("该 checkpoint 未保存字符词表，无法解码出文本。")
         arr = np.load(args.image_npy).astype(np.float32)
-        image = torch.from_numpy(arr).unsqueeze(0).to(device)
+        image = prepare_image(model, arr)
         ids = image_to_text(model, image)
         print(f"图像 → 文本: {tokenizer.decode(ids[0].tolist())!r}")
 
@@ -254,7 +316,7 @@ def main():
     mr = args.mask_ratio or cfg.mask_ratio
     if args.predict_masked_image:
         arr = np.load(args.predict_masked_image).astype(np.float32)
-        image = torch.from_numpy(arr).unsqueeze(0).to(device)
+        image = prepare_image(model, arr)
         completed, mask = predict_masked_image(model, image, mr, block_mask=args.block_mask)
         comp = completed[0].cpu().numpy()
         print(f"图像 mask 补全: mask_ratio={mr:.2f} block={args.block_mask} "

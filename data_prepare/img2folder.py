@@ -112,7 +112,7 @@ def main():
 
     print(f"完成：成功 {ok}/{len(items)}（{ok / len(items) * 100:.1f}%）→ {args.out}")
     print(f"metadata: {meta_path}")
-    print(f"\n训练命令：")
+    print("\n训练命令：")
     print(f"  uv run python -m training.train --preset 3b --data real --data-dir {args.out} "
           f"--tokenizer llada --backbone hybrid")
 

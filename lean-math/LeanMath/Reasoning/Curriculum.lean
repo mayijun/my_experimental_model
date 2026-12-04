@@ -177,16 +177,6 @@ theorem rho_memory_tracks_feature (k : ℝ) (hk : k ≠ 0) (v1 v2 : ℝ) :
   rw [show (v2 / k) - (v1 / k) = (v2 - v1) / k by ring]
   rw [abs_div]
 
-/-- 引用：AssociativeMemory 的 delta-rule 误差恒等式 `iterAff_error` 与收敛
-    `real_pow_tendsto_zero`，作为「M 收敛要求输入平稳」的既有形式化支撑。
-    （收敛到漂移不动点的不稳定性由本文件定理 4 + 定理 1 给出，二者互补。） -/
-theorem rho_memory_convergence_requires_stationary_input :
-    True := by
-  -- 文档性引用：AssocMem.iterAff_error / AssocMem.real_pow_tendsto_zero 已形式化
-  -- delta-rule 迭代的收敛方向；其隐式参数 (K, V, B) 无法在此推断，故不在此绑定，
-  -- 收敛到漂移不动点的不稳定性由本文件定理 4 + 定理 1 给出，二者互补（见 math.md §3.4）。
-  trivial
-
 /-! ## 6. 阶段适定性链：S1 → S2 → S3 → S4 -/
 
 /-- 阶段链的抽象：每个阶段 i+1 的回归目标是前一阶段输出的函数 `g : ℝ → ℝ`，
@@ -197,8 +187,8 @@ def StageOutput (f : ℕ → ℝ) (δ : ℝ) : Prop := DriftsAtLeast f δ
 
 /-- 定理 5（阶段适定性链）：对一条两阶段链 S_j → S_k（k 依赖 j 的输出），
     若 S_j 的输出持续漂移 ≥ δ > 0，且 S_k 的最优解等距追踪 S_j 的输出（系数 1），
-    则 S_k 的最优解序列非 Cauchy。即：上游非平稳 ⟹ 下游不适定。
-    对更长链 S1→S2→S3→S4，归纳可得：任一上游非平稳 ⟹ 所有下游目标均无稳定最优解。 -/
+    则 S_k 的最优解序列非 Cauchy。这只是一对相邻阶段在显式等距追踪前提下的结论；
+    并未形式化完整 S1→S2→S3→S4 链，也不能无条件推出“任一上游非平稳 ⟹ 所有下游不适定”。 -/
 theorem stage_chain_well_posedness
     (out_j : ℕ → ℝ) (θ_k : ℕ → ℝ) (δ : ℝ) (hδ : 0 < δ)
     (h_drift : DriftsAtLeast out_j δ)
@@ -211,14 +201,21 @@ theorem stage_chain_well_posedness
     exact h_drift t
   exact not_cauchy_of_step_ge_eps θ_k δ hδ hstep
 
-/-- 推论 5a（四阶段链）：若 S1（写/建 Z）的输出（目标编码器 Z_tgt）非平稳，则
-    S2（ρ/M，追踪特征）、S3（Ψ 改端，追踪 Z_tgt）、S4（Flow，追踪 z_1）的最优解
-    均非 Cauchy——它们的回归目标都直接或经由 S2/S3 依赖 S1 的输出。
-    因此阶段顺序必须是 S1 先收敛到 ε-平稳，再依次开启 S2 / S3 / S4。 -/
-theorem four_stage_chain_nonstationary_breaks_downstream
+/-- Ψ 单阶段推论：若目标编码器输出 z_tgt 持续漂移，则 Ψ 改端的最优偏移序列非 Cauchy。
+    这只是 S3 对其上游 z_tgt 的依赖，**不是 S1→S2→S3→S4 四阶段全部结论的形式化**；
+    Flow 与 ρ 等其他阶段需分别实例化，完整四阶段链也未在此归纳证明。 -/
+theorem psi_change_noncauchy_under_target_drift
     (z_tgt : ℕ → ℝ) (δ : ℝ) (hδ : 0 < δ)
     (h1 : DriftsAtLeast z_tgt δ) :
     ¬ CauchySeq (fun t => psiChangeMinimizer (0 : ℝ) (0 : ℝ) (z_tgt t)) :=
   psi_change_not_cauchy_of_target_drifts (0 : ℝ) (0 : ℝ) z_tgt δ hδ h1
+
+/-- 兼容旧名称。该名过强：结论仅为上述 Ψ 单阶段推论，不表示四阶段链的所有下游
+    均已被证明非 Cauchy；新代码应使用 `psi_change_noncauchy_under_target_drift`。 -/
+theorem four_stage_chain_nonstationary_breaks_downstream
+    (z_tgt : ℕ → ℝ) (δ : ℝ) (hδ : 0 < δ)
+    (h1 : DriftsAtLeast z_tgt δ) :
+    ¬ CauchySeq (fun t => psiChangeMinimizer (0 : ℝ) (0 : ℝ) (z_tgt t)) :=
+  psi_change_noncauchy_under_target_drift z_tgt δ hδ h1
 
 end Curriculum
