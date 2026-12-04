@@ -24,10 +24,10 @@
   \[
   \mathcal L_{\mathrm{JEPA}}=1-\cos(\hat z,z_y).
   \]
-  图像全部位置、文本全部非 pad 位置均参与目标损失，并非只计算输入 mask 位。逐模态按有效目标位置数归一化，空集合为零；梯度累积是 microbatch 等权，DDP rank-local 均值是 rank 等权，均不等于全局有效 token 均值。截至本次核查，源码仍使用独立的 `image_predictor` 与 `text_predictor`；“图文共享一个 \(P_\theta\)”是 Architecture 第一阶段的待实施变更，`MaskedJepaLoss.lean` 只证明共享损失的抽象分解，不代表模块已合并或训练收敛。
+  图像全部位置、文本全部非 pad 位置均参与目标损失，并非只计算输入 mask 位。逐模态按有效目标位置数归一化，空集合为零；梯度累积是 microbatch 等权，DDP rank-local 均值是 rank 等权，均不等于全局有效 token 均值。截至本次核查，源码仍使用独立的 `image_predictor` 与 `text_predictor`；“图文共享一个 \(P_\theta\)”是 [Architecture.md](../Architecture.md) 第一阶段的待实施变更，`MaskedJepaLoss.lean` 只证明共享损失的抽象分解，不代表模块已合并或训练收敛。
 - 图像默认使用块掩码，文本使用位置/span 掩码；另有本模态重建、跨模态双向重建和交叉掩码预测。
 - `image_frontend="siglip2"` 时，图像掩码在 patchify 后、进入双向视觉塔前遮蔽原始 patch，而不是在完整图像特征上替换 mask token。固定分辨率 SigLIP-2 checkpoint（如 base-patch16-224）按 `model_type="siglip"` 使用 `SiglipVisionModel`，其 224→256 输入通过标准位置编码插值保持 256 个图像 token；NaFlex/变长 `siglip2` checkpoint 使用 patchified 输入。冻结视觉塔由在线、目标和锚点共享同一常量实例，不参与 EMA；各分支的可训练投影层独立并正常 EMA。固定视觉权重不写入 checkpoint，恢复时由同一 `siglip2_model` 重新加载。
-- 默认读出为可学习 query 的 attention pooling（`readout_pool="attn"`），不是均值池化；文本 padding 不参与池化注意力。文本编码器在传入 `pad_id` 或 `valid` 时，使用内容序号 \(q\) 索引学习式 `pos_embed`，注意力屏蔽 pad key，SSM 在 pad 位采用 \(a=1,b=0\)（选择性扫描 \(\Delta=0\)）的状态保持 skip；全 pad 行的 pool/readout 为零。CPU 上 transformer/mamba/hybrid 的左右 pad 有效 \(Z\) 一致性已有回归。**该保证尚未覆盖图像→文本等跨模态源 Z、图像解码器、PSCO 内部及所有外部调用入口**；跨模态 source-valid cross-attention 属于 Architecture M4，不能宣称整个模型或所有下游 logits 已 pad 不变。条件性定理见 [DEV §2.2.14.22](dev.md#sec-2.2.14.22)。
+- 默认读出为可学习 query 的 attention pooling（`readout_pool="attn"`），不是均值池化；文本 padding 不参与池化注意力。文本编码器在传入 `pad_id` 或 `valid` 时，使用内容序号 \(q\) 索引学习式 `pos_embed`，注意力屏蔽 pad key，SSM 在 pad 位采用 \(a=1,b=0\)（选择性扫描 \(\Delta=0\)）的状态保持 skip；全 pad 行的 pool/readout 为零。CPU 上 transformer/mamba/hybrid 的左右 pad 有效 \(Z\) 一致性已有回归。**该保证尚未覆盖图像→文本等跨模态源 Z、图像解码器、PSCO 内部及所有外部调用入口**；跨模态 source-valid cross-attention 属于 [Architecture.md](../Architecture.md) 的 W4，不能宣称整个模型或所有下游 logits 已 pad 不变。条件性定理见 [DEV §2.2.14.22](dev.md#sec-2.2.14.22)。
 - 默认软对齐为 DINOv3 路径，可选 InfoNCE/BYOL/DINO；`align_normalize=True` 时对齐损失使用归一化表征，使软对齐主要约束方向。具体公式以 [alignment.py](../model/alignment.py) 与 [§3.4](active.md#sec-3.4) 为准。
 - 冻结初始化锚 \(f_0\) 用于 `cls_readout` 与 Gram-anchoring；它不是 EMA 目标，也不随训练更新。
 
@@ -77,7 +77,7 @@ C=C_a+C_b+\frac{n_an_b}{n}(\mu_a-\mu_b)(\mu_a-\mu_b)^\top.
 | 秩自适应谱（可选） | \(L_r=(\|\Sigma\|_F^2-2\operatorname{tr}\Sigma+r)/r\)，\(r=\min(n-1,d)\)，`spectral_smallbatch_mode="rank_adaptive"` | 默认 `"full"`。只约束至多 \(r\) 个非零方向，不用 `epsI` 伪造零空间；r=0 返回 loss=0/valid=False，零迹 r>0 返回 loss=1/valid=False，由诊断层决定是否生成 INVALID。矩阵完整零集尚未全部 Lean 连接 |
 | token within/between | \(C_w=\sum_gC_g\)，\(C_b=\sum_gn_g(\mu_g-\mu)(\mu_g-\mu)^\top\)，\(C=C_w+C_b\) | 当前前向按完整序列计算；`token_between_weight=0`。启用时以 \(G\) 归一化 \(C_b\)、目标为 \(I\)（等长等价于 \(\operatorname{Cov}(\mu)=I/L\)）；变长非严格等权，DDP 仅 rank-local，尚未持久化跨 step 分解 |
 | 均匀性 / readout 均匀性 | 对非零有限样本向量归一化后的两两距离作排斥 | 零向量/非有限输入不产生负奖励，训练贡献为 0 且诊断 INVALID；该 0 不是健康。默认 align uniformity 权重 0.1，readout/pair 为 0 |
-| score 锚 | \(\|z+(1+\sigma^2)s_\psi(z,\sigma)\|^2\)，\(s_\psi\) stop-gradient；另有 DSM 训练 score 头 | 理想平滑高斯 score 下零点为 \(c=1\)，不再是 \(c+\sigma^2=1\)；不证明近似 score 收敛或排除 delta/共同均值塌缩 |
+| score 锚 | \(\|z+(1+\sigma^2)s_\psi(z,\sigma)\|^2\)，\(s_\psi\) stop-gradient；另有 DSM 训练 score 头 | 理想平滑高斯 score 下零点为 \(c=1\)，不再是 \(c+\sigma^2=1\)；不证明近似 score 收敛或排除 delta/共同均值塌缩。速度与 score 共享主干/输出头，但 \(t\) 走 `time_embed`、\(\sigma\) 走独立 `sigma_embed`，二者不共用条件 MLP；旧 checkpoint 的 sigma 从 time 复制迁移，旧优化器动量在迁移时重置，见 [§2.2.14.23](dev.md#sec-2.2.14.23) |
 
 默认 `spectral_reg="gauss"`，`spectral_weight=token_spectral_weight=0.3`，分别作用于 align 投影空间和 backbone token 空间。总损失中若干反塌缩项还乘 `ddp_world_size()`，修改分布式损失尺度时必须同步核对 [losses.py](../training/losses.py)。
 

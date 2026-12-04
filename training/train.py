@@ -1343,10 +1343,10 @@ def main():
         if not hasattr(raw, "memory_bank"):
             raise RuntimeError("当前模型缺少 memory_bank，无法按严格策略 resume")
         memory_state = resume_blob.get("memory_bank")
-        if memory_state is None:
+        if not memory_state:
             from model.cumulative_memory import IncompleteHigherMomentsError
             raise IncompleteHigherMomentsError(
-                "resume checkpoint 缺少 memory_bank（旧格式无 v2 高阶完整度）。"
+                "resume checkpoint 缺少/为空 memory_bank（旧格式无 v2 高阶完整度）。"
                 "若只需恢复模型权重，请使用评估/诊断入口；若确认要重新初始化统计，"
                 "请显式移除 checkpoint 的 memory_bank 后作为新训练运行，而不是 resume。")
         raw.memory_bank.load_state_dict(memory_state)
@@ -1389,7 +1389,11 @@ def main():
         # 被降到 bf16；bitsandbytes 8-bit 内部以 fp32 维护这些反量化关键量，load 前必须
         # 转回 fp32，否则反量化出 inf/nan，optimizer.step() 把权重更新为 NaN（首步后全崩）。
         _opt = _cast_floating(_opt, torch.float32)
-        optimizer.load_state_dict(_opt)
+        if getattr(raw, "_sigma_embed_migrated_from_time", False):
+            print("[warn] 旧 checkpoint 缺少 velocity.sigma_embed：模型权重已迁移，"
+                  "主优化器动量重新初始化，避免参数顺序/状态错位。")
+        else:
+            optimizer.load_state_dict(_opt)
 
     train(model, batch_fn, pad_id, mask_id, device, args.steps, args.lr, optim=args.optim,
           rank=rank, writer=writer, optimizer=optimizer, start_step=start_step,
@@ -1407,7 +1411,10 @@ def main():
             [p for p in _unwrap(model).velocity.parameters() if p.requires_grad],
             args.lr, args.optim)
         flow_opt_state = _cast_floating(resume_blob["flow_optimizer"], torch.float32)
-        flow_optimizer.load_state_dict(flow_opt_state)
+        if getattr(_unwrap(model), "_sigma_embed_migrated_from_time", False):
+            print("[warn] 旧 checkpoint 缺少 velocity.sigma_embed：Flow 优化器动量重新初始化。")
+        else:
+            flow_optimizer.load_state_dict(flow_opt_state)
     if args.flow_stage_steps > 0:
         if flow_step >= args.flow_stage_steps and flow_target_steps == args.flow_stage_steps:
             if rank == 0:

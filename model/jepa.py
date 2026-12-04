@@ -287,6 +287,18 @@ class MultimodalJEPA(nn.Module):
                 k: v for k, v in normalized.items()
                 if not k.startswith(("image_online.encoder.", "text_online.encoder."))
             }
+        self._sigma_embed_migrated_from_time = False
+        velocity = getattr(self, "velocity", None)
+        if (velocity is not None and getattr(velocity, "score_enabled", False)
+                and not any(k.startswith("velocity.sigma_embed.") for k in normalized)
+                and any(k.startswith("velocity.time_embed.") for k in normalized)):
+            # 旧 checkpoint 只有 time_embed。复制其权重作为 sigma_embed 的确定性初始化，
+            # 仅用于恢复旧 score 分支在加载瞬间的条件映射；此后二者独立训练。
+            for key, value in list(normalized.items()):
+                if key.startswith("velocity.time_embed."):
+                    sigma_key = "velocity.sigma_embed." + key[len("velocity.time_embed."):]
+                    normalized[sigma_key] = value.clone()
+            self._sigma_embed_migrated_from_time = True
         result = self.load_state_dict(normalized, strict=False)
         allowed_missing = ("image_target.", "text_target.", "shared_target.",
                            "anchor_image.", "anchor_text.")

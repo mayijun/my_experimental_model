@@ -38,7 +38,7 @@
 | `LeanMath/AntiCollapse/SecondOrder/InitCollapse.lean` | §2.2.8.1 编码器初始化退化（B″）诊断：余弦主引理 统一三条根因——patch_embed 非零 bias 给所有 patch 加输入无关常数 ⇒ 余弦→1、深层残差激活范数爆炸 ⇒ 余弦→1、CLS 结构饥饿；证伪 warmup 假说，评估去 CLS + token 池化读出方向 |
 | `LeanMath/AntiCollapse/SecondOrder/LowVarianceEquilibrium.lean` | §2.2.8.2 `align_gauss` 钉死 0.9x 的代数根因：gauss 反塌缩在塌缩点 $\sigma=0$ 导数为 $0$ ⇒ 总损失 $L=\alpha A+\beta G$ 在 $0$ 处导数 $=\alpha A'(0)$，与反塌缩权重 $\beta$ 无关（解释 fix7 权重 $\times2.5$ 无效）；$A'(0)<0$ ⇒ $\sigma=0$ 是右侧严格局部极小（低位锁死）；var 在 $0$ 处导数 $=-1\neq0$ 但需 $\beta\approx1560\alpha$ 追平不现实；余弦对齐对正缩放不变（归一化解耦使 $A$ 对幅度分量不敏感，为更根本修复路径） |
 | `LeanMath/AntiCollapse/SecondOrder/EscapeLoss.lean` | §2.2.8.3 反塌缩逃逸损失（onset-gated hinge）：绕开 `LowVarianceEquilibrium` 的 1560× 陷阱——$\sigma=0$ 处导数 $=-w\lambda\neq0$（P_esc.1，gauss 在此导数为 0）、健康点 $\sigma\ge\tau$ 损失与导数恒 0（P_esc.2，不干扰已收敛流形）、$\lambda=0$ 或 $w=0$ 旁路（P_esc.3）；聚合零集 $\Leftrightarrow$ 所有维度 $\sigma_j\ge\tau$，全塌缩严格为正 |
-| `LeanMath/AntiCollapse/SecondOrder/EBReg.lean` | §2.2.9 EBReg：OT 直线路径速度–分数对偶 $(1-t)\,s=t\,u-z_t$（Flow 速度场 $\Leftrightarrow$ score 场仿射等价）、高斯 score 针在 $\mathcal N(0,I)$ 处归零、塌缩 score（$s=0$）非原点处 $>0$、均匀性两两距离：塌缩 $\Rightarrow 0$ / 存在不同样本 $\Rightarrow >0$ |
+| `LeanMath/AntiCollapse/SecondOrder/EBReg.lean` | §2.2.9 EBReg：OT 直线路径速度–分数对偶 $(1-t)\,s=t\,u-z_t$（同一 OT 插值分布的 Flow 速度/score 仿射等价）、C1 OT-t 与高斯平滑 DSM-σ 的有限反例、高斯 score 锚、均匀性两两距离。**对偶不推出 t/σ 共用条件嵌入；最小解耦见 §2.2.14.23** |
 | `LeanMath/AntiCollapse/SecondOrder/IConE.lean` | §2.2.9 IConE：instance anchor 表塌缩 $\Rightarrow$ 多样性距离 $=0$、存在不同实例 $\Rightarrow >0$、anchor 表参数 $n\cdot d$ 严格大于无参数均匀性 |
 | `LeanMath/AntiCollapse/SecondOrder/CovarianceReg.lean` | §2.2.9 全协方差升级：Bures–Wasserstein 惩罚非负 / 零 $\Leftrightarrow\Sigma=I$ / 塌缩 $(\lambda_i=0)$ 时惩罚**值** $\ge 1$（不是“梯度有界”）；log-det 全 $1$ 时 $=0$、下界 $d-\mathrm{tr}(\lambda)$（$\lambda\to 0$ 无界防低秩），并用 `logdet_zero_not_imply_all_one` 证明其零集不唯一（$(2,1/2)$ 也为 0） |
 | `LeanMath/AntiCollapse/SecondOrder/Uniformity.lean` | §2.2.9 Wang–Isola 均匀性：均匀性损失塌缩时 $=0$（最大值）、非塌缩时 $<0$；对齐损失塌缩时 $=0$（对齐单独无法检测塌缩，均匀性不可省） |
@@ -89,8 +89,8 @@
 | `LeanMath/Encoder/ModalityAlignment.lean` | §2.11（实现已移除，证明归档）：方向 A 可逆仿射标定、B 健康调制、C per-modality λ 的有限代数核心；“共享 λ 一般不可行”只有具体 witness，不证明 genericity；A3 的 Lean 界不含 math.md 中额外的 $\sqrt H$ 因子 |
 | `LeanMath/Encoder/InferenceCompress.lean` | §2.6.1（实现已移除，证明归档）：训练–推理开关在决策空间投影下的 KKT 不变性，以及有损推理 keep 对批内统计依赖的 witness；恒等推理的 batch 不变性 |
 | `LeanMath/Encoder/SharedPrivateSplit.lean` | §2.12：理想精确恢复 S、等权联合 MSE 下，分解的联合误差为 0，严格小于全共享 $v_S$ 与全混合 LMMSE 残差；另证私有混入增加跨模态残差。不是一般最优编码器定理 |
-| `LeanMath/Encoder/EncoderPaddingInvariance.lean` | §2.2.14.22（文本编码路径已实施，跨模态仍 DEV）：N1 反例；`ContentSafeOp` 层链、SSM skip、masked mean、canonical 内容位置及左右 pad 条件性不变；A1–A5 覆盖 mask key 零权重、权重和为 1、空有效归一化、变长 cross-attention 内容安全与全 pad mean；S1–S2 证明 pad 位 `a=1,b=0` 时状态保持，而仅将零输入送入 `a=1/2` 递推会改变状态。**不证明 CUDA kernel、packing、DDP 或跨模态实现已满足契约** |
-| `LeanMath/Encoder/MaskedJepaLoss.lean` | Architecture §9.2 / M2：区分 `valid`、`target` 与输入 mask；有效位置损失的分子/均值只依赖有效目标位，空集合显式为零，正计数分母为正；共享 Z-JEPA 的模态加权分解；等有效数时 microbatch/rank 等权平均等于全窗口 token 均值，并用 `N=1,100` 的有限反例说明不等有效数时二者一般不同。仅为有限求和代数，不证明零向量余弦语义、梯度非零、DDP 通信实现或训练收益 |
+| `LeanMath/Encoder/EncoderPaddingInvariance.lean` | §2.2.14.22（文本编码路径已实施，跨模态仍 DEV）：N1 反例；`ContentSafeOp` 层链、SSM skip、masked mean、canonical 内容位置及左右 pad 条件性不变；A1–A5 覆盖 mask key 零权重、权重和为 1、空有效归一化、变长 cross-attention 内容安全与全 pad mean；S1–S2 证明 pad 位 `a=1,b=0` 时状态保持，而仅将零输入送入 `a=1/2` 递推会改变状态；Q2R-q/Q2L-q 证明左右 pad 的第 j 个有效内容均有 `contentQ=j`。**不证明 CUDA kernel、packing、DDP 或跨模态实现已满足契约** |
+| `LeanMath/Encoder/MaskedJepaLoss.lean` | 原 Architecture M2；现行口径见 [current-contract.md §2.1](../math/current-contract.md#21-编码与-jepa)：区分 `valid`、`target` 与输入 mask；有效位置损失的分子/均值只依赖有效目标位，空集合显式为零，正计数分母为正；共享 Z-JEPA 的模态加权分解；等有效数时 microbatch/rank 等权平均等于全窗口 token 均值，并用 `N=1,100` 的有限反例说明不等有效数时二者一般不同。仅为有限求和代数，不证明零向量余弦语义、梯度非零、DDP 通信实现或训练收益 |
 | `LeanMath/Encoder/BackboneArchitecture.lean` | §2.13：$L^2d$ 与 $Ld^2$ 的交叉/preset 代数、固定线性映射不能实现指定内容交换、局部层 reach 复合与深度下界；完整主干成本、attention 唯一性和深度经验最优未证 |
 
 ### `LeanMath/Reasoning/` — 阶段二·对齐与推理 / 算子谱系（§3.4 / §3.7 / §3.9–§3.16）
@@ -100,6 +100,7 @@
 | `LeanMath/Reasoning/Affine.lean` | §3.7.3 PSCO 仿射幺半群：复合律 (31) 的**表示同态**、结合律 + 单位元、线性递推闭式（式 1129 的升幂形式） |
 | `LeanMath/Reasoning/Contractive.lean` | §3.7.1 收缩算子：复合仍是收缩（Banach 根基）、Neumann 级数代数身份 `(1-a)Σaⁱ = 1-aᵏ` |
 | `LeanMath/Reasoning/FixedPoint.lean` | （纯 Lean，无 mathlib）§3.7「结论状态 = 变换链不动点」：轨迹稳定 ⟹ 不动点、读模式退化为恒等、pred 迭代收敛到 0 |
+| `LeanMath/Reasoning/SharedZAlgebra.lean` | [DEV §2.2.16](../math/dev.md#sec-2.2.16) / M3–M6：共享预测器的加权 Fréchet 梯度相加、参数平均不等于函数平均的反例；目标位统一 mask 后确定性编码器输出与这些位置的原标签无关；有限权重组的平方风险条件均值分解、Lipschitz 解码器端点误差界；非恒等 Z 变换落在解码器核内的反例。不覆盖 PyTorch 计算图、随机 dropout、一般测度条件期望、离散 token 边界、训练收敛或 checkpoint 迁移 |
 | `LeanMath/Reasoning/Semigroup.lean` | （纯 Lean，无 mathlib）§3.9 式 (29)–(30) 算子幺半群 + 命题 11 二分：`Ψ=id ⟺ 重建`、`Ψ≠id ⟺ 生成 ⟺ 移动了某点` |
 | `LeanMath/Reasoning/LoopedZReasoner.lean` | §3.10 Looped Z-Reasoner 替代结构：把 Z 内 N 步算子复合折叠为单一权重共享算子迭代到不动点；形式化表达力三层包含、参数计数、反算子塌缩、Neumann 级数极限、收缩约束代价、串行深度 big-O、DEQ 极限 |
 | `LeanMath/Reasoning/DiscreteOperator.lean` | §3.15 离散算子：$Z$ 空间算子是否支持离散变换——消歧三种「离散」（瓶颈 / 模式开关 / 软松弛）；形式化 Kind 1 有限像必非单射（量化=瓶颈，命题 1 算子内推广）、Kind 2 开关复合成 $\Omega$ 子幺半群且胞内单射（无瓶颈）、Kind 3 有限软混合保连续、Lipschitz⇒连续的逆否给硬开关非收缩边界 |
@@ -468,7 +469,7 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | 高斯 score 锚 $\mathcal N(0,I)$：$s=-z$ 处归零；塌缩 score（$s=0$）非原点处 $>0$（天然有界：塌缩时 $-s$ 推开样本、膨胀时 $z(1-1/c)$ 拉回） | `gauss_score_anchor_zero` / `collapse_score_anchor_pos_of_ne_zero` | §2.2.9 EBReg |
 | 均匀性两两距离：常数 ⟹ 距离 $=0$；存在不同样本 ⟹ 距离 $>0$ | `constant_implies_zero_dist` / `distinct_pair_implies_pos_dist` | §2.2.9 |
 
-关键：速度–分数对偶意味着 Flow 速度场与 score 场仿射等价，可共享 `VelocityField` 主干 + 双头（速度头 + score 头），一次前向两个输出、GPU 代价仅多一个 `Linear(d,d)` 头；EBReg 反塌缩零额外 score 网络参数。
+关键：速度–分数对偶意味着同一 OT 插值分布的 Flow 速度场与 score 场仿射等价，可共享 `VelocityField` 主干 + 双头（速度头 + score 头）。但该结论不覆盖独立高斯平滑 DSM 的原始 \(\sigma\)；C1 `ot_condScore_ne_gaussSmoothScore_witness` 给出二者不等的有限反例，因此 `time_embed` 与 `sigma_embed` 已最小解耦，主干仍共享，详见 [DEV §2.2.14.23](../math/dev.md#sec-2.2.14.23)。
 
 ### 19. IConE instance anchor 多样性（§2.2.9）
 

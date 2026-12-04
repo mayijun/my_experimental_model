@@ -68,6 +68,7 @@ import LeanMath.Reasoning.Affine
 import LeanMath.Reasoning.Contractive
 import LeanMath.Reasoning.FixedPoint
 import LeanMath.Reasoning.Semigroup
+import LeanMath.Reasoning.SharedZAlgebra
 import LeanMath.Reasoning.LoopedZReasoner
 import LeanMath.Reasoning.DiscreteOperator
 import LeanMath.Reasoning.CellBanach

@@ -661,8 +661,9 @@ class CumulativeMemoryBank:
         self._entries = {}
         self._pending_ema = {}
         if not sd:
-            self._device = None
-            return
+            raise IncompleteHigherMomentsError(
+                "memory_bank 为空；v2 resume 必须包含全局 format_version/enabled，"
+                "或显式使用 mbar_enabled=False 保存的合法空状态。")
         bank_version = sd.get("__bank__::format_version")
         bank_enabled = sd.get("__bank__::enabled")
         if bank_version is None or int(bank_version.item()) != MEMORY_FORMAT_VERSION:

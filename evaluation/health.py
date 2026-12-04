@@ -35,6 +35,11 @@ DEFAULT_REQUIRED_KEYS = frozenset({
 })
 
 
+def _is_reason_key(key):
+    """原因键可能是 foo_reason 或 foo_reason_img/txt。"""
+    return key.endswith("_reason") or "_reason_" in key
+
+
 def _as_evidence(value):
     if isinstance(value, Evidence):
         evidence = value
@@ -83,11 +88,14 @@ def check_health(stats, checks=None, expect_collapse=False, required_keys=None):
     required_keys = set(required_keys)
     known = {item[0] for item in checks}
     # 额外的健康元数据（如空报告）也必须经过同一有限性/有效性逻辑。
+    info_lines = []
     for key in sorted(set(stats) - known - {"batches"}):
         value = stats[key]
         if isinstance(value, Evidence) and value.status == INVALID:
             checks.append((key, "<", 0.0, "健康采集元数据"))
-    lines = []
+        elif isinstance(value, str) and _is_reason_key(key):
+            info_lines.append(f"  INFO    {key:<18} {value}")
+    lines = list(info_lines)
     all_ok = True
     for key, op, bound, desc in checks:
         required = key in required_keys
@@ -100,8 +108,16 @@ def check_health(stats, checks=None, expect_collapse=False, required_keys=None):
             continue
         raw_value = stats[key]
         if isinstance(raw_value, str):
-            # 原因字符串是元数据，不是数值健康指标；由对应 reason 字段解释。
-            lines.append(f"  INFO    {key:<18} {raw_value}")
+            if required or key in {item[0] for item in HEALTH_CHECKS}:
+                all_ok = False
+                lines.append(f"  INVALID {key:<18} 数值健康指标收到字符串 {raw_value!r}")
+                continue
+            # 只有已知非数值原因/元数据允许作为 INFO，不得用于数值检查项。
+            if _is_reason_key(key):
+                lines.append(f"  INFO    {key:<18} {raw_value}")
+                continue
+            all_ok = False
+            lines.append(f"  INVALID {key:<18} 未识别的非数值元数据 {raw_value!r}")
             continue
         evidence = _as_evidence(raw_value)
         if evidence.status == INVALID or evidence.value is None:
@@ -151,6 +167,13 @@ def collect_health_stats(model, batch_fn, pad_id, mask_id, total_steps, n_batche
         return merged
     keys = set().union(*(b.keys() for b in batches))
     for key in keys:
+        # 原因字符串是逐 batch 元数据，不参与数值 Evidence 聚合；保留首个
+        # 非空原因即可，绝不能转成 NON_NUMERIC INVALID 后反过来阻塞健康。
+        if _is_reason_key(key):
+            merged[key] = next(
+                (report[key] for report in batches
+                 if isinstance(report.get(key), str) and report[key]), "")
+            continue
         # 每个 batch 都必须提供该键；缺失不能从其他 batch 的均值“补齐”。
         if any(key not in report for report in batches):
             merged[key] = Evidence.unavailable("MISSING_IN_ONE_OR_MORE_BATCHES")
@@ -206,8 +229,8 @@ def assert_health(stats, checks=None, expect_collapse=False, stream=None,
     # 对 collect_health_stats 的结果，顶层 merged 已传播跨 batch 缺失/INVALID。
     # 聚合时，所有 HEALTH_CHECKS 键都必须在每个 batch 出现；否则就是证据不一致，
     # 不能在顶层当作可选缺失，再由逐 batch SKIP 抵消。
-    if isinstance(stats, dict) and stats.get("batches"):
-        required_keys = set(required_keys_for_config(None))
+    if isinstance(stats, dict) and stats.get("batches") and required_keys is None:
+        required_keys = required_keys_for_config(None)
         required_keys.update({item[0] for item in (checks or HEALTH_CHECKS)
                               if item[0] in stats})
     aggregated = stats if isinstance(stats, dict) and "batches" in stats else None

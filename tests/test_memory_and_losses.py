@@ -128,8 +128,12 @@ class MemoryTests(unittest.TestCase):
         import training.train as train_mod
         source = inspect.getsource(train_mod.main)
         self.assertIn("memory_state = resume_blob.get(\"memory_bank\")", source)
-        self.assertIn("if memory_state is None:", source)
-        self.assertIn("resume checkpoint 缺少 memory_bank", source)
+        self.assertIn("if not memory_state:", source)
+        self.assertIn("resume checkpoint 缺少/为空 memory_bank", source)
+
+    def test_empty_memory_state_is_rejected(self):
+        with self.assertRaisesRegex(IncompleteHigherMomentsError, "memory_bank 为空"):
+            CumulativeMemoryBank(self.cfg).load_state_dict({})
 
     def test_disabled_empty_bank_roundtrips_as_legal_state(self):
         cfg = build_config("tiny", mbar_enabled=False)
@@ -555,14 +559,19 @@ class MaskAndHealthTests(unittest.TestCase):
                        for k in DEFAULT_REQUIRED_KEYS}
             self.assertFalse(check_health(skipped)[0])
         self.assertFalse(check_health({}, required_keys=set())[0])
+        string_stats = {k: "not-a-number" for k in DEFAULT_REQUIRED_KEYS}
+        self.assertFalse(check_health(string_stats)[0])
+        self.assertFalse(check_health(string_stats, expect_collapse=True)[0])
         with self.assertRaises(SystemExit):
             assert_health({"batches": [{}]}, required_keys=set(),
                           stream=open("/dev/null", "w"))
 
     def test_collect_health_stats_propagates_one_bad_batch(self):
         reports = [
-            {"align_std_img": 0.5, "align_std_txt": 0.5},
-            {"align_std_img": Evidence.invalid("ZERO_TRACE"), "align_std_txt": 0.5},
+            {"align_std_img": 0.5, "align_std_txt": 0.5,
+             "higher_order_reason_img": "JOINT_TARGET_UNREACHABLE_N_LT_5"},
+            {"align_std_img": Evidence.invalid("ZERO_TRACE"), "align_std_txt": 0.5,
+             "higher_order_reason_img": "JOINT_TARGET_UNREACHABLE_N_LT_5"},
         ]
         import evaluation.health as health_mod
         original = health_mod.collect_health_reports
@@ -572,7 +581,22 @@ class MaskAndHealthTests(unittest.TestCase):
         finally:
             health_mod.collect_health_reports = original
         self.assertEqual(merged["align_std_img"].status, "INVALID")
+        self.assertIsInstance(merged["higher_order_reason_img"], str)
+        # 原因字符串不产生 NON_NUMERIC；但只有原因、没有数值指标仍属于空证据。
+        reason_only = {"higher_order_reason_img": "OK"}
+        ok, lines = check_health(reason_only, checks=[], required_keys=set())
+        self.assertFalse(ok)
+        self.assertFalse(any("NON_NUMERIC" in line for line in lines))
+        with_reason = {"align_std_img": 0.5,
+                       "higher_order_reason_img": "JOINT_TARGET_UNREACHABLE_N_LT_5"}
+        ok, lines = check_health(with_reason, required_keys={"align_std_img"})
+        self.assertTrue(ok)
+        self.assertTrue(any("INFO" in line for line in lines))
         self.assertEqual(len(merged["batches"]), 2)
+        # 显式 required_keys 不得被 assert 内部默认集合覆盖。
+        with self.assertRaises(SystemExit):
+            assert_health(merged, required_keys={"align_std_img"},
+                          stream=open("/dev/null", "w"))
 
     def test_health_rejects_single_modality_collapse_and_missing_evidence(self):
         healthy = {

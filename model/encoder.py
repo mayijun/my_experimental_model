@@ -19,7 +19,7 @@ log = logging.getLogger(__name__)
 
 
 def content_position_ids(valid):
-    """有效内容的排他序号 q[b,l]=#{k<l: valid[b,k]}（Architecture §3.2/M1）。
+    """有效内容的排他序号 q[b,l]=#{k<l: valid[b,k]}（math/dev.md §2.2.14.22）。
 
     ``valid`` 为 bool ``[B,L]``。pad 槽统一返回 0，避免 cumsum-1 在首位产生 -1；
     这些位置不参与有效内容的位置编码。mask token 必须仍标为 valid。

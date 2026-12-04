@@ -101,6 +101,15 @@ class VelocityField(nn.Module):
             nn.GELU(),
             nn.Linear(dim, dim),
         )
+        if score_enabled:
+            # OT 插值时间 t 与 DSM 高斯噪声尺度 σ 是不同条件变量；只拆条件 MLP，
+            # block/norm/速度头/score 头仍共享，不复制主干。
+            self.sigma_embed = nn.Sequential(
+                SinusoidalTimeEmbedding(dim),
+                nn.Linear(dim, dim),
+                nn.GELU(),
+                nn.Linear(dim, dim),
+            )
         self.cond_embed = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim))  # 条件注入（§4.1.8）
         block = DiTBlock if use_adaln else TransformerBlock
         self.blocks = nn.ModuleList([block(dim, heads, mlp_ratio) for _ in range(depth)])
@@ -117,35 +126,36 @@ class VelocityField(nn.Module):
             nn.init.normal_(self.score_head.weight, std=0.02)
             nn.init.zeros_(self.score_head.bias)
 
-    def _trunk(self, z_t, t, c=None):
-        """共享主干：z_t + 时间/噪声尺度 t → 归一化隐表示（速度头与 score 头共用）。"""
-        t_emb = self.time_embed(t)  # [B, dim]
+    def _trunk(self, z_t, condition_embedding, c=None):
+        """共享主干；``condition_embedding`` 由调用方按 t 或 σ 独立编码。"""
+        cond_emb = condition_embedding
         if c is not None:
-            # 条件 c [B,L,d] → 全局池化 → [B,d]，注入时间嵌入（最小条件注入，§4.1.8）
-            t_emb = t_emb + self.cond_embed(c.mean(dim=1))
+            # 条件 c [B,L,d] → 全局池化 → [B,d]，注入标量条件嵌入（最小条件注入，§4.1.8）
+            cond_emb = cond_emb + self.cond_embed(c.mean(dim=1))
         if self.use_adaln:
             h = z_t
             for blk in self.blocks:
-                h = _ckpt(blk, h, t_emb, enabled=self.grad_checkpoint, training=self.training)  # AdaLN-Zero 条件 [B, d]
+                h = _ckpt(blk, h, cond_emb, enabled=self.grad_checkpoint, training=self.training)
             return self.norm(h)
-        h = z_t + t_emb.unsqueeze(1)  # 加法注入 [B, 1, d]
+        h = z_t + cond_emb.unsqueeze(1)  # 加法注入 [B, 1, d]
         for blk in self.blocks:
             h = _ckpt(blk, h, enabled=self.grad_checkpoint, training=self.training)
         return self.norm(h)
 
     def forward(self, z_t, t, c=None):
-        return self.head(self._trunk(z_t, t, c))
+        return self.head(self._trunk(z_t, self.time_embed(t), c))
 
     def score(self, z_tilde, sigma, c=None):
         """EBReg 反塌缩 score 场（§2.2.9）：s_ψ(z̃, σ)，与速度头共享主干。
 
         数学根基（Lean `velocity_score_duality`）：OT 直线路径下速度 u 与 score s 满足
         (1-t)·s = t·u - z_t，故 score 与速度是同一向量场的仿射变换，可共享主干只换一个头。
-        sigma 为噪声尺度（作时间条件）；z_tilde = z + σ·ε 为加噪潜变量。
+        sigma 为高斯噪声尺度，经独立 sigma_embed 编码；z_tilde = z + σ·ε。
+        它与 Flow 的 OT 插值时间 t 不再共用条件 MLP，但共享主干。
         """
         if not self.score_enabled:
             raise RuntimeError("score 头未启用（构造 VelocityField 时需 score_enabled=True）")
-        return self.score_head(self._trunk(z_tilde, sigma, c))
+        return self.score_head(self._trunk(z_tilde, self.sigma_embed(sigma), c))
 
 
 def flow_loss(velocity, z_1):

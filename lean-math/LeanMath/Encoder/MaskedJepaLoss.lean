@@ -3,7 +3,7 @@ import Mathlib
 /-!
 # M2：有效位置 JEPA 损失、空集合与多模态归一化
 
-对应 `Architecture.md` §9.2。这里把三个布尔概念显式分开：
+对应 `math/current-contract.md` §2.1 的有效目标损失口径。这里把三个布尔概念显式分开：
 
 * `valid`：非 pad、可参与统计的位置；mask token 仍是 valid；
 * `target`：该位置是否计入 JEPA 目标损失，不等同于输入 mask；

@@ -82,6 +82,21 @@ theorem score_from_velocity (t z0 z1 : ℝ) (ht1 : t ≠ 1) :
   field_simp [h1t] at h ⊢
   rw [h]
 
+/-- 高斯平滑分布 \(N(\mu,\sigma^2 I)\) 的标量 score：\(-(z-\mu)/\sigma^2\)。
+这里的 \(\sigma\) 是对当前数据/表征加高斯噪声的标准差，不是 OT 插值时间 `t`。 -/
+noncomputable def gaussSmoothScore (μ σ z : ℝ) : ℝ := -(z - μ) / σ^2
+
+/-- **C1（t 与原始噪声 σ 不可直接互换的 witness）**：取 `t=1/2,z0=0,z1=2`，
+则 `z_t=1`、OT 条件均值 `t*z1=1`，故 OT 条件 score 为 0；若另取高斯平滑尺度
+`σ=1-t=1/2`、数据均值 `z1=2`，同一点 `z=1` 的 score 为 4。二者不相等。
+
+这否定“速度场的 t 与 DSM 的原始 σ 是同一条件变量、可无条件共用条件嵌入”的推断。
+它不否定共享主干/双头，也不排除学习一个外部映射或经验上共享参数可能有效。 -/
+theorem ot_condScore_ne_gaussSmoothScore_witness :
+    condScore (1 / 2) 0 2
+      ≠ gaussSmoothScore 2 (1 - 1 / 2) (otPath (1 / 2) 0 2) := by
+  norm_num [condScore, gaussSmoothScore, otPath]
+
 /-- 各向同性高斯 N(0,I) 的 score：s(z) = -z（对数密度 -‖z‖²/2 的梯度）。
     EBReg 最大熵目标（二次尺度约束 E‖z‖²=d）的唯一解是各向同性高斯，其 score 是
     线性收缩到原点的 -id。 -/

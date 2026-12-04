@@ -34,6 +34,39 @@ class CheckpointTests(unittest.TestCase):
                     restored.image_online.patch_embed.weight,
                 ))
 
+    def test_legacy_velocity_without_sigma_embed_copies_time_condition(self):
+        cfg = tiny_cfg(score_enabled=True)
+        model = MultimodalJEPA(cfg, 11)
+        saved = model.state_dict_for_save()
+        for key in list(saved):
+            if key.startswith("velocity.sigma_embed."):
+                del saved[key]
+        restored = MultimodalJEPA(cfg, 11)
+        result = restored.load_state_dict_for_restore(saved)
+        self.assertEqual(result.missing_keys, [])
+        self.assertEqual(result.unexpected_keys, [])
+        self.assertTrue(restored._sigma_embed_migrated_from_time)
+        time_params = dict(model.velocity.time_embed.named_parameters())
+        for name, param in restored.velocity.sigma_embed.named_parameters():
+            self.assertTrue(torch.equal(param, time_params[name]))
+
+    def test_new_sigma_embed_checkpoint_restores_independently(self):
+        cfg = tiny_cfg(score_enabled=True)
+        model = MultimodalJEPA(cfg, 11)
+        with torch.no_grad():
+            for p in model.velocity.sigma_embed.parameters():
+                p.add_(0.125)
+        saved = model.state_dict_for_save()
+        restored = MultimodalJEPA(cfg, 11)
+        result = restored.load_state_dict_for_restore(saved)
+        self.assertFalse(restored._sigma_embed_migrated_from_time)
+        self.assertEqual(result.unexpected_keys, [])
+        for (n, p), (n2, p2) in zip(
+                model.velocity.sigma_embed.named_parameters(),
+                restored.velocity.sigma_embed.named_parameters()):
+            self.assertEqual(n, n2)
+            self.assertTrue(torch.equal(p, p2))
+
     def test_unexpected_key_is_not_silently_ignored(self):
         cfg = tiny_cfg()
         model = MultimodalJEPA(cfg, 11)

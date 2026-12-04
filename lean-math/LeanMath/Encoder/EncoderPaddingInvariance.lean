@@ -360,4 +360,21 @@ theorem ssmZeroInput_not_preserves_state :
     ssmStep (1 / 2) 0 0 1 ≠ (1 : ℝ) := by
   norm_num [ssmStep]
 
+/-! ## 8. M7：左右 pad 的内容序号 q=j（与 checkpoint 无关） -/
+
+/-- **Q2R-q**：右 pad 的第 j 个有效内容满足 `contentQ = j`。 -/
+theorem rightPadded_contentQ_eq {n p : ℕ} (c : Fin n → α) (j : Fin n) :
+    contentQ (rightPadded c (p := p))
+      (contentIndex (rightPadded c (p := p))
+        (Fin.cast (rightPadded_contentCount c).symm j)) = j.val := by
+  apply contentQ_contentIndex
+
+/-- **Q2L-q**：左 pad 的第 j 个有效内容也满足 `contentQ = j`，
+尽管其物理下标为 `p+j`。因此同一内容的位置编码与 pad 数无关。 -/
+theorem leftPadded_contentQ_eq {n p : ℕ} (c : Fin n → α) (j : Fin n) :
+    contentQ (leftPadded c (p := p))
+      (contentIndex (leftPadded c (p := p))
+        (Fin.cast (leftPadded_contentCount c).symm j)) = j.val := by
+  apply contentQ_contentIndex
+
 end EncoderPaddingInvariance

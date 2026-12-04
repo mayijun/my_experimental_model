@@ -1789,6 +1789,58 @@ Lean `pointwiseContentSafe`、`identityContentSafe` 和 `compContentSafe` 给出
 **边界：**上述定理是有限序列的组合代数与列表扫描结论，不证明 SDPA/FlashAttention、mamba kernel、`associative_scan` 或 DDP 代码已经满足契约，也不证明训练收敛、语义质量或 pad 数变化时所有下游重建 logits 不变。解码器、JEPA 预测器和跨模态 token 网格若仍读取物理位置，也需单独审计。
 
 
+<a id="sec-2.2.14.23"></a>
+#### 2.2.14.23 OT 时间 t 与 DSM 噪声 σ：对偶边界、条件解耦与最小实现
+
+> **状态（2026-12-04）**：C1 已由 `EBReg.ot_condScore_ne_gaussSmoothScore_witness` 验证；`VelocityField` 已按最小方案拆分 `time_embed` 与 `sigma_embed`，共享 block/norm/速度头/score 头不变。旧 checkpoint 的 sigma 权重从 time 复制迁移，旧优化器动量在该迁移分支重置。**这是条件语义修复，不是训练收益定理；尚未做云端长程 A/B。**
+
+**1. 对偶的适用范围。** §2.2.9 的 `velocity_score_duality` 针对 OT 直线路径
+
+\[
+z_t=(1-t)z_0+t z_1,\qquad u=z_1-z_0,
+\]
+
+其条件 score 是 \(N(t z_1,(1-t)^2I)\) 的 score：
+
+\[
+s_{\mathrm{OT}}(z_t,t\mid z_1)=-\frac{z_t-t z_1}{(1-t)^2}.
+\]
+
+它与同一插值路径上的速度满足 \((1-t)s_{\mathrm{OT}}=t u-z_t\)。该定理没有把 \(t\) 等同于独立高斯平滑 DSM 中的原始噪声尺度 \(\sigma\)。
+
+DSM 使用
+
+\[
+\tilde z=z+\sigma\epsilon,\qquad
+s_{\mathrm{DSM}}(\tilde z,\sigma)\approx-\epsilon/\sigma,
+\]
+
+对应平滑分布 \(p_\sigma(z+\sigma\epsilon)\)，其条件均值与方差分别是数据点/分布均值和 \(\sigma^2\)。即使令 \(\sigma=1-t\)，OT 分布的均值仍是 \(t z_1\)，不是原数据均值 \(z_1\)；因此不能直接把两个标量当成同一坐标。
+
+**2. C1 反例。** 取 \(t=1/2,z_0=0,z_1=2\)，则 \(z_t=1\)、OT 均值 \(t z_1=1\)，所以 \(s_{\mathrm{OT}}=0\)。另取 \(\sigma=1-t=1/2\)、高斯均值 \(z_1=2\)，在同一点 \(z=1\) 有
+
+\[
+s_{\mathrm{DSM}}=-\frac{1-2}{(1/2)^2}=4\ne0.
+\]
+
+Lean `ot_condScore_ne_gaussSmoothScore_witness` 固定了该反例。它否定“未经证明即可共用同一时间/噪声条件嵌入”的推断，但不否定共享主干、双头或未来学习显式坐标变换的可能性。
+
+**3. 最小实现。** 保留同一 `VelocityField` 的 blocks、norm、`head` 和 `score_head`，仅在 `score_enabled=True` 时新增一个与 `time_embed` 同构的 `sigma_embed`：
+
+\[
+v_\theta(z_t,t,c)=H_\theta(z_t,E_t(t),c),\qquad
+s_\phi(\tilde z,\sigma,c)=H_\theta(\tilde z,E_\sigma(\sigma),c).
+\]
+
+`forward` 只调用 `time_embed`，`score` 只调用 `sigma_embed`；`cond_embed` 仍共享。`score_enabled=False` 时不创建 `sigma_embed`，不增加参数。该改动不复制主干、不增加层数、不改变输出形状或损失公式。
+
+**4. checkpoint / resume 边界。** 新 checkpoint 正常保存并恢复两组条件参数。旧 checkpoint 完全缺少 `velocity.sigma_embed.*` 时，恢复器把已加载的 `time_embed.*` 复制为 sigma 的初始值，使加载瞬间的 score 条件映射保持旧值；之后二者独立更新。只缺部分 sigma 键仍视为结构不匹配，不做静默补全。
+
+由于参数列表中插入了新模块，旧 optimizer 的按位置状态不能保证与新参数对齐。检测到上述迁移时，主优化器与 Flow 优化器均重新初始化动量，并打印警告；模型权重、训练步数、RNG 和其他状态仍按原恢复流程处理。因此旧 resume **不是逐字连续优化轨迹**。若实验要求严格复现，应保留旧代码/checkpoint 或显式开启新训练阶段。
+
+**5. 验证边界。** CPU 测试覆盖：score/velocity 分别只使用自己的条件嵌入、sigma 梯度进入 sigma_embed 与共享 blocks、time_embed 不接收 score 梯度、旧/新 checkpoint 恢复，以及 `use_adaln=False/True` 的 `B=1` 前后向。上述检查不证明解耦一定优于共享嵌入，也不证明 score 已收敛；收益需由固定数据、步数和损失权重的 A/B 判断。
+
+
 <a id="math-L2579"></a>
 <a id="sec-2.2.15"></a>
 #### 2.2.15 盲区审计：slow-feature collapse 与时间维条件信息塌缩（借鉴 H-JEPA 附录 L / Sobal 2022）
@@ -1945,6 +1997,74 @@ $$\mathcal L_{\text{repel}}^{\text{hinge}}(Z):=\frac{1}{n(T-1)}\sum_{i,t}\max\!\
 | 3 | 实验验证：hinge 在小 batch 下不引入不稳定、表征信息含量（探针 / 下游任务）改善 | ⏳ 未做；否定即停止，不得落地 |
 | 4 | 与现有课程门控（§3.4.2 四阶段）的兼容性：S1（先写 / 建 Z）阶段是否应关闭 repel hinge（避免在建 Z 期惩罚必要的慢启动） | ⏳ 待设计，参照 score_anchor 的「全程开启 + 冷启动小非零初始化」策略（score 头 $\mathcal N(0,0.02^2)$ 初始化 + `score_anchor_start` 默认 0.0 与课程解耦） |
 
+
+<a id="sec-2.2.16"></a>
+#### 2.2.16 非对称多模态共享 Z：跨模态读取、条件一致性与解码边界
+
+> **状态（2026-12-04）**：本节收纳 Architecture 第一阶段中尚未在其他数学章节集中记录的工作包推导与可证明边界，属于混合 / DEV 内容，不是当前实现契约。文本编码的位置、mask、SSM 与池化见 [§2.2.14.22](#sec-2.2.14.22)；有效目标损失与 microbatch/DDP 口径见 [current-contract.md](current-contract.md) 和 `MaskedJepaLoss.lean`；当前预测器模块状态以 [current-contract.md](current-contract.md) 与源码为准。
+
+**1. 共享 Z-JEPA 的梯度边界。** 若图文共用逐位置预测器 \(P_\theta\)，两模态风险为 \(\bar\ell_I(\theta)\)、\(\bar\ell_T(\theta)\)，则
+
+\[
+\mathcal L_{\mathrm{JEPA}}=\alpha_I\bar\ell_I+\alpha_T\bar\ell_T,
+\qquad
+\nabla_\theta\mathcal L
+=\alpha_I\nabla_\theta\bar\ell_I+\alpha_T\nabla_\theta\bar\ell_T.
+\]
+
+这只证明两条路径的梯度在同一组参数上相加，不证明梯度方向一致、正迁移或更快收敛；负迁移是实验问题。参数平均一般也不等于函数平均，因此不能用“对两个旧预测器参数取平均”声称保持任一旧路径。第一阶段是否迁移旧参数属于 checkpoint 策略，不是上述代数结论。
+
+**2. 目标查询读取与无干净答案泄漏。** 对目标查询 \(Q\)、源表示 \(Z_s\) 和源有效位 \(v^Z\)，跨模态读取定义为
+
+\[
+H=\operatorname{CrossAttn}(Q,K=W_KZ_s,V=W_VZ_s;v^Z),
+\qquad \hat X_t=D_t(H).
+\]
+
+目标长度 \(L_q\) 与源长度 \(L_s\) 独立，source mask 必须排除 pad；不通过数组下标建立图文位置对应。
+
+对图像到文本条件 CE 的目标位置集合 \(Y\)，无干净答案泄漏要求：
+
+\[
+t_j\notin\operatorname{Dep}(q_j),\qquad j\in Y,
+\]
+
+且不存在 \(E_T(T)\to Z_T^{\mathrm{clean}}\to q_j\) 或解码器其他输入的干净全文旁路。允许的依赖包括图像 \(Z_I\)、已替换为 mask 的目标位置、其他可见文本、位置和当前生成状态。
+
+一个更强的运行时不变量是：若两个 batch 只改变标签 \(t_j\)，而 mask 后的模型输入、图像和其他上下文完全相同，则条件分支在 \(j\) 处的 logits 不变。随机损坏方案只应在原 token 确实被替换的位置计算这种条件 CE；未替换位置不能冒充无泄漏目标。该性质主要通过计算图审计与扰动测试验证，不需要把完整 PyTorch 图形式化为 Lean 定理。
+
+**3. 条件 Flow 的目标与条件映射。** 沿用直线概率路径：
+
+\[
+z_t=(1-t)z_0+tz_1,\qquad u_t=z_1-z_0,
+\]
+
+并回归 \(v_\theta(z_t,t,c)\)。给定 \(z_t,t,c\)，平方速度损失满足
+
+\[
+\mathbb E\|v_\theta-u_t\|^2
+=\mathbb E\|v_\theta-m\|^2+\mathbb E\|m-u_t\|^2,
+\qquad m=\mathbb E[u_t\mid z_t,t,c].
+\]
+
+因此总体最优速度是条件均值；这不是有限模型收敛或图像质量定理。
+
+若 \(c\) 或 \(z_1\) 来自编码器，必须明确 stop-gradient、冻结与 EMA 状态。训练和推理还必须使用同一条件映射：若使用 online 条件，Flow 阶段应冻结同一 online 编码器并在推理保留该路径；若使用 EMA target，则推理必须保留 target 编码器。相同权重但预处理、tokenization、valid mask 或 eval/train 行为不同，也不构成一致条件。
+
+**4. 端点可解码性不是 Flow 损失的推论。** 即使速度回归和数值积分完全符合设计，采样端点 \(\hat z_1\) 仍可能偏离编码目标 \(z_1\)。若解码器对连续 latent 为 \(L_D\)-Lipschitz，则
+
+\[
+\|D_m(\hat z_1)-D_m(z_1)\|
+\le L_D\|\hat z_1-z_1\|.
+\]
+
+该界不覆盖离散 token 的 logits 决策边界，也不证明采样端点位于解码器训练见过的编码分布内。若新增采样端点解码损失，必须单独定义目标分布、是否对速度场 stop-gradient，以及它是合理生成还是原样本重建；不能无条件对任意采样端点继续使用原配对样本的精确 MSE/CE。
+
+**5. Z 轨迹、跨模态与输出变化是三个正交分类轴。** 对固定 \(z\)，必须区分 \(\mathcal T(z)\ne z\) 与 \(D_m(\mathcal T(z))\ne D_m(z)\)。取线性解码器 \(D(z_1,z_2)=z_1\)、\(z=(0,0)\)、\(\delta=(0,1)\)、\(\mathcal T(z)=z+\delta\)，则 Z 已移动但解码结果不变。反之，\(\mathcal T=\mathrm{id}\) 时，\(D_T(Z_I)\) 仍可以是跨模态条件生成。
+
+因此，“重建 = 恒等、生成 = 非恒等”只能作为 Z 上的算子分类，不能直接当成解码输出是否变化的分类。相关有限代数 witness 见 `SharedZAlgebra.lean`；它不证明真实解码器的全部不敏感方向或训练收益。
+
+**6. 长度与恢复边界。** 内容位置只依赖有效 token 的顺序，不依赖 pad 总数或左右布局；相同内容的第 \(j\) 个有效 token 应取得相同位置序号。定理与前提见 [§2.2.14.22](#sec-2.2.14.22)。新位置表、配置和优化器 schema 的保存恢复是工程验证；旧 checkpoint、旧 optimizer moments、RNG/课程状态和旧输出逐字复现不属于第一阶段承诺。
 
 <a id="math-L2703"></a>
 <a id="sec-2.3"></a>
