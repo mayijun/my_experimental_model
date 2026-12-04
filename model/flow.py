@@ -229,11 +229,30 @@ def projection_components(readout_weight, eps=1e-6):
     return Vh[:r].T.contiguous()  # [d, r]
 
 
+def _projection_apply(P):
+    """构造投影函数，并按输入 dtype/device 缓存转换后的 P。
+
+    P 由 fp32 SVD 得到；CUDA 推理常为 bf16，若直接相乘会 dtype 报错。
+    不在每个 solver stage 重复 ``P.to(v.dtype)``，每种 dtype/device 只转换一次。
+    """
+    casts = {}
+
+    def project(v):
+        key = (v.device, v.dtype)
+        p = casts.get(key)
+        if p is None:
+            p = P.to(device=v.device, dtype=v.dtype)
+            casts[key] = p
+        return v @ p
+
+    return project
+
+
 def make_projection(readout_weight, eps=1e-6):
     """把读出层权重转成软投影算子 v ↦ P_z v（[B,L,d] → [B,L,d]）。"""
     V_r = projection_components(readout_weight, eps)
     P = V_r @ V_r.t()  # [d,d] 对称幂等
-    return lambda v: v @ P
+    return _projection_apply(P)
 
 
 def cached_projection(cache, key, readout_weight, eps=1e-6):
@@ -251,7 +270,7 @@ def cached_projection(cache, key, readout_weight, eps=1e-6):
         else:
             V_r = Vh[:r].T.contiguous()
             P = V_r @ V_r.t()
-            cache[key] = lambda v: v @ P
+            cache[key] = _projection_apply(P)
     return cache[key]
 
 

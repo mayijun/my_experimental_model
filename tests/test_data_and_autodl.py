@@ -68,6 +68,14 @@ class PrefetchTests(unittest.TestCase):
             next(it)
 
 
+class RobotDefaultTests(unittest.TestCase):
+    def test_single_sample_forward_and_accumulated_update_defaults(self):
+        from model.config import DEFAULTS
+        self.assertEqual(DEFAULTS.batch_size, 1)
+        self.assertEqual(DEFAULTS.grad_accum, 4)
+        self.assertEqual(DEFAULTS.max_grad_norm, 1.0)
+
+
 class AutoDLArgumentTests(unittest.TestCase):
     def _args(self, grad_accum=None):
         return type("Args", (), {

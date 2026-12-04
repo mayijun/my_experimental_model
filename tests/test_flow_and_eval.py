@@ -68,6 +68,15 @@ class ProjectionCacheTests(unittest.TestCase):
         self.assertIsNotNone(p1)
         self.assertIs(p1, p2)
 
+    def test_projection_matches_input_dtype(self):
+        weight = torch.randn(2, 8)
+        projection = cached_projection({}, "decoder", weight)
+        for dtype in (torch.float32, torch.bfloat16):
+            v = torch.randn(3, 4, 8, dtype=dtype)
+            out = projection(v)
+            self.assertEqual(out.dtype, dtype)
+            self.assertEqual(out.shape, v.shape)
+
 
 class FlowCheckpointScheduleTests(unittest.TestCase):
     def test_intermediate_save_uses_interval_and_skips_final(self):

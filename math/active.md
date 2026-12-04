@@ -1,10 +1,8 @@
-# 现行数学推导（按需阅读）
+# 现行数学推导（按 § 局部阅读）
 
-> 本文件保存仍在当前架构执行路径上的完整推导、实验诊断和证明限定。**默认入口是 [现行契约](current-contract.md)**；只有修改对应机制、核对命题前提或排查实现偏差时，才按 [math.md 索引](../math.md) 的 § 编号读取本章。
+> 默认入口是 [现行数学契约](current-contract.md)。本文件保存当前代码仍在执行、或直接约束当前实现的详细推导与诊断；不要从头到尾通读。修改具体机制时，按 `§x.y` 检索对应章节，并同时阅读其前提、反例和证明边界。
 >
-> 状态为“现行”不等于每个实验结论都仍成立，也不等于 Lean 已证明完整训练动力学。引用时必须保留原章节的前提、反例和否定边界。未启用、默认关闭、备选、已移除或纯规划理论在 [归档理论](archive.md)，不得直接作为当前实现依据。
->
-> 返回 [math.md 索引](../math.md)。
+> §0 是符号映射；§1.0 是**全量 Lean 对照索引**，其中也列有归档命题。未启用、默认关闭、已移除或纯规划理论在 [归档理论](archive.md)，不得直接作为现行实现依据。返回 [math.md 索引](../math.md)。
 
 ---
 
@@ -47,6 +45,7 @@
 | $K, e_t$ | 观测器增益、创新序列 | 概念量（plan P8），未实现 |
 
 ---
+
 <a id="math-L45"></a>
 <a id="sec-1.0"></a>
 ## 1.0 Lean 形式化对照（成熟结论，后续思考可略过）
@@ -204,12 +203,7 @@
 - §3.7.3 的谱夹层（逐维 $\delta>0$ 下界）**严于** §3.7.1 的收缩条件 $\rho<1$（额外排除负特征值振荡收敛），二者不可等价混用。
 
 ---
-<a id="math-L353"></a>
-<a id="sec-2"></a>
-## 2. 阶段一 · 编码：输入 → 表征空间 Z
-<a id="math-L430"></a>
-<a id="sec-2.2"></a>
-### 2.2 JEPA 表征学习（图像/文本双通道，共享 $Z$）
+
 <a id="math-L432"></a>
 <a id="sec-2.2.1"></a>
 #### 2.2.1 双编码器与上下文构造
@@ -255,6 +249,7 @@ mask 不是数学必然，但去掉它需要给出同样「迫使全对全关系
 现状：图像已改 block mask（`block_mask=True`、`block_mask_num=4`，[losses.py](file:///home/simon-ma/JEPA/training/losses.py) `block_mask_patches`；Lean 已验证块内部无抄捷径 `block_interior_no_shortcut`）；文本未来切 BPE 后改 span mask，并按序列长度 $L$ 收紧 `mask_ratio` 上限（如 $r\le 0.6$）。
 
 **离散 token ↔ 连续 $Z$ 区域的映射。** 一个离散 token 并不对应 $Z$ 空间中的单个点，而对应一片连续区域。编码方向：$E_\theta$ 把含同一 token 的不同上下文编码成 $Z$ 里散布的一组点，构成该 token 的「编码纤维」$\mathcal F_v$——token 内的连续语义变异（如「红」的深浅、明暗）体现为纤维内的连续自由度。解码方向：§4.2(a) 的线性读出头用超平面划分把 $Z$ 切成 $|V|$ 个凸区域 $\mathcal R_v$，$g(z)=\arg\max_v(w_v^\top z+b_v)$ 把连续 $Z$ 判回离散 token。两者合起来给出「离散符号 ↔ 连续概念区间」的完整结构：$\mathcal R_v$ 是 token 的连续概念区间，$\mathcal F_v$ 是它对应的连续 $Z$ 原像，logits 差距度量边界处的「模糊区」。
+
 <a id="math-L476"></a>
 <a id="sec-2.2.2"></a>
 #### 2.2.2 预测目标与余弦损失
@@ -272,6 +267,7 @@ $$\hat z = P_\phi(c),$$
 $$\mathcal{L}_{\text{JEPA}} = \mathbb{E}_{x}\left[\, 1 - \cos\!\bigl(\hat z,\; z_y\bigr)\,\right],$$
 
 即 [losses.py](file:///home/simon-ma/JEPA/training/losses.py) 的 `cosine_loss`。最小化该式等价于把预测方向对齐到目标表示方向。
+
 <a id="math-L492"></a>
 <a id="sec-2.2.3"></a>
 #### 2.2.3 EMA 目标更新
@@ -281,6 +277,7 @@ $$\mathcal{L}_{\text{JEPA}} = \mathbb{E}_{x}\left[\, 1 - \cos\!\bigl(\hat z,\; z
 $$\xi \leftarrow \mu\,\xi + (1-\mu)\,\theta, \qquad \mu = 0.99.$$
 
 **为什么 EMA + stop-gradient 是必需的**：若没有 stop-gradient，平凡解 $E_\theta(x) \equiv \text{const}$、$P_\phi(c) \equiv \text{const}$ 可使余弦损失直接为 0，出现**表征塌缩**。stop-gradient 切断了这条捷径：目标 $z_y$ 只能缓慢地经 EMA 移动，在线网络必须去预测一个"缓慢漂移但非平凡"的目标。
+
 <a id="math-L500"></a>
 <a id="sec-2.2.4"></a>
 #### 2.2.4 防塌缩的两道附加约束（源码中的关键设计）
@@ -322,6 +319,7 @@ $$\mathcal{L}_1^{\mathrm{current}} = \mathcal{L}_{\text{JEPA}} + \mathcal{L}_{\t
 > **当前公式口径（2026-12-04）**：token `var/cov`、`align_gauss/align_cov/align_ema_var` 与 `token_rank` 已从总损失删除；`align_gauss/align_cov` 等仍可作为诊断标量计算。上式不再把它们写成现存损失，也不把谱势的“理想零集等价”当作当前 $n-1+\varepsilon I$ 实现的严格证明。权重省略或记为 $\mathcal L_{\cdot}$ 的其余项以 [config.py](file:///home/simon-ma/JEPA/model/config.py) 与 [losses.py](file:///home/simon-ma/JEPA/training/losses.py) 的实际组装为准；下文历史公式保留用于推导追溯。
 
 其中图像/文本各自有 JEPA 余弦损失与自重建（图像 MSE、文本交叉熵）；$\mathcal{L}_{\text{cross}}$ 是跨模态硬对齐双向重建；$\mathcal{L}_{\text{align}}$ 是图像/文本 `[CLS]` 的软对齐，权重带 warmup 因子；$\mathcal{L}_{\text{align-spectral}}$ 与 $\mathcal{L}_{\text{token-spectral}}$ 分别作用于对齐投影和 backbone token 空间；$\mathcal{L}_{\text{esc}}$ 是保留的方差 hinge onset 放大器；$\mathcal{L}_{\text{align-higher}}$ 是边际高阶矩项；$\mathcal L_{\text{uniformity}}/\mathcal L_{\text{readout-unif}}$ 是 Gram/方向均匀性；$\mathcal{L}_{\text{gram-anchor}}$ 与 $\mathcal{L}_{\text{cls-readout}}$ 分别为 Gram 锚和冻结锚点读出锚定。当前默认值以代码为准：`cross_weight=0.5`、`align_weight=0.1`、`escape_loss_weight=0.5`、`spectral_weight=0.3`、`token_spectral_weight=0.3`、`higher_order_weight=0.1`、`gram_anchor_weight=0.1`、`cls_readout_weight=0.3`；`var_weight/cov_weight/align_gauss_weight/align_cov_weight/align_ema_weight/token_rank_weight` 等字段已移除，不能再按旧公式调用。历史 gauss/cov 推导见 §2.2.4、§2.2.8 和 §2.2.10.7。量化仍只发生在 token 读出层，$Z$ 保持连续（§2.6）。
+
 <a id="math-L587"></a>
 <a id="sec-2.2.7"></a>
 #### 2.2.7 前端翻译层设计与潜空间维度 $d$ 的跨规模选型
@@ -403,6 +401,7 @@ class LLaDATokenizer:
 **词表扩展对比例的影响**：$d:d_{\text{hidden}}=1:4$ 的比例与 $|V|$ 大小无关（只要 $|V|\gg d$）。词表从字符级（合成语料）→ 12.6 万的实际影响只有两处：(i) embedding 层参数量 $|V|\times d_{\text{hidden}}$（7B 档约 $12.6\text{万}\times4096\approx5.2\text{亿}$，占 ~7.4%，需计入参数量预算或对 embedding 层单独处理）；(ii) 拉回度量秩上界从字符级放宽到 $\min(|V|,d)=d$，方案 (a)/(c) 不再受词表约束。
 
 **结论（3B–7B）**：主干 $d_{\text{hidden}}=3072$（3B）/ $4096$（7B），潜空间 $d=768$（3B）/ $1024$（7B），即 $r=4$ 等比例缩放（冲生成，与 [config.py](file:///home/simon-ma/JEPA/model/config.py) `PRESETS` 一致），词表用 LLaDA 现成 tokenizer（内置 mask id）。潜空间 $d$ 的最终值仍须按 §2.2.6 的实验判据实测（$I(Z;Y)$ 饱和点 + $\widehat{\mathrm{Var}}(Z\mid T)$），比例 $r$ 可在 $[4,16]$ 内据实调整（纯表征阶段可回到 $r=8$）。
+
 <a id="math-L667"></a>
 <a id="sec-2.2.8"></a>
 #### 2.2.8 防塌缩机制整合（三层总表 + 缺口与改进方向）
@@ -440,6 +439,7 @@ class LLaDATokenizer:
 3. **BYOL 对齐头的 collapse-free 化（本次已做）。** 原 `BYOLHead` 用 LayerNorm 替代原文 BatchNorm（小 batch 更稳），却失去了 BN 的隐式反塌缩，靠 `align_var/align_cov/cls_readout` 补。现已**默认切 dinov3**（`DINOHead`：教师 EMA + centering + 锐化，centering 天然抑制教师输出塌缩，Lean: `centered_constant_is_zero`），并叠加 Gram-anchoring（锚定 dense 特征 Gram 到冻结 f₀）与高斯分布正则（(b′)，替换 relu 单边下界）。
 
 **监控判据（早发现塌缩）。** 训练中应持续观测以下诊断量（[losses.py](file:///home/simon-ma/JEPA/training/losses.py) 的 `stats` 已输出部分）：`z_std_img/txt`（每维跨样本标准差，趋 0 = 维度塌缩）、`cross_cos_sim`（配对余弦趋 1 且方差趋 0 = 全体表征坍为一点）、`align_var/align_cov`（对齐空间健康度）、`keep_ratio_img/txt`（ρ 是否空转）、以及 [train.py](file:///home/simon-ma/JEPA/training/train.py) 的 `grad_norm`（某分支梯度为 0 是塌缩前兆）。**〔设计断言〕** 塌缩的「预警阈值」（如 `z_std < 10^{-2}` 持续 $w$ 步）尚未形式化，依赖实测。
+
 <a id="math-L703"></a>
 ##### 防塌缩机制的冗余性分析（Lean 已验证，可据此简化）
 
@@ -552,6 +552,7 @@ $$C=I \iff \bigl(\mathcal L_{\mathrm{gauss}}=0\;\wedge\;\mathcal L_{\mathrm{cov}
 > | 冻结参考集 frozenref | tiny：I2 σ→0.005 | 参考集自身取自 fresh-init 塌缩态，拉当前表征向塌缩 | ❌ 死路（项目 10） |
 >
 > 当前仍有效的逃逸通道：`escape_loss`（方差 hinge relu(τ−σ)，已取代 align_var；τ=1.0 时 σ<1 梯度恒 −1，`varPenalty_deriv_at_collapse`）、`readout_unif`/`uniformity`（两点严格下降，`twoPointUnif_strictly_decreasing_in_spread`）、`cls_readout`/`gram_anchor`（冻结锚）。下一验证方向是**命题 A attn-pool 读出（§2.2.8.1.2）+ 命题 D 逃逸前移（§2.2.8.1.4）**的组合——针对实测根因「mean-pool 把 token 跨样本方差稀释到读出 σ≈0.005，逃逸损失无信号可作用」（见 §2.2.8.1.4 命题 D 的协同说明与 3b baseline `jepa_scratch_pairalign` 的实测）。
+
 <a id="math-L815"></a>
 ##### 反塌缩逃逸损失：onset-gated hinge（G'(0)≠0 + 健康点零贡献）
 
@@ -587,6 +588,202 @@ $$\mathcal{L}_{\mathrm{esc}}=w_{\mathrm{esc}}\cdot\lambda(t)\cdot\frac{1}{d}\sum
 - vs **VICReg var**（relu(1−σ)）：G'(0) 同为 $-1$，全局权重受限（1560× 陷阱）。旧 `align_var` 即 relu(1−σ) 的 τ=1.0 特例，**已统一为本项**；$\mathcal{L}_{\mathrm{esc}}$ 通过 τ 阈值 + onset 门控获得「健康点惰性」与可配阈值，是旧固定 hinge 的严格推广。
 - vs **对数排斥 $-\log\sigma$ / log-barrier**：$\sigma\to 0$ 梯度无界，但奇异、无自然零点（需偏移才在 $\sigma=\tau$ 归零）、数值更差。relu hinge 有界、零点自然、更稳定且 GPU 友善 ⇒ 选 relu。
 - vs **uniformity / `readout_unif`**（已实现，G' 处处非零）：作用在归一化方向（尺度不变），不拉幅度 $\sigma$；$\mathcal{L}_{\mathrm{esc}}$ 锚定逐维幅度。互补，不冲突。
+
+<a id="math-L850"></a>
+<a id="sec-2.2.8.1"></a>
+##### 2.2.8.1 编码器初始化退化的数学诊断（B″，Lean 验证）
+
+fix8（`align_weight` warmup）已被 3B 真机证伪：即使 `align_w≈0.02`，`align_gauss` 仍钉 ~0.99、`align_std` 卡 0.02–0.04，`cross_cos_sim` 与 `z_std_img` 反而退化。这排除了「对齐梯度过强锁死塌缩」的假说，指向**编码器初始化即退化**：两个不同随机输入在**未训练**时的 CLS / patch 余弦已高达 0.83–0.94。本节给出该退化的数学推导；全部命题已在 `lean-math/LeanMath/AntiCollapse/SecondOrder/InitCollapse.lean` 形式化验证（无 sorry、无新增公理，整项目 `lake build` 通过、0 错误），并据此评估修复方案与简化 $Z$ 前结构的路径。
+
+**记号**（沿用 §0 / §2.2.7）：图像前端 `patch_embed = Conv2d(stride=patch_size)` 输出 token 序列 $P_i\in\mathbb{R}^{L\times d_h}$（$L$ = patch 数，$d_h$ = 主干 hidden 维，见 §2.2.7），均值池化 $\bar p_i=\frac1L\sum_{l=1}^L P_{i,l}\in\mathbb{R}^{d_h}$；主干为 32 层 hybrid（2 层 self-attention + 30 层因果 SSM）；全局读出为位置 0 的 `<[BOS_never_used_51bce0c785ca2f68081bfa7d91973934]>` 向量经线性头 $h:d_h\to d$ 得 $z^{\text{cls}}_i\in\mathbb{R}^d$（§2.2.4(d)、§3.4）。
+
+**主引理（余弦下界，统一塌缩原理）。** 对任意非零 $u,v$，
+
+$$\cos(u,v)=\frac{\|u\|^2+\|v\|^2-\|u-v\|^2}{2\|u\|\|v\|},\qquad \cos(u,v)\;\ge\;1-\frac{\|u-v\|^2}{2\|u\|\|v\|}.$$
+
+（Lean：`InitCollapse.cosine_law`、`InitCollapse.cosine_lower_bound`，由实内积恒等式 `real_inner_sub_sub_self` 推出。）**推论**：任何使 $\|u\|,\|v\|$ 变大、却保持 $\|u-v\|$ 有界的机制，都把余弦推向 $1$（塌缩）。下面三条根因都是这条主引理的特例。
+
+**根因 1：`patch_embed` 非零 bias 的共模 inflation。** Conv2d 带默认非零 bias $b\in\mathbb{R}^{d_h}$，加到每个 patch 的每个位置上：
+
+$$P_{i,l}=W\,x_{i,l}+b\quad\Longrightarrow\quad \bar p_i=\underbrace{W\bar x_i}_{=:\,a_i}+\underbrace{b}_{=:\,c},$$
+
+即 $\bar p_i=a_i+c$，其中 $c$ 是**输入无关的常数**。于是：
+- 配对差分 $\bar p_i-\bar p_j=a_i-a_j$ **与 $c$ 无关**（Lean：`InitCollapse.bias_preserves_differences`）——故基于差分/协方差的正则（$\mathcal{L}_{\text{var}}$、$\mathcal{L}_{\text{cov}}$、$\mathcal{L}_{\text{gauss}}$、uniformity，§2.2.4(b)(b′)(c)）在代数上**不感知** $c$：它们作用在居中量上，bias 被居中精确消去。
+- 但范数 $\|\bar p_i\|\to\|c\|$ 当 $\|c\|$ 主导时（Lean：`InitCollapse.bias_inflates_cosine`，定量下界 $\cos(\bar p_i,\bar p_j)\ge 1-\frac{\|a_i-a_j\|^2}{2(\|c\|-\|a_i\|)(\|c\|-\|a_j\|)}\to 1$）。即常数偏置 provably 把不同输入的余弦推向 $1$，**与信号 $a_i$ 无关**；取 $c=0$ 时退化为 $\cos(a_i,a_j)$，暴露信号真实余弦。
+
+> **为什么反塌缩正则没拦住**：var/cov/gauss 对 bias 不敏感（差分消去），所以无法对「起步即塌缩」提供逃逸梯度——起步时所有样本共享 $c$，居中后差分主要来自噪声，正则只看到噪声。与此同时 $\mathcal{L}_{\text{align}}$（DINO 软对齐，§3.4）用的是**原始余弦**（不居中），直接吃到 bias inflation 给出的 $\cos\approx1$，且其梯度范数是 `align_var` 的 ~1560×（fix7 实测）。warmup（fix8）关掉 `align` 后 `align_std` 仍不升——因为起步表征已塌缩，没有信号可被铺开。**这证明 init 退化是硬伤：修损失权重 / warmup 无效，必须修编码器初始化。**
+
+实测佐证（3B，未训练，两个不同随机输入）：patch mean-pool $\cos=0.83$；零化 `patch_embed` bias 后骤降至 $-0.08$（健康）。⟹ **B″-1：`patch_embed` 设 `bias=False`** 直接移除根因 1，单因子、零额外算力（GPU 友善），必要。文本前端是 `nn.Embedding`（无共享加性 bias，实测文本 CLS $\cos=0.48$ 健康），不需改动。
+
+**根因 2：深层残差的激活范数爆炸。** 主干第 $l$ 块为残差形式 $h^{(l+1)}=h^{(l)}+\Delta_l(h^{(l)})$。由三角不等式逐层累加（Lean：`InitCollapse.residual_norm_growth`），
+
+$$\|h^{(L)}\|\le \|h^{(0)}\|+\sum_{l=0}^{L-1}\|\Delta_l(h^{(l)})\|.$$
+
+实测 3B 中 $|h^{(0)}|\approx1.6$ 而末层 $|h^{(32)}|\approx188$（118×），范数随深度近似线性增长，而配对差分 $\|h^{(L)}_i-h^{(L)}_j\|$ 有界。由主引理的定量推论（Lean：`InitCollapse.bounded_diff_large_norm_collapse`：若 $\|u-v\|\le D$ 且 $\|u\|,\|v\|\ge M$，则 $\cos\ge 1-D^2/(2M^2)$），$M$ 随深度增长而 $D$ 不增长 ⟹ 余弦被压向 $1$。**这解释了为何 bias 置零后 patch token 本身健康（$\cos=-0.08$），过完 32 层主干后 token mean-pool 仍回升到 0.94**：范数爆炸重新制造了共模。⟹ **B″-2：激活范数有界化**（DeepNorm 式残差增益缩放 / 适当初始化）是必要的第二修复。
+
+> **为什么朴素残差增益缩放不是解**：把 `SelfAttention.out` 与 MLP 末层线性的初始化缩到 $\sigma=0.02/\sqrt{2L}$，实测 token mean-pool $\cos$ 从 0.94 降到 0.87（好转），但 **CLS 从 0.89 升到 0.99（冻死）、文本从 0.34 升到 0.87（冻死）**。数学原因：CLS 位置的输入 `cls_token + pos_embed[0]` 本身就是输入无关的（两图在该位置 $\cos=1.000$，进入任何 transformer 块之前）；缩小残差扰动 = 缩小唯一能注入输入信息的项 = 把 CLS 冻结在输入无关初值。文本侧同理。⟹ **任何范数有界化都必须保留 readout 对输入依赖扰动的访问**——要么给 readout 更多 attention 层，要么让 readout 来自自始至终携带输入信息的 token（见下去 CLS）。
+
+**根因 3（结构性/经验性）：CLS 信息饥饿。** 混合主干只有 2 层 attention，其余 30 层是因果 SSM（`associative_scan` 前缀扫描，位置 0 的输出只依赖位置 0 的输入）。因此 `<[BOS_never_used_51bce0c785ca2f68081bfa7d91973934]>` 只在 2 层 attention 中收到其他 token 的信息，SSM 段不刷新它。逐层追踪确认：CLS $\cos$ 在加 `cls+pos` 后即 $1.000$，过 2 层 attn 降到 ~0.91，随后 30 层 SSM 几乎不动（钉 0.90–0.93）。这是根因 2 的「差分有界」前提在 CLS 上格外强的原因：CLS 的输入依赖分量本就稀薄。
+
+**方案评估与简化 $Z$ 前结构的路径。**
+
+| 方案 | 针对根因 | 数学合理性 | GPU 友善性 | 结论 |
+|---|---|---|---|---|
+| **B″-1** `patch_embed bias=False` | ① | `bias_inflates_cosine` 证置零暴露真实余弦；`bias_preserves_differences` 证对 var/cov/gauss 安全（不改变正则零集） | 零成本（去掉一个 bias 参数与一次加性广播） | ✅ 必要，推荐先做 |
+| **B″-2** 激活范数有界化 | ② | `residual_norm_growth` + `bounded_diff_large_norm_collapse` 证爆炸→塌缩；但朴素缩放破坏 ③ 的 readout（实测冻死 CLS/文本） | per-layer 常数缩放，O(1) 额外乘加 | ⚠️ 必要，但须 readout-aware |
+| **去 CLS，token 池化读出** | ③（并使 B″-2 安全） | 见下 | 少一个可学习参数；mean-pool O(L·d)，无新算子 | 🟡 推荐（可选，用户提出） |
+| 保留 CLS + 增 attn 层数 | ③ | 给 CLS 更多输入信息通道，但需改主干深度/比例 | 改主干结构，算力/内存上升 | ❌ 不推荐（不如去 CLS 简洁） |
+
+**去 CLS 的数学评估（用户提出的简化方向）。** 把全局读出向量从「位置 0 的可学习 `cls_token`」改为 token 序列的池化 $\bar z_i=\frac1L\sum_l z_{i,l}$（默认 mean-pool；可学习 attention-pool 作为可选配置）：
+
+1. **消除根因 3**：池化向量是 token 的函数，而 token 从第 0 层起就携带输入信息（patch 嵌入，无输入无关 cls 参数），$\bar z_i$ 的输入依赖分量不再受「仅 2 层 attn」瓶颈限制。
+2. **使 B″-2 安全**：朴素残差增益缩放之所以冻死 CLS，是因为 CLS 的输入是输入无关的；换成池化后，readout 本身就是输入依赖 token 的平均，缩放残差只抑制共模爆炸、不会把 readout 冻在输入无关值上（token 始终带输入）。
+3. **简化 $Z$ 前结构**：移除 `cls_token` 参数，前向少一次 `cat` 与一个位置，主干输入序列就是纯 token（与文本 `nn.Embedding` 序列同构，去掉图文前端的不对称特例）。
+4. **契约兼容性**（AGENTS.md 核对）：
+   - **$Z$ 全程连续（§2.6）**：mean-pool 是线性连续映射 ✅，不引入量化瓶颈；
+   - **下游只需 $[B,d]$**：[jepa.py](file:///home/simon-ma/JEPA/model/jepa.py) 的 `embed`/`cls_readout`、[losses.py](file:///home/simon-ma/JEPA/training/losses.py) 的对齐与反塌缩统计、[metrics.py](file:///home/simon-ma/JEPA/evaluation/metrics.py) 的检索，都只消费一个 $[B,d]$ 全局向量，**形状契约不变**——只需把「CLS 向量」语义改为「池化读出向量」（命名可从 `img_cls`/`cls_readout` 调整为 `img_pool`/`pool_readout`，或保留名字、更新注释，取最小改动）；
+   - **§2.2.4(d) 锚定**：$\mathcal{L}_{\text{cls-readout}}$ 本就锚定到冻结 $f_0$ 的**池化** token（`pool(Z_{f_0})`），readout 改池化后与锚点定义天然一致，**损失公式不变**；
+   - **§3.4 软对齐**：$\mathcal{L}_{\text{align}}$ 对齐两个 $[B,d]$ 向量，不关心其来自 CLS 还是池化，**公式不变**。
+5. **经验验证项**：B″-1（bias 置零）后比较 mean-pool $\cos$ 与 CLS $\cos$——带 bias 时 mean-pool 0.95 略差于 CLS 0.93，但 bias 移除后共模消失，池化 $\cos$ 预期转为健康的信号余弦，可能反超 CLS，需实测确认。
+
+**与既有命题的一致性**：不改 §2.6（$Z$ 连续）、§3.7.3（算子谱夹层）、§2.2.4 任何损失公式。B″-1 是**初始化**改动（对应 §2.2.7(a) 前端 `patch_embed`，落地时在该处补注「`bias=False` 避免共模塌缩，详见 §2.2.8.1」）；去 CLS 是**读出方式**改动（对应 §2.2.4(d) / §2.2.7，落地时更新命名，数学上仍是「一个 $[B,d]$ 全局向量参与对齐/锚定/检索」，公式形式不变）。两者均与规模三档规则（AGENTS.md）兼容：tiny/small/3b 同构生效，不引入仅 GPU 可用的组件，CPU 冒烟路径不变。
+
+**推荐执行顺序**（单因子、可回滚、GPU 友善）：先 **B″-1**（`patch_embed bias=False`，仅改 1 行初始化）→ 本地 CPU 冒烟确认 patch 余弦下降、不崩 → 远程 3B 起训观察 warmup 期 `align_std`/`align_gauss`/`z_std`。若 token 仍塌缩，叠加 **去 CLS + readout-aware 范数有界（B″-2）**。全程保留 fix6/fix7/fix8 既有改动（有效 batch 池化、score 头初始化、`escape_loss_weight=0.5`、align warmup）。
+
+<a id="math-L909"></a>
+<a id="sec-2.2.8.1.1"></a>
+###### 2.2.8.1.1 B″-2 落地：fix9 单因子证据 + 去 CLS + readout 范数有界化
+
+**fix9（B″-1 单因子）在 3B 真机被证伪：根因 ① 被 ②③ 主导。** fix9 与 fix8 同 seed=42（同 batch 顺序）、其余超参完全一致，仅 `patch_embed` 去掉 bias（参数量 9926.02M vs fix8 9926.03M，差 −3072）。matched-step 对比至 step 130，所有塌缩指标在 batch 噪声内不可区分：
+
+| 步 | 指标 | fix8 | fix9 |
+|---|---|---|---|
+| 20 | align_gauss / align_std / z_std | 0.9978 / 0.0098 / 0.0859 | 0.999 / 0.0098 / 0.0859 |
+| 85 | align_gauss / align_std | 0.9863 / 0.0486 | 0.9871 / 0.0449 |
+| 110–130 窗 | align_std / align_gauss / z_std / align_var | 0.0398 / 0.9930 / 0.0861 / 0.9624 | 0.0387 / 0.9931 / 0.0839 / 0.9632 |
+
+monitor 在 step 48/60/83/95/107/119 持续报 `WARN_INIT_DEGENERATE`（std<0.05 且 gauss>0.99）。**结论**：B″-1 已在本地（patch mean-pool cos 0.83→−0.08）与 Lean（`bias_inflates_cosine`）层面消除根因 ①，但 3B 下根因 ②（32 层残差范数爆炸，末层 $\|h\|\approx188$）与 ③（CLS 信息饥饿）占主导，起步表征仍塌缩——与本节预测完全一致。故推进 B″-2。
+
+**B″-2 设计（已落地 [encoder.py](file:///home/simon-ma/JEPA/model/encoder.py)，三档同构）：**
+
+1. **去 CLS，token 均值池化读出**（消根因 ③，并使 ② 的缩放安全）：`ImageEncoder`/`TextEncoder` 移除 `cls_token` 参数；`pos_embed` 形状从 `(1, n_patches+1, hidden)`→`(1, n_patches, hidden)`（文本 `(1, max_len+1, hidden)`→`(1, max_len, hidden)`）；前向 $h=\mathrm{head}(\mathrm{encoder}(tokens+pos\_embed))$，$\mathrm{readout}=\mathrm{F.normalize}(h.\mathrm{mean}(1),\mathrm{dim}=-1)$。文本侧 `pad_id` 给定时做 pad 感知池化（排除 pad token），未给时退化为全序列均值。同一 pad 感知原则延伸到 $\bar M$ 观察：文本 token 空间（`observe("text","token")`）与 h 空间（`PsiLayer.infer_h` 的池化）均排除 pad 位、仅内容 token 进入矩估计，避免短文本大量 pad 用同一 `pad_id` 的同质表征稀释方差/协方差、制造虚假健康信号掩盖真实塌缩（与 mask_token 噪声同构）；`align`/`pooled` 空间本就由 pad 感知的 readout/pooled 提供，图像无 pad 不适用。`RhoCompressor` 的 `keep[:,0]=True` 不再是「CLS sink」而是「首 token 保底」，语义弱化但不破坏（仍防全丢退化）。
+2. **残差增益缩放**（治根因 ②）：新增 `_rescale_residual(linear, scale)`（`nn.init.normal_(weight, std=scale)` + 置零 bias），作用于 `TransformerBlock` 的 `attn.out` 与 MLP 末层；`SSMBlock` 只缩放 MLP 末层（扫描分支增益已由谱夹层 $a\in(\delta,1-\gamma)$ 控制，§3.7.3）。`build_backbone` 由 depth 自动算 $\sigma=0.02/\sqrt{2\max(L,1)}$：tiny（L=2）→0.01，3b（L=32）→0.0025，越深缩得越狠，零额外算子、CPU/GPU 通用。
+3. **readout L2 归一化**（两模态都做）：把进入对齐投影头 `embed` 的向量范数钉在 1，直接控制主余弦下界中的 $M$ 项（本节主引理）；`align_var`/`align_gauss`/`align_std` 统计作用于未归一化的 `model.embed(readout)$，readout 范数有界即投影输入有界。
+
+**契约一致性核对（AGENTS.md）：**
+- **$Z$ 全程连续（§2.6）**：mean-pool 是线性连续映射，`F.normalize` 在非零处光滑（初始化下 $h$ 均值非零），不引入量化瓶颈 ✅；
+- **损失公式不变**：§2.2.4(d) 锚点 $\mathcal{L}_{\text{cls-readout}}$ 本就锚到冻结 $f_0$ 的**池化** token（`pool_img_anchor = img_anchor.mean(1)`，[losses.py L380](file:///home/simon-ma/JEPA/training/losses.py)），readout 改池化后两侧同构，公式不动；§3.4 软对齐对齐两个 $[B,d]$ 向量、不关心其来源，公式不动；
+- **下游 $[B,d]$ 契约不变**：[jepa.py](file:///home/simon-ma/JEPA/model/jepa.py) `embed`/`cls_readout`、[losses.py](file:///home/simon-ma/JEPA/training/losses.py) 对齐与反塌缩统计、[metrics.py](file:///home/simon-ma/JEPA/evaluation/metrics.py) 检索均只消费一个 $[B,d]$ 全局向量，形状不变（仅语义从「CLS 向量」改为「池化读出向量」，变量名暂留 `img_cls`/`cls_readout` 以最小化改动，注释已更新）；
+- **三档可扩展**：tiny/small/3b 走同一 `build_backbone` + 同一前向，$\sigma$ 由 depth 自动伸缩，无仅 GPU 可用组件，CPU 冒烟路径不变 ✅。
+
+**fix10 实测结果（B″-2 生效，warmup 逃逸达成）。** fix10 镜像 fix9 超参（3B，batch=2，grad-accum=3，seed=42），仅叠加 B″-2；参数量 9925.99M（fix9 9926.02M，仅少 CLS 参数，单因子对照）。matched-step 读取 TB 事件（`/root/tf-logs/jepa_fix{9,10}`）：
+
+| 步 | align_std (fix9/fix10) | align_gauss (fix9/fix10) | z_std (fix9/fix10) | align_unif (fix9/fix10) |
+|---|---|---|---|---|
+| 20 | 0.0098 / **0.0530** | 0.9990 / **0.9876** | 0.0859 / 0.1108 | −0.02 / **−0.28** |
+| 40 | 0.0104 / 0.0359 | 0.9972 / 0.9904 | 0.0623 / 0.0786 | −0.08 / **−0.36** |
+| 60 | 0.0200 / **0.0693** | 0.9961 / **0.9860** | 0.0859 / 0.1118 | −0.13 / **−0.76** |
+| 80 | 0.0255 / 0.0547 | 0.9975 / 0.9884 | 0.0649 / 0.0776 | −0.11 / **−1.25** |
+| 100 | 0.0388 / **0.0737** | 0.9911 / **0.9848** | 0.0933 / 0.0952 | −0.30 / **−1.67** |
+| 120 | 0.0476 / 0.0396 | 0.9943 / 0.9917 | 0.0957 / **0.1289** | −0.39 / **−1.16** |
+
+（`align_unif` 为 Wang-Isola 均匀性，越负越好；**粗体** = fix10 更健康。）
+
+**判读**：
+- fix10 在 warmup 全程（`align_w`<0.05，step≤125）的 `align_std` 持续高于 fix9（多数步 1.5–5×），`align_gauss` 持续更低（更靠近 $\mathcal N(0,I)$），`z_std` 更大；monitor 连续在 step 52/64/88/100/124 触发 `GOOD_WARMUP_SPREAD`（std>0.06），而 fix9 全程只触发 `WARN_INIT_DEGENERATE`、从未 GOOD。
+- fix10 呈**振荡逃逸**：在 step 40 与 112 短暂回落到 fix9 的塌缩水平（std≈0.036, gauss≈0.99），但每次都被反塌缩梯度拉回并创新高（step 124 std=0.0869，全程最高）；fix9 落入该水平后永久钉死、无法回升。这正是 B″-2 设计预期：去 CLS 使 readout 输入依赖 + readout L2 范数有界 + 残差增益缩放，让反塌缩正则（var/cov/gauss/uniformity）终于获得有效逃逸梯度，不再被「起步即塌缩、无信号可铺」锁死。
+- `align_unif` 单调趋负（−0.28→−1.77），证明表征在持续铺开而非塌缩，是比单步 std 更稳健的逃逸证据。
+
+**结论**：B″-1（`bias=False`）消除根因 ① 但在 3B 被 ②③ 主导（fix9≡fix8）；叠加 B″-2（去 CLS + mean-pool L2 readout + 残差增益缩放 $\sigma=0.02/\sqrt{2L}$）后，warmup 逃逸达成。**B″-2 验证通过。** 下一步观察 align_warmup（step→500，`align_w` 0→0.1）介入后逃逸是否维持；若维持则表征塌缩问题解决，可推进规模化训练。fix8/fix9/fix10 TB 事件均保留在 `/root/tf-logs/jepa_fix{8,9,10}`。
+
+<a id="math-L953"></a>
+<a id="sec-2.2.8.1.2"></a>
+###### 2.2.8.1.2 从 mean-pool 到注意力池化：读出方差保持（命题 A，Lean 验证）
+
+**问题**：fix10（3B，B=32 实测前向）中 token 表征 $z$ 仍有跨样本方差（$\sigma_{z,\text{img}}\approx0.125$、$\sigma_{z,\text{txt}}\approx0.087$），但 `F.normalize(z.mean(dim=1))` 读出后塌缩到 $\sigma\approx0.005$；算子层 `infer_h(z)=h_{\text{proj}}(z.\mathrm{mean}(1))$ 继承了这个塌缩（$\sigma_{h,\text{txt}}\approx0.0012$，$h$ 已接近常数 → 防线 4 的 $\mathcal L_{\psi\text{-}h\text{-}\mathrm{var}}$ 几乎没有可逃逸的信号）。所有权重矩阵均满秩、条件数良好（排除「投影瓶颈」），故根因是 **mean-pooling 在位置维上的信息稀释**：把「少数位置上的跨样本差异」平均掉了。
+
+**数学设定**：固定单位方向 $u\in\mathbb R^d$，令标量 $x_{b,l}=u^\top z_{b,l}$（$b\in[B]$ 为样本、$l\in[L]$ 为位置）。单纯形权重 $\alpha_l\ge0$、$\sum_l\alpha_l=1$ 下池化值 $\mathrm{pool}_b=\sum_l\alpha_l x_{b,l}$；记位置 $l$ 的跨样本方差 $v_l=\mathrm{Var}_b(x_{\cdot,l})$、位置间协方差 $C_{lm}=\mathrm{Cov}_b(x_{\cdot,l},x_{\cdot,m})$。全部命题已在 [`lean-math/LeanMath/AntiCollapse/ReadoutCollapse/AttentionPooling.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/ReadoutCollapse/AttentionPooling.lean) 形式化（有限 batch、纯 $\mathbb R$ 代数，不依赖测度论，与 `AntiCollapse/SecondOrder/AntiCollapse.lean` 风格一致；整项目 `lake build` 通过、无 `sorry`/`axiom`）。
+
+**定理 A1（方差分解，`poolVar_decomposition`）**：
+$$\mathrm{Var}_b(\mathrm{pool})=\sum_{l,m}\alpha_l\alpha_m\,C_{lm}.$$
+
+**定理 A2（位置不相关 → 仅对角，`poolVar_uncorrelated`）**：若 $C_{lm}=0\ (l\ne m)$，则 $\mathrm{Var}_b(\mathrm{pool})=\sum_l\alpha_l^2\,v_l$。
+
+**定理 A3（mean-pool 的值，`poolVar_mean`）**：$\alpha_l=1/L$ 时 $\mathrm{Var}_b(\mathrm{pool})=L^{-2}\sum_l v_l$。
+
+**定理 A4（注意力可达上界，`poolVar_le_max`）**：位置不相关时，任意单纯形 $\alpha$ 有 $\mathrm{Var}_b(\mathrm{pool})\le\max_l v_l$，且该上界可由把权重集中到最大方差位置达到（softmax 温度 $\tau\to0$ 的极限）。
+
+**定理 A5（mean-pool 仅达 $1/L$，`meanPool_le_over_L`）**：$\mathrm{Var}_b(\text{mean-pool})\le\tfrac1L\max_l v_l$。
+
+**定理 A6（单位置携带全部方差时稀释 $L^2$ 倍，`singlePos_dilution`）**：若仅位置 $k$ 有方差 $v>0$、其余位置方差为 0 且位置不相关，则 mean-pool 方差 $=v/L^2$，而注意力池化可达 $v$。
+
+**推论（方差稀释界）**：在位置不相关 regime 下，注意力池化相对 mean-pooling 至少保持 $\dfrac{\max_l v_l}{\frac1L\max_l v_l}=L$ 倍跨样本方差；当判别信号集中在少数位置时（A6 的最坏情形），差距扩大到 $L^2$ 倍。$L$ 越大（图像 patch 越多 / 文本越长），mean-pooling 的稀释越严重，注意力池化的收益越大。
+
+**为什么这直接修复读出塌缩**：mean-pool 读出的跨样本方差被 $1/L$（最坏 $1/L^2$）压制，即便 token $z$ 健康（$\sigma_z\approx0.1$），读出也只剩 $\sigma\approx\sigma_z/\sqrt L\approx0.005$（与实测吻合）。注意力池化把权重集中到「跨样本差异大」的位置，读出方差恢复到 $O(\sigma_z^2)$，`infer_h` 继承后 $h$ 不再是常数，防线 4 才获得非零逃逸信号。
+
+**契约一致性核对（AGENTS.md）**：
+- **$Z$ 全程连续（§2.6）**：注意力权重 $\alpha=\mathrm{softmax}(q^\top K/\sqrt d)$ 是输入的光滑（$C^\infty$）函数，池化是权重的线性组合，故读出映射光滑连续，不引入量化瓶颈 ✅；
+- **下游 $[B,d]$ 契约不变**：读出仍是一个 $[B,d]$ 全局向量，[jepa.py](file:///home/simon-ma/JEPA/model/jepa.py) `embed`/`infer_h`、[losses.py](file:///home/simon-ma/JEPA/training/losses.py) 对齐/反塌缩统计、[metrics.py](file:///home/simon-ma/JEPA/evaluation/metrics.py) 检索的形状契约不动，仅「池化权重从均匀 $1/L$ 改为学习到的 softmax 权重」；
+- **§2.2.4(d) 锚定 / §3.4 软对齐**：锚点 $\mathcal L_{\text{cls-readout}}$ 锚到冻结 $f_0$ 的池化 token，改 attn-pool 后锚点侧用相同池化（冻结权重取初始化）即可，损失公式不变；
+- **三档可扩展**：tiny/small/3B 走同一前向；实现上一个可学习 query（$1\times d$）+ `F.scaled_dot_product_attention`（SDPA），GPU 上自动走 FlashAttention / Memory-Efficient Attention（已被 [encoder.py](file:///home/simon-ma/JEPA/model/encoder.py) `SelfAttention` 使用），CPU 上 SDPA 有 math 回退，纯 CPU 冒烟路径不变 ✅，不引入仅 GPU 可用组件。
+
+**GPU 优化（验证过程中发现）**：注意力池化无需新写 attention 核——复用 `torch.nn.functional.scaled_dot_product_attention`：query 为可学习向量 $q\in\mathbb R^{1\times d}$（广播到 $[B,1,d]$），key/value 为 token 序列 $[B,L,d]$，输出 $[B,1,d]\to[B,d]$。SDPA 在 GPU 上自动选择 FlashAttention（cuDNN）或 memory-efficient kernel，长序列 $L$ 下显存/算力显著优于手写 $\mathrm{softmax}(QK^\top)V$；CPU 上退化为数学实现，tiny 冒烟可用。新增参数量仅 $d$（query），可忽略。
+
+> **与 B″-2 的关系**：B″-2 已把读出从 CLS 改为 mean-pool（消根因 ③），但 mean-pool 本身制造了本小节的位置维稀释。命题 A 是对 B″-2 读出方式的**升级**：mean-pool 是 attn-pool 在均匀权重下的特例，故 B″-2 的全部契约结论（$Z$ 连续、形状不变、锚点同构）继续成立；attn-pool 只是把权重从「固定均匀」放松为「数据依赖 softmax」，在保持契约的前提下恢复读出方差。
+
+<a id="math-L1015"></a>
+<a id="sec-2.2.8.1.4"></a>
+###### 2.2.8.1.4 修复可行性：逃逸损失前移 + token 有效秩正则（命题 D，Lean 验证）
+
+**（Lean 形式化：`AntiCollapse/ReadoutCollapse/EscapeLossFeasibility.lean`，命名空间 `EscapeLossFeasibility`，`import Mathlib` / `LeanMath.AntiCollapse` / `LeanMath.ReadoutRankCollapse`；`lake build` 通过、无 `sorry` / 无新增公理；与 §1.0 对照表一致。）**
+
+命题 C（§2.2.8.1.3）定位了根因：编码器输出跨样本变异为共模 / 秩 1 ⇒ 读出方向塌缩 + L2 归一化抹平幅度。据此有两条互补的修复路线，本小节证明它们在数学上**可行**——即在共模吸引子处能产生**非零、非退化**的逃逸梯度，且不破坏 $Z$ 连续性契约。
+
+**修复 1（首选，低风险）：把逃逸方差/协方差损失从归一化后的 readout 前移到归一化前的 pooled。**
+
+现行 `psi_h_var` / `align_var` 等逃逸项作用在归一化读出（`img_cls = F.normalize(pooled)`）上。命题 C 定理 4 已证：纯幅度共模下归一化读出跨样本方差 $=0$。本小节补一个严格正对照：
+
+- 记 $s = \sum_l \alpha_l c_l$，$p_b = \mathrm{pool}_b = s\, y_b$（命题 C 定理 1）。则 $\mathrm{Var}_b(p) = s^2 \mathrm{Var}(y)$（`poolVar_commonMode`）。
+- 若 $\mathrm{Var}(y) > 0$ 且 $s \ne 0$，则 $\mathrm{Var}(p) > 0$（定理 `poolVar_pos_of_commonMode`）——**归一化前** pooled 携带非零跨样本变异。
+- 同时 $\mathrm{Var}(\mathrm{normalize}(p)) = 0$（命题 C 定理 4，`normalizedPool_variance_zero`）——**归一化后** readout 变异为零。
+- 桥接引理 `variance_zero_iff_std_zero`（$\mathrm{Var}=0 \iff \sigma=0$）给出：归一化后方差惩罚 $\mathrm{varPenalty}(\sigma)$ 钉在塌缩值 $1$（`post_norm_escape_penalty_degenerate`），损失饱和、不携带方向信息；而归一化前 $\sigma > 0$，惩罚 $<1$ 且有非零梯度。
+
+主定理 `escape_loss_pre_norm_feasible` 把两侧并置：
+
+$$\big(\mathrm{Var}(p) > 0\big) \ \wedge\ \big(\mathrm{Var}(\mathrm{normalize}(p)) = 0\big).$$
+
+故把逃逸损失从 readout 前移到 pooled 是**恢复逃逸梯度的必要操作**。注意它只恢复**幅度**信号（$s^2\mathrm{Var}(y)$ 项），不恢复**方向秩**——须配合修复 2。梯度动力学 caveat 同 §2.2.8：gauss 惩罚 $(\sigma^2-1)^2$ 在 $\sigma\to0$ 时梯度 $\propto 4\sigma(\sigma^2-1)\to0$，故 pooled 上的主逃逸项应选方差 hinge（$\nabla=-1$，$\sigma<1$ 时恒活），gauss/cov 为辅，与现行 `align_var`+`align_gauss` 配对一致。
+
+**修复 2（治本，直接打根因）：对编码器输出的居中 token 施加样本有效秩正则（IPR）。**
+
+命题 C 定理 3 指出 attn 增益由位置增益离散度决定；根因是 $c_l$ 均匀 ⇒ token 跨样本为共模 ⇒ 样本 Gram 秩 1。显式惩罚样本 Gram 的谱集中度可直接打破该吸引子。
+
+设 $Z \in \mathbb{R}^{B\times Nd}$ 为 batch 居中的摊平编码器 token（$\sum_b Z_{b,:}=0$），样本 Gram $G = \tfrac1B Z Z^\top \succeq 0$，归一化谱 $p_i = \lambda_i / \mathrm{tr}(G)$（$\lambda_i\ge0$，$\sum_i p_i = 1$）。逆参与比
+
+$$\mathrm{IPR}(G) = \frac{\mathrm{tr}(G^2)}{\mathrm{tr}(G)^2} = \sum_i p_i^2.$$
+
+两条已证事实：
+
+1. **谱刻画（`ipr_one_iff_at_most_one_nonzero`）**：$p_i\ge0,\ \sum p_i=1 \Rightarrow \big(\sum p_i^2 = 1 \iff \forall i,\ p_i\in\{0,1\}\big)$。即 $\mathrm{IPR}=1 \iff$ 至多一个特征值非零 $\iff \mathrm{rank}(G)\le1$。下界（`ipr_lower_bound`，Cauchy-Schwarz）：$\sum p_i^2 \ge 1/B$，等号 $\iff$ 谱均匀（满秩 $B$）。故 $\mathrm{IPR}\in[1/B,1]$：$1$ = 秩 1 塌缩，$1/B$ = 各向同性满秩——最小化 IPR 严格推离秩 1。
+2. **共模 ⟹ IPR=1（`commonMode_gram_ipr_one`）**：居中共模 $v_{b,k}=(y_b-\bar y)c_k$（`centeredCommonMode`）⟹ Gram 分解为外积 $W_{ij}=\|c\|^2(y_i-\bar y)(y_j-\bar y)$（`commonMode_gram_factor`）⟹ $\mathrm{tr}(W^2)=\mathrm{tr}(W)^2$ ⟹ $\mathrm{IPR}=1$（非退化 batch $\|y-\bar y\|^2>0$、非平凡增益 $\|c\|^2>0$）。
+
+即**共模吸引子恰是 IPR 损失的全局最大值**，$\nabla\mathrm{IPR}$ 严格把编码器推离共模——直接打破命题 C 定理 3 的「$c_l$ 均匀」根因。IPR 是 $Z$ 的光滑有理函数（一次 $B\times B$ Gram + 两个迹，`sampleGram` / `ipr`），保 $Z$ 连续；GPU 代价 $O(B_{\mathrm{eff}}^2 Nd)$（$B_{\mathrm{eff}}$ 见下），比现行 $N^2$ Gram-anchor 项在大 $N$ 时更省；无新参数；tiny CPU 可跑（matmul + trace）。
+
+> **⚠️ 有效 batch 必要条件（Fix 2 实测失效根因，已 Lean 形式化）**：原实现以 per-microbatch $B$ 估计 IPR，显存受限下 $B=2$。但**两点 batch 居中恒为秩 1**：记居中 $z_c=[v;-v]$（`batchCentered_two_antisymm`），则样本 Gram 为外积 ⇒ $\mathrm{IPR}\equiv 1$（`centered_two_gram_ipr_one`），与数据真实秩无关——是常数、$\nabla\mathrm{IPR}=0$，故 Fix 2 在 $B=2$ 不提供任何逃逸信号。实测 TF `token_ipr_img` 钉在 $0.9996$ 正是此测量假象（$B=32$ 真值 $\mathrm{IPR}\approx0.20$，子采样曲线：$B{=}2\to1.00\pm0.00$、$B{=}3\to0.62$、$B{=}6\to0.37$、$B{=}32\to0.20$）。反之 $B_{\mathrm{eff}}\ge3$ 时 IPR 非退化（`ipr_three_centered_lt_one`：存在居中三点 $\mathrm{IPR}=5/8<1$）。
+> **修正（GPU 友善、无新参数、保 $Z$ 连续）**：与 align 路径 `_ac_buf_{i,t}` 同语义，给 `token_rank` 加 AC buffer —— 同一 grad_accum 窗口内先前 microbatch 的**摊平 token**（`detach`，不回传梯度）与当前 microbatch（带梯度）拼接，在 $B_{\mathrm{eff}}=\mathrm{grad\_accum}\cdot B$ 上估计 IPR；统计量跨样本共享、梯度只回传当前样本（与 BatchNorm 同语义）。缓冲由 `train.py` 每个 optimizer step `_reset_ac_buffer()` 清空；`grad_accum=1` 时缓冲恒空，退化为原行为（向后兼容）。显存仅存 $(\mathrm{grad\_accum}-1)$ 份 detach 摊平 token（3B 档 $N{=}4096,d{=}768,B{=}2,gs{=}3\Rightarrow\sim50\mathrm{MB}$，可忽略）。当前配置 $B{=}2,\mathrm{grad\_accum}{=}3\Rightarrow B_{\mathrm{eff}}{=}6$，IPR 从此可测、逃逸梯度存活。
+
+**两修复的协同**：修复 1 恢复逃逸梯度的"存在性"（让 escape 通道在吸引子处不死），修复 2 提供逃逸的"方向性"（把 token 推离秩 1 共模）。前者是后者生效的前提——若 escape 总梯度为零，任何方向正则都被 align 的 $50\times$ 压力淹没。
+
+**契约一致性核对（AGENTS.md）**：
+
+- $Z$ 连续（§2.6）：IPR 是连续有理函数，pooled 方差/协方差是连续函数 ⇒ 不引入语义量化瓶颈。✓
+- 下游 $[B,d]$ 读出契约不变：仅改损失，不改 `forward` 输出形状。✓
+- 三档可扩展：tiny CPU 冒烟可运行（无新模块、无 GPU-only 依赖）；mid/large 走 `torch.compile`/SDPA，IPR 的 $B\times B$ Gram 可熔入现有 fused 路径。✓
+- 配置驱动：新增权重默认 $0.0$（关闭）⇒ 旧 run 行为完全不变（向后兼容）。✓
+- dev 冒烟代码放 `dev/`，不混入生产模块。✓
+
+**验证顺序**：① tiny/CPU 冒烟确认新损失项进计算图、`total` 下降、无崩溃 → ② 3B 从 `jepa_attn_ab`（step-300，已塌缩）resume 施加修复，监控 readout 余弦相似度（目标：从 $\approx0.98$ 下降）、`pooled` 方差（目标：上升）、token IPR（目标：从 $\approx1$ 下降），对比 fix10 基线（`align_gauss`≈0.99、`align_std`≈0.05、`psi_h_var`≈1.94）且不撑爆 align。
+
 <a id="math-L1066"></a>
 <a id="sec-2.2.8.2"></a>
 ##### 2.2.8.2 `align_gauss` 钉死在 0.9x 的代数根因：梯度量级失衡与低位均衡锁死（Lean 验证）
@@ -627,11 +824,115 @@ $$L'(0)=\alpha\cdot A'(0)+\beta\cdot G'(0)=\alpha\cdot A'(0),$$
 形式化证明见 [`lean-math/LeanMath/AntiCollapse/SecondOrder/LowVarianceEquilibrium.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/LowVarianceEquilibrium.lean)，已由 `lake build`（Lean 4.36.0 + mathlib）编译通过、无 `sorry`/`axiom`。
 
 **落地状态**：路径 (b) 已实现为配置项 `align_normalize`（[model/config.py](file:///home/simon-ma/JEPA/model/config.py)，默认 `True`（.trae 1b 对照证明有益，findings.md §4.2a；3B 验证前曾保守关闭，现按 1b 证据翻为默认开），在 [training/losses.py `alignment_loss`](file:///home/simon-ma/JEPA/training/losses.py) 中对四个对齐张量（online/target × img/txt）进损失前做 `F.normalize`。关键解耦（**历史实现描述，2026-12-04**）：当时 `align_gauss`/`align_var` 作用在未归一化的 `model.embed` 原始输出上；这些损失现已从总损失删除，仅保留诊断计算。当前承担二阶约束的是 `align_spectral`，其统计同样来自未归一化输出；具体以 `losses.py` 为准。`byol`/`infonce` 的 cosine 已天然满足定理 4（归一化幂等无副作用），本项主要补齐 `dino`/`dinov3` 的缺口（softmax 对正缩放不不变 + `DINOHead.student` 无 final LayerNorm ⇒ 输出幅度自由）。已通过 tiny/CPU 冒烟（总损失下降、无 NaN/Inf、梯度正常回传、可 `--align-normalize 0` 退回旧行为对照）；3B 从头训练的效果验证见远程 run。该落地保持 $Z$ 全程连续（L2 归一化是连续映射，`eps` 兜底零向量）、三档同构（逐样本 $O(d)$，tiny/CPU 与 mid/large 一致）、不修改任何既有损失公式（仅新增一个可开关的归一化分支（默认开））。
+
+<a id="math-L1105"></a>
+<a id="sec-2.2.9"></a>
+#### 2.2.9 文献对比：JEPA 家族防塌缩机制与可吸收改进（2026-11 调研）
+
+> 本节对照 2022–2026 年 JEPA 家族与相关自监督方法的防塌缩机制，逐项标注本架构（§2.2.4 / §3.4 / §3.7.3）**已覆盖**与**缺口**，并给出可吸收的改进建议。每条建议都先对照本框架契约：是否保持 $Z$ 全程连续（§2.6，不引入语义量化瓶颈）、是否加强而非削弱反塌缩、对应哪条既有公式/命题。**结论先行**：本架构已吸收经典配方的绝大部分（EMA/stop-grad、I-JEPA 块掩码、VICReg 方差+协方差、高斯正则、DINO centering、DINOv3 Gram-anchoring、冻结锚点、跨模态掩码、PSCO 算子五道防线、PAC 课程），最大的前沿缺口是**只用到二阶统计（方差+协方差），未做全分布匹配**，以及**对"该保留什么信息"无显式约束（静态塌缩风险）**。
+
+<a id="math-L1109"></a>
+##### (A) JEPA 家族与相关方法的防塌缩机制对照
+
+| 方法 | 防塌缩核心 | 空间 | 本架构对应 | 状态 |
+|---|---|---|---|---|
+| JEPA 概念（LeCun 2022, OpenReview BZ5a1r-kVsf） | 非对称 x-/y-encoder 避免塌缩；预测在连续 latent | latent | §2.2 双编码器结构 | ✅ 已覆盖 |
+| I-JEPA（2301.08243, ICCV 2023） | EMA target + stop-grad + 单测 predictor + 多块语义 mask（防抄捷径）；L2 | latent | §2.2.3 式(31) EMA；§2.2.1 块掩码（Lean `block_interior_no_shortcut`） | ✅ 已覆盖 |
+| V-JEPA（2404.08471） | 同 I-JEPA，损失改 L1；可学习 mask token | latent | 同 I-JEPA（本架构用 cosine） | ✅ 已覆盖 |
+| V-JEPA 2（2506.09985） | 固定 EMA 系数（不再 ramp）+ 3D-RoPE；EMA target + L1 | latent | 本架构 EMA 固定 μ=0.99（同向）；RoPE 待接入 | ✅ 主体覆盖 |
+| MC-JEPA（2307.12698） | content/motion 解耦，防共享 encoder 互相污染 | latent | 本架构图文共享主干 + 薄接口（§2.8） | ✅ 同构覆盖 |
+| H-JEPA（2610.06805） | 每层独立 latent 空间，端到端 | 多层 latent | 本架构单 Z（§3.7.3 算子在 Z 内迭代，非多层） | ⚠️ 方向不同，不强求 |
+| C-JEPA（NeurIPS 2024） | I-JEPA + **显式 VICReg 方差/协方差**防整体塌缩 | latent | §2.2.4(b)(c) token Z + 对齐空间双施加 | ✅ 已覆盖（且更强） |
+| Human-JEPA（2608.21160） | dense target 锚定**冻结初始化**防 silent collapse；forecasting mask | latent | §2.2.4(d) 冻结锚点 f₀（Lean `frozen_anchor_stationary`） | ✅ 已覆盖（同源） |
+| SALT / Rethinking JEPA（2509.24317） | 先像素重建训 teacher → **完全冻结**，学生 JEPA 预测其 latent | latent | 本架构冻结 f₀ 是初始化副本（更省算力，等价锚定） | ✅ 已覆盖 |
+| LeJEPA / SIGReg（2511.08544） | **全分布匹配**：SIGReg 把 latent 推向各向同性高斯（特征函数/Epps-Pulley 随机投影检验），单超参、无 EMA/stop-grad | latent | 本架构只有二阶（方差+协方差+(σ²−1)²） | ❌ **缺口** |
+| LeWorldModel（2603.19312） | 预测损失 + SIGReg（λ=0.1, M=1024 投影）；端到端无启发式 | latent | 同上 | ❌ **缺口** |
+| UniJEPA（2608.07409, ICML 2026） | 球形高斯 χ² 正则（随机投影正态性检验），可证防塌缩、无 EMA | latent | 本架构 (b′) 只约束方差=1（二阶对角），非全分布 | ❌ **部分缺口** |
+| λ-JEPA / SACReg（2609.35288） | **全协方差 log-det 正则**下放到 backbone：½[‖μ‖²+tr(Σ)−log det(Σ+εI)−d]；证明 projector 高秩 ≠ backbone 高秩 | latent(backbone) | 本架构 var/cov 已下放到 backbone Z，但形式弱于 log-det | ❌ **缺口**（形式升级） |
+| VISReg（2606.02572） | 方差（尺度）+ **Sliced-Wasserstein sketching**（形状）替代协方差；少投影比 SIGReg 稳 | latent | 本架构协方差仅二阶；SWD 形状未做 | ❌ **缺口** |
+| KerJEPA（2512.19605） | 证 SIGReg ≡ 切片 MMD（高斯核+高斯先验），推广到核差异族 | latent | 可作为 SIGReg 的实现/理论背书 | ❌ 理论参考 |
+| DINO（2104.14294） | centering + sharpening + EMA | assignment | §3.4 DINOHead（Lean `centered_constant_is_zero`） | ✅ 已覆盖 |
+| DINOv2（2304.07193） | + iBOT mask 预测 + **KoLeo 正则** | assignment+latent | 缺 KoLeo | ❌ **缺口**（易补） |
+| DINOv3（2508.10104） | + **Gram-anchoring** + Sinkhorn-Knopp centering + KoLeo(0.1)；仅 >ViT-L 长训开 Gram | assignment+latent | §3.4 Gram-anchoring ✅；centering 用 softmax（非 Sinkhorn）；缺 KoLeo | ⚠️ 部分覆盖 |
+| SwAV（2006.09882） | Sinkhorn-Knopp 均匀聚类分配（最优传输，防模态塌缩） | code | 未用 | ❌ 可选（centering 升级） |
+| VICReg（2105.04906） | 方差 hinge + 协方差去相关 + 不变量 | latent | §2.2.4(b)(c) | ✅ 已覆盖 |
+| Barlow Twins（2103.03230） | 互相关矩阵→单位阵（去相关） | latent | 未用（协方差已覆盖同等能力） | ⚠️ 等价能力已有 |
+| WMSE（2007.06346） | 批白化 + 正样本 MSE | latent | 未用白化 | ❌ 可选 |
+| BYOL（2006.07733）/ SimSiam（2011.10566） | EMA + stop-grad + 单测 predictor | latent | §2.2.3 | ✅ 已覆盖 |
+| EBReg（2611.11379, LeCun 组 2026-11） | 潜空间 **score 场**做平滑边际熵最大化（去噪 score matching）；score 与本架构 OT 直线 Flow 速度场**仿射对偶**：`(1-t)·s = t·u - z_t`（Lean `velocity_score_duality`） | latent(score) | §4 Flow 速度场复用为 score 场（零/双头） | ❌ 缺口（对偶已证，落地待做） |
+| IConE（2603.15263, 2026-03） | 可学习 instance anchor 表 + 超球面多样性，防塌缩与 batch 解耦（可到 batch=1） | 全局 anchor 表 | 本架构退化为**无参数均匀性** + 复用冻结 f₀（Lean `anchor_table_params_gt_uniformity`） | ❌ 缺口（退化方案，避免 O(N×d) 显存） |
+
+<a id="math-L1139"></a>
+##### (B) 缺口分析与可吸收改进（按优先级 + 契约兼容性）
+
+**改进 1（最高优先级）：把反塌缩正则从「二阶统计」升级为「全分布匹配」，下放到 backbone Z。**
+
+- **现状**：本架构对 backbone 输出 token 序列 $Z$ 施加方差 (b) 与协方差 (c)（二阶：每维方差、维度间协方差），对对齐投影空间 $g_\theta(\text{CLS})$ 再叠加高斯 $(\sigma_j^2-1)^2$（(b′)，仍只约束每维边际方差=1，是二阶对角）。这些**都不约束分布的高阶形状**（偏度、峰度、跨维联合分布）。
+- **前沿结论**：
+  - LeJEPA/SIGReg（2511.08544）证明**各向同性高斯 $\mathcal N(0,I)$ 是最小化下游预测风险的最优 embedding 分布**；SIGReg 沿 $M$ 个随机 1D 方向做特征函数（Epps-Pulley）正态性检验，聚合迫使整体分布匹配高斯，**构造上排除塌缩**（常数/低秩在任意随机方向投影都偏离 $\mathcal N(0,1)$）。KerJEPA（2512.19605）证其 ≡ 切片 MMD。
+  - VISReg（2606.02572）解耦「尺度 vs 形状」：保留方差项管尺度，用 **Sliced-Wasserstein sketching** 管全分布形状；在**少投影/单卡/小 batch** 下比 SIGReg 稳定得多（VISReg 报告单卡 K=128→1024 仅差 2.44%，SIGReg 差 13.88%）。
+  - SACReg / λ-JEPA（2609.35288）用**全协方差 log-det** $\tfrac12[\|\mu\|^2+\mathrm{tr}(\Sigma)-\log\det(\Sigma+\varepsilon I)-d]$，严格强于 VICReg 的分离方差+协方差；并证明 **projector 高秩 ≠ backbone 高秩**（给反例），故正则必须下放到 backbone。
+- **与本架构契约的兼容性**：
+  - **$Z$ 全程连续（§2.6）**：SIGReg/VISReg/SACReg 都是 $Z$ 的连续函数（随机投影、特征函数、协方差、log-det 均连续可微），**不引入量化或离散瓶颈** ✅。
+  - **反塌缩**：严格加强（全分布匹配 ⇒ 满秩 + 全空间利用，排除常数/低秩/模态塌缩）✅。
+  - **对应既有公式**：替换/增强 §2.2.4(b)(b′)(c)（式 36/37）。本架构 var/cov **已下放到 backbone Z**（`var_weight`/`cov_weight` 作用于 `img_tokens`），已满足 λ-JEPA "正则下放 backbone" 的要求，只需把形式从二阶升级为全分布。
+- **落地建议（分两档，与 AGENTS.md 三档规模规则一致）**：
+  - **小规模冒烟（CPU）/ 单卡**：优先 **VISReg** 或 **SACReg**——少投影稳定、纯线性代数、CPU 可跑。在 `losses.py` 加 `sacreg_loss(Z)`（view-averaged backbone Z 的 log-det），用 `sacreg_weight` 控制；保留现有方差项作尺度兜底。冒烟验证：$\mathrm{RankMe}(Z)$ 上升、$z_{\text{std}}$ 守住。
+  - **中大规模（GPU）**：可叠加 **SIGReg**（$M=1024$ 投影/步，GPU 并行友好），与 VISReg/SACReg 二选一避免重复约束。单卡少投影时 VISReg 更稳。
+  - 三者都是 **config 开关**（`distribution_reg: none | sacreg | visreg | sigreg`），默认 `none` 保持冒烟现有行为不变，中型档开启。
+- **Lean 形式化建议**：可在 `lean-math/` 新增，证 (i) SIGReg 零集 = 各向同性高斯 ⇒ 排除常数/低秩（推广 `JEPAAntiCollapse.DistributionReg` 的一维结论到多维联合）；(ii) SACReg 零集 $\Leftrightarrow$ $\Sigma=I,\mu=0$（推广 `covariance_loss` 的去相关到全协方差）。
+
+**改进 2（高优先级，与本架构规划目标强相关）：防止「静态塌缩」——显式保留任务/控制相关信息。**
+
+- **问题**：本架构的全局统计正则（var/cov/gauss/gram）只约束**分布形状**，不指定**保留哪些信息**。2026 前沿已报告此为真实失效模式：
+  - **静态塌缩（static collapse）**："Motion-Guided Contrastive Regularization for Latent World Models"（2611.06901）指出 SIGReg/LeWorldModel 等全局统计正则下，**静态背景支配表征，控制相关的状态变化被抑制**（OGBench-Cube-RB 上 LeWM 的 t-SNE 紧聚）。
+  - 本架构是**世界模型 + 规划**（§4 Flow 生成、§5 自反馈修正），"该保留什么"对规划质量至关重要，因此静态塌缩风险与本架构**高度相关**。
+- **与本架构契约的兼容性**：静态塌缩修复（动作/任务引导的对比正则）是连续损失、不量化 $Z$ ✅；它**补充**而非替代统计正则（统计正则保满秩，对比项保语义）✅。
+- **对应既有公式**：应落在 §5（自反馈修正，当前未实现）与 §4 Flow 的条件流（§4.1.8 已有 text→image / image→text 条件流雏形）。形式：对同一输入的"控制相关变化"（如不同动作/不同未来、或图文对中改变语义的那部分）施加对比/保持损失，显式抬升其在 $Z$ 中的可分辨性。
+- **落地建议**：这是**设计断言级**改进（需先确定"控制相关变化"的获取方式：视频用不同动作/帧差，图文用同一图像的不同文本描述或掩码语义分量），优先在 §5 自反馈实现时一并设计，不急于在当前表征阶段强塞。先在 `evaluation/` 加**静态塌缩诊断**：观测 $Z$ 对控制变量的互信息代理（如不同动作/帧的 $Z$ 距离分布），确认是否已发生。
+
+**改进 3（中优先级，低成本）：补 KoLeo 正则 + RankMe 诊断。**
+
+- **KoLeo**（DINOv2/v3 标准组件，权重 0.1）：$\mathcal L_{\text{KoLeo}} = -\frac1n\sum_i \log\min_{j\ne i}\|x_i-x_j\|_2$，作用于 ℓ₂ 归一化的 CLS 投影、per-GPU 计算；最大化 batch 内最近邻距离 → 鼓励特征均匀铺开 → **防模态塌缩**。
+  - 兼容性：连续、无量化 ✅；对应 §2.2.4 表征层。代码 ~10 行，加 `koleo_weight`（默认 0 关闭，中型档开 0.1）。
+  - 注意：Curia-2（2604.01987）报告 KoLeo 对结构高度均匀的数据（如某些医学影像）反而有害，故设为可关；通用多模态数据上是稳健低风险增益。
+- **RankMe 诊断**（λ-JEPA 2609.35288 引用，Garrido 2023）：$\mathrm{RankMe}=\exp(-\sum_k p_k\log p_k)$，$p_k=\sigma_k/\sum\sigma$ 为 $Z$ 协方差特征值的归一化分布。它比 $z\_std$ 更灵敏地反映有效秩（与下游性能相关）。加进 [losses.py](file:///home/simon-ma/JEPA/training/losses.py) 的 `stats`（不反传），作为塌缩预警主指标：RankMe 持续下降 = 维度/低秩塌缩前兆。
+
+**改进 4（中优先级）：DINO centering 升级为 Sinkhorn-Knopp；EMA 动量 ramp。**
+
+- **Sinkhorn centering**：DINOv3（2508.10104）把教师 centering 从 softmax 换成 **Sinkhorn-Knopp（SwAV 式）**，强制原型均匀利用 → 防模态塌缩。本架构 [alignment.py](file:///home/simon-ma/JEPA/model/alignment.py) 的 `DINOHead` 目前用 EMA 均值 softmax centering，可升级。中等改动（替换 centering 算子），config 开关 `dino_centering: softmax | sinkhorn`。
+- **EMA 动量 ramp**：I-JEPA 把 μ 从 0.996 余弦升到 0.9999（早期快速追随避免冷启动、后期冻结稳定目标）；V-JEPA 2 则固定。本架构固定 μ=0.99。可加可选 ramp（`ema_schedule: fixed | cosine`），低风险。注意 Drive-vs-Decay（2610.02344）理论：μ 与 mask ratio、predictor 规模共同决定稳定比 $\mu_{\text{stab}}=\gamma/\sigma$，需联合标定（见改进 5）。
+
+**改进 5（低优先级，诊断/调参）：Drive-vs-Decay 稳定性理论 + 高 mask 比塌缩监控。**
+
+- Drive-vs-Decay（2610.02344）在 trivial 不动点附近线性化 JEPA 梯度流，给出每模态稳定比 $\mu_i=\gamma_i/\sigma_i$（数据侧 × predictor 侧）；$\mu>1$ 逃出塌缩，超临界模态数 = 可涌现表征的秩预算。mask ratio 升高、predictor 过强都会压低 $\gamma$ 使 $\mu\to0$（落回塌缩吸引域）。
+- **本架构风险点**：`cross_mask_ratio_end=0.8`（交叉掩码终点掩码比 0.8）偏高。EEG JEPA（2609.33487）报告**高 mask 比 + 同时刻所有通道被掩**会引发 "bias-inflation collapse"（塌缩为位置查找表）。本架构交叉掩码是**跨模态**（掩图像时文本上下文存活，反之亦然），context 信息量有保障，风险降低；但单模态 JEPA 的 `mask_ratio=0.5` 若上探需谨慎。
+- **落地**：在 `stats` 持续记录 `z_std` / RankMe 与 mask ratio 的联动；若 scale 实验中 mask 比上调，按 Drive-vs-Decay 校准 predictor 规模与 μ，保持 $\mu_{\text{stab}}>1$。属调参/监控，非新增损失。
+
+**改进 6（低优先级，可选）：V-JEPA 2.1 式深度自监督。**
+
+- V-JEPA 2.1（2603.14482）在 backbone **多个中间层**同时施加预测目标（deep self-supervision）+ 让 visible 与 masked token 都贡献训练信号，显著提升 dense 特征。本架构 JEPA 预测只在最终层 $Z$ 上做。可把预测目标分层施加（需 predictor 适配多层），中等改动，maps to §2.2.5（主干）。规模化阶段再考虑。
+
+<a id="math-L1189"></a>
+##### (C) 与本架构契约的总览核对
+
+| 改进 | $Z$ 连续（§2.6） | 不引入语义量化瓶颈 | 加强反塌缩 | 对应既有公式/命题 | 优先级 |
+|---|---|---|---|---|---|
+| 1. 全分布匹配（SACReg/VISReg/SIGReg）下放 backbone | ✅ 连续可微 | ✅ | ✅ 严格加强 | 升级 §2.2.4(b)(b′)(c) 式(36)(37) | 最高 |
+| 2. 静态塌缩修复（任务引导对比） | ✅ | ✅ | ✅ 补"保什么" | 新增于 §5 / §4.1.8 | 高（设计断言） |
+| 3. KoLeo + RankMe 诊断 | ✅ | ✅ | ✅ 防模态塌缩 | §2.2.4 表征层 | 中（低成本） |
+| 4. Sinkhorn centering + EMA ramp | ✅ | ✅ | ✅ | §3.4 DINOHead / §2.2.3 式(31) | 中 |
+| 5. Drive-vs-Decay 调参 + 高 mask 监控 | — | — | ✅ 防塌缩 | 诊断，无新损失 | 低 |
+| 6. 深度自监督（V-JEPA 2.1） | ✅ | ✅ | ✅ | §2.2.5 主干 | 低 |
+
+> 所有建议均**不修改模型的核心数学结构**（$Z$ 连续性、反塌缩契约、算子谱夹层 §3.7.3、有损性命题 1/2 均不变），只在训练目标侧叠加/升级正则或诊断，符合 AGENTS.md「改动须对照 math.md」与「新增组件须 config 驱动、三档可伸缩」的规则。改进 1/3/4 为可直接落地的 config 开关；改进 2 需先在 §5 落地自反馈时设计；改进 5/6 为监控与规模化阶段事项。
+
 <a id="math-L1202"></a>
 <a id="sec-2.2.10"></a>
 #### 2.2.10 一般化：谱势反塌缩族（Spectral Potential Family）—— 把现行反塌缩机制统一为特例
 
 **（Lean 形式化：`AntiCollapse/Spectral/SpectralAntiCollapse.lean`，全部无 sorry / 无新增公理；与 §1.0 对照表一致。）**
+
 <a id="math-L1206"></a>
 <a id="sec-2.2.10.1"></a>
 ##### 2.2.10.1 统一视角：塌缩 = 经验协方差谱退化
@@ -646,6 +947,7 @@ $$L'(0)=\alpha\cdot A'(0)+\beta\cdot G'(0)=\alpha\cdot A'(0),$$
 | 健康（满秩 + 全空间利用） | $C = I$ | $\forall i,\ \lambda_i = 1$（各向同性） |
 
 现行全部反塌缩机制都是 $C$（或其 Gram 对偶 $G = X_c X_c^\top$，二者非零特征值相同）的函数，惩罚偏离 $C = I$。它们的区别只在**标量化方式**：方差 / 高斯约束 $C$ 的**对角** $\sigma_j^2 = C_{jj}$；协方差约束 $C$ 的**非对角** $C_{ij}\ (i\neq j)$；Bures / log-det 约束 $C$ 的**谱** $\lambda(C)$；score_anchor / EBReg 目标分布 $\mathcal N(0,I)$ 的协方差恰为 $C = I$；均匀性 / IConE 多样性的 pairwise 距离是 Gram 矩阵 $G$ 的函数，与 $C$ 共享非零谱。
+
 <a id="math-L1219"></a>
 <a id="sec-2.2.10.2"></a>
 ##### 2.2.10.2 一般机制：谱势 $\rho$
@@ -667,6 +969,7 @@ $$L_\rho(X) = \sum_{i=1}^d \rho(\lambda_i).$$
 - $L_\rho = 0 \iff \forall i,\ \lambda_i = 1$（零损失 $\iff$ 各向同性满秩，精确排除塌缩）；
 - 低秩 / 常数塌缩（$\exists i,\ \lambda_i = 0$）$\Rightarrow L_\rho \ge \rho(0) > 0$；
 - 全部塌缩（$\forall i,\ \lambda_i = 0$，即常数表征 $C=0$）$\Rightarrow L_\rho = d\cdot\rho(0) > 0$。
+
 <a id="math-L1239"></a>
 <a id="sec-2.2.10.3"></a>
 ##### 2.2.10.3 现行机制是特例
@@ -686,6 +989,7 @@ $$L_\rho(\lambda) = 0 \iff \forall i,\lambda_i=1 \iff C = I \iff \mathrm{gaussLo
 即在此理想口径下，**一般谱势族的零集与 gauss + cov 的联合零集完全一致**，且在零集层面蕴含方差正则。一条谱损失可统一「对角 gauss + 非对角 cov」的分工；Bures 是同一家族的成员，log-det 则只有“全 1 为零点之一”和低秩无界惩罚，**不能无条件称为零集等价**。
 
 > **实现口径（2026-12-04 已修正）**：此前代码使用 $C/(n-1)+\varepsilon I$，与 Lean 的总体协方差 $C/n$ 和 $C=I$ 零点不一致；`sampleCovMatrix_eq_ratio_mul_population` / `populationCov_eq_scale_of_sampleCov_id` 记录了两种归一化的差别。**当前 `spectral_from_moments` 已改为 $C/n$，不再预加 $\varepsilon I$**，并新增 `meanSpectralPenalty_zero_iff_isotropic` / `meanGaussSpectralPenalty_zero_iff_isotropic` 证明代码的 `mean` 不改变零集。因此 gauss/bures 的当前零点与理想模型一致；$\varepsilon$ 仅用于 bures/logdet 的定义域 clamp。仍需注意：非对角 `cov_from_moments` 为诊断量且使用 $n-1$；logdet 零点不唯一；$n<2$ 时谱项旁路；“零集一致”仍不等于训练动力学等价或编码器梯度非零。
+
 <a id="math-L1257"></a>
 <a id="sec-2.2.10.4"></a>
 ##### 2.2.10.4 GPU 友善性
@@ -703,6 +1007,7 @@ L_{\mathrm{gauss}}=\frac1d\|C-I\|_F^2 .
 $$
 
 这里的 $C$ 是当前实现已经除以 $n$ 的总体协方差，**不是**未缩放 Gram；$1/d$ 均值因子也必须保留。该等式是同一损失函数的逐点代数重写，不删除损失项、不改变目标零集或 M2 梯度局部性，也不构成训练动力学等价或编码器非零梯度的新证明。Lean 依据：`SpectralAntiCollapse.mean_gaussSpectral_eq_frobenius`（含 `trace_sq_similarity` / `trace_sq_eq_sum_entries_sq` / `trace_sq_diagonal`，已编译，无新增 sorry）。Bures 与 logdet 不能使用该二次恒等式，仍走谱计算；浮点求和顺序与 autograd 路径不同，数值上允许微小舍入差异。
+
 <a id="math-L1273"></a>
 <a id="sec-2.2.10.5"></a>
 ##### 2.2.10.5 与 §2.2.9 改进方向的关系
@@ -713,6 +1018,7 @@ $$
 - 谱势族**不修改核心数学结构**（$Z$ 连续性、反塌缩契约不变），是训练目标侧的 config 开关，符合 AGENTS.md 三档可伸缩规则。
 
 > **实装状态（2026-12-03）**：谱势族已落地到 align 投影空间，作为 `escape`/`align_gauss`/`align_cov` 的**并行项**（本次起默认开启 `spectral_reg='gauss'`/`spectral_weight=0.3`：1b/300 步 A/B 对照验证健康度不降反升，故由"默认关闭的单因子对照项"转正为默认；不删除 gauss/cov——零集等价但优化动力学互补，见下）。实现：[cumulative_memory.py](file:///home/simon-ma/JEPA/model/cumulative_memory.py) `spectral_from_moments(n, C, kind)` 从 M̄ `observe` 返回的完整协方差 `C` 做 `eigvalsh`，支持 `gauss`（谱高斯 $(s{-}1)^2$）/ `bures`（$(\sqrt s{-}1)^2$）/ `logdet`（$-\log s$，SACReg 无界防低秩）三种 ρ；config 开关 `spectral_reg` / `spectral_weight`（默认 `gauss` / `0.3`；设 `none`/`0.0` 退回旧行为）；[losses.py](file:///home/simon-ma/JEPA/training/losses.py) 在 align 分支复用已 observe 的 `C_i`/`C_t`（M2 梯度局部性自动成立，不额外 observe），经 `adapt_avg` 跨模态组合后加入总损失与 `scalars`。关键性质已由 tiny 冒烟验证：cov=I 时三种 ρ 均 ≈0（零集契约）；C=0 / rank-1 时 >0（塌缩严格正，logdet 无界 ≈13.8）；谱高斯在 λ→0 处逃逸梯度 ‖∇x‖≈4.4 非零（绕开 `gauss_penalty` 的梯度消失）；量级与 gauss 可比（塌缩侧均 ≈1.0）；开启 `--spectral-reg gauss --spectral-weight 0.1` 跑 30 步无 NaN、总 loss 正常下降；设 `none`/`0.0` 时 `align_spectral=0.000`、行为逐字等价旧版（向后兼容）。已据此精简：与 escape 在 τ=1.0 逐字等价的冗余 `align_var` 已统一并入 `escape_loss`（§2.2.8.3）；`align_gauss`/`align_cov` 保留——谱势在 λ→0 处逃逸梯度非零（绕开 gauss 的梯度消失），与之互补；谱势本身保留为默认开的并行项，不替代 gauss/cov。
+
 <a id="math-L1282"></a>
 <a id="sec-2.2.10.6"></a>
 ##### 2.2.10.6 下放到 backbone token Z：小 batch / M̄ 兼容性与逃逸加速（2026-12-03）
@@ -738,6 +1044,7 @@ $$
 - **小 batch 友善 / 增量训练**：复用 M̄（B_eff 累积），不归一化统计不依赖单步全量数据；window 每 step 重置、ema 跨 step 持久 → 增量训练友好，无「全量一次性」假设。
 
 **6. GPU 友善 / 三档同构。** 每模态每 step 一次 `eigvalsh`（d×d，token d=768 ~ms；bf16→fp32 已在 `spectral_from_moments` 处理），batch 完全并行、无跨样本串行。tiny / small / large 共用同一实现，仅 config 切换。`token_spectral_weight` 现已默认 0.3 开启，并在 §2.2.10.7 中**替代**了 token `var/cov`（align 空间同步删 `align_gauss`/`align_cov`/`align_ema_var`，由谱势统一承担二阶）；长程 A/B 仍待规模化验证逃逸速率与下游效果。
+
 <a id="math-L1306"></a>
 <a id="sec-2.2.10.7"></a>
 ##### 2.2.10.7 精简：谱势族统一反塌缩能力——等价项删除与架构简化（已实施，2026-12-03）
@@ -846,11 +1153,7 @@ token 空间删除 `var/cov` 的**契约变化（必须显式标注，不是单�
 5. **否定即停止**：若任一步 A/B 显示塌缩复发或下游退化，回退该删除项，不强行精简。
 
 **诚实边界（2026-12-04 再次收紧）。** 本节只在理想总体协方差模型中推导了静态零集关系；“逃逸能力等价”未证。当前谱实现的 $C/n$ 口径已与该模型对齐，但训练安全性仍需单独验证。零集覆盖本身不是训练安全的充分判据，更不是全部训练动力学。删除后是否引入新优化困难（如谱势在非塌缩鞍点的梯度方向与对齐冲突、双边约束是否过强抑制有用的 $\sigma>1$ 方向）属经验问题，必须 A/B 验证。§2.2.8 的历史教训（多次看似安全的删减导致规模化塌缩复发，项目 8/9/10 死路）要求：**精简必须分步、每步有真机验证，不得一次性全删**。本节已实施第一阶段的工程删除（gauss/cov/var/ema_var/token_rank），但“无经验条件、数学上等价安全”的说法现已撤回；`escape_loss` 按用户决策保留；escape 条件删除（门禁第 3 条）与 A1/A3 正交补盲待长程 A/B 与规模化验证，仍分步执行、否定即停止（门禁第 5 条）。
-<a id="math-L1973"></a>
-<a id="sec-2.2.14"></a>
-### 2.2.14 小 batch 与增量学习：累积记忆 $\bar M$ 架构审计与方向
 
-> **【实现状态 · 未实现，方向文档】** 本节是审计 + 推导 + 设计门禁，**不含任何代码改动**。落地前每条命题必须先 Lean 形式化验证（见 §2.2.14.6 门禁清单），否定即按 AGENTS.md 规则 3 停止。§2.6.1 已把「学习路径的累积记忆 $\bar M$」标注为后续大改动；本节把那个 forward reference 落成具体方向。
 <a id="math-L1977"></a>
 <a id="sec-2.2.14.0"></a>
 #### 2.2.14.0 问题陈述：为什么小 batch 是增量学习的硬约束
@@ -860,6 +1163,7 @@ token 空间删除 `var/cov` 的**契约变化（必须显式标注，不是单�
 小 batch 的困难不是「梯度噪声大」这一条，而是**模型更新所需的若干量，根本无法从单个小 batch 上可靠估计**——它们的真值是对**数据分布**的期望，需要跨样本 / 跨 step 累积。当前架构把这些量全部建立在「当前 microbatch 的批内统计」上（$B=2$ / `grad_accum` 窗口），这是历次训练小 batch 表现差的统一根因：**估计量本身秩亏或高噪声，导致损失景观在小 batch 下被扭曲，逃逸梯度方向被淹没，模型被锁进塌缩盆地。**
 
 本节先审计哪些结构对 batch 敏感（§2.2.14.1），再补全小 batch 无法独立估计的量清单（§2.2.14.2），最后给出累积记忆 $\bar M$ 的设计方向（§2.2.14.3–§2.2.14.5）与 Lean 门禁（§2.2.14.6）。
+
 <a id="math-L1985"></a>
 <a id="sec-2.2.14.1"></a>
 #### 2.2.14.1 审计：当前架构中对 batch 大小敏感的结构
@@ -886,6 +1190,7 @@ token 空间删除 `var/cov` 的**契约变化（必须显式标注，不是单�
 - **谱夹层** [psco.py](file:///home/simon-ma/JEPA/model/psco.py) `make_contractive_a`：逐样本对角系数，无批统计。
 
 > **审计结论**：当前对小 batch 的补救（AC buffer / EMA var / centering 动量）都是**局部、单统计量、跨 step 不持久或持久但失效**的补丁。缺一个统一的、跨 step 持久的、覆盖所有批级统计量的累积记忆 $\bar M$。（精确到代码行的接入清单与重构优先级见 §2.2.14.12；$\bar M$ 如何恢复更新方向见 §2.2.14.9；记忆容量 / 遗忘 / 洪水界见 §2.2.14.10；模态自适应门控反馈见 §2.2.14.11。）
+
 <a id="math-L2010"></a>
 <a id="sec-2.2.14.2"></a>
 #### 2.2.14.2 补充：小 batch 无法独立估计的量清单（模型更新所需的"方向"）
@@ -903,6 +1208,7 @@ token 空间删除 `var/cov` 的**契约变化（必须显式标注，不是单�
 9. **模态收敛 pace 的趋势诊断**：单 batch 看不出收敛 / 塌缩趋势；需跨 step 的稳定滑动统计（现有 TensorBoard `_ema` 曲线是观测层，需进入损失层）。
 
 > 其中 1（Adam 矩）、6（DINO 中心动量）、9（TB 观测 EMA）已是**分散的记忆雏形**；$\bar M$ 的任务是把 2–8 统一到一个跨 step 持久、有损压缩、训练-推理分岔、per-modality 的记忆层。
+
 <a id="math-L2026"></a>
 <a id="sec-2.2.14.3"></a>
 #### 2.2.14.3 累积记忆 $\bar M$：设计方向
@@ -951,6 +1257,7 @@ $$n_A(\mu_A-\mu)(\mu_A-\mu)^\top+n_B(\mu_B-\mu)(\mu_B-\mu)^\top=\frac{n_A n_B(n_
 - $\bar M_{\mathrm{slow}}^{(m)}$：$\alpha_{\mathrm{slow}}$ 小（如 0.01），稳定参考，抗噪声。
 
 但二者都会**随模型塌缩而下降**（记忆跟踪当前分布），所以慢记忆不能单独充当健康锚——必须叠加**固定外部锚**（$f_0$ / $\mathcal N(0,I)$），目标 $\tau=1$ 固定，**绝不做自适应目标**（§2.2.8 项目 8 死路：$\sigma^*=\mathrm{EMA}(\sigma)$ 恒零）。$\bar M$ 只负责「降低估计噪声、补回满秩」，逃逸力来自固定目标 + 非消失梯度项（`align_var` relu hinge / `readout_unif` / `score_anchor` / 冻结锚）。
+
 <a id="math-L2073"></a>
 ##### 双时间常数分离的数学根基（命题 DS，已 Lean 形式化）
 
@@ -997,6 +1304,7 @@ $$v_\alpha(N+k)-b=\alpha\delta\,r^{k-1}\quad(k\geq 1), \tag{DS-impulse}$$
 | EMA 方差 3B 失败（项目 9） | 深度塌缩处单样本梯度 $\partial\mathrm{var}/\partial x\to0$ | $\bar M$ 降噪声不解决零梯度盆地；**逃逸必须来自非消失项**（`readout_unif` 两点严格下降 / `score_anchor` / 冻结锚），$\bar M$ 只增强 `cov` / `gauss` 的估计可靠性，不替代逃逸（同 9.5 边界声明） |
 | 冻结参考集 frozenref（项目 10） | 参考集取自 fresh-init 塌缩态，拉当前向塌缩 | 健康锚用**解析固定目标** $\mathcal N(0,I)$（`score_anchor`）或已验证有效的冻结锚 $f_0$（`cls_readout`/`gram_anchor`），不用未训练模型的输出 |
 | 增大 batch 当唯一解 | AGENTS.md 小 batch 规则禁止 | $\bar M$ 是「小 batch 下的统计等价」，不是「换大 batch」 |
+
 <a id="math-L2119"></a>
 <a id="sec-2.2.14.4"></a>
 #### 2.2.14.4 训练-推理分岔：$\bar M$ 只在训练路径激活
@@ -1007,6 +1315,7 @@ $$v_\alpha(N+k)-b=\alpha\delta\,r^{k-1}\quad(k\geq 1), \tag{DS-impulse}$$
 - **推理前向**：`eval()` / `torch.no_grad()` 时 $\bar M$ 分支旁路（恒等），推理表征不依赖任何批内 / 历史统计 ⇒ batch-invariant，增量部署可靠。
 
 这正是用户指出的「推理时记忆特性可能并不需要，架构在某些分支上天然分岔」。**分岔点是 $\bar M$ 分支**：编码器主干 / 解码器 / 对齐头共享，$\bar M$ 只挂在反塌缩统计估计这一条训练专属侧支上。命题 M4 已证（`m4_loss_indep_of_switch` / `m4_global_min_invariant` / `m4_kkt_invariant_under_mbar_switch` / `m4_inference_batch_invariant`：推广 `InferenceCompress.kkt_invariant_under_inference_switch`，$\bar M$ 推理开关不改变训练最优解与 $Z$ 连续契约，无 sorry / 无新增公理，lake build 通过）。
+
 <a id="math-L2138"></a>
 <a id="sec-2.2.14.6"></a>
 #### 2.2.14.6 Lean 形式化门禁（落地前必须通过，缺一不可）
@@ -1022,6 +1331,7 @@ $$v_\alpha(N+k)-b=\alpha\delta\,r^{k-1}\quad(k\geq 1), \tag{DS-impulse}$$
 7. **命题 DS（双时间常数分离的数学根基）**：$\bar M$ 取 fast/slow 两路 EMA（$\alpha_f>\alpha_s$）检测漂移，其必要性与行为须可形式化——阶跃响应闭式 $v_\alpha(t)=b+(1-\alpha)^{t-N}(a-b)$（`step_ema_closed_form`）；快慢差 $\Delta(t)=(a-b)\bigl((1-\alpha_f)^{t-N}-(1-\alpha_s)^{t-N}\bigr)$，塌缩方向 $b<a$ 时 $\Delta(t)<0$ 严格（`dual_scale_step_diff` / `dual_scale_collapse_diff_neg`）；观测最终常值时 $\Delta\to0$，不产生永久漂移误报（`dual_scale_no_drift_tendsto_zero`）；检测速度对 $\alpha$ 严格递增、稳态噪声增益对 $\alpha$ 严格递增，故不存在单一 $\alpha$ 同时最优——两时间常数必要（`detection_decreasing_in_alpha` / `noise_gain_strictly_increasing` / `exists_separated_alphas`；推导见 §2.2.14.3）。✅ 已证（[`AntiCollapse/SecondOrder/DualTimeScale.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/DualTimeScale.lean)，无 sorry / 无新增公理，lake build 通过）；DS 不替代 M3：DS 解释「为何要两个常数」，M3 保证「两路下降时仍不被陈旧掩盖」。
 
 **诚实边界（写在门禁前）**：M3 是整个方向的生死命题。§2.2.8 项目 9 已证明「单样本梯度在深度塌缩处恒零」是规模化失败模式——$\bar M$ 若只能降噪声而不能提供非消失逃逸，则在 3B 上会重蹈 EMA 覆辙。因此 $\bar M$ 的落地**必须与「前移非消失逃逸通道」（`readout_unif` / `score_anchor` 前移到 readout / 冻结锚）捆绑验证**，不能单独上 $\bar M$。tiny 探针先验，3B 真机 A/B，任一档失败即按规则 3 停止。
+
 <a id="math-L2152"></a>
 <a id="sec-2.2.14.7"></a>
 #### 2.2.14.7 GPU 友善与三档同构
@@ -1030,6 +1340,7 @@ $$v_\alpha(N+k)-b=\alpha\delta\,r^{k-1}\quad(k\geq 1), \tag{DS-impulse}$$
 - tiny / small / 3B 共用同一实现；$d$ 随 preset 伸缩，内存 $O(d^2)$ 可忽略（768 维 ~2.4MB）。
 - CPU 冒烟路径：Welford 纯 PyTorch 逐元素，无 GPU-only 依赖；三档同构（AGENTS.md 规模规则）。
 - 不引入量化 / 离散瓶颈（均值、协方差、平方损失均连续），满足 §2.6 的 $Z$ 连续契约（命题 M4 已核对：`m4_inference_batch_invariant`）。
+
 <a id="math-L2159"></a>
 <a id="sec-2.2.14.8"></a>
 #### 2.2.14.8 替代训练记忆压缩方向的推理验证（A / C / D）
@@ -1048,6 +1359,7 @@ M6（`m6_second_order_full_rank_not_sufficient`）刚证：二阶满秩 $C=I$ �
 - **三档同构**：同一套定义靠 config 伸缩（tiny / small / 0.3B–7B）。
 
 ---
+
 <a id="math-L2176"></a>
 ##### 方向 A：边际高阶在线累积量（补 M6 缺口）
 
@@ -1084,22 +1396,16 @@ $M4$ 合并：$M4=M4_1+M4_2+\frac{4\delta}{N}(c_2 M3_1-c_1 M3_2)+\frac{6\delta^2
 
 **命题 A4（不破坏 M3 / M5 契约）**：高阶损失非负（平方和，`kurtosisResidual_nonneg`）、零集 $=\{\forall j,\,m4_j=3\}$。作为 M5 有限族中的一项加入：有限个非负项之和 $=0\iff$ 每项 $=0$（`a4_family_zero_iff`，`Finset.sum_eq_zero_iff_of_nonneg`）；任一项严格正 ⇒ 和严格正（`a4_family_pos_if_one_pos`，`single_le_sum`）。故叠加高阶项**只加强**检测，不改变二阶项已有的联合零集与单侧塌缩检出（M3 / M5 逐字成立）。
 
-**命题 A5（$n<2$ 不可估计时旁路；2026-12-04，Lean 已证）**：$n=1$ 时唯一样本的中心矩恒为 $0$，故未门控的四阶残差不是“观测到非高斯”，而是把无法估计误报为确定偏离高斯：
-$$m4_j(1)=0,\qquad (m4_j(1)-3)^2=9,\qquad \mathcal L_{\mathrm{higher}}(1)=9.$$
-该常数与编码器参数和样本内容无关，因而不提供有用的下降方向，只会在严格单样本更新时增加固定损失尺度。定义门控估计量
-$$\widehat{\mathcal L}_{\mathrm{higher}}(n,M4)=\mathbf 1[n\ge2]\,\operatorname{mean}_j(M4_j/n-3)^2.$$
-则：(i) $n<2$ 时 $\widehat{\mathcal L}=0$；(ii) $n\ge2$ 时与原 A3/A4 估计量逐字相同，不改变其非负性、零集或 M5 关系；(iii) 乘性门控对 $n$ 是分段常数，不改变 $Z$ 的连续性（$n$ 是样本计数而非表征变量），也不引入量化或跨样本批归一化。窗口在 optimizer step 开始时重置，因此默认机器人配置 $B=1,\ g=4$ 下 $n=4$，该项正常生效；只有 $g=1$ 的严格单样本更新或有效文本 token 数不足时旁路。Lean：`AllOrdersMoment.kurtosisResidual_one_spurious`、`gatedHigherOrderResidual_small_sample_zero`、`gatedHigherOrderResidual_eq_ungated`、`gatedHigherOrderResidual_nonneg`。
-
-**小 batch 训练编排边界（2026-12-04）**：机器人侧以 microbatch $B=1$ 为硬约束，允许 $g$ 个 microbatch 累积后一次更新；云端冷启动可增大 $B$，但不得把大 $B$ 作为损失可估计或稳定收敛的前提。默认 $g=4$、梯度范数裁剪阈值 $1.0$；$g=1$ 仅表示允许实验的单样本更新，不代表所有样本统计均可估计。学习率调度、PAC 跳变、课程 resume 与协方差谱秩亏不在本命题范围内，需另行推导与验证。
-
 **诚实边界（A）**：边际高阶矩只约束每维边际形状，不约束跨维联合分布（copula）；仍可能存在「边际高阶健康、跨维高阶退化」的塌缩，由核谱势 / `score_anchor`（全分布匹配）负责——与 M6 的职责分离一致，A 只是把 $\bar M$ 的表达力从二阶提到边际高阶，不宣称完备。
 
 ---
+
 <a id="math-L2511"></a>
 <a id="sec-2.2.14.16"></a>
 #### 2.2.14.16 小 batch 鲁棒重构：psi_var 接 M̄ / DINO centering EMA / readout_unif 缓冲 / 默认配置（推导 + Lean 验证，已落地）
 
 > **动机**：前几轮训练在小 batch（microbatch $B=2$、`grad_accum` 默认 1）下统一表现差。审计发现反塌缩统计量的估计口径不一致：token / align / h / pooled 四个空间已走 M̄（$B_{\text{eff}}=\text{grad\_accum}\cdot B$），但 **psi 输出 $Z^*$ 的方差正则（防线 3）仍在纯 per-microbatch 上算**；DINO centering 的每次更新用瞬时 $t.\text{mean}(0)$（仅 $B$ 样本）；`readout_unif` 无缓冲；且默认 `grad_accum=1` 使 M̄ 的 $B_{\text{eff}}$ 扩展完全未生效。本节给出四处改动的数学推导与 Lean 门禁，均不破坏 $Z$ 连续性、不引入语义量化瓶颈、保持 M5 塌缩排除。Lean 形式化文件：[`BatchRobustRefactor.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/BatchRobustRefactor.lean)（namespace `BatchRobustRefactor`），整项目 `lake build` 全绿。
+
 <a id="math-L2515"></a>
 <a id="sec-2.2.14.16.1"></a>
 ##### 2.2.14.16.1 改动 (A)：psi_var 接入 M̄（新增私有 space "psi"）
@@ -1114,6 +1420,7 @@ $$\widehat{\mathcal L}_{\mathrm{higher}}(n,M4)=\mathbf 1[n\ge2]\,\operatorname{m
 - **命题 A4（M5 实例化，塌缩排除保持）**：psi 是第 5 个**私有**（per-modality / per-space）逃逸项，M5 的塌缩排除不变——任一空间 $\sigma=0\Rightarrow$ 联合逃逸损失 $>0$，正权重门控只改幅度不改零点（`m5_family_excludes_collapse`）。与 §2.2.14.15 否定结论不冲突：psi 是私有矩，不是共享矩。
 
 **前提核对**：$Z$ 保持连续（矩是统计量，不参与变量替换）；不引入语义量化瓶颈；反塌缩约束（M5）保持。✅
+
 <a id="math-L2528"></a>
 <a id="sec-2.2.14.16.2"></a>
 ##### 2.2.14.16.2 改动 (B)：DINO centering 改为「窗口池化均值 → 跨 step EMA」
@@ -1131,6 +1438,7 @@ $m=0$ 退化为瞬时 centering（旧行为），$m=0.9$（默认 `dino_center_m
 - **命题 B5（稳态方差降低）**：权重平方和 $\to 1/(1-m^2)=1/((1-m)(1+m))$（`weight_sq_sum_tendsto`）；结合独立观测方差可加性，稳态 $\mathrm{Var}(c_t)\to\frac{1-m}{1+m}\mathrm{Var}(\bar\mu)<\mathrm{Var}(\bar\mu)$（$m\in(0,1)$）——centering 估计方差降到 $\frac{1-m}{1+m}$ 倍，小 batch 噪声被压。
 
 **前提核对**：centering 是教师目标的平移（连续），不改变 $Z$；$B_{\text{eff}}$ 池化是 M1 已验证的 Chan 合并；塌缩不动点保持（B4）。✅
+
 <a id="math-L2544"></a>
 <a id="sec-2.2.14.16.3"></a>
 ##### 2.2.14.16.3 改动 (C)：readout_unif 接入跨 microbatch 缓冲
@@ -1143,6 +1451,7 @@ $m=0$ 退化为瞬时 centering（旧行为），$m=0.9$（默认 `dino_center_m
 - **命题 C2（超集单调）**：当前 batch 非恒定 ⇒ 缓冲（超集）非恒定（非恒定在单射下逆向保持）。⇒ 拼接历史不会把非塌缩当前 batch 误判为塌缩（不掩盖逃逸）；若缓冲全同（历史与当前都塌缩），由 (A) 的 M5 方差项兜底。
 
 **前提核对**：均匀性是逐对距离的连续函数（保 $Z$ 连续，`unifLoss_continuous`），不引入量化；塌缩排除保持（`combined_excludes_collapse`）。✅
+
 <a id="math-L2555"></a>
 <a id="sec-2.2.14.16.4"></a>
 ##### 2.2.14.16.4 改动 (D)：默认配置切换（激活已验证机制，不新增命题）
@@ -1150,6 +1459,7 @@ $m=0$ 退化为瞬时 centering（旧行为），$m=0.9$（默认 `dino_center_m
 - **默认 `readout_pool = "attn"`**：均值池化把跨样本读出方差按 $1/N$（最坏 $1/N^2$）稀释，是结构性塌缩倾向（fresh-init readout_cos≈0.94）；而对抗它的逃逸项全在 batch 维估计，batch 越小逃逸信噪比越低。AttnPool（可学习 query + SDPA）从根上恢复读出方差，命题 A 已证保 $Z$ 连续、$[B,d]$ 契约不变（`ReadoutCollapse/AttentionPooling.lean`）。mean 是 attn 均匀权重的特例，向后兼容。
 - **默认 `grad_accum ≥ 4`**：M̄ 的 window 尺度每 optimizer step 重置（`_reset_ac_buffer`），$B_{\text{eff}}=\text{grad\_accum}\cdot B$。默认 1 时 window 恒只有当前 microbatch，M̄ 的 $B_{\text{eff}}$ 扩展完全未生效。提至 4 让 token / align / h / pooled / psi 全部反塌缩统计在 $B_{\text{eff}}$ 上估计。
 - **默认非零 `mbar_ema_fast_alpha` / `mbar_ema_slow_alpha`**：两者 =0 时 fast==slow、$\Delta_m\equiv0$，DS 双时间常数诊断（§2.2.14.3，`DualTimeScale` 已验证）完全未工作。设 fast=0.1 / slow=0.01 激活分布漂移自参照信号。
+
 <a id="math-L2561"></a>
 <a id="sec-2.2.14.16.5"></a>
 ##### 2.2.14.16.5 Lean 门禁表
@@ -1169,14 +1479,13 @@ $m=0$ 退化为瞬时 centering（旧行为），$m=0.9$（默认 `dino_center_m
 | C2（§.3） | 超集嵌入保持非恒定（不掩盖逃逸） | 一阶逻辑 | `c2_superset_preserves_nonconst` | ✅ 已证 |
 
 **结论**：(A)(B)(C) 经 Lean 验证不破坏 $Z$ 连续性、不引入语义量化瓶颈、保持 M5 塌缩排除；(D) 激活已验证机制。按 AGENTS.md 门禁准予落地。
-<a id="math-L3708"></a>
-<a id="sec-3"></a>
-## 3. 阶段二 · 对齐与推理：表征空间的统一与计算
+
 <a id="math-L3710"></a>
 <a id="sec-3.1"></a>
 ### 3.1 从共享性假设到硬对齐
 
 (A1) 共享性至今是纸面假设：$Z = E(W)$ 里，图像、视频、文字都应该是同一世界状态的不同渲染。本节把它变成可检验的实现——不是 CLIP 式软对齐，而是"编译到同一 IR、可互相解释"的硬对齐。
+
 <a id="math-L3714"></a>
 <a id="sec-3.2"></a>
 ### 3.2 编译器/解释器与交叉掩码（plan P6）
@@ -1222,6 +1531,7 @@ $$\hat z_I,\ \hat z_T = P_\phi\big(E^I(M_I(I)),\ E^T(M_T(T))\big),\qquad
 - **课程难度**：对齐难度随模态而变（命题 4 不对称）——连续通道（图像，近无损）易、离散通道（文字/语音 RVQ，有地板）中、稀疏高噪通道（触觉）难，先易后难符合课程学习。
 
 但**锚定 ≠ 冻结**：过早硬冻结会让 $Z$ 过拟合到锚模态、后续模态挤不进去。最优是**锚定 + 软化**——$Z$ 不冻结，而是低学习率 / EMA 式缓慢漂移，既保留旧对齐又缓慢扩展容纳新模态（冻结是 EMA 在 $\mu=1$ 的硬极限，见 §2.2.3）。实践：锚模态选图文（或复用预训练视觉/语言模型）；课程顺序连续 → 离散 → 稀疏；用损失加权 + 学习率调度实现软锚定（锚模态低 lr、新模态高 lr）；避免极端分阶段（灾难性遗忘）与纯随机混合（无锚收敛慢）。
+
 <a id="math-L3780"></a>
 <a id="sec-3.4"></a>
 ### 3.4 多模态硬对齐的训练策略（PAC）
@@ -1276,6 +1586,7 @@ p_m(t)=\tfrac{1-p_{\text{anchor}}(t)}{K-1}. \tag{21}$$
 3. **软标签混合**：$\mathcal L=\mathcal L_{\text{recon}}+\beta\,\mathcal L_{\text{distill}}$，$\beta$ 随训练衰减。
 
 主损失始终是双向重建（§3.2 式 17）——蒸馏只做预热，双向重建压实成可还原 $Z$。
+
 <a id="math-L3833"></a>
 <a id="sec-3.4.1"></a>
 #### 3.4.1 与当前实现的偏离（文档审计）
@@ -1288,6 +1599,7 @@ p_m(t)=\tfrac{1-p_{\text{anchor}}(t)}{K-1}. \tag{21}$$
 4. **【已移除】** ~~`rho_compress` 是静态开关，「先写后压」非调度跃迁。~~ 压缩子系统已整体删除（见 §2.6），`rho_compress` 配置不复存在，此条不再适用。
 5. **共享主干与 PAC 非对称假设冲突。** 中型档默认 `share_trunk=True`（`model/config.py` PRESETS），图文共享同一条产生 $Z$ 的主干；PAC「冻结已有 $Z$ / 锚编码器低 lr 新编码器高 lr」假设锚与新模态各有独立 $Z$ 生产者，共享主干下 $Z$ 的生产者是同一个，只有薄前端接口私有——「冻结 $Z$」在共享主干下退化为「已有薄接口低 lr、新薄接口高 lr」。
 6. **检索/评测嵌入头与训练头曾不一致（已修复）。** 检索评测原用 `model.proj`（仅 InfoNCE 路径训练），默认 `byol` 下该头不被训练 → 检索恒随机；现已统一为 `model.embed`（[jepa.py](file:///home/simon-ma/JEPA/model/jepa.py)），byol/dino 用对齐投影器输出 $g_\theta(\texttt{CLS})$，与训练侧反塌缩正则（§2.2.4(c)）共用同一表征，训练与评测口径一致。
+
 <a id="math-L3844"></a>
 <a id="sec-3.4.2"></a>
 #### 3.4.2 平稳性门控的多阶段课程（Stationarity-Gated Curriculum）
@@ -1376,6 +1688,7 @@ $$\text{advance\_S3}(t)\iff \bigl(\text{drift}_t<\varepsilon\;\wedge\;|\Delta_m(
 > **实现注记（L1，不改变本节任何命题）：** 门控 $g_i(t)=0$ 的分支在总损失中贡献恒为 $0\cdot c_i=0$，故实现层可在 $g_i(t)=0$ 时**跳过该分支前向**（不构建计算图 ⇒ 反向也不遍历），损失值与梯度与「算出 $c_i$ 再乘 0」**逐元素等价**。[`training/losses.py`](file:///home/simon-ma/JEPA/training/losses.py) 已对两支做此守护：(1) $\Psi$ 生成的 decoder 前向 $D(\Psi(Z^*))$（§3.9 $L_{\text{gen}}$，`gates["psi_change"]=0` 覆盖 S1/S2，$t<$`curriculum_s3_start`$=0.55$）；(2) score 锚前向（§2.2.9 $L_{\text{anchor}}$，`gates["score_anchor"]=0` 当 $t<$`score_anchor_start`；该参数默认 0.0=全程开启、与课程阶段解耦，故默认配置下此守护不触发跳过，仅当用户显式设 `score_anchor_start`$>0$ 时才跳过）。两者的损失张量已初始化为 $0$，跳过后保持 $0$，与乘 $g_i=0$ 同值。`flow` 分支此前已被 `gates["flow"]>0` 守护（同一等价原理）。Profile 实测（3B，B=2，N=1024，synthetic，bf16，测于 score_anchor 亦覆盖 S1 的旧配置）：S1 全步时从 5121ms 降至 4652ms，**节省 ≈9.2%/step**（A/B 区间不重叠，统计显著）；当前默认配置下 score_anchor 不再跳过、仅 psi_change 跳过，单步节省会相应减小，但数值等价性不受影响。tiny/CPU 跨 S1→S3 冒烟确认 gate 切换两端数值与改动前逐位一致。长训练（万步级）中 S1+S2 占前 55% 步数，累计可观。
 
 §3.1–3.4 讨论多模态如何对齐到同一 $Z$；从本节起讨论 $Z$ 内的转换与计算。二者并置在同一阶段的原因见 §1——文字把「描述（对齐）」与「推理（预测）」用同一种符号混写，靠网络自推断的隐含模式 $h$ 分辨，故对齐目标与推理目标在表征空间上交织、不可切分。
+
 <a id="math-L3992"></a>
 <a id="sec-3.7"></a>
 ### 3.7 文字的时间性与情态：表征空间的可容纳边界
@@ -1471,6 +1784,7 @@ $$g\big(\Psi^{(N)}(Z)\big)\;\approx\;g\big(Z_{\text{final}}\big). \tag{24}$$
 更深一层（命题 1 的推论）：**任何文字解释都有损**——$g_{\text{int}}$ 再好也只能叙述 $Z^{(i)}$ 的"文字可表达投影"，$H(Z^{(i)}\mid T^{(i)})>0$ 恒成立，故折叠推理的"完整可解释性"原则上不可得，只能得到文字能承载的那部分。归结：**可解释性 vs 折叠（最短流）是 $h$ 的读/改分量权衡**——读分量激活→文字锚定→可解释但绕路；改分量主导→折叠→高效但不可解释。这使可解释性成为 $h$ 调控的**可切换模式**（audit mode），而非架构缺陷。
 
 **流形重述（回扣 §2.1.1）。** 上面的"可解释性 vs 折叠"权衡可作几何重述：**可解释 = 路径始终保持在可解码流形 $\mathcal M$ 上**——CoT 的每个中间态 $g(Z^{(i)})$ 是有意义 token 的可解码检查点；**折叠 = 在 $\mathcal M$ 外取欧氏捷径**——端到端 / 最短流穿过 $p(Z)$ 的零密度区，中间态不可解码。于是本节的权衡本质是"沿 $\mathcal M$ 的测地线（多步、可解释）vs 环境空间的欧氏捷径（少步、出流形）"——CoT 的"绕路"不是冗余，而是贴弯曲流形走的测地线本征形状（§2.1.1 引理：最短路径 ≠ 直线）。
+
 <a id="math-L4149"></a>
 <a id="sec-3.7.3"></a>
 #### 3.7.3 并行扫描收缩算子（PSCO）：算子迭代的 GPU 加速（备选）
@@ -1635,6 +1949,7 @@ def text_to_operator(ids, H, W_ch, proj_a, proj_b, r):
 PSCO 相对三者独有、学不来的：**早停免费**（扫描物化轨迹，无需串行等停机概率）、**停机语义统一**（残差归零 = 改分量归零，而非外挂网络）、**$O(\log N)$ 深度**与**收敛保证**。代价是**实现复杂度最高**与**线性化假设**（渐近段需收缩）。
 
 **备选方案与实验判据。** 本小节把自适应深度的四条路线一并列为备选：ACT、Universal Transformer、PonderNet、PSCO。四者不是替代而是互补——**停机策略（借 ACT/PonderNet/UT）、收敛保证（PSCO）、$O(\log N)$ 深度（PSCO）可以合体**。但要诚实：目前所有结论都来自机制分析与 [`psco.py`](file:///home/simon-ma/JEPA/model/psco.py) 的线性骨架原型，**哪一个在真实多模态 JEPA 任务上更好，只能靠具体实验判定**，本小节不作先验取舍。
+
 <a id="math-L4312"></a>
 <a id="sec-3.7.4"></a>
 #### 3.7.4 选择性扫描（mamba_ssm）后端的谱夹层契约：连续 SSM → ZOH 离散化
@@ -1685,6 +2000,7 @@ $$\Delta_i A_i\in[\,\Delta_{\max}A_{\min},\ \Delta_{\min}A_{\max}\,]\ \Rightarro
 - **GPU 友善 + 三档同构**：GPU 走 `mamba_ssm` 融合核（CUDA only，`pyproject.toml` 可选 `mamba` extra，懒加载 + `torch.cuda.is_available()` 守卫）；CPU 冒烟恒回退纯 torch 对角递推（与现状同路径，零新依赖），第 1 档纯 CPU 可跑。
 
 **诚实边界。** 下界靠 $\Delta$ 硬 clip（而非直接钳 $\bar A$）是与手写路径的本质差异：若 $|A|$ 无上界（学到 $|A|\to\infty$）或 $\Delta_{\min}$ 设得过小，$\bar A=\exp(\Delta A)\to0$ 仍会触发单步塌缩，而软正则 $L_{\mathrm{spec}}$ 在 $\bar A\to0$ 处梯度弱（$\exp$ 平坦区），拉不回来。因此接入层**必须**：① 显式 clip $\Delta\ge\Delta_{\min}>0$；② 对 $|A|$ 施上界（$A=-\exp(A_{\log})$ 已保证 $A<0$，但 $|A|$ 无上界，需加 $L_{\mathrm{spec}}$ 软推 $\|\bar A\|_2$ 不逼近 0 的另一侧——实际是上界侧；下界侧建议对 $A_{\log}$ 做范围限制或加 $\bar A$ 下界 hinge）。这些是**工程接入时的硬约束**，本节约束已在数学上证明「若界选得对则契约成立」，但「界确实选对」需在接入代码里落实并用 tiny/CPU 冒烟验证 $\bar A$ 的统计分布（$\min_i\bar A_i$ 不逼近 0、$\max_i\bar A_i<1$）。
+
 <a id="math-L4361"></a>
 <a id="sec-3.8"></a>
 ### 3.8 重建作为预测的特例：统一预测框架
@@ -1741,6 +2057,7 @@ $$\mathcal L = \mathbb E_{(x_c,\ h,\ x_y)\sim \mathcal D}\Big[ d\big(P_\phi(c,h)
 **(4) 数据约束下的优先级。** $\mathcal D$ 受数据可得性限制：重建/掩码无监督任意可得，未来预测需时序，指令需变换对，反事实需假设-后果对（稀缺）。故**先做数据丰富的任务（重建+掩码）打底，再逐步引入数据稀缺的高难度任务**——与 §3.4 的课程投喂同构：先易后难、先多后少。
 
 一句话：**$\mathcal D$ 的设计 = "重建保底锚 + 掩码主体 + 未来/指令/反事实按难度与数据可得性递进引入"，每步按课程权重 $\alpha_k(t)$ 混合采样，重建权重永不归零以锚定表征、防塌缩。**
+
 <a id="math-L4416"></a>
 <a id="sec-3.9"></a>
 ### 3.9 算子谱系：重建到生成的统一
@@ -1788,16 +2105,13 @@ $g_{\text{change}}\to0$ 时 $\Psi_h\to\mathrm{id}$（$L_0$，描述/重建端，
 **推论（量化器可省的算子学表述）。** 量化器的历史作用之一是把连续 $Z$ 打成离散 token 以支撑「离散码上的生成」。当生成被重定义为「连续 $Z$ 上的算子」后，这一作用被 $\Omega$ 的谱系结构整体替代——生成路径 $D\circ\Psi\circ E$ 全程不离开连续 $Z$，无需离散化；量化器剩余的唯一价值（commitment 防塌缩）由 §2.2.3 的 EMA、§2.2.4 的重建与方差、§3.7.3 的谱夹层接管。故在本框架下量化器非必要，AGENTS.md 的「$Z$ 保持连续、不引入语义量化瓶颈」两条硬约束在算子谱系下自然成立。
 
 ---
-<a id="math-L5061"></a>
-<a id="sec-4"></a>
-## 4. 阶段三 · 解码：表征空间 → 多模态输出
 
-> **【实现状态】** §4.1 的 Flow Matching（线性插值 OT 路径、速度场回归、时间嵌入、Euler 采样、软投影 retraction §4.1.7、条件流 §4.1.8）与 §4.2 的解码已在当前实现落地并接入默认训练/采样（`cfg.flow_enabled` / `flow_cond_enabled` / `psi_enabled` 默认 `True`，见 [losses.py](file:///home/simon-ma/JEPA/training/losses.py) `forward_losses` 与 [inference/run.py](file:///home/simon-ma/JEPA/inference/run.py) `euler_sample + make_projection`）。**尚未落地的是 §3.9 式 29 的「生成 = D(Ψ(Z))」路径**：算子 Ψ 的不动点 $z^*=\Psi(Z)$ 目前只在潜空间损失（readout/var/stop/consist，§3.7）中使用，从不送入解码器——解码器只接收原始编码 $Z$（重建）与跨模态 $Z$（硬对齐），不接收 $\Psi(Z)$（生成）。故「算子 → 不动点 → 解码」的生成链路尚未接通；解码/生成路径的选型（自回归、MaskGIT、离散 diffusion 或 Flow）对「如何把 $z^*$ 渲染回 token」仍开放。
 <a id="math-L5065"></a>
 <a id="sec-4.1"></a>
 ### 4.1 Flow Matching 潜空间生成
 
 JEPA 阶段结束后冻结 $E_\theta$，潜空间被固定，Flow 只需拟合这个静止的数据分布。
+
 <a id="math-L5069"></a>
 <a id="sec-4.1.1"></a>
 #### 4.1.1 概率路径与线性（OT）插值
@@ -1807,6 +2121,7 @@ JEPA 阶段结束后冻结 $E_\theta$，潜空间被固定，Flow 只需拟合�
 $$z_t = (1-t)\,z_0 + t\,z_1, \qquad z_0 \sim p_0,\; z_1 \sim p_1,\; t \sim \mathcal{U}(0,1).$$
 
 这是高斯与数据分布之间的直线插值路径，采用**独立耦合**（$z_0,z_1$ 各自独立采样，即 Rectified Flow 的默认设定），也是 Conditional Flow Matching 中最简单且稳定的选择。注意它**不是** OT 耦合——OT 是 reflow 迭代的极限（§4.1.5）。
+
 <a id="math-L5077"></a>
 <a id="sec-4.1.2"></a>
 #### 4.1.2 速度场与回归目标
@@ -1820,6 +2135,7 @@ $$u_t(z_t) = \frac{d z_t}{d t} = z_1 - z_0.$$
 $$\mathcal{L}_{\text{flow}} = \mathbb{E}_{t, z_0, z_1}\left[\left\| v_\psi(z_t, t, c) - (z_1 - z_0) \right\|^2\right].$$
 
 条件 $c = E_\theta(x_c)$ 通过 `FlowBlock` 中的交叉注意力注入，使生成的潜变量与可见前缀一致。
+
 <a id="math-L5089"></a>
 <a id="sec-4.1.3"></a>
 #### 4.1.3 时间嵌入
@@ -1829,6 +2145,7 @@ $$\mathcal{L}_{\text{flow}} = \mathbb{E}_{t, z_0, z_1}\left[\left\| v_\psi(z_t, 
 $$\mathrm{emb}(t) = \big[\sin(t\,f_j),\ \cos(t\,f_j)\big]_{j=0}^{d/2-1}, \qquad f_j = 10000^{-2j/d} = \exp\!\left(-\frac{2\ln 10000}{d}\,j\right),$$
 
 频率按对数几何间隔从 $f_0=1$（最高频）降到 $f_{d/2-1}\approx 10000^{-1}$（最低频），覆盖多个数量级、同时捕捉时间的高频变化与低频趋势；再与 $z_t$ 相加后送入主干。
+
 <a id="math-L5097"></a>
 <a id="sec-4.1.4"></a>
 #### 4.1.4 Euler 采样：从噪声积分到潜变量
@@ -1842,54 +2159,7 @@ $$\frac{d z}{d t} = v_\psi(z, t, c), \qquad z(0) \sim \mathcal{N}(0, I),$$
 $$z_{k+1} = z_k + \Delta t \cdot v_\psi(z_k,\; k\Delta t,\; c), \qquad k = 0, 1, \dots, N-1.$$
 
 终点 $z(1)$ 即为生成的连续潜变量 $\hat z$。随后经解码器量化为文本（见 §4.2）。
-<a id="math-L5109"></a>
-<a id="sec-4.1.5"></a>
-#### 4.1.5 曲率与直线性：CoT 潜流的最短路径
 
-把 CoT 的潜态轨迹 $Z^{(0)}\to\cdots\to Z^{(N)}$ 看成一条潜流。**「曲线救国」说的是潜空间轨迹的弯曲，不是 token 数**：中间 $Z^{(i)}$ 全落在 $Z^{(0)}$ 到 $Z^{(N)}$ 的直线段上，token 再多潜流也是直的；绕出去再回来，token 再少也有曲率。
-
-**数学刻画。** 轨迹 $z(t)$ 是测地线当且仅当零加速度：$\ddot z_t=0\iff z_t=(1-t)z_0+t z_1\iff v=\text{const}$。曲率 $\kappa$ 度量速度**方向**的改变；「曲线救国」即 $\ddot z_t\ne 0$、方向不断漂移。
-
-**训练阶段：把速度场矫正成直线。** 三个手段：
-
-1. **直线插值 + 独立耦合（§4.1.1 默认，Rectified Flow）**：训练目标本就取直线插值、回归恒定速度 $z_1-z_0$，从定义上把「直线」设为靶子；
-2. **矫正流（Rectified Flow / ReFlow）**：迭代「拟合→沿拟合流重采样→再拟合」，每轮把路径拉直一点、运输成本单调降到 OT 下限——这是「把曲线救国的 CoT 逐轮拉直」的算法原型；
-3. **直线性正则**：显式惩罚曲率 $\mathcal L_{\text{straight}}=\mathbb E_t\|\ddot z_t\|^2$，等价于惩罚偏离直线 $z_t-((1-t)z_0+t z_1)$。
-
-绕路的中间步骤是「有曲率的训练信号」，训练目标是让 $\Psi_h$ 学会忽略绕路、直取答案；曲率是「冗余推理」的可微度量。
-
-**推理阶段：少步/单步到位。** 直线流速度恒定 → 1 步 Euler 就落到答案（§4.1.4 的 $N$ 可蒸馏到 1–4 步）；弯曲流必须多步积分、每步沿弯走还可能离题。对 CoT 的推论：直线潜流意味着推理时可**不走完中间 token，直接 $\Psi^{(N)}$（或 $v_\psi$ 一步）跳到 $Z^{(N)}$**，中间 $g(Z^{(i)})$ 从「必要步骤」降级为「可选出口」（可解释性税）——与 §3.7 的「token 化是可选出口」一致。
-
-**与不动点、$h$ 的统一。** 改分量方向沿轨迹恒定 = 测地线（最短流）；方向漂移 = 曲率（曲线救国）；改分量衰减到零 = 到达不动点（答案）。于是一句话：**训练 = 把 $h_{\text{change}}$ 的方向矫正到恒定（零曲率）；推理 = 沿这条恒向测地线一步走到 $h_{\text{change}}=0$ 的不动点。**
-
-**把 Loop Transformer 的算子路径拉直：Rectified Flow 的 reflow。** §3.7.1 里 Loop Transformer 的循环 $Z^{(k+1)}=F_\theta(Z^{(k)};x)$ 定义了一条离散弯曲轨迹 $Z^{(0)}\to\cdots\to Z^{(L)}=Z^*$。把这条轨迹拉直正是 **Rectified Flow**（Liu et al., ICLR 2023）的 reflow 操作——取 (起点, 终点) 配对 $(Z^{(0)},Z^{(L)})$，训练速度场匹配 OT 直线的恒定速度：
-
-$$\mathcal L_{\text{reflow}} = \mathbb E\left[\int_0^1\Big\|v_\theta(z_t,t) - \big(Z^{(L)} - Z^{(0)}\big)\Big\|^2\,dt\right],\qquad z_t = (1-t)Z^{(0)} + t\,Z^{(L)}. \tag{32}$$
-
-沿 $v_\theta$ 积分得到的新轨迹 $z^{(1)}_t$ 比原循环轨迹更直；**reflow 可迭代**——用新轨迹端点再配对、再拟合，第 $k$ 轮的运输代价单调不增：
-
-$$\mathbb E\int_0^1\big\|\dot z_t^{(k+1)}\big\|^2\,dt \;\le\; \mathbb E\int_0^1\big\|\dot z_t^{(k)}\big\|^2\,dt, \tag{33}$$
-
-极限是 OT 直线（$\ddot z_t=0$、速度恒定），步数从 $L$ 折叠到 $O(1)$。这正是把 §3.7.1 的"循环 $L$ 步到不动点"折叠成"单步流到 $Z^*$"。但**代价**：直线把中间态推出文本纤维 $\mathcal{Z}_{\text{text}}$，$g(z_t)$ 是 argmax 硬凑出的无意义 token；曲线（CoT）贴着纤维走、每个 $g(Z^{(i)})$ 可表达。于是"拉直"是**曲率预算**旋钮——改分量主导 → 多轮 reflow → 零曲率、少步、不可解释（折叠）；读分量主导 → 保留曲率 + 纤维锚定正则 $\mathcal L_{\text{audit}}=\|Z^{(i)}-E(g(Z^{(i)}))\|^2$ 把中间态拉回纤维 → 多步、可解释（CoT）。reflow 次数是连续刻度，与本节的 $\mathcal L_{\text{straight}}$ 互补。
-
-**Loop Transformer 与 DEQ 在隐式微分上的具体差异。** 二者都是"共享权重 / 不动点"架构，但反传不同，差异可精确写成一个 Neumann 级数。设 $J=\frac{\partial F_\theta}{\partial Z}\big|_{Z^*}$：
-
-| 维度 | Loop Transformer（BPTT） | DEQ（隐式微分） |
-|---|---|---|
-| 前向 | 显式展开固定 $L$ 步（未必收敛） | 迭代到不动点 $Z^*$（收敛） |
-| 反传 | BPTT 展开 $L$ 步，梯度沿共享权重求和 | 隐式函数定理，解伴随线性不动点 |
-| 中间态 | 存 $O(L)$ 个激活 | 只存 $Z^*$，$O(1)$ 内存 |
-| 关键量 | $\sum_{k=0}^{L-1}J^k$（截断） | $(I-J)^{-1}$（完整逆） |
-| 收敛条件 | 防梯度消失 / 爆炸（深度 $L$） | $\rho(J)<1$（收缩） |
-
-BPTT 走 $L$ 步的梯度是 Neumann 级数 $I+J+J^2+\cdots$ 的**截断**，DEQ 的 $(I-J)^{-1}$ 是它的**收敛极限**（忽略转置细节，转置形式见式 25）：
-
-$$\nabla_\theta\mathcal L\Big|_{\text{BPTT},\,L} = \sum_{k=0}^{L-1} \frac{\partial\mathcal L}{\partial Z}\,J^k\,\frac{\partial F}{\partial\theta},\qquad
-\nabla_\theta\mathcal L\Big|_{\text{DEQ}} = \frac{\partial\mathcal L}{\partial Z}\,(I-J)^{-1}\,\frac{\partial F}{\partial\theta}. \tag{34}$$
-
-当 $\rho(J)<1$ 时后者是前者的 $L\to\infty$ 极限。对应到本框架：**有限步 CoT（$N$ 步）= Loop Transformer = 截断 Neumann 级数（有偏但可解释）；"结论 = 不动点" + DEQ = 完整逆（无偏但折叠）**。二者在 §3.7.1 的式 25 统一——式 25 的 $(I-\partial\Psi_h/\partial Z)^{-1}$ 正是把 §3.7 的 $N$ 步 rollout 求和推广到收敛极限。注意这层类比只在 $h$ 固定（$h_{\text{change}}\to0$）时严格成立，跨步演化的 $\Psi_{h^{(i)}}$ 不满足单算子 Neumann 级数。
-
-**直线 → 测地线：非欧修正。** 本节"直线 / 零曲率"默认了 $\mathcal M$ 平坦且测地凸。按 §2.1.1，$\mathcal M$ 泛型弯曲，故"最短流"应重述为"$\mathcal M$ 上的测地流"，"零曲率"应指**零内在曲率**（沿切丛 $T\mathcal M$ 平行移动的方向恒定），而非零外在加速度 $\ddot z=0$；reflow 应重述为**测地整流**（geodesic rectification），极限是 OT 测地线而非欧氏直线。欧氏 reflow 只在局部（小测地球 / 低曲率）是一阶近似，全局会离开 $\mathcal M$。这条修正同时解释了 §3.7 的"曲线救国"：CoT 的中间步骤之所以"绕"，正是因为它贴着弯曲的 $\mathcal M$（可解码 / 可解释的流形）走，测地线在环境空间里看就是弯的。
 <a id="math-L5181"></a>
 <a id="sec-4.1.7"></a>
 #### 4.1.7 黎曼流匹配的 GPU 友好近似（retraction-based）
@@ -1948,6 +2218,7 @@ $$\mathcal L=\mathbb E\Big[\big\|v_\psi(z_t,t)-\dot R\big\|^2\Big],\qquad z_{t+\
 - **退化关系**：`euclideanRetraction`（$R_z(v)=z+v$）满足两条公理；`linearProjectionRetraction_eq_euclidean_of_id` 与 `projectionRetraction_id_eq_euclidean` 证明 $P=\mathrm{id}$ / $\pi=\mathrm{id}$ 时退化为欧氏 retraction（即 §4.1.1–4.1.4 欧氏 FM 是其退化特例）。
 
 > **形式化边界（诚实）**：Lean 证明的是**代数与一阶分析核心**（公理 ⇒ 一阶一致、低秩秩界、软投影导数与幂等）。**未形式化**的部分：二阶界 $O(\|v\|^2)$ 需 $C^2$ 光滑性（超出两条公理，见 README 问题 8）；硬 argmax 读出 $E(g(z))$ 分段常值、不满足一阶一致，已在本节明确定位为「离散读出 / 锚定」而非 retraction（见 README 问题 9）；真流形的 $\exp$/$\log$ 与测地线 ODE 不在本文件展开。
+
 <a id="math-L5265"></a>
 <a id="sec-4.2"></a>
 ### 4.2 与本模型实现的对齐
@@ -2034,6 +2305,7 @@ Flow 阶段没有再调用 `update_target`，$E_\xi$ 在 Flow 阶段完全冻结
 命题 1–4 的信息论结论：
 
 > $T$ 是 $Z$ 的严格有损描述（式 6），失真地板为正（式 10），且高码率下视觉通道可逼近无损而文本不能（式 12）；文本把有限的码率花在语义码率 $I(T;Y)$ 上（式 15），因而是一个**关于共享语义 $Y$ 的摘要**，而不是 $Z$ 的近似重建。
+
 <a id="math-L5539"></a>
 <a id="sec-7"></a>
 ## 7. 参考文献

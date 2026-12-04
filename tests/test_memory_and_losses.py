@@ -94,6 +94,24 @@ class MemoryTests(unittest.TestCase):
         C = torch.zeros(2, 2)
         self.assertEqual(spectral_from_moments(torch.tensor(1.0), C).item(), 0.0)
 
+    def test_higher_order_bypasses_untestable_small_samples(self):
+        # n=1、M4=0 时旧公式每维固定产生 9；n=0 也必须安全旁路。
+        for n_value in (0.0, 1.0):
+            M4 = torch.zeros(3, requires_grad=True)
+            n = torch.tensor(n_value)
+            loss = higher_order_from_moments(n, M4)
+            self.assertEqual(loss.item(), 0.0)
+            loss.backward()
+            self.assertIsNotNone(M4.grad)
+            self.assertTrue(torch.equal(M4.grad, torch.zeros_like(M4)))
+
+    def test_higher_order_formula_unchanged_for_n_at_least_two(self):
+        M4 = torch.tensor([4.0, 8.0, 12.0], requires_grad=True)
+        n = torch.tensor(4.0)
+        loss = higher_order_from_moments(n, M4)
+        expected = ((M4 / 4.0 - 3.0) ** 2).mean()
+        torch.testing.assert_close(loss, expected)
+
     def test_spectral_collapse_is_finite_and_differentiable(self):
         C = torch.zeros(2, 2, dtype=torch.float64, requires_grad=True)
         loss = spectral_from_moments(torch.tensor(4.0), C, kind="gauss")
