@@ -26,7 +26,7 @@
   \]
 - 图像默认使用块掩码，文本使用位置/span 掩码；另有本模态重建、跨模态双向重建和交叉掩码预测。
 - `image_frontend="siglip2"` 时，图像掩码在 patchify 后、进入双向视觉塔前遮蔽原始 patch，而不是在完整图像特征上替换 mask token。固定分辨率 SigLIP-2 checkpoint（如 base-patch16-224）按 `model_type="siglip"` 使用 `SiglipVisionModel`，其 224→256 输入通过标准位置编码插值保持 256 个图像 token；NaFlex/变长 `siglip2` checkpoint 使用 patchified 输入。冻结视觉塔由在线、目标和锚点共享同一常量实例，不参与 EMA；各分支的可训练投影层独立并正常 EMA。固定视觉权重不写入 checkpoint，恢复时由同一 `siglip2_model` 重新加载。
-- 默认读出为可学习 query 的 attention pooling（`readout_pool="attn"`），不是均值池化；文本 padding 不参与池化注意力。主干仍使用物理位置 `pos_embed`，注意力/SSM 没有完整的 key mask 或 pad 边界重置，因此**不保证同一内容在左/右 pad 下的有效 token \(Z\) 或 pooled 表示一致**；条件性不变定理与实现前提见 [DEV §2.2.14.22](dev.md#sec-2.2.14.22)。
+- 默认读出为可学习 query 的 attention pooling（`readout_pool="attn"`），不是均值池化；文本 padding 不参与池化注意力。文本编码器在传入 `pad_id` 或 `valid` 时，使用内容序号 \(q\) 索引学习式 `pos_embed`，注意力屏蔽 pad key，SSM 在 pad 位采用 \(a=1,b=0\)（选择性扫描 \(\Delta=0\)）的状态保持 skip；全 pad 行的 pool/readout 为零。CPU 上 transformer/mamba/hybrid 的左右 pad 有效 \(Z\) 一致性已有回归。**该保证尚未覆盖图像→文本等跨模态源 Z、图像解码器、PSCO 内部及所有外部调用入口**；跨模态 source-valid cross-attention 属于 Architecture M4，不能宣称整个模型或所有下游 logits 已 pad 不变。条件性定理见 [DEV §2.2.14.22](dev.md#sec-2.2.14.22)。
 - 默认软对齐为 DINOv3 路径，可选 InfoNCE/BYOL/DINO；`align_normalize=True` 时对齐损失使用归一化表征，使软对齐主要约束方向。具体公式以 [alignment.py](../model/alignment.py) 与 [§3.4](active.md#sec-3.4) 为准。
 - 冻结初始化锚 \(f_0\) 用于 `cls_readout` 与 Gram-anchoring；它不是 EMA 目标，也不随训练更新。
 

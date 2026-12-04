@@ -406,7 +406,9 @@ q_{b,\ell}=\sum_{k<\ell}v_{b,k}.
 \ell_{bj}=1-\cos_\epsilon(\hat Z_{bj},\operatorname{sg}(Z^{\mathrm{tgt}}_{bj})),
 \]
 
-其中 \(\cos_\epsilon\) 的 epsilon 和零向量语义必须与当前实现一致，不能在推导中 silently 改成另一种余弦定义。
+其中 \(\cos_\epsilon\) 的 epsilon 和零向量语义必须与当前实现一致，不能在推导中悄悄改成另一种余弦定义。
+
+这里 \(y_{b\ell}\) 表示是否真的把该位置计入 JEPA 目标损失，必须与“是否为 pad”的 \(v_{b\ell}\)、“输入是否被遮盖”的 mask 位分开。当前实现中，图像 \(y=1\) 覆盖全部位置，文本 \(y=v\) 覆盖全部非 pad 位置；因此它是“从 masked context 预测全部有效目标位置”，不是只在被 mask 的位置计算 JEPA。若未来改为 masked-only 目标，则 \(y\) 应取目标 mask 位，\(N_m\) 和梯度权重都会改变，属于损失口径变更。
 
 每个模态的目标位置数与均值为：
 

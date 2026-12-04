@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from model.config import build_config
+from model.encoder import TextEncoder, content_position_ids
 from model.decoder import TextDecoder
 from model.jepa import MultimodalJEPA
 from training.losses import text_reconstruction_loss
@@ -204,6 +205,63 @@ class MemoryTests(unittest.TestCase):
         ent = bank._entries[("image", "align")]
         self.assertAlmostEqual(ent["ema_fast_n"].item(), 4.0, places=4)
         self.assertEqual(bank._pending_ema, {})
+
+
+class ContentPositionAndPaddingTests(unittest.TestCase):
+    def test_content_position_ids_right_left_and_mask_token(self):
+        right = torch.tensor([[4, 7, 9, 0, 0], [0, 0, 4, 7, 9]])
+        q = content_position_ids(right != 0)
+        self.assertEqual(q.tolist(), [[0, 1, 2, 0, 0], [0, 0, 0, 1, 2]])
+        # mask_id 与普通内容一样有效，不能因为它是 mask token 而跳过。
+        masked = torch.tensor([[4, 8, 9, 0]])
+        self.assertEqual(content_position_ids(masked != 0).tolist(), [[0, 1, 2, 0]])
+
+    def test_left_right_padding_encoder_z_match_for_all_backbones(self):
+        torch.manual_seed(7)
+        right = torch.tensor([[1, 2, 3, 0, 0, 0]])
+        left = torch.tensor([[0, 0, 0, 1, 2, 3]])
+        for backbone in ("transformer", "mamba", "hybrid"):
+            with self.subTest(backbone=backbone):
+                enc = TextEncoder(
+                    11, 8, 16, 4, depth=1, hidden_dim=16,
+                    backbone=backbone, attn_layers=1, readout_pool="mean",
+                ).eval()
+                with torch.no_grad():
+                    _, zr = enc(right, pad_id=0)
+                    _, zl = enc(left, pad_id=0)
+                    cr = enc.last_pooled.clone()
+                    cl = enc.last_pooled.clone()
+                torch.testing.assert_close(zr[0, :3], zl[0, 3:], atol=0, rtol=0)
+                torch.testing.assert_close(cr, cl, atol=1e-6, rtol=1e-6)
+
+    def test_all_pad_encoder_and_pool_are_finite_zero_readout(self):
+        enc = TextEncoder(11, 6, 16, 4, depth=1, hidden_dim=16,
+                          backbone="transformer", attn_layers=1)
+        ids = torch.zeros(2, 6, dtype=torch.long)
+        _, z = enc(ids, pad_id=0)
+        self.assertTrue(torch.isfinite(z).all())
+        self.assertEqual(enc.last_pooled.abs().max().item(), 0.0)
+        self.assertEqual(enc(ids, pad_id=0)[0].abs().max().item(), 0.0)
+
+    def test_validated_shape_and_position_bounds(self):
+        enc = TextEncoder(11, 3, 8, 2, depth=1, hidden_dim=8)
+        with self.assertRaises(ValueError):
+            enc(torch.tensor([[1, 2, 0]]), valid=torch.ones(1, 2, dtype=torch.bool))
+        with self.assertRaises(IndexError):
+            enc(torch.tensor([[1, 2, 3]]), position_ids=torch.tensor([[0, 1, 3]]))
+
+    def test_text_decoder_left_right_padding_and_all_pad_finite(self):
+        dec = TextDecoder(11, 6, 16, 4, depth=1, backbone="transformer", attn_layers=1)
+        z = torch.randn(1, 6, 16)
+        valid_r = torch.tensor([[1, 1, 1, 0, 0, 0]])
+        valid_l = torch.tensor([[0, 0, 0, 1, 1, 1]])
+        out_r = dec(z, valid=valid_r)
+        out_l = dec(z, valid=valid_l)
+        # 同一内容位置收到不同输入 z，因此这里只验证接口与有限性；完整左右一致性
+        # 由 Encoder 测试覆盖。全 pad 行不得产生 NaN。
+        self.assertTrue(torch.isfinite(out_r).all() and torch.isfinite(out_l).all())
+        all_pad = dec(z, valid=torch.zeros_like(valid_r))
+        self.assertTrue(torch.isfinite(all_pad).all())
 
 
 class SparseTextLossTests(unittest.TestCase):

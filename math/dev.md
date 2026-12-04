@@ -1739,9 +1739,9 @@ G,N,t_{\mathrm{last}},v_\theta,\mathrm{valid}\}.
 
 
 <a id="sec-2.2.14.22"></a>
-#### 2.2.14.22 Encoder Z 的 pad 不变性：当前反例与条件性逐层证明（候选，未实施）
+#### 2.2.14.22 Encoder Z 的 pad 不变性：反例、条件性证明与文本编码路径实施
 
-> **状态（2026-12-04）**：用户要求补充“encoder Z 对 pad 不变”的证明。核对当前 [TextEncoder](file:///home/simon-ma/JEPA/model/encoder.py#L576-L597) 后确认：**当前实现不满足无条件 pad 不变**，不能把目标写成现有性质。新文件 [`Encoder/EncoderPaddingInvariance.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/Encoder/EncoderPaddingInvariance.lean) 已通过 Lean：N1 给出当前绝对位置路径的反例；E1/E1S/E2/E3/E4/E5 证明显式前提下的有效内容表示与池化不变。**RoPE、key mask、SSM skip 和 canonical 输入尚未实现，本节不是当前架构契约。**
+> **状态（2026-12-04）**：N1 保留旧绝对位置/无 mask 路径的否定边界；E1/E1S/E2/E3/E4/E5、A1–A5 已 Lean 通过。文本编码器随后已实现 \(q\) 内容位置、key mask、SSM 状态保持 skip、有效位 pool 与全 pad 零读出，CPU 三种主干左右 pad 回归通过；文本自重建 decoder 可选使用同一 `valid`。**RoPE、跨模态 source-valid cross-attention、PSCO 内部、CUDA kernel 等价性和完整下游不变性仍未完成**，所以本节不能解释为整个模型已 pad 不变。现行行为以 [current-contract.md](current-contract.md) 为准。
 
 **1. 比较口径。** pad 不变只能定义为：对相同内容序列 \(c=(c_0,\dots,c_{n-1})\) 的两种 pad 布局，在共同的内容序号 \(j\) 上，
 

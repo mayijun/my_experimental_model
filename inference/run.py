@@ -190,7 +190,9 @@ def predict_masked_text(model, ids, pad_id, mask_id, mask_ratio):
     _, txt_ctx = model.text_online(txt_masked, pad_id=pad_id)      # [B,L,d]
     txt_pred = model.text_predictor(txt_ctx)                       # [B,L,d]
     z_complete = torch.where(mask.unsqueeze(-1), txt_pred, txt_tokens)
-    return model.text_decoder(z_complete).argmax(-1), mask
+    valid = ids != pad_id
+    logits = model.text_decoder(z_complete, valid=valid)
+    return logits.argmax(-1), mask
 
 
 def load_checkpoint(path, device):
