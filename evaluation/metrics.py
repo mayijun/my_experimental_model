@@ -7,8 +7,8 @@ import torch.nn.functional as F
 @torch.no_grad()
 def evaluate(model, images, caption_ids, captions, tokenizer, device, num=16, pad_id=None):
     model.eval()
-    if images.size(0) == 0:
-        print("评测集为空，跳过检索与重建。")
+    if images.size(0) == 0 or num <= 0:
+        print("评测集为空或评测样本数为 0，跳过检索与重建。")
         return 0.0, 0.0
     idx = torch.randperm(images.size(0))[:num]
     k = int(idx.numel())
@@ -53,7 +53,7 @@ def evaluate_real(model, gen, tokenizer, pad_id, device, num=16):
     """真实数据的跨模态检索 + 图像→文本解码样例。"""
     model.eval()
     imgs, ids = [], []
-    for _ in range(num):
+    for _ in range(max(0, num)):
         try:
             im, tids = next(gen)
         except StopIteration:

@@ -10,8 +10,8 @@
   * ``pooled_std_*`` → 0 判读出塌缩（塌缩跌至 ~0.011 / 健康 0.046+，阈值 > 0.02）；
   * ``z_std_*`` → 0 判维度塌缩（健康应 > 0.01）。
 
-``stats`` 中缺失的指标（如 B=1 时无 ``readout_cos_img``、未开对齐时无 ``align_std``）
-自动记为 SKIP 且不影响通过判定，保证门控在任意配置下都能运行而不误报。
+``stats`` 中缺失的指标（如单样本前向且无累积窗口时无 ``readout_cos_img``、未开对齐时无
+``align_std``）自动记为 SKIP 且不影响通过判定，保证门控在任意配置下都能运行而不误报。
 
 ``expect_collapse=True`` 反转判定语义，专供负向测试：确认关闭反塌缩后模型确实塌缩，
 从而证明正向冒烟的「不塌缩」是机制生效而非数据太干净没触发。
@@ -47,12 +47,13 @@ def collect_health_stats(model, batch_fn, pad_id, mask_id, total_steps, n_batche
 
     多 batch 平均降低单批统计噪声（B 较小时尤其重要，与 math.md §2.2.8 小 batch 噪声结论一致）。
     ``step`` / ``total_steps`` 传最终步数，使课程门控处于最终阶段（全权重），与远程训练结束时
-    TensorBoard 上读到的数值同口径。
+    TensorBoard 上读到的数值同口径。eval 前向不读写 M̄ 历史；若 B=1 且没有窗口样本，
+    align/pooled/readout/IPR 等跨样本指标会缺席并由 check_health 记为 SKIP，而不是伪造 0。
     """
     model.eval()
     raw = model.module if hasattr(model, "module") else model
     agg = {}
-    count = 0
+    counts = {}
     with torch.no_grad():
         for _ in range(n_batches):
             if hasattr(raw, "_reset_ac_buffer"):
@@ -62,8 +63,9 @@ def collect_health_stats(model, batch_fn, pad_id, mask_id, total_steps, n_batche
                                          step=total_steps, total_steps=total_steps)
             for k, v in stats.items():
                 agg[k] = agg.get(k, 0.0) + _to_float(v)
-            count += 1
-    return {k: v / count for k, v in agg.items()}
+                counts[k] = counts.get(k, 0) + 1
+    # 小 batch 下样本数不足的指标会缺席（而非写 0）；各键只对实际出现的 batch 求均值。
+    return {k: v / counts[k] for k, v in agg.items()}
 
 
 def check_health(stats, checks=None, expect_collapse=False):

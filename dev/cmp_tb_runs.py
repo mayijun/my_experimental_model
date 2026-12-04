@@ -14,7 +14,8 @@ _ap.add_argument("--base", default=os.environ.get("TB_LOGS_DIR", "/root/tf-logs"
 _ns = _ap.parse_args()
 RUNS = (_ns.runA, _ns.runB)
 BASE = _ns.base
-TAGS = ["align_gauss", "align_std", "align_var", "token_rank", "token_ipr",
+TAGS = ["align_gauss", "align_spectral", "token_spectral", "escape_loss",
+        "align_std", "token_ipr_img", "readout_cos_img",
         "pooled_std_img", "pooled_std_txt", "z_std_img", "z_std_txt",
         "cross_cos_sim", "psi_pooled_var", "loss"]
 

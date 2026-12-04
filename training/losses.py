@@ -17,6 +17,7 @@ from model.cumulative_memory import (
     gauss_from_moments,
     spectral_from_moments,
     higher_order_from_moments,
+    std_from_moments,
 )
 
 
@@ -549,9 +550,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                    mbar_delta=None, diagnostics=True):
     """跑通「编码 → 对齐/推理 → 解码」，返回 (总损失, 分项损失 dict, 诊断统计 dict)。
 
-    诊断统计（第三项）不参与反传，仅为 TensorBoard 观测服务：ρ 保留率、潜空间 std/均值、
-    跨模态余弦、交叉掩码比例、文本重建准确率，用于验证 math.md 核心命题是否成立。
-    未启用的模块对应键不出现（而非写 0），避免曲线噪声。
+    诊断统计（第三项）不参与反传，仅为 TensorBoard 观测服务：潜空间 std、跨模态余弦、
+    文本重建准确率与塌缩诊断，用于验证 math.md 核心命题是否成立。重诊断项只在
+    ``diagnostics=True`` 时计算；未启用的模块对应键不出现（而非写 0），避免曲线噪声。
 
     step/total_steps 供交叉掩码递进 ρ_mask(t) 与 PAC 锚概率调度使用；None 时取中值。
     """
@@ -697,10 +698,10 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     #    align_spectral 统一承担二阶反塌缩；math.md §2.2.4 指出「余弦+EMA 不能排除塌缩」）。
     align_cov = torch.zeros((), device=device)
     align_gauss = torch.zeros((), device=device)
+    n_i = n_t = None
     align_spectral = torch.zeros((), device=device)
     token_spectral = torch.zeros((), device=device)  # 谱势→backbone token Z（§2.2.10.6/§2.2.10.7），默认 0.3 开启，替代 token var/cov
     align_unif = torch.zeros((), device=device)
-    align_ema_var = torch.zeros((), device=device)
     escape_loss = torch.zeros((), device=device)  # L_esc（math.md §2.2.8.3）；align 空间主方差 hinge（取代被删的 align_var）
     align_higher = torch.zeros((), device=device)  # L_higher（方向 A，math.md §2.2.14.8）；weight==0 保持 0
     # None-safe：旧 ckpt resume 时 cfg 里这些字段可能为 None（训练时尚未生效），统一回落到默认 → P_esc.3 旁路。
@@ -773,16 +774,6 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             _ah_i = higher_order_from_moments(n_i, M4_i)
             _ah_t = higher_order_from_moments(n_t, M4_t)
             align_higher = adapt_avg(_ah_i, _ah_t)
-        # EMA 方差反塌缩（命题 9/P3）：从 M̄ 的 ema 尺度还原（替代旧 _ema_var_buf_* 逐维方差 EMA）。
-        # w=0 关闭（默认）；α 由 cfg.mbar_ema_alpha（缺省回退 align_ema_alpha）。
-        ema_w = float(getattr(cfg, "align_ema_weight", 0.0))
-        if ema_w > 0:
-            ema_i = model.memory_bank.query_ema("image", "align")
-            ema_t = model.memory_bank.query_ema("text", "align")
-            if ema_i is not None and ema_t is not None:
-                _ae_i = gauss_from_moments(ema_i[0], ema_i[2])
-                _ae_t = gauss_from_moments(ema_t[0], ema_t[2])
-                align_ema_var = adapt_avg(_ae_i, _ae_t)
         # —— B 类（向量型，M̄ 不可还原）：uniformity 需逐样本两两距离，保留 _ac_buf_{i,t} 拼接 ——
         buf_i = getattr(model, "_ac_buf_i", None) or []
         buf_t = getattr(model, "_ac_buf_t", None) or []
@@ -806,6 +797,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     # （同 escape/align_gauss）；B<2 时 uniformity_loss 自返 0，安全。
     # §2.2.14.16.3 (C)：跨 grad_accum microbatch 拼接，在 B_eff 上估均匀性（与 align_unif 同语义），
     # 降低小 batch 下两两距离估计的方差。readout_unif_ac_buffer=False 退回 per-microbatch（单因子对照）。
+    pool_ro_i = pool_ro_t = None
     if bool(getattr(cfg, "readout_unif_ac_buffer", True)):
         ro_buf_i = getattr(model, "_ac_buf_readout_i", None) or []
         ro_buf_t = getattr(model, "_ac_buf_readout_t", None) or []
@@ -818,6 +810,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         model._ac_buf_readout_i = ro_buf_i + [img_cls.detach().clone()]
         model._ac_buf_readout_t = ro_buf_t + [txt_cls.detach().clone()]
     else:
+        pool_ro_i, pool_ro_t = img_cls, txt_cls
         readout_unif = 0.5 * (uniformity_loss(img_cls, cfg.uniformity_temp)
                               + uniformity_loss(txt_cls, cfg.uniformity_temp))
     # —— readout 空间配对跨模态对齐（命题 C，math.md §2.2.8 实现补强第 7 项）——
@@ -835,7 +828,6 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     # —— 交叉掩码（§3.2 式 18）：本模态剩余 + 其他模态联合预测被掩部分，防模态坍缩 ——
     cross_pred_i = torch.zeros((), device=device)
     cross_pred_t = torch.zeros((), device=device)
-    cm_ratio = None  # 实际使用的交叉掩码比例（供诊断日志，验证递进调度）
     if cfg.cross_mask and model.cross_mask_predictor is not None:
         cm_ratio = cross_mask_ratio(
             step, total_steps, cfg.cross_mask_ratio_start, cfg.cross_mask_ratio_end
@@ -916,36 +908,33 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         pooled_var_i = var_from_moments(n_p_i, C_p_i)
         pooled_cov_i = cov_from_moments(n_p_i, C_p_i)
     else:
+        n_p_i = None
         pooled_var_i = pooled_cov_i = torch.zeros((), device=device)
     if txt_pooled is not None:
         n_p_t, _, C_p_t, _, _ = model.memory_bank.observe("text", "pooled", txt_pooled, training=model.training)
         pooled_var_t = var_from_moments(n_p_t, C_p_t)
         pooled_cov_t = cov_from_moments(n_p_t, C_p_t)
     else:
+        n_p_t = None
         pooled_var_t = pooled_cov_t = torch.zeros((), device=device)
-    # —— 命题 D 修正：token_rank IPR 必须在 B_eff≥3 上估计 ——
-    # B=2 时 batch 居中恒为秩 1（zc=[v;-v]）⇒ IPR≡1（常数、零梯度，Lean
-    # centered_two_gram_ipr_one），故 Fix2 在 per-microbatch B=2 完全失效——TF token_ipr_img
-    # 钉在 0.9996 是测量假象，并非 token 真塌缩（B=32 实测真值 IPR≈0.20）。把同一 grad_accum
-    # 窗口内先前 microbatch 的摊平 token（detach，不回传梯度）与当前 microbatch（带梯度）拼接，
-    # 在 B_eff = 窗口累计样本数上估计 IPR——与 align 路径 _ac_buf_{i,t} 同语义（见 L462-486）：
-    # 统计量跨样本共享、梯度只回传当前样本。缓冲由 train.py 每 optimizer step _reset_ac_buffer
-    # 清空；grad_accum=1 时缓冲恒空，退化为原 per-microbatch 行为（向后兼容）。
-    # 显存：仅存 (grad_accum-1) 份 detach 摊平 token；3B 档 N=4096,d=768,B=2,gs=3 ⇒ ~50MB，可忽略。
-    img_tok_flat = img_tokens.reshape(img_tokens.size(0), -1)
-    txt_tok_flat = txt_tokens.reshape(txt_tokens.size(0), -1)
-    # 缓冲仍按原语义每个 microbatch 累积；只把 Gram/IPR 计算移到诊断步，
-    # 这样 diag_every>1 时完整诊断步看到的仍是整个 optimizer window 的 B_eff。
-    tok_buf_i = getattr(model, "_ac_buf_tok_i", None) or []
-    tok_buf_t = getattr(model, "_ac_buf_tok_t", None) or []
+    # —— token IPR 诊断：只在完整诊断步、按当前 grad_accum 窗口的 B_eff 估计 ——
+    # B=2 时单 microbatch 居中恒为秩 1，IPR≡1 是测量假象；窗口内先前 microbatch 的
+    # detach token 与当前 token 拼接后再计算。IPR 已不参与损失，非诊断步无需保存
+    # 完整 token 副本或计算 Gram。缓冲由 train.py 每 optimizer step 清空。
     token_rank_i = token_rank_t = None
     if full_diagnostics:
-        tok_pool_i = torch.cat([*tok_buf_i, img_tok_flat.detach()], dim=0) if tok_buf_i else img_tok_flat.detach()
-        tok_pool_t = torch.cat([*tok_buf_t, txt_tok_flat.detach()], dim=0) if tok_buf_t else txt_tok_flat.detach()
-        token_rank_i = token_rank_loss(tok_pool_i)
-        token_rank_t = token_rank_loss(tok_pool_t)
-    model._ac_buf_tok_i = tok_buf_i + [img_tok_flat.detach().clone()]
-    model._ac_buf_tok_t = tok_buf_t + [txt_tok_flat.detach().clone()]
+        img_tok_flat = img_tokens.reshape(img_tokens.size(0), -1).detach()
+        txt_tok_flat = txt_tokens.reshape(txt_tokens.size(0), -1).detach()
+        tok_buf_i = getattr(model, "_ac_buf_tok_i", None) or []
+        tok_buf_t = getattr(model, "_ac_buf_tok_t", None) or []
+        tok_pool_i = torch.cat([*tok_buf_i, img_tok_flat], dim=0) if tok_buf_i else img_tok_flat
+        tok_pool_t = torch.cat([*tok_buf_t, txt_tok_flat], dim=0) if tok_buf_t else txt_tok_flat
+        if tok_pool_i.size(0) >= 3:
+            token_rank_i = token_rank_loss(tok_pool_i)
+        if tok_pool_t.size(0) >= 3:
+            token_rank_t = token_rank_loss(tok_pool_t)
+        model._ac_buf_tok_i = tok_buf_i + [img_tok_flat.clone()]
+        model._ac_buf_tok_t = tok_buf_t + [txt_tok_flat.clone()]
 
     # —— 组装总损失：PAC 模态门控（mscale）× 课程阶段门控（gates）——
     total = (
@@ -992,7 +981,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "cross_img": recon_img_cross, "cross_txt": recon_txt_cross,
         "align": align, "align_spectral": align_spectral,
         "token_spectral": token_spectral,
-        "align_ema_var": align_ema_var, "align_unif": align_unif,
+        "align_unif": align_unif,
         "escape_loss": escape_loss, "align_higher": align_higher,
         "ssm_spec": ssm_spec,
         "readout_unif": readout_unif,
@@ -1021,30 +1010,19 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         parts.update({
             "var": var_i + var_t, "cov": cov_i + cov_t,
             "align_cov": align_cov, "align_gauss": align_gauss,
-            "token_rank": token_rank_i + token_rank_t,
         })
 
     # —— 诊断统计（不参与反传，仅 TensorBoard 观测；验证 math.md 核心命题是否成立）——
     stats = {}
-    # 0) 课程门控系数（§3.4.2）：直接观测各目标是否被按预期门控——S1/S2 时
-    #    psi_change=0、主预训 flow=0、score_anchor 在 score_anchor_start 前为 0。
-    #    此前只能从乘 gate 后的损失曲线间接推断，gate 自身不可见，课程 bug 难定位。
-    stats["gate_flow"] = float(gates["flow"])
-    stats["gate_psi_read"] = float(gates["psi_read"])
-    stats["gate_psi_reg"] = float(gates["psi_reg"])
-    stats["gate_psi_change"] = float(gates["psi_change"])
-    stats["gate_score_anchor"] = float(gates["score_anchor"])
-    if cfg.pac_enabled:
-        stats["gate_anchor"] = float(gates["anchor"])
-        stats["gate_new"] = float(gates["new"])
-    # align_w 是纯 Python 标量，轻量且用于解释 warmup，始终保留。
+    # 课程 gate 的实际效果已由乘 gate 的损失分项与 train/stage 覆盖；
+    # align_w 用于解释对齐项的 warmup 加权，始终保留。
     stats["align_w"] = float(align_w)
     if full_diagnostics:
         # 1) 潜空间健康度与跨模态对齐：只在完整诊断步做归约/额外投影前向。
         stats["z_std_img"] = img_tokens.detach().std(dim=(0, 1)).mean()
-        stats["z_std_txt"] = txt_tokens.detach().std(dim=(0, 1)).mean()
-        stats["z_mean_img"] = img_tokens.detach().abs().mean()
-        stats["z_mean_txt"] = txt_tokens.detach().abs().mean()
+        # pad 不是文本内容，不能用同质 pad 表征稀释 token 方差。
+        if valid_t.any():
+            stats["z_std_txt"] = txt_tokens.detach()[valid_t].std(dim=0).mean()
         with torch.no_grad():
             # 复用已算的在线表示；detach 防止诊断额外保留计算图。
             ai = align_rep_i.detach() if align_rep_i is not None else model.embed(img_cls.detach())
@@ -1052,20 +1030,13 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             zi = F.normalize(ai, dim=-1)
             zt = F.normalize(at, dim=-1)
             stats["cross_cos_sim"] = (zi * zt).sum(-1).mean()
-            stats["align_std"] = 0.5 * (ai.float().std(dim=0, unbiased=False).mean()
-                                        + at.float().std(dim=0, unbiased=False).mean())
-            # EMA 方差估计量均值(命题 9)：仅旧配置仍保留该权重时记录。
-            if getattr(cfg, "align_ema_weight", 0.0) > 0:
-                ema_i = model.memory_bank.query_ema("image", "align")
-                ema_t = model.memory_bank.query_ema("text", "align")
-                if ema_i is not None and ema_t is not None:
-                    v_ema_i = ema_i[2].diagonal() / ema_i[0].clamp_min(1.0)
-                    v_ema_t = ema_t[2].diagonal() / ema_t[0].clamp_min(1.0)
-                    stats["align_ema_v"] = 0.5 * (v_ema_i.mean() + v_ema_t.mean())
-    # 4) 交叉掩码实际比例：递进调度 ρ_mask(t)，诊断 cross_pred 曲线变化时需对照。
-    if cm_ratio is not None:
-        stats["cross_mask_ratio"] = torch.tensor(cm_ratio, device=device)
-    # 5) 文本自重建 token 准确率（排除 pad）：recon_txt 是 CE，曲线看不出实际解码正确率。
+            # B=1 时当前 microbatch 的逐维 std 恒为 0，不是塌缩证据；只在累积窗口
+            # 至少有两个样本时记录。C/n 与 M̄ 的 population std 同口径。
+            if n_i is not None and n_t is not None and n_i.item() >= 2 and n_t.item() >= 2:
+                stats["align_std"] = 0.5 * (
+                    std_from_moments(n_i, C_i).mean() + std_from_moments(n_t, C_t).mean()
+                )
+    # 文本自重建 token 准确率（排除 pad）：recon_txt 是 CE，曲线看不出实际解码正确率。
     # argmax 要遍历有效位置×词表，属于纯监控；与其他重诊断项同频，避免非诊断步额外扫描 logits。
     if full_diagnostics:
         with torch.no_grad():
@@ -1075,37 +1046,42 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 stats["txt_acc"] = (pred == txt[txt_valid]).float().mean()
             else:
                 stats["txt_acc"] = torch.zeros((), device=device)
-    # 6) 命题 D 塌缩诊断：readout 两两余弦（→1 全塌缩）、pooled std、token IPR。
+    # 塌缩诊断：readout 两两余弦（→1 全塌缩）、pooled std、token IPR。
     if full_diagnostics:
-      with torch.no_grad():
-        ri = img_cls.detach()  # readout 已是单位范数
-        B = ri.size(0)
-        if B > 1:
-            cos = ri @ ri.t()
-            stats["readout_cos_img"] = (cos.sum() - cos.diagonal().sum()) / float(B * (B - 1))
-            # 文本 readout 塌缩诊断（与 img 对称）：此前只有 img，文本侧是盲区。
-            rt = txt_cls.detach()
-            if rt.size(0) > 1:
-                cost = rt @ rt.t()
-                stats["readout_cos_txt"] = (cost.sum() - cost.diagonal().sum()) / float(
-                    B * (B - 1)
-                )
-        if img_pooled is not None:
-            stats["pooled_std_img"] = img_pooled.detach().float().std(dim=0, unbiased=False).mean()
-        if txt_pooled is not None:
-            stats["pooled_std_txt"] = txt_pooled.detach().float().std(dim=0, unbiased=False).mean()
-        # 命题 D 修正：监控的 IPR 须与损失同口径（pooled B_eff），否则 B=2 时恒为 ~1
-        # （centered_two_gram_ipr_one），指标无意义。同时保留 raw per-microbatch B=2 值作对照。
-        stats["token_ipr_img"] = token_rank_i.detach()
-        stats["token_ipr_txt"] = token_rank_t.detach()
-        stats["token_ipr_img_raw_b2"] = token_rank_loss(img_tokens.detach())
-        stats["token_ipr_txt_raw_b2"] = token_rank_loss(txt_tokens.detach())
+        with torch.no_grad():
+            # 复用 readout_unif 的窗口向量（当前 microbatch 已包含在 pool_ro_* 中）。
+            # 这些向量是原始 CLS，先显式归一化再算余弦，不依赖池化实现是否已归一化。
+            for mod, pool in (("img", pool_ro_i), ("txt", pool_ro_t)):
+                if pool is None:
+                    continue
+                rep = F.normalize(pool.detach().float(), dim=-1)
+                n = rep.size(0)
+                if n > 1:
+                    cos = rep @ rep.t()
+                    stats[f"readout_cos_{mod}"] = (
+                        (cos.sum() - cos.diagonal().sum()) / float(n * (n - 1))
+                    )
+            if n_p_i is not None and n_p_i.item() >= 2:
+                stats["pooled_std_img"] = std_from_moments(n_p_i, C_p_i).mean()
+            if n_p_t is not None and n_p_t.item() >= 2:
+                stats["pooled_std_txt"] = std_from_moments(n_p_t, C_p_t).mean()
+            # B_eff=2 时居中 Gram 恒为秩 1、IPR 恒为 1；至少 3 个样本才有诊断价值。
+            if token_rank_i is not None and tok_pool_i.size(0) >= 3:
+                stats["token_ipr_img"] = token_rank_i.detach()
+            if token_rank_t is not None and tok_pool_t.size(0) >= 3:
+                stats["token_ipr_txt"] = token_rank_t.detach()
 
-    # 7) 累积记忆 M̄ 健康诊断（§2.2.14.11 Adapt-M5）：def_m=slow 方差赤字（塌缩→大）、
-    #    Δ_m=fast−slow 漂移（塌缩 onset→负）。逐 (modality, space) 记录，冷启动无数据时跳过。
-    if full_diagnostics and hasattr(model, "memory_bank"):
+    # M̄ 的 slow 方差赤字与 fast−slow 漂移只在其消费者启用时记录：Adapt-M5 读取
+    # adapt_gate_space，M̄ Δ 课程门控读取 align；完整逐空间状态可用 dev/diag_mbar.py
+    # 从 checkpoint 离线检查，避免每次诊断写 16 条无人消费的曲线。
+    mbar_spaces = set()
+    if getattr(cfg, "adapt_gate_enabled", False):
+        mbar_spaces.add(getattr(cfg, "adapt_gate_space", "token"))
+    if getattr(cfg, "curriculum_use_mbar_delta", False):
+        mbar_spaces.add("align")
+    if full_diagnostics and mbar_spaces and hasattr(model, "memory_bank"):
         for mod in ("image", "text"):
-            for space in ("token", "h", "align", "pooled"):
+            for space in sorted(mbar_spaces):
                 diag = model.memory_bank.health_diagnostics(mod, space)
                 if diag is not None:
                     def_m, delta_m = diag

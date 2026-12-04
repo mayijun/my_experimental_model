@@ -29,14 +29,14 @@ if not s1 or not s2:
 print(f"=== {n1}: {len(s1)} steps [{s1[0]}..{s1[-1]}] | {n2}: {len(s2)} steps [{s2[0]}..{s2[-1]}] ===")
 
 # 对比指标（反塌缩 + 梯度 + ABCD）
-metrics = ["train/loss", "train/align", "train/align_gauss", "train/align_ema_var",
-           "train/align_ema_v", "train/z_std_img", "train/z_std_txt",
+metrics = ["train/loss", "train/align", "train/align_spectral", "train/token_spectral",
+           "train/escape_loss", "train/align_higher", "train/align_gauss",
+           "train/align_std", "train/cross_cos_sim",
+           "train/z_std_img", "train/z_std_txt",
            "train/pooled_std_img", "train/pooled_std_txt",
-           "train/health_s_img", "train/health_s_txt",
-           "train/token_rank", "train/token_ipr_img", "train/token_ipr_txt",
-           "train/rate_i", "train/rate_t", "train/lambda_rate_i", "train/lambda_rate_t",
-           "train/calib_align", "train/summary_align", "train/grad_norm",
-           "train/psi_gen", "train/psi_consist", "train/p_anchor"]
+           "train/readout_cos_img", "train/readout_cos_txt",
+           "train/token_ipr_img", "train/token_ipr_txt", "train/grad_norm",
+           "train/psi_gen", "train/psi_consist", "train/stage", "train/p_anchor"]
 metrics = [m for m in metrics if m in t1 or m in t2]
 
 def val_at(d, steps, s):
@@ -50,9 +50,10 @@ sample = sorted(set([0, 25, 50, 100, 250, 500, 750, 1000, 1250, 1500, 1750, 2000
                     list(range(0, common_end + 1, 250))))
 sample = [s for s in sample if s <= common_end]
 
-def short(t): return t.replace("train/", "").replace("lambda_rate_", "λ_").replace("health_s_", "hs_")\
+def short(t): return t.replace("train/", "")\
     .replace("z_std_", "zs_").replace("pooled_std_", "ps_").replace("token_ipr_", "tipr_")\
-    .replace("align_ema_", "aem_").replace("summary_align", "sumal").replace("calib_align", "calal")\
+    .replace("readout_cos_", "rcos_").replace("align_spectral", "aspec")\
+    .replace("token_spectral", "tspec").replace("align_higher", "ahigh")\
     .replace("grad_norm", "gnorm").replace("align_gauss", "agauss")
 
 print(f"\n{'step':>5}  " + "  ".join(f"{short(m):>16}" for m in metrics))
@@ -91,11 +92,11 @@ print("\n=== 反塌缩 / 梯度有效性判定 ===")
 def last(d, m, steps):
     return d[m][steps[-1]] if m in d and steps else None
 for m, target, direction in [
-    ("train/align_ema_v", 1.0, "应→1（方差不塌缩）"),
-    ("train/z_std_img", None, "应上升"),
-    ("train/z_std_txt", None, "应上升"),
-    ("train/token_rank", None, "应>0 不降"),
-    ("train/health_s_img", None, "追踪 spread"),
+    ("train/align_std", 0.05, "应>0.05（投影空间展开）"),
+    ("train/z_std_img", 0.01, "应>0.01"),
+    ("train/z_std_txt", 0.01, "应>0.01"),
+    ("train/token_ipr_img", None, "应远离 1（共模秩-1）"),
+    ("train/readout_cos_img", 0.992, "应<0.992"),
     ("train/align_gauss", 0.0, "应→0 下降"),
     ("train/grad_norm", None, "应>0 稳定（梯度活着）"),
 ]:

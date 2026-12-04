@@ -88,7 +88,7 @@ def main(argv=None) -> int:
         cmd = (f"cd {remote_repo} && export PYTHONPATH={remote_repo} && "
                f"F=$(ls -t {tb_logs_dir}/{logdir}/events.out.tfevents* 2>/dev/null | head -1); "
                f".venv/bin/python dev/diag_tfevents.py \"$F\" 2>&1 | "
-               f"grep -E 'max step|train/loss |train/lambda|train/health|train/z_std|train/rate '")
+               f"grep -E 'max step|train/loss |train/align_spectral|train/z_std|train/readout_cos'")
         out = ""
         for _ in range(3):
             out = remote(cmd)

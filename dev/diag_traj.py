@@ -21,8 +21,8 @@ def main(argv=None):
     tags = set(ea.Tags().get("scalars", []))
 
     want = ["train/loss", "train/z_std_img", "train/z_std_txt",
-            "train/token_rank", "train/align", "train/align_gauss",
-            "train/align_ema_var", "train/grad_norm"]
+            "train/token_ipr_img", "train/align", "train/align_spectral",
+            "train/escape_loss", "train/grad_norm"]
 
     data = {}
     for t in want:

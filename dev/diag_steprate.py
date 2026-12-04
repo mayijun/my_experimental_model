@@ -55,8 +55,9 @@ def main():
 
     # ---------- 阶段轨迹 ----------
     want = [
-        "train/loss", "train/align_gauss", "train/align_ema_var", "train/align_ema_v",
-        "train/token_rank", "train/z_std_img", "train/z_std_txt",
+        "train/loss", "train/align_spectral", "train/token_spectral",
+        "train/escape_loss", "train/align_gauss",
+        "train/token_ipr_img", "train/z_std_img", "train/z_std_txt",
         "train/pooled_std_img", "train/pooled_std_txt",
         "train/grad_norm", "train/lr", "train/ema_l2",
         "train/stage", "train/p_anchor",

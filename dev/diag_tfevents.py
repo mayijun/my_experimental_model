@@ -41,11 +41,11 @@ def main(argv=None):
 
     key_tags = [
         "train/loss", "train/jepa", "train/recon_img", "train/recon_txt",
-        "train/align", "train/var", "train/cov",
-        "train/align_gauss", "train/align_ema_var", "train/align_ema_v",
+        "train/align", "train/align_spectral", "train/token_spectral",
+        "train/escape_loss", "train/align_higher", "train/align_gauss",
         "train/z_std_img", "train/z_std_txt", "train/pooled_std_img",
         "train/pooled_std_txt", "train/token_ipr_img", "train/token_ipr_txt",
-        "train/token_rank",
+        "train/readout_cos_img", "train/align_std",
         "train/grad_norm", "train/lr",
     ]
     print("\n=== key metrics (last value @ step) ===")

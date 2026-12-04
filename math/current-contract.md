@@ -51,7 +51,7 @@ C=C_a+C_b+\frac{n_an_b}{n}(\mu_a-\mu_b)(\mu_a-\mu_b)^\top.
 \]
 
 - `window` 在每个 optimizer step 内累积 microbatch，提供有效样本数 \(B_{\mathrm{eff}}\)；历史侧 detach，只有当前 microbatch 的 \(C\) 等统计量带梯度（M2）。
-- `ema_fast` / `ema_slow` 默认 \(\alpha_f=0.1,\alpha_s=0.01\)，用于快慢尺度诊断。默认 `adapt_gate_enabled=False`、`curriculum_use_mbar_delta=False`，所以它们不自动改变损失或课程推进。
+- `ema_fast` / `ema_slow` 默认 \(\alpha_f=0.1,\alpha_s=0.01\)，供 Adapt-M5、可选 Δ 课程门控及离线诊断。默认 `adapt_gate_enabled=False`、`curriculum_use_mbar_delta=False`，所以它们不自动改变损失或课程推进，也不逐空间写 TensorBoard 曲线；需要时用 [diag_mbar.py](../dev/diag_mbar.py) 检查 checkpoint。
 - `eval`/推理只返回当前 batch 统计，不读不写历史（M4）。
 - `calib` 与 `set_calibration` 接口仍保留，但训练入口没有周期性刷新校准时，不应当作默认已启用机制。
 
@@ -194,7 +194,7 @@ P_z=V_rV_r^\top,\qquad v\leftarrow P_zv.
 | 在线—目标 EMA、冻结锚、align normalization | 开启 |
 | DINOv3 软对齐、attention readout | 开启 |
 | gauss 谱势（align + token）、escape、边际四阶 | 开启 |
-| \(\bar M\) window、fast/slow 矩 | 开启；快慢差默认只诊断 |
+| \(\bar M\) window、fast/slow 矩 | 开启；快慢差按需供门控或离线诊断，默认不写逐空间 TB 曲线 |
 | adapt gate、M̄ 漂移参与课程 | 关闭 |
 | \(\Psi\)、线性瞬态骨架、关联扫描、readout/stop/consist/gen | 开启；MLP 残差关闭 |
 | 手写对角 SSM | 默认；`ssm_selective=False` |

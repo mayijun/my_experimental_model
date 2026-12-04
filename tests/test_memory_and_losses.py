@@ -6,6 +6,7 @@ import torch.nn.functional as F
 
 from model.config import build_config
 from model.decoder import TextDecoder
+from model.jepa import MultimodalJEPA
 from training.losses import text_reconstruction_loss
 from model.cumulative_memory import (
     CumulativeMemoryBank,
@@ -170,6 +171,40 @@ class SparseTextLossTests(unittest.TestCase):
         loss.backward()
         self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
                             for p in self.decoder.parameters()))
+
+
+class SmallBatchDiagnosticsTests(unittest.TestCase):
+    def test_cross_sample_metrics_skip_insufficient_window(self):
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
+            patch_size=8, flow_heads=2, flow_depth=1, psi_enabled=False,
+            anchor_frozen=False, cross_mask=False, flow_enabled=False,
+            score_enabled=False, spectral_weight=0.0, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0, uniformity_weight=0.0,
+            gram_anchor_weight=0.0, cls_readout_weight=0.0,
+        )
+        model = MultimodalJEPA(cfg, 11)
+        model.train()
+        torch.manual_seed(11)
+        for microbatch in range(1, 4):
+            img = torch.randn(1, 3, 16, 16)
+            txt = torch.tensor([[1, 4, 5, 2]])
+            _loss, _parts, stats = model(
+                img, txt, pad_id=0, mask_id=10, step=1, total_steps=10,
+            )
+            if microbatch == 1:
+                self.assertNotIn("align_std", stats)
+                self.assertNotIn("pooled_std_img", stats)
+                self.assertNotIn("readout_cos_img", stats)
+                self.assertNotIn("token_ipr_img", stats)
+            elif microbatch == 2:
+                self.assertIn("align_std", stats)
+                self.assertIn("pooled_std_img", stats)
+                self.assertIn("readout_cos_img", stats)
+                self.assertNotIn("token_ipr_img", stats)
+            else:
+                self.assertIn("token_ipr_img", stats)
+                self.assertIn("token_ipr_txt", stats)
 
 
 class MaskAndHealthTests(unittest.TestCase):

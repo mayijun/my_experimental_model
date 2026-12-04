@@ -1124,7 +1124,7 @@ token 空间删除 `var/cov` 的**契约变化（必须显式标注，不是单�
 
 **实施记录（2026-12-03，第一阶段）。** 已落地：
 - **config 旋钮**：删除 `var_weight`/`cov_weight`/`align_cov_weight`/`align_gauss_weight`/`align_ema_weight`/`align_ema_alpha`/`token_rank_weight`（[config.py](file:///home/simon-ma/JEPA/model/config.py)）；`token_spectral_weight` 默认 0.0→0.3（与 `spectral_weight` 统一）；`escape_loss_weight` 保留默认 0.5。
-- **损失组装**（[losses.py](file:///home/simon-ma/JEPA/training/losses.py)）：`total` 移除被删 6 项（var/cov/align_cov/align_gauss/align_ema_var/token_rank），保留 `align_spectral`/`token_spectral`/`escape_loss`/`align_higher`/`ssm_spec` 及正交项；原始矩→标量的诊断计算保留（不计入 loss，仅 TB 监控与 dev 探针）。
+- **损失组装**（[losses.py](file:///home/simon-ma/JEPA/training/losses.py)）：`total` 移除被删 6 项（var/cov/align_cov/align_gauss/align_ema_var/token_rank），保留 `align_spectral`/`token_spectral`/`escape_loss`/`align_higher`/`ssm_spec` 及正交项。`var`/`cov`/`align_cov`/`align_gauss` 的原始矩诊断仍保留（不计入 loss，仅 TB 监控与 dev 探针）；`align_ema_var` 输出与 EMA 方差查询分支已在后续指标精简中删除，M̄ 的 fast/slow 矩仍供漂移诊断和 Adapt-M5 使用。
 - **CLI / 启动脚本**（[train.py](file:///home/simon-ma/JEPA/training/train.py)、[train_on_AutoDL.py](file:///home/simon-ma/JEPA/scripts/train_on_AutoDL.py)）：移除对应 argparse 与传参；AutoDL 默认 argv 去掉硬编码 `--align-gauss-weight 0.3`（由谱势默认 gauss/0.3 顶替）。
 - **静态零集解释（2026-12-04 修正）**：在理想总体协方差 $1/n$、无谱平移且谱可对角化的模型中，谱势零集 $\{C=I\}$ 蕴含被删 var/cov 的零集；当前谱实现已按此口径修正，但这仍不能推出训练检出能力“不降反升”。删去一项后其余项的联合零集可能变小，但整体训练动力学与梯度覆盖不因此自动等价。
 - **量级重标定**：选 `token_spectral_weight=0.3`（统一原则默认）而非 step-1 满补偿的 ~0.44；tiny 冒烟（替代）确认 0.3 下 loss 下降、无 NaN、`token_spectral` 收敛，~0.44 留作规模化 A/B 的可选上调。
@@ -1182,7 +1182,7 @@ token 空间删除 `var/cov` 的**契约变化（必须显式标注，不是单�
 | DINO centering | [alignment.py](file:///home/simon-ma/JEPA/model/alignment.py) `DINOHead.center`：`t.mean(dim=0)` + 动量 | 批级均值 | $B=2$ 均值噪声大；动量中心是已有的跨 step 累积（半记忆），但只存一阶矩 |
 | 有效 batch AC buffer | [jepa.py](file:///home/simon-ma/JEPA/model/jepa.py) `_ac_buf_i/_ac_buf_t/_ac_buf_h_*/_ac_buf_tok_*`；[train.py](file:///home/simon-ma/JEPA/training/train.py) `_reset_ac_buffer`（每 optimizer step 重置） | 单 accum 窗口内跨 microbatch | **半记忆**：把统计从 $B$ 扩到 $\mathrm{grad\_accum}\!\cdot\!B$，但每 step 清空——跨 step 信息被丢弃，正是「记忆被淹没 / 不持久」的现状 |
 | EMA 方差估计量 | [jepa.py](file:///home/simon-ma/JEPA/model/jepa.py) `_ema_var_buf_*`；[losses.py](file:///home/simon-ma/JEPA/training/losses.py) `align_ema_var` | 跨 step 持久（$[d]$ 向量） | **跨 step 记忆的雏形**，但 3B 真机失败（§2.2.8 项目 9）：深度塌缩处单样本梯度 $\partial\mathrm{var}/\partial x\propto(x-\bar x)\to0$，降噪声无法补偿零梯度盆地 |
-| 诊断统计 | [losses.py](file:///home/simon-ma/JEPA/training/losses.py) `stats`：`z_std` / `cross_cos_sim` / `readout_cos` 等 | 批级 | 不参与反传，仅观测噪声大；非塌缩根因，但误导诊断（`token_ipr_img_raw_b2` 钉 0.9996 是测量假象） |
+| 诊断统计 | [losses.py](file:///home/simon-ma/JEPA/training/losses.py) `stats`：`z_std` / `cross_cos_sim` / `readout_cos` 等 | 批级 | 不参与反传，仅观测噪声大；非塌缩根因。单 microbatch B=2 的 `token_ipr_*_raw_b2` 因恒为 1 已停止记录，只保留 grad-accum 窗口口径的 `token_ipr_*` |
 
 **非 batch 敏感（对照）**：
 - **DSM score 匹配** [flow.py](file:///home/simon-ma/JEPA/model/flow.py) `denoising_score_loss`：逐样本加噪回归 $-\varepsilon/\sigma$，目标是解析的（不依赖批统计），$B=1$ 也有效。这是「目标固定 = 解析」优于「目标 = 批统计」的活例子。
@@ -1206,9 +1206,9 @@ token 空间删除 `var/cov` 的**契约变化（必须显式标注，不是单�
 6. **批均值 / centering**（DINO 中心）：$B=2$ 均值噪声大；需跨 step 动量均值（已有雏形，需纳入统一 $\bar M$）。
 7. **分布匹配目标**（MMD / score / 核谱势）：估计「当前分布」需足够样本，目标分布最好是解析固定的（$\mathcal N(0,I)$）而非学习的。
 8. **跨模态统计量级对齐**（§2.11 动机）：小 batch 下两模态各自的统计都不可靠，无法比较「谁更健康」；需 per-modality 的 $\bar M_m$ 在同一固定目标下各自评估。
-9. **模态收敛 pace 的趋势诊断**：单 batch 看不出收敛 / 塌缩趋势；需跨 step 的稳定滑动统计（现有 TensorBoard `_ema` 曲线是观测层，需进入损失层）。
+9. **模态收敛 pace 的趋势诊断**：单 batch 看不出收敛 / 塌缩趋势；需跨 step 的稳定滑动统计（TensorBoard 曲线平滑只负责观测，不进入损失层）。
 
-> 其中 1（Adam 矩）、6（DINO 中心动量）、9（TB 观测 EMA）已是**分散的记忆雏形**；$\bar M$ 的任务是把 2–8 统一到一个跨 step 持久、有损压缩、训练-推理分岔、per-modality 的记忆层。
+> 其中 1（Adam 矩）、6（DINO 中心动量）已是**分散的记忆雏形**；$\bar M$ 的任务是把 2–8 统一到一个跨 step 持久、有损压缩、训练-推理分岔、per-modality 的记忆层。
 
 <a id="math-L2026"></a>
 <a id="sec-2.2.14.3"></a>

@@ -122,9 +122,8 @@ lean-math/       math.md 核心命题的 Lean 4 形式化验证（lake build 通
 | 冻结锚点 | `cls_readout` 锚定 $f_0$ + DINOv3 `gram_anchor`（dense Gram 锚到冻结 teacher） | CLS / dense | §2.2.4(d) §3.4 | 开 |
 | 最大熵 | EBReg `score_anchor` $\|z+s_\psi(z)\|^2$（推向 $\mathcal N(0,I)$）+ DSM 训 score 头 | $Z$ | §2.2.9 | 开 |
 | 算子层 | `PsiLayer` 五道：读出头 / 方差 / $h$ 信息量（var+cov）/ 轨迹非平凡性 + $L_{\text{stop}}$ | $Z,h$ | §3.7.3 | 开 |
-| 共模修复 | 逃逸损失前移 `psi_pooled_var/cov`（归一化前 pooled，默认关）；`token_ipr_*` 保留为诊断，`token_rank` 不再进入损失 | pooled / token | §2.2.8.1.4 命题 D | 关（向后兼容） |
+| 共模修复 | 逃逸损失前移 `psi_pooled_var/cov`（归一化前 pooled，默认关）；`token_ipr_*` 保留为诊断，`token_rank` 不再进入损失或日志 | pooled / token | §2.2.8.1.4 命题 D | 关（向后兼容） |
 | 统计底座 | `CumulativeMemoryBank` $\bar M$：window（per-step）+ ema（每 optimizer step 提交，跨-step）+ 双时间常数 + Adapt-M5 模态门控；DDP 用完整 Chan/Pébay 合并全局当前矩 | 全部矩型项 | §2.2.14 | 开 |
-| 诊断备用 | 旧 `align_ema_var` 字段仅为兼容/诊断保留，默认不参与总损失 | align | §2.2.8 命题 9 | 关 |
 
 文本 JEPA 与交叉掩码的余弦损失对全部**有效非 pad 位置**求均值，pad 不贡献预测误差；这不是 masked-only 目标。
 

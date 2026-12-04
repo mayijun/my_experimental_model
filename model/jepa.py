@@ -190,8 +190,8 @@ class MultimodalJEPA(nn.Module):
         self.memory_bank = CumulativeMemoryBank(cfg)
         # —— 以下向量缓冲为 M̄ 不可替代的 B 类（需逐样本向量，矩无法还原），予以保留：
         #    _ac_buf_{i,t}：对齐投影向量，供 align uniformity（两两排斥）在 B_eff 上估计；
-        #    _ac_buf_tok_{i,t}：摊平 token [B, N*d]，供 token_rank IPR 的样本 Gram [B_eff,B_eff]
-        #      估计（特征 Gram 维度 N*d 过大，无法存 [N*d,N*d] 矩，只能存向量）。
+        #    _ac_buf_tok_{i,t}：摊平 token [B, N*d]，仅供完整诊断步的 token IPR 样本 Gram
+        #      估计（IPR 不参与损失；非诊断步不写入，避免额外显存与拷贝）。
         #    _ac_buf_readout_{i,t}：归一化 readout 向量，供 readout_unif 在 B_eff 上估计（§2.2.14.16.3）。
         self._ac_buf_i: list = []
         self._ac_buf_t: list = []
@@ -204,8 +204,9 @@ class MultimodalJEPA(nn.Module):
         """清空跨 microbatch 的反塌缩统计窗口（每个 optimizer step 开始时调用）。
 
         重置 M̄ 的 window 尺度矩（align/token/pooled/h/psi 各空间），以及保留的向量缓冲
-        （_ac_buf_{i,t} 供 align uniformity、_ac_buf_tok_{i,t} 供 token IPR、
-        _ac_buf_readout_{i,t} 供 readout_unif）：四者同窗口、同语义，B_eff = 窗口内累计样本数。
+        （_ac_buf_{i,t} 供 align uniformity、_ac_buf_tok_{i,t} 供诊断 IPR、
+        _ac_buf_readout_{i,t} 供 readout_unif）：四者同窗口、同语义，B_eff = 窗口内累计样本数；
+        token 缓冲只在完整诊断步追加，不影响损失。
         ema / calib 尺度跨 step 持久，不在此重置。
         """
         self.memory_bank.reset_window()

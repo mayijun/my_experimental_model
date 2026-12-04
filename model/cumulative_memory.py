@@ -371,7 +371,7 @@ class CumulativeMemoryBank:
     def query_ema(self, modality, space, scale="slow"):
         """返回指定 EMA 尺度的 (n, μ, C)（detach）；scale ∈ {fast, slow}，默认 slow（旧行为兼容）。
 
-        供跨 step 平滑的反塌缩损失（如 align_ema_var）与 Adapt-M5 健康诊断。无则 None。
+        供需要 EMA 矩的诊断或后续损失使用；Adapt-M5 健康诊断走 health_diagnostics。无则 None。
         """
         ent = self._entries.get(self._key(modality, space))
         if ent is None:

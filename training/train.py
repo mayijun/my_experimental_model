@@ -345,17 +345,6 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
     )
     if optimizer is None:
         optimizer = make_optimizer(model, lr, optim)
-    ema_state = {}
-
-    def _log_scalar(tag, val, step):
-        # val 已由调用方批量转为 Python float；先 detach 可避免 EMA 状态跨 step
-        # 持有带梯度的 loss 图。原始值 + EMA 平滑值双写。
-        val = float(val.detach()) if torch.is_tensor(val) else float(val)
-        prev = ema_state.get(tag, val)
-        cur = 0.95 * prev + 0.05 * val
-        ema_state[tag] = cur
-        writer.add_scalar(tag, val, step)
-        writer.add_scalar(tag + "_ema", cur, step)
 
     def _as_float_values(mapping):
         """把 dict 中的 CUDA 标量合并为一次 CPU 传输；保持键顺序与数值 dtype。"""
@@ -377,6 +366,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         agg_loss = torch.zeros((), device=device)
         samples_this_step = 0
         parts, stats = {}, {}
+        parts_sum = {}
         # 有效 batch 反塌缩统计：清空跨 microbatch 的对齐投影缓冲（见 losses.forward_losses
         # 与 math.md §2.2.8）；grad_accum 个 microbatch 的投影在此窗口内累积、共享二阶统计。
         raw._reset_ac_buffer()
@@ -414,7 +404,14 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                     tracker.update(_c)
             (micro_loss / grad_accum).backward()
             agg_loss = agg_loss + micro_loss.detach()
+            # parts 是未加权/经门控的分项；与总 loss 一样对 grad_accum 个 microbatch 取均值，
+            # 避免 TensorBoard 总 loss 是窗口均值、分项却只显示最后一个 microbatch。
+            for k, v in parts.items():
+                if torch.is_tensor(v):
+                    v = v.detach()
+                parts_sum[k] = parts_sum.get(k, 0.0) + v
         loss = agg_loss / grad_accum
+        parts = {k: v / grad_accum for k, v in parts_sum.items()}
         # 梯度范数 + 可选裁剪：max_grad_norm<=0 时不裁剪；有 writer 时仍记录范数，
         # 用于诊断 bf16 下梯度爆炸/消失或某分支梯度为 0（多分支加权损失下 loss 曲线看不出）。
         # max_grad_norm>0 时必须裁剪并取得范数；只记录不裁剪且无 writer 时，
@@ -440,12 +437,12 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             parts_cpu = _as_float_values(parts)
             stats_cpu = _as_float_values(stats)
             total_norm_value = float(total_norm)
-            _log_scalar("train/loss", loss_value, step)
+            writer.add_scalar("train/loss", loss_value, step)
             for k, v in parts_cpu.items():
-                _log_scalar(f"train/{k}", v, step)
+                writer.add_scalar(f"train/{k}", v, step)
             # 诊断统计：z_std / cross_cos_sim / txt_acc / M̄ 等（重项按 diag_every 采集）。
             for k, v in stats_cpu.items():
-                _log_scalar(f"train/{k}", v, step)
+                writer.add_scalar(f"train/{k}", v, step)
             cur_lr = optimizer.param_groups[0].get("lr")
             if cur_lr is not None:
                 writer.add_scalar("train/lr", cur_lr, step)
@@ -461,11 +458,13 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             if cfg.pac_enabled:
                 writer.add_scalar("train/p_anchor", pac_anchor_prob(step, steps, cfg), step)
             if getattr(cfg, "curriculum_dynamic_gating", False):
-                writer.add_scalar("train/z_drift", drift_val if drift_val is not None else 0.0, step)
+                if drift_val is not None:
+                    writer.add_scalar("train/z_drift", drift_val, step)
                 _stat = 1.0 if (drift_val is not None and drift_val < cfg.curriculum_eps) else 0.0
                 writer.add_scalar("train/stationary", _stat, step)
             if getattr(cfg, "curriculum_use_mbar_delta", False):
-                writer.add_scalar("train/mbar_delta", mbar_delta_val if mbar_delta_val is not None else 0.0, step)
+                if mbar_delta_val is not None:
+                    writer.add_scalar("train/mbar_delta", mbar_delta_val, step)
                 _dstat = 1.0 if (mbar_delta_val is not None and abs(mbar_delta_val) < cfg.curriculum_mbar_delta_eps) else 0.0
                 writer.add_scalar("train/mbar_stationary", _dstat, step)
             if cfg.curriculum_enabled:
@@ -534,16 +533,6 @@ def train_flow_stage(model, batch_fn, device, steps, lr, optim="adamw", rank=0, 
         optimizer = build_optimizer(
             [p for p in raw.velocity.parameters() if p.requires_grad], lr, optim
         )
-    ema_state = {}
-
-    def _log_scalar(tag, val, step):
-        val = float(val.detach()) if torch.is_tensor(val) else float(val)
-        prev = ema_state.get(tag, val)
-        cur = 0.95 * prev + 0.05 * val
-        ema_state[tag] = cur
-        writer.add_scalar(tag, val, step)
-        writer.add_scalar(tag + "_ema", cur, step)
-
     def _as_float_values(mapping):
         tensor_keys = [k for k, v in mapping.items() if torch.is_tensor(v)]
         if not tensor_keys:
@@ -576,9 +565,9 @@ def train_flow_stage(model, batch_fn, device, steps, lr, optim="adamw", rank=0, 
             parts_cpu = _as_float_values(parts)
             loss_value = float(loss.detach())
         if writer is not None:
-            _log_scalar("flow/loss", loss_value, step)
+            writer.add_scalar("flow/loss", loss_value, step)
             for k, v in parts_cpu.items():
-                _log_scalar(f"flow/{k}", v, step)
+                writer.add_scalar(f"flow/{k}", v, step)
             writer.add_scalar("flow/grad_norm", float(total_norm), step)
             writer.add_scalar("flow/step_time_ms", step_time * 1000.0, step)
             writer.add_scalar("flow/images_per_sec", img.size(0) / max(step_time, 1e-9), step)

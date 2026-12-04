@@ -126,7 +126,8 @@ class MJEPAConfig:
     # fast（α_f 大）跟当前分布、及时触发逃逸；slow（α_s 小）锚长期、抗单 batch 噪声；
     # Δ = σ_fast − σ_slow 是分布漂移的自参照信号（DS-1），无漂移时趋零（DS-2）。
     # 两者都 =0 → 回退 mbar_ema_alpha（=1 瞬时），fast==slow，Δ≡0，等价旧单一 ema。
-    # 默认非零（§2.2.14.16.4）：激活 DS 双时间常数诊断（Δ=σ_fast−σ_slow），α_f=0.1 跟当前、α_s=0.01 锚长期。
+    # 默认非零（§2.2.14.16.4）：维护 DS 双时间常数矩（Δ=σ_fast−σ_slow），α_f=0.1 跟当前、α_s=0.01 锚长期；
+    # 逐空间 TB 诊断只在 Adapt-M5 或 Δ 课程门控启用时记录，完整状态可用 dev/diag_mbar.py 离线查看。
     mbar_ema_fast_alpha: float = 0.1   # α_f∈(0,1]；0=回退 mbar_ema_alpha
     mbar_ema_slow_alpha: float = 0.01  # α_s∈(0,1]；0=回退 mbar_ema_alpha
     # —— Adapt-M5 自适应模态门控（math.md §2.2.14.11，Lean adaptM5_* 已证）——
