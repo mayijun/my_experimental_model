@@ -57,8 +57,8 @@
 
 | 文件 | 内容 |
 |------|------|
-| `LeanMath/AntiCollapse/Kernel/KernelFullDistribution.lean` | §2.2.12 **从二阶谱到全分布（核技巧 / 核均值嵌入 / MMD）**：线性核 Gram 谱 = 协方差谱（Sylvester）⇒ 协方差 / 谱势族 / GSP 只到二阶；换非线性特征核（Gaussian RBF 为特征核 ⇒ 均值嵌入单射 ⇒ 匹配核均值 = 匹配全分布，Bochner + Fourier 唯一性为 prose）；MMD² 为核 Gram 上纯二次型，GPU 友善（一次 matmul + 逐元素 exp，无需 SVD）、连续核保 $Z$ 连续。Lean 核心：线性核 MMD 只看均值；存在均值与方差都相同（=0/1）但 Gaussian 核 MMD²>0 的 witness——核机制严格强于二阶，闭式经 Bernoulli 有理界归约到 `norm_num` |
-| `LeanMath/AntiCollapse/Kernel/KernelSpectralPotential.lean` | §2.2.13 **从二阶谱到全分布谱（核 Gram 谱势族）**：把**同一个**谱势 $\rho$（`SpectralAntiCollapse.SpectralPotential`）从协方差谱搬到中心化核 Gram $K_c=(I-J)K(I-J)$ 的谱上，得 $L_\rho^k=\sum_i\rho(\lambda_i(K_c^k/n))$。机器验证两层恢复：迹层面 $\operatorname{tr}(K_c^{\text{lin}})=n\cdot\operatorname{Var}$（一般 $n$，`linear_kernel_trace_eq_n_variance`），特征多项式层面 Sylvester `charpoly_mul_comm'` 给出 $A_cA_c^\top$ 与 $A_c^\top A_c$ 非零谱相同（一般 $d$，`linear_gram_covariance_charpoly_same_nonzero`）⇒ 线性核退化为 GSP / 二阶。witness：二阶归一化线性核迹相同，Gaussian **未归一化**迹不同；同 n=6 的 `witnessX6_Y_same_mean_variance` / `witness_normalized_gauss_trace_Y_lt_X6` 进一步检查归一化迹，但均未计算具体合法 ρ 的谱损失，故“核谱势严格强于二阶”未证；谱势只依赖谱多重集（`kernelSpectralPenalty_permutation_invariant`）；GPU 与 GSP 同路径（一次 matmul + 逐元素 op + 一次 eigvalsh），连续核保 $Z$ 连续 |
+| `LeanMath/AntiCollapse/Kernel/KernelFullDistribution.lean` | §2.2.12 **从二阶谱到全分布（核技巧 / 核均值嵌入 / MMD）**：线性核 Gram 与协方差非零谱相同（Sylvester；完整谱需处理零谱重数），故其线性谱统计只到二阶；换非线性特征核（Gaussian RBF 为特征核 ⇒ 均值嵌入单射 ⇒ 匹配核均值 = 匹配全分布，Bochner + Fourier 唯一性为 prose）；MMD² 为核 Gram 上纯二次型，GPU 友善（一次 matmul + 逐元素 exp，无需 SVD）、连续核保 $Z$ 连续。Lean 核心：线性核 MMD 只看均值；存在均值与方差都相同（=0/1）但 Gaussian 核 MMD²>0 的 witness——核机制严格强于二阶，闭式经 Bernoulli 有理界归约到 `norm_num` |
+| `LeanMath/AntiCollapse/Kernel/KernelSpectralPotential.lean` | §2.2.13 **从二阶谱到全分布谱（核 Gram 谱势族）**：把**同一个**谱势 $\rho$（`SpectralAntiCollapse.SpectralPotential`）从协方差谱搬到中心化核 Gram $K_c=(I-J)K(I-J)$ 的谱上，得 $L_\rho^k=\sum_i\rho(\lambda_i(K_c^k/n))$。机器验证两层恢复：迹层面 $\operatorname{tr}(K_c^{\text{lin}})=n\cdot\operatorname{Var}$（一般 $n$，`linear_kernel_trace_eq_n_variance`），特征多项式层面 Sylvester `charpoly_mul_comm'` 给出 $A_cA_c^\top$ 与 $A_c^\top A_c$ 非零谱相同（一般 $d$，`linear_gram_covariance_charpoly_same_nonzero`）⇒ 线性核恢复二阶非零谱信息；完整谱势相等仍需处理零谱重数与归一化。witness：二阶归一化线性核迹相同，Gaussian **未归一化**迹不同；同 n=6 的 `witnessX6_Y_same_mean_variance` / `witness_normalized_gauss_trace_Y_lt_X6` 进一步检查归一化迹，但均未计算具体合法 ρ 的谱损失，故“核谱势严格强于二阶”未证；谱势只依赖谱多重集（`kernelSpectralPenalty_permutation_invariant`）；GPU 与 GSP 同路径（一次 matmul + 逐元素 op + 一次 eigvalsh），连续核保 $Z$ 连续 |
 
 ### `LeanMath/AntiCollapse/ReadoutCollapse/` — 读出塌缩与修复 命题 A/B/C/D（§2.2.8.1.x）
 
@@ -241,16 +241,15 @@ theorem rank_pullbackMetric_le_min (J : Matrix m n ℝ) :
 4. **低秩度量**（`rank_pullbackMetric_*`）：`rank(JᵀJ)=rank(J)≤min(|𝒱|,d)`（引用 mathlib
    `Matrix.rank_transpose_mul_self` 与 `rank_le_card_height/width`），是 §4.1.7 梯度 3 与
    §4.2(a)「可区分维度至多 min(|𝒱|,d)」的精确线性代数形式；
-5. **线性投影 retraction**（`linearProjectionRetraction_fderiv` / `linearProjection_idOnImage`
-   / `linearProjectionRetraction_eq_euclidean_of_id`）：软投影 `R_z(v)=z+P_z v` 的导数恰为
-   `P_z`（非 `id`），且幂等投影在像空间上是恒等——合起来证明它是「切空间 `im J_Dᵀ` 上的
-   一阶精确 retraction」，`P_z=id` 时退化为欧氏 retraction。这是「问题 9」修正建议
-   （软投影 vs 硬 argmax 两分）的已验证核心。
+5. **线性投影的代数性质**（`linearProjectionRetraction_fderiv` / `linearProjection_idOnImage`
+   / `linearProjectionRetraction_eq_euclidean_of_id`）：任意连续线性 `P` 下，`R_z(v)=z+P_zv`
+   的导数为 `P`，幂等 `P` 在自身像上恒等，`P=id` 时退化为欧氏映射。只有进一步证明
+   `P=J_D^+J_D`、`im P=T_zM=im J_Dᵀ` 并把速度限制到该子空间，才能称为真实切空间上的
+   一阶 retraction；这些桥接未形式化。
 
-投影 retraction 的代数核心（`IsProjection` 幂等 + `projectionRetraction_lands_on_manifold`）
-证明 `π(R_z v)=R_z v`——即一步之后恒在不动点集（流形）上，是 §4.1.6/4.1.7「路径始终在
-M 上、全程可解码」的代数保证。真流形的 exp/log、测地线 ODE 与「投影 retraction 是
-retraction」的 `fderiv_id` 公理（需 π 为光滑投影）不在本文件展开，见「问题 8」「问题 9」。
+任意幂等 π 的 `projectionRetraction_lands_on_manifold` 只证明 `π(R_zv)=R_zv`，即落在 π 的
+不动点集；并未证明该集合等于真实可解码流形，也未归纳证明多步轨迹或“全程可解码”。
+真流形、exp/log、测地线 ODE 与光滑投影的 `fderiv_id` 公理仍未展开。
 
 ### 8. CARO 替代结构：门控结合扫描（§2.9）
 
@@ -297,9 +296,9 @@ softmax 核近似、「超越 Mamba」经验断言）见「问题 10」。
 （`LeanMath/Reasoning/Affine.lean` 幺半群），故收敛性（$\rho(M)<1$ 时 $h^{(t)}\to h^*=(I-M)^{-1}Me$）直接复用
 `Contractive.contraction_comp`（复合仍收缩）与 `AssocMem.real_pow_tendsto_zero`（对角/标量
 $a^n\to0$）。本文件补的是**表达力包含**（LE-8）、**参数计数**、**反输入塌缩**、**梯度衰减**，
-以及此前标为「设计断言」的**复杂度 / 显存**——用 mathlib `Asymptotics.IsBigO` 把朴素显存
-$=O(T)$、检查点 / DEQ $=O(1)$、算力 $=O(T)$ 落地为定理，并证明朴素显存无界（对比严格）、轨迹
-可由 $(f,h_0,T)$ 重建（检查点不丢信息）、DEQ 极限态按范数收敛到不动点（`mrLoop_tendsTo_fixedPoint`
+以及抽象计数函数的渐近阶——用 `IsBigO` 证明朴素计数 $=O(T)$、直接定义为 1 的检查点/DEQ 计数
+$=O(1)$、求值计数 $=O(T)$，并证明朴素计数无界；这些不是实际显存/FLOPs 或检查点重建算法的验证。
+`trajectory_determined` 只证相同 $(f,h_0,T)$ 给出相同轨迹。DEQ 极限态按范数收敛到不动点（`mrLoop_tendsTo_fixedPoint`
 拼 `mrLoop_error` + `gradient_decay` + `AssocMem.real_pow_tendsto_zero`，`squeeze_zero`）。
 详见 math.md §2.10。仍未形式化的部分（常数因子 / 墙钟 / 访存 / 非线性表达力等）见「问题 11」。
 
@@ -548,7 +547,7 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | **主结论**：二阶相同但 Gaussian 核 $\mathrm{MMD}^2>0$ ⇒ 核机制严格强于二阶统计（可推导到全分布的可检验证据） | `equal_second_order_but_gaussian_mmd2_pos` | §2.2.12.4 |
 | 证明工具：Bernoulli 有理界（把 `Real.exp` 比较化为有理比较，交给 `norm_num`） | `exp_ge_bernoulli` / `exp_le_bernoulli` / `pow_mono` | §2.2.12.4（证明技巧） |
 
-关键：**协方差只到二阶，因为它是线性特征图 $\phi(x)=x$ 的 Gram**——由 Sylvester 恒等式（`Matrix.charpoly_mul_comm'`），线性核 Gram 的谱 = 协方差的谱，故谱势族 / GSP 作用在线性核上 = 作用在协方差上 = 二阶约束。把线性核换成**非线性特征核**（Gaussian RBF 为特征核 ⇒ 核均值嵌入 $\mu_{\mathbb P}=\mathbb E[\phi(X)]$ 单射 ⇒ 匹配核均值 = 匹配全分布），就迈出了从二阶到全分布的一步；可计算证人是 $\mathrm{MMD}^2=\|\mu_{\mathbb P}-\mu_{\mathbb Q}\|_{\mathcal H}^2$，在经验分布上退化为核 Gram 上的纯二次型。Lean 证明的核心是**区分方向**（二阶不可区分的两 batch 被 Gaussian 核 MMD 区分）；**完备方向**（特征核 ⇒ 均值嵌入单射 ⇒ 全分布）依赖 Bochner 定理与 Fourier 唯一性，以 prose 记录（§2.2.12.5，与本 README「问题 4」同口径，不夸大为 Lean 已证）。与 GSP 的关系：GSP 是「单矩阵谱 → 固定目标集」，线性核谱 = 协方差谱故 GSP 在线性核上 = 二阶；Gaussian 核 MMD 是**向外的下一步**（轴 A3），与 GSP 互补而非包含。GPU 友善性：Gram = 一次 matmul + 逐元素 exp，MMD 为独立张量收缩，batch 全并行、无需 SVD，连续核保持 $Z$ 连续性契约、不引入量化瓶颈；切换核 / 目标只是 config，三档（tiny / small / large）共用同一实现。
+关键：**协方差只到二阶，因为它是线性特征图 $\phi(x)=x$ 的 Gram**——由 Sylvester 恒等式（`Matrix.charpoly_mul_comm'`），线性核 Gram 与协方差的**非零谱**相同；尺寸不同时零特征值重数不同，故完整谱势损失相等还需处理结构零与归一化。把线性核换成**非线性特征核**（Gaussian RBF 为特征核 ⇒ 核均值嵌入 $\mu_{\mathbb P}=\mathbb E[\phi(X)]$ 单射 ⇒ 匹配核均值 = 匹配全分布），就迈出了从二阶到全分布的一步；可计算证人是 $\mathrm{MMD}^2=\|\mu_{\mathbb P}-\mu_{\mathbb Q}\|_{\mathcal H}^2$，在经验分布上退化为核 Gram 上的纯二次型。Lean 证明的核心是**区分方向**（二阶不可区分的两 batch 被 Gaussian 核 MMD 区分）；**完备方向**（特征核 ⇒ 均值嵌入单射 ⇒ 全分布）依赖 Bochner 定理与 Fourier 唯一性，以 prose 记录（§2.2.12.5，与本 README「问题 4」同口径，不夸大为 Lean 已证）。与 GSP 的关系：GSP 是「单矩阵谱 → 固定目标集」，线性核的非零谱恢复二阶信息，但完整谱损失相等需另处理零谱重数与归一化；Gaussian 核 MMD 是**向外的下一步**（轴 A3），与 GSP 互补而非包含。GPU 友善性：Gram = 一次 matmul + 逐元素 exp，MMD 为独立张量收缩，batch 全并行、无需 SVD，连续核保持 $Z$ 连续性契约、不引入量化瓶颈；切换核 / 目标只是 config，三档（tiny / small / large）共用同一实现。
 
 ### 25. 从二阶谱到全分布谱：核 Gram 谱势族（§2.2.13）
 
@@ -672,7 +671,7 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 
 | 断言 | 定理 | math.md |
 |------|------|---------|
-| 连续→离散桥接：$\Delta t>0,\tau>0 \Rightarrow \lambda=1-e^{-\Delta t/\tau}\in(0,1)$、$\alpha=e^{-\Delta t/\tau}\in(0,1)$（液态系数天然落谱夹层内） | `liquidFactor_in_unit_interval` / `contractionCoeff_in_unit_interval` | §3.16.2 命题 0 |
+| 连续→离散桥接：$\Delta t>0,\tau>0 \Rightarrow \lambda\in(0,1)$、$\alpha\in(0,1)$（仅逐点区间；完整谱夹层的 δ 与一致 $1-\gamma$ 界需另设） | `liquidFactor_in_unit_interval` / `contractionCoeff_in_unit_interval` | §3.16.2 命题 0 |
 | 变系数仿射递推闭式 $Z^{(t)}=(\prod_{i<t}M_i)Z^{(0)}+\sum_{i<t}(\prod_{j=i+1}^{t-1}M_j)b_i$（推广 §3.12；输入依赖但状态独立 ⇒ PSCO 前缀扫描仍 $O(\log T)$） | `iterateVary_eq_closedForm` | §3.16.3 命题 1 |
 | 恒定 $M$ 是变系数特例 ⇒ 新定理严格推广 `iterateSeq_eq_closedForm`（无重复证明） | `varying_reduces_to_constant` | §3.16.3 |
 | 逐点上界 $0\le\alpha_t\le c<1$ ⇒ 前缀积 $\to 0$（无需 $\alpha$ 恒定，对比 §3.11 `fast_decay` 需恒定 $a$） | `product_tendsto_zero_of_pointwise_upper_bound` | §3.16.4 命题 2 |
@@ -901,12 +900,10 @@ $H(T)=I(T;Y)+H(T\mid Y)$——指向以下效率方向：
 ### 问题 11（§2.10 Looped Encoder：非线性表达力 / 「同参更深」泛化 / DEQ 数值稳定 / 常数因子仍为设计断言，未形式化）
 
 `LeanMath/Encoder/LoopedEncoder.lean` 机械化的是回环编码器的**代数恒等式、参数计数、线性仿射误差、输入依赖性、
-算子范数幂次界，以及渐进复杂度 $O(\cdot)$**（mathlib `Asymptotics.IsBigO`：朴素显存 $=O(T)$、
-检查点 / DEQ $=O(1)$、算力 $=O(T)$、轨迹可重建性、DEQ 极限态收敛，见 §2.10.7 与 `LeanMath/Encoder/LoopedEncoder.lean`
-第 6 节）。但以下断言**仍未在 Lean 中形式化**，属设计分析，需实测或额外理论：
+算子范数幂次界，以及抽象计数函数的 $O(\cdot)$**（`IsBigO`：朴素计数 $=O(T)$、定义为 1 的检查点/DEQ 计数 $=O(1)$、求值计数 $=O(T)$；
+`trajectory_determined` 仅为轨迹确定性，不是检查点可重建性证明；DEQ 极限态收敛另证，见 §2.10.7 与 LoopedEncoder 第 6 节）。但以下断言**仍未在 Lean 中形式化**，属设计分析，需实测或额外理论：
 
-1. **常数因子、墙钟与访存带宽**：§2.10.3 的**渐进复杂度 $O(\cdot)$ 已形式化**（`IsBigO`），但
-   常数因子、内存带宽、kernel 融合、真实 GPU 墙钟仍是非机械化的工程量，需实测。
+1. **常数因子、墙钟与访存带宽**：抽象计数函数的 $O(\cdot)$ 已形式化，但真实显存、FLOPs 的常数因子、内存带宽、kernel 融合和 GPU 墙钟仍未验证，需实测。
 2. **非线性表达力与「同参更深」泛化收益**：(LE-9) 只证明同深度下回环函数族 $\subseteq$ 前馈
    （容量代价）；「同参数预算下回环可加宽/加深并取得泛化收益」依赖宽度/迭代的渐近通用逼近
    论证与实测，未形式化。

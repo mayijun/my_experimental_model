@@ -44,7 +44,7 @@
 
 ## 1.0 Lean 形式化对照（成熟结论，后续思考可略过）
 
-本节把文中核心命题 / 公式与 [`lean-math/LeanMath`](file:///home/simon-ma/JEPA/lean-math/LeanMath) 的形式化证明一一对照。凡在此表中的结论均已由 `lake build`（Lean 4.36.0 + mathlib）编译验证、无 `sorry`/`axiom`，视为**已成熟**：后续设计 / 推理直接引用这些结论，**不再重新推导**。完整推导与「发现的问题」见 [lean-math/README.md](file:///home/simon-ma/JEPA/lean-math/README.md)。
+本节把文中核心命题 / 公式与 [`lean-math/LeanMath`](file:///home/simon-ma/JEPA/lean-math/LeanMath) 的形式化结果对照。标为 ✅ 的 Lean theorem 已随 `lake build`（Lean 4.36.0 + mathlib）编译验证，未发现实际 `sorry`/新增 `axiom`；标为 ⚠️ 的行只表示**部分结论、限定前提或代数核心**成立，不能整行当作完整命题已证。引用时必须同时阅读该行的限定条件。完整推导、历史状态与「发现的问题」见 [lean-math/README.md](file:///home/simon-ma/JEPA/lean-math/README.md)。
 
 | 命题 / 公式 | Lean 证明（文件 : 定理） | 状态 |
 |---|---|---|
@@ -143,9 +143,9 @@
 | §2.2.9 Wang-Isola 均匀性框架：均匀性损失 L_unif=log(Σexp(-t‖z_i-z_j‖²)/n²) 塌缩时=0（最大值）、非塌缩时<0（严格分离）；对齐损失塌缩时=0（对齐单独无法检测塌缩，均匀性不可省） | `AntiCollapse/SecondOrder/Uniformity.lean` : `unifLoss_constant_zero` / `unifLoss_nonconstant_neg` / `align_loss_collapse_zero` | ✅ 已证 |
 | §2.2.10 一般反塌缩机制（谱势族）：谱势 $\rho$ 满足非负 / 唯一零点在 $1$ / $\rho(0)>0$ / 连续 ⇒ 一般损失 $L_\rho=\sum_i\rho(\lambda_i)$ 非负、$L_\rho=0\iff$ 谱全 $1$（各向同性满秩）、塌缩（$\exists\lambda_i=0$）$\Rightarrow L_\rho\ge\rho(0)>0$；Bures $(\sqrt s-1)^2$ 与谱高斯 $(s-1)^2$ 是实例还原；`gaussSpectralρ_hasDerivAt_collapse` 只证 $\rho'(0)=-2$，`covMatrix_constant_path_hasDerivAt_zero` 另证精确常数批上 $dC/dt=0$，故不能推出 $dL/dX\ne0$；主桥接：**在 Lean 的总体协方差 $C=X_c^\top X_c/n$、$n\ne0,d\ne0$ 且给定可对角化谱的理想有限 batch 模型中**，$L_\rho=0\iff C=I\iff$ gauss$=0\land$cov$=0\Rightarrow$ var$=0$；当前实现的 $C/(n-1)$ 与 $\varepsilon I$ 不逐字满足此桥接 | `AntiCollapse/Spectral/SpectralAntiCollapse.lean` : `spectralPenalty_zero_iff_isotropic` / `spectralPenalty_collapse_strict_pos` / `spectralPenalty_full_collapse` / `bures_eq_spectralPenalty` / `gaussSpectralPenalty_zero_iff_isotropic` / `diagonalizable_matrix_eq_one_iff_spectrum_isotropic` / `spectralPenalty_zero_iff_gauss_cov_zero` / `spectralPenalty_zero_implies_all_second_order_zero` / `covMatrix_constant_add_smul_eq_sq` / `covMatrix_constant_path_hasDerivAt_zero` / `spectral_covariance_chain_has_zero_derivative_at_constant_batch` | ✅ 已证（零集限理想口径；编码器梯度未证） |
 | §2.2.11 反塌缩分类、谱势族可替代性边界与广义谱势族 GSP：分类沿「作用对象/统计阶数/目标集/所防塌缩类型」四轴；在理想总体协方差口径下，谱高斯可替代 var/gauss/cov，Bures 可精确还原；**log-det 因零集不唯一不能称为等价**；谱势族不能替代全分布匹配 / 算子谱夹层 / 锚点 / 结构（有限 batch witness）；GSP 把谱势族（点目标 $\{1\}$）与算子夹层（区间目标 $[\delta,1-\gamma]$）统一为特例（`pointTarget` / `intervalPotential`），两实例零集互不蕴含 ⇒ GSP 为真推广；连续 $\varphi$ 保 $Z$ 连续、GPU 仅一次 eigvalsh | `AntiCollapse/Spectral/GeneralizedSpectralAntiCollapse.lean` : `gen_zero_iff_all_healthy` / `gen_collapse_strict_pos` / `pointTarget_eq_spectral` / `interval_zero_not_point_zero` / `point_zero_not_interval_zero` / `spectral_family_cannot_substitute_higher_moment` / `witness_isotropic` / `witness_kurtosis_pos` | ✅ 已证 |
-| §2.2.12 从二阶谱到全分布（核技巧 / 核均值嵌入 / MMD）：线性核 Gram 谱 = 协方差谱（Sylvester `charpoly_mul_comm'`）⇒ 协方差 / 谱势族 / GSP 只到二阶；换非线性特征核（Gaussian RBF，特征核 ⇒ 均值嵌入单射 ⇒ 匹配核均值 = 匹配全分布，Bochner+Fourier 唯一性为 prose）；MMD² 为核 Gram 上纯二次型，GPU 友善（一次 matmul + 逐元素 exp，无需 SVD）、连续核保 $Z$ 连续。Lean 核心：线性核 MMD 只看均值（≤1 阶）；存在均值与方差都相同（=0/1）但 Gaussian 核 MMD²>0 的 witness——核机制严格强于二阶，闭式经 Bernoulli 有理界归约到 `norm_num` | `AntiCollapse/Kernel/KernelFullDistribution.lean` : `mmd2_lin_eq_mean_dist_sq` / `mmd2_self_zero` / `witness_equal_second_order` / `witnessX_variance_one` / `witnessY_variance_one` / `witness_mmd2_closed_form` / `equal_second_order_but_gaussian_mmd2_pos` | ✅ 已证 |
+| §2.2.12 从二阶谱到全分布（核技巧 / 核均值嵌入 / MMD）：线性核 Gram 与协方差非零谱相同（Sylvester；完整谱需处理零谱重数），其线性谱统计只到二阶；换非线性特征核（Gaussian RBF，特征核 ⇒ 均值嵌入单射 ⇒ 匹配核均值 = 匹配全分布，Bochner+Fourier 唯一性为 prose）；MMD² 为核 Gram 上纯二次型，GPU 友善（一次 matmul + 逐元素 exp，无需 SVD）、连续核保 $Z$ 连续。Lean 核心：线性核 MMD 只看均值（≤1 阶）；存在均值与方差都相同（=0/1）但 Gaussian 核 MMD²>0 的 witness——核机制严格强于二阶，闭式经 Bernoulli 有理界归约到 `norm_num` | `AntiCollapse/Kernel/KernelFullDistribution.lean` : `mmd2_lin_eq_mean_dist_sq` / `mmd2_self_zero` / `witness_equal_second_order` / `witnessX_variance_one` / `witnessY_variance_one` / `witness_mmd2_closed_form` / `equal_second_order_but_gaussian_mmd2_pos` | ✅ 已证 |
 | §2.2.10.3 协方差口径与精确塌缩梯度：`sampleCovMatrix` 与总体协方差只差 $n/(n-1)$（$n>1$），样本协方差为 $I$ 时总体为 $(n-1)/n I$；$X$ 精确中心化到 0 时 $C(X+tV)=t^2C(V)$，故任意固定矩阵权重与 $C$ 的双有限和在 $t=0$ 的导数为 0 | `AntiCollapse/SecondOrder/AntiCollapseRedundancy.lean` : `sampleCovMatrix_eq_ratio_mul_population` / `populationCov_eq_scale_of_sampleCov_id` / `covMatrix_constant_add_smul_eq_sq` / `covMatrix_constant_path_hasDerivAt_zero` / `SpectralAntiCollapse.spectral_covariance_chain_has_zero_derivative_at_constant_batch` | ✅ 已证；不是完整特征值/编码器参数梯度，也不改变当前代码 |
-| §2.2.13 从二阶谱到全分布谱（核 Gram 谱势族）：把**同一个**谱势 $\rho$（`SpectralPotential`）从协方差谱搬到中心化核 Gram $K_c=(I-J)K(I-J)$ 的谱上，得 $L_\rho^k=\sum_i\rho(\lambda_i(K_c^k/n))$；线性核时机器验证退化为 GSP——迹层面 $\operatorname{tr}(K_c^{\text{lin}})=n\cdot\operatorname{Var}$（一般 $n$），特征多项式层面 Sylvester `charpoly_mul_comm'` 给出 $A_cA_c^\top$ 与 $A_c^\top A_c$ 非零谱相同（一般 $d$）；现有 witness 只证明二阶归一化线性核迹相同、**未归一化** Gaussian 核迹不同；`witnessX6_Y_same_mean_variance` / `witness_normalized_gauss_trace_Y_lt_X6` 给出同 n=6 的归一化迹比较，但仍未计算具体合法 ρ 的谱损失，故“核谱势族严格强于二阶”**尚未由 Lean 证明**（MMD 的严格强弱另由 §2.2.12 支持）；谱势只依赖谱多重集（置换不变）；GPU 与 GSP 同路径（一次 matmul + 逐元素 op + 一次 eigvalsh），连续核保 $Z$ 连续 | `AntiCollapse/Kernel/KernelSpectralPotential.lean` : `kernelGram` / `centeredKernelGram` / `kernelGramTrace` / `kernelGramTrace_eq` / `linear_kernel_trace_eq_n_variance` / `linear_gram_covariance_charpoly_same_nonzero` / `kernelSpectralPenalty` / `kernelSpectralPenalty_permutation_invariant` / `witness_second_order_trace_equal` / `witness_gauss_trace_X` / `witness_gauss_trace_Y` / `exp_bound_for_trace` / `witness_gauss_trace_X_lt_Y` / `witness_kernel_spectral_trace_distinction` / `witnessX6_Y_same_mean_variance` / `witness_gauss_trace_Y_lt_X6` / `witness_normalized_gauss_trace_Y_lt_X6` / `witness_second_order_trace_X6_Y_equal` | ⚠️ 迹与 Sylvester 恒等式已证；“核谱势严格更强”未证 |
+| §2.2.13 从二阶谱到全分布谱（核 Gram 谱势族）：把**同一个**谱势 $\rho$（`SpectralPotential`）从协方差谱搬到中心化核 Gram $K_c=(I-J)K(I-J)$ 的谱上，得 $L_\rho^k=\sum_i\rho(\lambda_i(K_c^k/n))$；线性核时机器验证恢复二阶非零谱/迹（完整谱损失相等另需处理零谱重数）——迹层面 $\operatorname{tr}(K_c^{\text{lin}})=n\cdot\operatorname{Var}$（一般 $n$），特征多项式层面 Sylvester `charpoly_mul_comm'` 给出 $A_cA_c^\top$ 与 $A_c^\top A_c$ 非零谱相同（一般 $d$）；现有 witness 只证明二阶归一化线性核迹相同、**未归一化** Gaussian 核迹不同；`witnessX6_Y_same_mean_variance` / `witness_normalized_gauss_trace_Y_lt_X6` 给出同 n=6 的归一化迹比较，但仍未计算具体合法 ρ 的谱损失，故“核谱势族严格强于二阶”**尚未由 Lean 证明**（MMD 的严格强弱另由 §2.2.12 支持）；谱势只依赖谱多重集（置换不变）；GPU 与 GSP 同路径（一次 matmul + 逐元素 op + 一次 eigvalsh），连续核保 $Z$ 连续 | `AntiCollapse/Kernel/KernelSpectralPotential.lean` : `kernelGram` / `centeredKernelGram` / `kernelGramTrace` / `kernelGramTrace_eq` / `linear_kernel_trace_eq_n_variance` / `linear_gram_covariance_charpoly_same_nonzero` / `kernelSpectralPenalty` / `kernelSpectralPenalty_permutation_invariant` / `witness_second_order_trace_equal` / `witness_gauss_trace_X` / `witness_gauss_trace_Y` / `exp_bound_for_trace` / `witness_gauss_trace_X_lt_Y` / `witness_kernel_spectral_trace_distinction` / `witnessX6_Y_same_mean_variance` / `witness_gauss_trace_Y_lt_X6` / `witness_normalized_gauss_trace_Y_lt_X6` / `witness_second_order_trace_X6_Y_equal` | ⚠️ 迹与 Sylvester 恒等式已证；“核谱势严格更强”未证 |
 | §3.15 定理 A：无限 $Z$ 上有限像算子必非单射（Kind 1 瓶颈 = 量化，命题 1 的算子内推广） | `Reasoning/DiscreteOperator.lean` : `finite_image_noninjective_of_infinite` | ✅ 已证 |
 | §3.15 定理 B：有限模式开关复合封闭 + 含恒等 ⇒ 构成 $\Omega$ 子幺半群（式 30） | `Reasoning/DiscreteOperator.lean` : `comp_apply` / `comp_finite` / `idOp_finite` | ✅ 已证 |
 | §3.15 定理 C：分支单射 ⇒ 模式开关胞内不碰撞（无量化瓶颈） | `Reasoning/DiscreteOperator.lean` : `injective_on_cells` | ✅ 已证 |
@@ -153,7 +153,7 @@
 | §3.15 定理 E：Lipschitz（含收缩）必连续 ⇒ 硬开关不连续 ⇒ 非 Lipschitz ⇒ 非全局收缩 | `Reasoning/DiscreteOperator.lean` : `lipschitz_implies_continuous` / `discontinuous_not_lipschitz` | ✅ 已证 |
 | §3.15 见证：`hardSwitch` 像无限（非瓶颈）但在 0 处不连续（Kind 2 活例子） | `Reasoning/DiscreteOperator.lean` : `hardSwitch_not_finite_image` / `hardSwitch_not_continuous` | ✅ 已证 |
 | §3.15 胞内 Banach 不动点（胞前向不变 + 胞完备 + 分支收缩 ⇒ 胞内**存在**不动点；唯一性未写入当前 theorem；连续选择子版本不适用一般硬开关） | `Reasoning/CellBanach.lean` : `cell_fixedPoint_of_continuous_sel` / `isComplete_cell_of_continuous_sel` / `edist_cell_step_ne_top` | ✅ 已证 |
-| §3.16 命题 0：LTC ODE 离散化 $\lambda=1-e^{-\Delta t/\tau}\in(0,1)$（连续→离散桥接，液态系数自动落谱夹层内） | `Reasoning/LiquidTransient.lean` : `liquidFactor_in_unit_interval` / `contractionCoeff_in_unit_interval` | ✅ 已证 |
+| §3.16 命题 0：LTC ODE 离散化 $\lambda=1-e^{-\Delta t/\tau}\in(0,1)$（仅逐点区间；$\delta$ 与 $1-\gamma$ 的一致界需另设，不能称自动落完整谱夹层） | `Reasoning/LiquidTransient.lean` : `liquidFactor_in_unit_interval` / `contractionCoeff_in_unit_interval` | ✅ 已证 |
 | §3.16 命题 1：变系数仿射递推闭式（推广 §3.12，恒定 $M$ 为特例） | `Reasoning/LiquidTransient.lean` : `iterateVary_eq_closedForm` / `varying_reduces_to_constant` | ✅ 已证 |
 | §3.16 命题 2：一致上界 $0\le\alpha_t\le c<1$ ⇒ **齐次**前缀积 $\to0$（无需恒定 $\alpha$；不含时变输入下完整仿射轨迹收敛；$\lambda=1-\alpha$ 的区间需换算） | `Reasoning/LiquidTransient.lean` : `product_tendsto_zero_of_pointwise_upper_bound` | ✅ 已证 |
 | §3.16 命题 3：逐点下界 $\alpha_i\ge\delta>0$ ⇒ 单步单射（反单步塌缩，`make_contractive_a` 下界的逐时版） | `Reasoning/LiquidTransient.lean` : `liquidStep_injective_of_nonzero` / `nonzero_of_lower_bound` | ✅ 已证 |
@@ -205,7 +205,7 @@
 1. **编码（§2）**：把各模态输入压进一个共享表征空间 $Z = E(W)$——$Z$ 代表世界状态/世界规则的抽象。文本通道用 JEPA 学连续潜表征；$T = g(Z)$ 是这一通道的有损投影。
 2. **对齐与推理（§3）**：让不同模态的表征落在同一坐标系 $Z$，并在这个表征空间内做转换与计算。**这两件事合并进同一阶段**——对文字而言，对齐（$T=g(Z)$，描述状态）与推理（$T_{cot}\approx[g(Z^{(0)}),\dots]$，描述算子轨迹）句法上不可分、常混在同一段文字里，由网络自推断的隐含模式 $h$ 分辨。
 3. **解码（§4）**：把表征空间里的 $Z$ 转回对应多模态通道的输出。文本通道用条件 Flow Matching 采样 + 位置混合 Transformer 解码器确定性映射回 token。
-4. **自反馈修正（§5）**：把解码产物 $T$ 重新压回表征空间 $\tilde Z=E(T)$，与推理预测 $\hat Z$ 比对得到创新 $e=\hat Z-\tilde Z$，据此校正状态（$\hat Z^+=\hat Z-Ke$）与参数。这一步把前三个阶段的开环前向接成闭环——而「文字有损」（命题 1）恰好保证 $e$ 永不枯竭，自反馈总有驱动信号。
+4. **自反馈修正（§5）**：把解码产物 $T$ 重新压回表征空间 $\tilde Z=E(T)$，与推理预测 $\hat Z$ 比对得到创新 $e=\hat Z-\tilde Z$，据此校正状态（$\hat Z^+=\hat Z-Ke$）与参数。这一步把前三个阶段的开环前向接成闭环——而「文字有损」（命题 1/10）只保证存在无法唯一还原的源点，并不保证当前样本的 $e$ 非零或永不枯竭；具体样本可能自洽地有 $e=0$。
 
 **为什么对齐与推理不可分。** 文字有两副面孔，且二者混写：
 
@@ -1320,7 +1320,7 @@ $L_\rho$ 只依赖一个 $d\times d$ 经验协方差矩阵的特征值谱：每 
 - **健康点惰性**（P_esc.2，$\sigma\ge\tau$ 时 $L_{\text{esc}}\equiv0$）：谱势是光滑抛物 $(\lambda-1)^2$，在 $\lambda=1$ 处梯度也为 $0$，健康区梯度天然小；且谱势额外提供 $\lambda>1$ 的回收力（esc 放任 $\sigma>1$）→ 在「目标 = 各向同性 $C=I$」下谱势行为**更正确**，esc 的惰性不是优点；
 - **onset 门控放大**（P_esc.3，$\lambda(t)$ 塌缩 onset 放大）：这是加权调度，可等价地对谱势做 onset 门控——谱势已在 `adapt_avg` 集合（[losses.py](file:///home/simon-ma/JEPA/training/losses.py#L658)），同一 `adapt_gate` $\lambda_m$ 可直接乘到谱势上；但“放大在精确塌缩点仍有效”同样不能由 $\rho'(0)\ne0$ 推出（见上），只有非精确塌缩或已存在谱扰动时才可作此预期。
 
-因此**若谱势单独提供的逃逸力足以逃出 align 主导的塌缩盆地**（1560× 陷阱，§2.2.8.3），`escape_loss` 可删；否则保留为 onset 放大器。**必须由长程 A/B（含规模化）确认**：`align_gauss`/`align_cov`/`escape_loss` 全删、仅留 `align_spectral` 时，`align_std` 能否突破 0.1 且不复发塌缩。当前 tiny 冒烟只验证了 `token_spectral` **叠加**无副作用，未验证**替代** sufficiency → **第一阶段只删 gauss/cov（无经验条件），escape 暂留**。
+因此**若谱势单独提供的逃逸力足以逃出 align 主导的塌缩盆地**（1560× 陷阱，§2.2.8.3），`escape_loss` 可删；否则保留为 onset 放大器。**必须由长程 A/B（含规模化）确认**：`align_gauss`/`align_cov`/`escape_loss` 全删、仅留 `align_spectral` 时，`align_std` 能否突破 0.1 且不复发塌缩。当前 tiny 冒烟只验证了 `token_spectral` **叠加**无副作用，未验证**替代** sufficiency。因此第一阶段删除只是已经发生的工程决策，不能称为“无经验条件且数学安全”；escape 当前暂留，后续删除仍需梯度分析与长程 A/B。
 
 > **对 §2.2.8 冗余性结论的更新。** §2.2.8「不可过度简化」断言 `align_cov` 与 `align_gauss`「必须保留」——那是在谱势族引入之前。`spectralPenalty_zero_iff_gauss_cov_zero` 证明 gauss∧cov 的联合零集**恰好等于**谱势零集 $\{C=I\}$，且谱势对 $\lambda$ 的导数在 0 处非零（gauss 作为 $\sigma$ 的函数在 0 处导数为 0），但这不等于 $dL/dX$ 或编码器梯度更强。故该断言只在**静态零集与理想总体协方差模型**意义上被本节取代：gauss 与 cov 的零集可由谱势统一承担；“可安全删除且逃逸能力不损失”仍需真实梯度分析和训练 A/B，不能由该零集定理单独保证。§2.2.8 关于深度塌缩恢复需非 gauss 逃逸项的 caveat，也不能因 $\rho'(0)\ne0$ 而自动视为已解决。注意这**不**推翻 §2.2.8 其余结论（readout_unif、attn_pool 等与谱势正交的修复仍有效）。
 
@@ -1605,9 +1605,9 @@ $$
 
 中心化的目的是去掉核均值的常数平移，使迹 / 谱反映分布的**散布**而非位置；$L_\rho^{\,k}$ 与 GSP 共用同一个 `spectralPenalty`，只是被作用谱的矩阵从 $C$ 换成了 $K_c^k$（`kernelSpectralPenalty`），并证明它只依赖谱的多重集（置换特征值不变，`kernelSpectralPenalty_permutation_invariant`）——坐标无关，是真正的「谱函数」。
 
-##### 2.2.13.1 恢复定理（机器验证）：线性核 ⇒ 退化为 GSP / 二阶
+##### 2.2.13.1 恢复定理（机器验证）：线性核的非零谱与二阶协方差一致
 
-当 $k$ 取线性核 $k(x,y)=\langle x,y\rangle$ 时，$K_c^{\text{lin}}$ 的谱**就是**中心化样本协方差的谱，因此 $L_\rho^{\text{lin}}$ 退化为二阶 GSP。这不是 prose，是两层机器验证：
+当 $k$ 取线性核时，$K_c^{\text{lin}}=A_cA_c^\top$ 与 $A_c^\top A_c$ 的**非零特征值相同**；但 $n\times n$ Gram 和 $d\times d$ 协方差在 $n\ne d$ 时零特征值的重数不同。因此只有在丢弃结构零特征值、或把两边补到相同维度后，才能说谱多重集相同；若 $\rho(0)\ne0$（谱势公理恰要求 $\rho(0)>0$），直接对完整矩阵求和还会因零特征值个数不同而产生额外项。故不能不加限定地说“$L_\rho^{\text{lin}}$ 与协方差谱势损失逐字相等”。已验证的是以下迹恒等式和特征多项式关系：
 
 1. **迹层面（一般 $n$）**：$\operatorname{tr}(K_c^{\text{lin}})=n\cdot\operatorname{Var}$，故 $\operatorname{tr}(K_c^{\text{lin}})/n=\operatorname{Var}$——线性核谱迹恰好是二阶量。先证一般恒等式 $\operatorname{tr}(K_c)=\sum_i k(x_i,x_i)-\tfrac1n\sum_{i,j}k(x_i,x_j)$（`kernelGramTrace_eq`），代入线性核并用平行轴恒等式得 `linear_kernel_trace_eq_n_variance`。
 2. **特征多项式层面（一般维数 $d$）**：对任意中心化 batch 矩阵 $A_c$（$n\times d$，行 = 去均值后的样本），中心化线性 Gram $A_cA_c^\top$（$n\times n$）与协方差阵 $A_c^\top A_c$（$d\times d$）的特征多项式只差 $X$ 的幂：
@@ -1618,7 +1618,7 @@ $$
 
 由 Sylvester 恒等式 `Matrix.charpoly_mul_comm'` 直接机器验证（`linear_gram_covariance_charpoly_same_nonzero`）。结论：**非零特征值完全相同**（谱定理的标准解释，见下）。取 $d=1$ 即一维：唯一非零特征值 $=A_c^\top A_c=\sum_i(x_i-\mu)^2=n\cdot\operatorname{Var}$，与迹层面一致。
 
-两层合起来：线性核的中心化 Gram 谱 = 协方差谱 ⇒ 线性核谱势族 = 协方差谱势族 = 二阶 GSP。**这是「线性核恢复 GSP」的机器证明**，与 §2.2.12 的 prose 声明（线性核 Gram 谱 = 协方差谱）形成对照——这里把它落到了 Lean 里。
+两层合起来支持“线性核的非零谱/迹恢复二阶统计”，但不支持不同尺寸完整谱上的未归一化谱势损失直接相等。要得到后者，需固定 $n=d$ 且无额外零谱，或显式扣除结构零/补齐零并统一归一化；这些条件应写入后续实现与命题。
 
 > 说明：Lean 只验证特征多项式的代数恒等式；「特征多项式相同 ⇒ 非零谱相同」是谱定理的标准推论，沿用本仓库把「可对角化 / 谱」作为前提的风格（`SpectralAntiCollapse` 的 `Diagonalizable`），不在这里重证谱定理。
 
@@ -3228,7 +3228,7 @@ $$
 | **训练显存（激活）** | $O(N\cdot L\cdot d_h)$（无检查点） | 朴素 $O(T\cdot L\cdot d_h)$；**检查点 $O(L\cdot d_h)$**；**DEQ 隐式 $O(1)$** | 空间优化的核心收益：共享权重使跨循环检查点 / 不动点反传合法。已形式化的只是抽象计数：朴素计数 $T+1=O(T)$ 且无界，检查点/DEQ 计数被直接定义为 1 故为 $O(1)$；这不是实际显存分配或检查点算法的证明。`trajectory_determined` 只证相同 $(f,h_0,T)$ 给出相同轨迹，未形式化“从检查点重建任意激活”的算法；DEQ 极限态收敛另有定理 |
 | **权重访存**（内存带宽瓶颈） | 每步读 $N$ 套不同权重 | 每 $T$ 步只读 $1$ 套权重（可驻留 SRAM/缓存） | 内存带宽受限的加速器上，共享权重显著降低访能、提升吞吐——这是「优化计算」的另一面 |
 | **推理** | 固定 $N$ 步 | 可自适应停步（ACT）；收缩时 $T$ 增大收益递减 | 类似 Universal Transformer；$T$ 可按样本难度分配 |
-| **表达力（同深度 $T=N$）** | 各层独立（全函数空间） | 权重绑定（对角子集） | 回环函数族 $\subsetneq$ 同深度前馈函数族（`looped_eq_feedforward_tied`），见 §2.10.5 |
+| **表达力（同深度 $T=N$）** | 各层独立（全函数空间） | 权重绑定（子集） | 只证回环函数族 $\subseteq$ 同深度前馈函数族（`looped_realized_by_feedforward`）；未证严格真子集，$T=1$ 等情形可相等，见 §2.10.5 |
 | **表达力（同参数预算）** | 深度受限 $N\approx P/p$ | 可设 $T\gg N$（同参数下更深） | 「同参更深」潜在收益；但受 §2.10.4 梯度衰减限制，非免费 |
 | **优化难度**（梯度代价） | 各层雅可比独立，可逐层放大/保持 | 共享权重 $\Rightarrow$ 回传 $\sum_t M^{T-t}$，几何衰减 | `gradient_decay_with_K`：第 $t$ 步梯度被 $K^{T-t}$ 抑制，$K$ 越小越早步越难传回——主要优化代价 |
 
@@ -4910,9 +4910,9 @@ Kind 2 的硬开关不连续 ⇒ 不可能是 Lipschitz ⇒ 不可能是全局�
 
 逐条核对本框架硬约束：
 
-1. **$Z$ 保持连续、不引入语义量化瓶颈**（§2.6 / AGENTS）：Kind 1 因有限像而违反（定理 A），被禁；Kind 2 / Kind 3 的值空间始终是连续 $Z$，像不坍到有限集（定理 C 胞内单射、`hardSwitch` 像无限），**不违反**。「离散」只在 $c:Z\to\iota$ 的选择结构里。
+1. **$Z$ 保持连续、不引入语义量化瓶颈**（§2.6 / AGENTS）：Kind 1 因有限像而违反（定理 A），被禁；Kind 2/3 的值空间仍是连续 $Z$。但“像不坍到有限集”只由具体 witness 或分支单射支持，并非所有软混合的一般定理；连续凸组合也可能把某些输入压到单点。故只能说在胞内单射/非有限像等已证情形下不引入有限码本瓶颈。
 2. **有损只在 token 层**：token 离散损失 $g:Z\to\mathcal V^L$（命题 1）作用在**输出 token 层**；本节讨论的是 $Z$ 内部算子 $Z\to Z$。Kind 2/3 不触碰 token 层契约，Kind 1 则是把 token 层的有损性错误地搬回 $Z$ 内部——这正是它被禁的原因。
-3. **反塌缩**（§2.9/§2.10/§3.10）：分支单射 ⇒ 胞内不碰撞（定理 C）；模式分离保证不同 $c$ 选择的状态演化不被强行等同。软松弛（Kind 3）是逐点凸组合，不会把分布压到单点。**不违反**。
+3. **反塌缩**（§2.9/§2.10/§3.10）：分支单射 ⇒ 胞内不碰撞（定理 C）；模式分离保证不同 $c$ 选择的状态演化不被强行等同。软松弛是逐点凸组合，但连续性和凸性本身不排除常数输出或分布塌缩；是否保持非塌缩需另证。
 4. **算子幺半群 $\Omega$ 复合封闭**（§3.9 式 30）：开关复合仍是开关（定理 B），构成子幺半群；软混合是有限和，与连续仿射族相容。**不违反**。
 5. **收缩 / 不动点收敛**（§3.7.1 $\rho<1$，§3.10）：Kind 3 保持连续，但连续性不蕴含收缩；状态依赖软路由需额外 Lipschitz 条件。Kind 2 硬开关破坏全局 Lipschitz（定理 E），只在胞不变、胞完备等条件下有胞内存在性定理。这是**已知边界**，非契约破坏——§3.9 的 $L_2$ 收缩子族本就只覆盖连续收缩算子，硬开关属于 $L_3$ 一般算子的扩展。
 
@@ -5562,7 +5562,7 @@ $e$ 是**创新**——推理表征与可观测表征之间的失配。若 $H(Z\
 
 本附录讨论的正是这条结论的**反方向**：当跨模态冗余足够强（机器人场景），能否让 $\rho$ 也跨模态判定，从而在 $E$ 之前就把冗余信息跨模态裁掉。先把命题拆成两个可分别判定的子命题：
 
-1. **(决策可跨模态)** $\rho$（及丢/留）能否以「其他模态 + 本模态记忆」为条件做判定？（§8.4 可证，单调占优）
+1. **(决策可跨模态)** $\rho$（及丢/留）能否以「其他模态 + 本模态记忆」为条件做判定？（§8.4 在额外 $(Y,\tilde x)$ 条件独立下只能证非严格条件 MI 不等式；实际裁剪长度/性能占优未证）
 2. **(存储/前端可合并)** $M$ 与物理前端 $M_m$ 能否随之合并成一个共享模块？（§8.5 不可简单合并，token 空间不同）
 
 ### 8.2 信息论根基：共同原因 $W$ 与条件独立

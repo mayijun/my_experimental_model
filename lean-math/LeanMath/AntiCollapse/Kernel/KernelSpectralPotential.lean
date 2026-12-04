@@ -213,11 +213,9 @@ lemma exp_bound_for_trace :
   have h2 : Real.exp (-(1 / 2 : ℝ)) < 1 := Real.exp_lt_one_iff.mpr (by norm_num)
   linarith
 
-/-- 主结论：中心化 Gaussian 核 Gram 迹在 X 上严格小于 Y 上。
-    由于迹 = Σ λ_i 是谱的一阶幂和（只依赖谱），这证明 K_c^gauss(X) 与 K_c^gauss(Y)
-    的谱不同 ⇒ 存在谱势（取迹，或任一非平凡 ρ）能区分它们；
-    而二阶谱势（线性核 = 方差）对二者取值相同（witness_second_order_trace_equal）。
-    故**核谱势族严格强于二阶谱势族 / GSP**——迈出到全分布的谱形式推广。 -/
+/-- 未归一化 Gaussian 核迹不等式：X < Y。
+    迹是谱的一阶幂和，故可说明两个 Gram 的谱不同；但“取迹”不满足谱势唯一零点公理，
+    且这里没有计算 `K_c/n` 上具体合法 ρ 的损失，因此不能据此声称核谱势族严格强于二阶。 -/
 theorem witness_gauss_trace_X_lt_Y :
     kernelGramTrace KernelFullDistribution.gaussKer witnessX <
     kernelGramTrace KernelFullDistribution.gaussKer witnessY := by
