@@ -554,7 +554,8 @@ $$C=I \iff \bigl(\mathcal L_{\mathrm{gauss}}=0\;\wedge\;\mathcal L_{\mathrm{cov}
 > 当前仍有效的逃逸通道：`escape_loss`（方差 hinge relu(τ−σ)，已取代 align_var；τ=1.0 时 σ<1 梯度恒 −1，`varPenalty_deriv_at_collapse`）、`readout_unif`/`uniformity`（两点严格下降，`twoPointUnif_strictly_decreasing_in_spread`）、`cls_readout`/`gram_anchor`（冻结锚）。下一验证方向是**命题 A attn-pool 读出（§2.2.8.1.2）+ 命题 D 逃逸前移（§2.2.8.1.4）**的组合——针对实测根因「mean-pool 把 token 跨样本方差稀释到读出 σ≈0.005，逃逸损失无信号可作用」（见 §2.2.8.1.4 命题 D 的协同说明与 3b baseline `jepa_scratch_pairalign` 的实测）。
 
 <a id="math-L815"></a>
-##### 反塌缩逃逸损失：onset-gated hinge（G'(0)≠0 + 健康点零贡献）
+<a id="sec-2.2.8.3"></a>
+##### 2.2.8.3 反塌缩逃逸损失：onset-gated hinge（G'(0)≠0 + 健康点零贡献）
 
 > 对应实现：[losses.py](file:///home/simon-ma/JEPA/training/losses.py) `escape_loss` + [config.py](file:///home/simon-ma/JEPA/model/config.py) `escape_loss_weight`/`escape_loss_tau` + [train.py](file:///home/simon-ma/JEPA/training/train.py) `--escape-loss-weight`；形式化：`lean-math/LeanMath/AntiCollapse/SecondOrder/EscapeLoss.lean`。
 >

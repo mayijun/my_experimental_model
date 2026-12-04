@@ -71,10 +71,13 @@ lean-math/       math.md 核心命题的 Lean 4 形式化验证（lake build 通
 
 | 文档 | 内容 |
 |---|---|
-| [`math.md`](math.md) | **数学基础**：符号表与源码映射（§0）、Lean 对照（§1.0）、架构总览（§1）、编码（§2）、对齐与推理（§3）、解码（§4）、自反馈修正（§5）、实验推论（§6）、跨模态 ρ 附录（§8） |
+| [`math.md`](math.md) | **数学文档索引**：现行契约、现行推导、归档理论的入口与原 § 编号路由 |
+| [`math/current-contract.md`](math/current-contract.md) | **修改模型前的默认数学入口**：当前公式、损失口径、开关、边界与证明限制 |
+| [`math/active.md`](math/active.md) / [`math/archive.md`](math/archive.md) | 现行完整推导 / 未启用、备选、历史与否定理论归档，按 § 编号局部阅读 |
+| [`math/section-index.md`](math/section-index.md) | 全量 § 编号、现行/归档状态与原行号兼容锚点路由 |
 | [`docs/backbone-selection.md`](docs/backbone-selection.md) | 编码主干选型（transformer / mamba / hybrid）与三档规模代价 |
 | [`docs/decoder-selection.md`](docs/decoder-selection.md) | 解码器选型 |
-| [`lean-math/`](lean-math/README.md) | math.md 核心命题的 Lean 4 形式化验证（对照表见 math.md §1.0） |
+| [`lean-math/`](lean-math/README.md) | 核心命题的 Lean 4 形式化验证（全量对照表见 [§1.0](math/active.md#sec-1.0)） |
 
 ---
 

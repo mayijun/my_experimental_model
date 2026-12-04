@@ -1302,7 +1302,7 @@ $\sigma^2_{\text{shared}}=0+0+\tfrac12\cdot\tfrac12\cdot(2\sqrt\tau)^2=\tau\ge\t
 命题 M5（`m5_family_excludes_collapse`，§2.2.14.5）的塌缩排除保证依赖**逃逸损失由 per-modality 私有矩驱动**。把 $\bar M_{\text{shared}}$ 加入后：
 
 - 若 $\bar M_{\text{shared}}$ **驱动新增逃逸损失项**：S2 构型下该项损失 $=0$（共享健康）⇒ 不提供逃逸力 ⇒ **不加强**反塌缩保证；
-- 若 $\bar M_{\text{shared}}$ **替换或门控** per-modality 损失 / $\lambda_m$：S2 构型下塌缩被误判健康 ⇒ **破坏** M5 的塌缩排除保证，与 [§8.6](sec-8.6) 模态饥饿风险同向。
+- 若 $\bar M_{\text{shared}}$ **替换或门控** per-modality 损失 / $\lambda_m$：S2 构型下塌缩被误判健康 ⇒ **破坏** M5 的塌缩排除保证，与 [§8.6](#sec-8.6) 模态饥饿风险同向。
 
 **可行性结论**：同时维护私有 $\bar M_m$ + 共享 $\bar M_{\text{shared}}$，作为**与损失解耦的只读监测仪**在数学上可行，但：(a) 不提供私有矩之外的塌缩检测信息（S1）；(b) 一旦参与损失或门控就会掩盖塌缩（S2）；(c) 四条好处中 2、3 被证伪，1 仅对错误目标成立，4 为弱工程便利。额外全秩 $C_{[d\times d]}$ 的显存与 DDP 合并复杂度无相应收益支撑。
 
@@ -2469,7 +2469,7 @@ Lean 形式化文件：[`Encoder/SharedPrivateSplit.lean`](file:///home/simon-ma
 <a id="sec-2.13"></a>
 ## 2.13 主干家族与深度的条件最优性审计：transformer / mamba / hybrid + 层数 depth（推导 + Lean 验证）
 
-**动机。** 当前主干由配置切换：[config.py](file:///home/simon-ma/JEPA/model/config.py) `backbone ∈ {transformer, mamba, hybrid}`（默认 `hybrid`），`hybrid` 下前 `attn_layers` 层为注意力、其余为对角 SSM 扫描（基类默认 2，供 tiny/small/base 冒烟档保留 SSM 路径覆盖；生产 preset 0.3b/1b/3b/7b 覆盖为 18，默认 1b 即 18 attn + 6 ssm）（[encoder.py](file:///home/simon-ma/JEPA/model/encoder.py) `build_backbone` / `HybridEncoder`）；深度 `depth` 从 tiny=2 递增到 3b/7b=32（[PRESETS](file:///home/simon-ma/JEPA/model/config.py#L235-L250)）。[§2.2.5](sec-2.2.5) 只给了启发式选型判据（"显存随 $L$ 二次增长就换"），明确写"实际取舍须实测"；`depth` 在 [§2.2.7](active.md#sec-2.2.7) 只讨论了宽度比 $d:d_{\text{hidden}}=1:4$，**没讨论深度该取多少**。仓库唯一与深度相关的已证命题是 [§2.10.5](sec-2.10.5) 的 `looped_eq_feedforward_tied`（同深度回环 ⊂ 前馈），但它不回答"选哪个家族"或"多少层最优"。本节审计：在什么条件下哪个家族 / 哪个深度是最优的。只做推导 + Lean 验证，不实现代码；否定 / 条件结论按 AGENTS.md 规则 3 不落地配置变更。
+**动机。** 当前主干由配置切换：[config.py](file:///home/simon-ma/JEPA/model/config.py) `backbone ∈ {transformer, mamba, hybrid}`（默认 `hybrid`），`hybrid` 下前 `attn_layers` 层为注意力、其余为对角 SSM 扫描（基类默认 2，供 tiny/small/base 冒烟档保留 SSM 路径覆盖；生产 preset 0.3b/1b/3b/7b 覆盖为 18，默认 1b 即 18 attn + 6 ssm）（[encoder.py](file:///home/simon-ma/JEPA/model/encoder.py) `build_backbone` / `HybridEncoder`）；深度 `depth` 从 tiny=2 递增到 3b/7b=32（[PRESETS](file:///home/simon-ma/JEPA/model/config.py#L235-L250)）。[§2.2.5](#sec-2.2.5) 只给了启发式选型判据（"显存随 $L$ 二次增长就换"），明确写"实际取舍须实测"；`depth` 在 [§2.2.7](active.md#sec-2.2.7) 只讨论了宽度比 $d:d_{\text{hidden}}=1:4$，**没讨论深度该取多少**。仓库唯一与深度相关的已证命题是 [§2.10.5](#sec-2.10.5) 的 `looped_eq_feedforward_tied`（同深度回环 ⊂ 前馈），但它不回答"选哪个家族"或"多少层最优"。本节审计：在什么条件下哪个家族 / 哪个深度是最优的。只做推导 + Lean 验证，不实现代码；否定 / 条件结论按 AGENTS.md 规则 3 不落地配置变更。
 
 <a id="math-L3627"></a>
 <a id="sec-2.13.1"></a>
@@ -2523,7 +2523,7 @@ $$L^2 d = L d^2 \iff L = d.$$
 <a id="sec-2.13.4"></a>
 ### 2.13.4 命题 B 与深度：局部混合的 reach 展宽下界（Lean 已证）+ 对当前全局主干的诚实区分
 
-**深度能从第一性原理推出什么？** 只有对**局部混合层**（conv 核半径 $r$ / 窗口注意力窗口 $r$，即 [§2.2.5](sec-2.2.5) 候选 4）才能给出 reach 驱动的深度下界：
+**深度能从第一性原理推出什么？** 只有对**局部混合层**（conv 核半径 $r$ / 窗口注意力窗口 $r$，即 [§2.2.5](#sec-2.2.5) 候选 4）才能给出 reach 驱动的深度下界：
 
 - 定义层的 **reach $r$**：输出在位置 $i$ 只依赖输入在 $|j-i|\le r$ 的位置。
 - **复合展宽**（`BackboneArch.reach_comp`）：reach $r$ 的层与 reach $s$ 的层复合，reach $\le r+s$。

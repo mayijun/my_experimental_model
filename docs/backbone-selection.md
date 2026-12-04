@@ -83,7 +83,7 @@ $$z_{t+1}=a_t\odot z_t+b_t,\qquad a_t=\delta+(1-\gamma-\delta)\,\sigma(a_{\text{
 
 ### 4.4 CPU 回退的扫描实现三档（§3.7.3 已有结论）
 
-[math.md](file:///home/simon-ma/JEPA/math.md#L1181-L1187) 已给出并行扫描的三档落地，作为 `mamba-ssm` 的 CPU 回退路径：
+并行扫描的实现约束见 [§3.7.3](file:///home/simon-ma/JEPA/math/active.md#sec-3.7.3) 与 [§3.7.4](file:///home/simon-ma/JEPA/math/active.md#sec-3.7.4)。下列三档可作为 `mamba-ssm` 的 CPU 回退与工程实现路径：
 
 1. **纯 PyTorch log-depth 扫描**（当前 `psco.associative_scan`，零新依赖 + `torch.compile` 融合）——冒烟档（$d\le256$、短序列）够用；
 2. **chunked scan + `torch.compile`**——长序列下的工程折中；
@@ -208,7 +208,7 @@ mamba = ["mamba-ssm>=2.2"]
 
 ---
 
-## 10. 分规模选型建议（0.5b / 1b / 3b / 7b，基于 [math.md §2.13](file:///home/simon-ma/JEPA/math.md#L3128-L3209)）
+## 10. 分规模选型建议（0.5b / 1b / 3b / 7b，基于 [math.md §2.13](file:///home/simon-ma/JEPA/math/archive.md#sec-2.13)）
 
 > 本节把 §2.13 的命题 C（复杂度交叉 $L=d$，Lean 已证）、命题 N（无家族无条件最优，Lean 已证）、命题 B（仅局部混合有 reach 驱动的深度下界）落到四个规模的具体选型上。**所有结论均为条件性**：选型取决于目标的内容路由 / 长程压缩结构（命题 N），不存在可推导的"最优 backbone"或"最优 depth"（§2.13.4 诚实区分）。本节是选型建议，**不修改 `PRESETS` / `config.py`**；切换默认值前须先过 §10.5 的实测门禁。
 
