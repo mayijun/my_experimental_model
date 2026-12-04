@@ -31,6 +31,7 @@ import LeanMath.AntiCollapse.SecondOrder.AllOrdersMoment
 import LeanMath.AntiCollapse.SecondOrder.DualTimeScale
 import LeanMath.AntiCollapse.SecondOrder.AsymmetricEscapeWeighting
 import LeanMath.AntiCollapse.SecondOrder.DirectionGuidance
+import LeanMath.AntiCollapse.SecondOrder.FiniteSampleGeometry
 import LeanMath.AntiCollapse.SecondOrder.CalibrationRefresh
 import LeanMath.AntiCollapse.SecondOrder.MbarSpaceUnification
 
