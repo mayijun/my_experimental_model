@@ -11,6 +11,7 @@ from model.cumulative_memory import (
     CumulativeMemoryBank,
     aggregate,
     chan_merge_higher,
+    higher_order_from_moments,
     spectral_from_moments,
 )
 from training.losses import cosine_loss

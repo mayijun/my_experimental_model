@@ -107,7 +107,7 @@ lean-math/       math.md 核心命题的 Lean 4 形式化验证（lake build 通
 
 ## 反塌缩：本仓库的工程重心
 
-小 batch（microbatch $B=2$，单卡有效 batch $B_{\text{eff}}=\text{grad\_accum}\cdot B$；DDP 下再乘 world size）是硬约束。经验协方差在 $B\ll d$ 时秩亏、gauss 惩罚在 $\sigma\to0$ 处梯度消失、mean-pool 读出的结构性共模塌缩——任何单一项都压不住，故当前实现是一套**纵深防御**，全部默认配置可在 `model/config.py` 切换、三档（tiny→7b）同构：
+机器人在线训练以单样本前向（microbatch $B=1$）为硬约束，默认累积 4 个微批后更新（单卡有效 batch $B_{\text{eff}}=\text{grad\_accum}\cdot B$；DDP 下再乘 world size）；云端冷启动可由 AutoDL 入口放大 microbatch。经验协方差在 $B\ll d$ 时秩亏、gauss 惩罚在 $\sigma\to0$ 处梯度消失、mean-pool 读出的结构性共模塌缩——任何单一项都压不住，故当前实现是一套**纵深防御**，全部默认配置可在 `model/config.py` 切换、三档（tiny→7b）同构：
 
 | 层 | 损失 / 机制 | 作用空间 | math.md | 默认 |
 |---|---|---|---|---|
