@@ -375,7 +375,7 @@ q_{b,\ell}=\sum_{k<\ell}v_{b,k}.
 2. 在有效内容分数相同、有效集合相同的前提下，输出不依赖 pad 的数量和左右位置；
 3. source/target 长度可以不同，cross-attention 不要求 \(L_q=L_s\)；
 4. 空 source 或全 pad query 不走“除以 0”路径，返回显式零/不可用状态，且不参与有效损失；
-5. SSM 在 pad 位跳过更新并保持状态，或在序列边界重置；仅把 pad 输入置零不够。
+5. SSM 在 pad 位跳过更新并保持状态，或在序列边界重置。对递推 \(s_\ell=a_\ell s_{\ell-1}+b_\ell x_\ell\)，pad 旁路必须显式满足 \(a_\ell=1,b_\ell=0\)；仅把 \(x_\ell\) 置零，或继续使用 \(\delta<a_\ell<1-\gamma\)，仍可能改变状态。单向 SSM 的左 pad 必须跳过；双向 SSM 的两个方向都要处理。mask token 是有效输入，不能与 pad 使用同一 `valid=False`。
 
 **已有 Lean：** `EncoderPaddingInvariance.lean` 已证明：
 
@@ -438,8 +438,8 @@ N_m^{-1}\sum_{b,\ell}v_{b\ell}y_{b\ell}\ell_{b\ell},&N_m>0,\\
 
 **小 batch / DDP 边界：**
 
-- \(B=1\)、`grad_accum=g` 时，当前训练循环对各 microbatch 的损失取平均；它不等于把整个 optimizer window 的所有有效 token 合并后求全局均值。若要后者，必须保存分子和分母并另行定义梯度尺度；
-- DDP 对各 rank 的损失梯度做平均。若各 rank 的 \(N_m\) 不同，rank-local 均值的平均一般不等于全局有效 token 均值；需要精确全局口径时，应对分子和 \(N_m\) 做 all-reduce，再统一归一化；
+- \(B=1\)、`grad_accum=g` 时，当前训练循环使用 \(\frac1g\sum_{k=1}^g\bar\ell_{m,k}\) 反向，即各 microbatch 等权，而不是 \(\sum_kS_{m,k}/\sum_kN_{m,k}\)。例如两个 microbatch 的有效目标数为 1 和 100，前者各占约 1/2，后者按全局 token 数则占约 1%。若要全局 token 均值，必须保存分子和分母并另行定义梯度尺度；
+- DDP 对各 rank 的损失梯度做平均。若各 rank 的 \(N_m\) 不同，rank-local 均值的平均是 \(\frac1R\sum_r\bar\ell_{m,r}\)，一般不等于 \(\sum_rS_{m,r}/\sum_rN_{m,r}\)，即各 rank 等权而非各有效 token 等权。需要精确全局口径时，应对分子和 \(N_m\) 做 all-reduce，并显式核对 DDP 的 world-size 补偿；
 - \(N_m=0\) 的零损失必须保留到预测器的零梯度计算路径，避免 DDP 未使用参数错误。
 
 **工程验证：** 改变 pad 数量和无效目标值不改变有效损失；全 pad 前向、反向和 DDP 正常；\(B=1,g=1/4\) 的损失、梯度和优化器更新有限；明确记录采用 microbatch 均值还是全局 token 均值。
