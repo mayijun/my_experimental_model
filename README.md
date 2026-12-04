@@ -257,7 +257,7 @@ source .env.autodl
 
 ## Checkpoint 约定
 
-- `state_dict_for_save()` 落盘去重：`share_trunk` 下只存一份共享主干 + 各模态薄接口，目标编码器 / 冻结锚点不落盘（resume 时由 `init_target_from_online()` 从在线重新初始化），避免同一份参数被序列化多份。
+- `state_dict_for_save()` 落盘去重：`share_trunk` 下只存一份共享主干 + 各模态薄接口；冻结视觉塔不写入实验 checkpoint，由同一模型配置重新加载。当前 checkpoint 保留 target / anchor 的唯一副本，使 resume 不改变 EMA 目标、Flow 固定目标分布和冻结锚点；只有旧 checkpoint 省略这些键时，才从在线权重重建。
 - `--save-dtype fp32|bf16`：`training.train` 默认 `fp32`；大规模 / AutoDL 训练用 `bf16`（[scripts/train_on_AutoDL.py](scripts/train_on_AutoDL.py) 默认传 `bf16`，3b 档约 13.7GB）。bf16 时仅 optimizer 的整数 `step` 保持 fp32；$\bar M$ 的矩始终以 fp32 单独落盘、与权重精度解耦。
 - `--save-every N` 每 N 步原子落盘（写 `.tmp` 再 `os.replace`），防长跑中断丢进度；`--resume` 恢复模型 / 优化器 / RNG / $\bar M$ / tokenizer 词表。
 
