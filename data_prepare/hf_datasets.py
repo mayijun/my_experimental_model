@@ -10,7 +10,9 @@
 依赖在函数内部惰性导入，故本模块可以安全地被包级 __init__ 引用而不强制安装 datasets。
 """
 
+import queue
 import random
+import threading
 
 import numpy as np
 import torch
@@ -131,7 +133,42 @@ def real_batch_iterator(args, tokenizer, pad_id, text_len, image_size,
     return gen()
 
 
-def real_batch_fn(gen, batch_size, device):
+def prefetch_iterator(gen, buffer_size=2):
+    """后台线程预取逐样本 ``(image, ids)``，有界队列防止内存无限增长。
+
+    仅用于训练与评估使用不同迭代器的场景；共享同一个 ``gen`` 时不要包装，
+    否则后台预取会让评估集偷跑训练样本。生成器异常会在 ``next`` 时原样抛出。
+    """
+    if buffer_size <= 0:
+        return gen
+    q = queue.Queue(maxsize=buffer_size)
+    sentinel = object()
+
+    def worker():
+        try:
+            for item in gen:
+                q.put((True, item))
+        except BaseException as exc:  # 传回训练主线程，避免静默丢数据
+            q.put((False, exc))
+        finally:
+            q.put((True, sentinel))
+
+    thread = threading.Thread(target=worker, name="jepa-data-prefetch", daemon=True)
+    thread.start()
+
+    def iterator():
+        while True:
+            ok, item = q.get()
+            if item is sentinel:
+                return
+            if not ok:
+                raise item
+            yield item
+
+    return iterator()
+
+
+def real_batch_fn(gen, batch_size, device, pin_memory=False, non_blocking=False):
     """真实数据：从流式生成器里取一批，拼成 (img, txt) 张量。"""
     def fn():
         imgs, ids = [], []
@@ -142,7 +179,15 @@ def real_batch_fn(gen, batch_size, device):
                 break
             imgs.append(im)
             ids.append(tids)
-        return torch.stack(imgs).to(device), torch.tensor(ids, dtype=torch.long).to(device)
+        if not imgs:
+            raise StopIteration("真实数据生成器未产生任何样本")
+        images = torch.stack(imgs)
+        text = torch.tensor(ids, dtype=torch.long)
+        if pin_memory and device.type == "cuda":
+            images = images.pin_memory()
+            text = text.pin_memory()
+        return (images.to(device, non_blocking=non_blocking),
+                text.to(device, non_blocking=non_blocking))
 
     return fn
 

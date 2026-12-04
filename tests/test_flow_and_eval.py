@@ -6,8 +6,9 @@ import torch
 
 from evaluation.metrics import evaluate
 from model.config import build_config
-from model.flow import euler_sample
+from model.flow import cached_projection, euler_sample
 from model.jepa import MultimodalJEPA
+from training.train import StationarityTracker, train_flow_stage
 
 
 class RecordingVelocity(torch.nn.Module):
@@ -36,6 +37,75 @@ class FlowSamplerTests(unittest.TestCase):
         velocity = RecordingVelocity()
         euler_sample(velocity, torch.randn(1, 3, 4), 1)
         self.assertTrue(all(c is None for c in velocity.calls))
+
+
+class StationarityTrackerTests(unittest.TestCase):
+    def test_tensor_and_numpy_paths_agree(self):
+        values = [torch.randn(8) for _ in range(6)]
+        tensor_tracker = StationarityTracker(4)
+        numpy_tracker = StationarityTracker(4)
+        for value in values[:4]:
+            tensor_tracker.update(value)
+            numpy_tracker.update(value.numpy())
+        self.assertAlmostEqual(tensor_tracker.drift(), numpy_tracker.drift(), places=6)
+
+
+class ProjectionCacheTests(unittest.TestCase):
+    def test_full_rank_identity_is_cached_as_none(self):
+        cache = {}
+        weight = torch.eye(4)
+        self.assertIsNone(cached_projection(cache, "decoder", weight))
+        self.assertIn("decoder", cache)
+        # 改变权重不应触发重新 SVD；key 命中后直接复用缓存值。
+        weight.zero_()
+        self.assertIsNone(cached_projection(cache, "decoder", weight))
+
+    def test_low_rank_projection_is_cached(self):
+        cache = {}
+        weight = torch.randn(2, 8)
+        p1 = cached_projection(cache, "decoder", weight)
+        p2 = cached_projection(cache, "decoder", torch.randn(2, 8))
+        self.assertIsNotNone(p1)
+        self.assertIs(p1, p2)
+
+
+class FlowCheckpointScheduleTests(unittest.TestCase):
+    def test_intermediate_save_uses_interval_and_skips_final(self):
+        cfg = build_config(
+            "tiny", dim=8, hidden_dim=8, depth=1, heads=2, image_size=8,
+            patch_size=8, flow_depth=1, flow_heads=2,
+            flow_cond_enabled=False, score_enabled=False, psi_enabled=False,
+            cross_mask=False, anchor_frozen=False,
+        )
+        model = MultimodalJEPA(cfg, 11)
+        images = torch.rand(1, 3, 8, 8)
+        ids = torch.full((1, 1), 2, dtype=torch.long)
+        saved = []
+        train_flow_stage(
+            model, lambda: (images, ids), torch.device("cpu"), steps=5,
+            lr=1e-4, optim="adamw", save_every=2,
+            save_callback=lambda step, opt: saved.append(step),
+        )
+        # step 5 是最终步，由调用方统一保存；中间只保存 2、4。
+        self.assertEqual(saved, [2, 4])
+
+    def test_zero_interval_disables_intermediate_saves(self):
+        cfg = build_config(
+            "tiny", dim=8, hidden_dim=8, depth=1, heads=2, image_size=8,
+            patch_size=8, flow_depth=1, flow_heads=2,
+            flow_cond_enabled=False, score_enabled=False, psi_enabled=False,
+            cross_mask=False, anchor_frozen=False,
+        )
+        model = MultimodalJEPA(cfg, 11)
+        images = torch.rand(1, 3, 8, 8)
+        ids = torch.full((1, 1), 2, dtype=torch.long)
+        saved = []
+        train_flow_stage(
+            model, lambda: (images, ids), torch.device("cpu"), steps=3,
+            lr=1e-4, optim="adamw", save_every=0,
+            save_callback=lambda step, opt: saved.append(step),
+        )
+        self.assertEqual(saved, [])
 
 
 class EvaluationTests(unittest.TestCase):

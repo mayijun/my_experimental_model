@@ -682,8 +682,12 @@ def _bnb_ok():
 
 def run_train(args, manifest_path, ckpt, logdir):
     from training import train as train_mod
+    from model.config import DEFAULTS
 
     optim = "adamw8bit" if _bnb_ok() else "adafactor"
+    # argparse 的 None 表示未显式覆盖，由训练器回填 DEFAULTS；这里先解析出实际值，
+    # 避免“显式 --grad-accum 1 因 >1 条件不成立而被静默忽略”。
+    grad_accum = args.grad_accum if args.grad_accum is not None else DEFAULTS.grad_accum
     argv = [
         "train_on_AutoDL",
         # —— AutoDL 特殊标注项：环境/规模特异，不等于 model.config 集中默认；其余一律不传 → 集中默认接管 ——
@@ -745,9 +749,9 @@ def run_train(args, manifest_path, ckpt, logdir):
         argv += ["--resume", str(args.resume)]
     if args.save_every:
         argv += ["--save-every", str(args.save_every)]
-    if args.grad_accum > 1:
-        argv += ["--grad-accum", str(args.grad_accum)]
-    print(f"[train] optim={optim} batch={args.batch_size} steps={args.steps}+{args.flow_steps}"
+    argv += ["--grad-accum", str(grad_accum)]
+    print(f"[train] optim={optim} batch={args.batch_size} grad_accum={grad_accum} "
+          f"effective_batch={args.batch_size * grad_accum} steps={args.steps}+{args.flow_steps}"
           + (f" | resume={args.resume}" if args.resume else "")
           + (f" | save_every={args.save_every}" if args.save_every else ""))
     old = sys.argv
@@ -802,7 +806,8 @@ def parse_args():
                    help="hybrid 主干前 N 层为注意力、其余为 SSM（覆盖 preset 默认；不传走 cfg 默认 2）")
     p.add_argument("--steps", type=int, default=10000)
     p.add_argument("--flow-steps", type=int, default=1000)
-    p.add_argument("--batch-size", type=int, default=4)
+    p.add_argument("--batch-size", type=int, default=4,
+                   help="云端冷启动 microbatch（默认 4，可按显存放大）；机器人在线入口应使用集中默认 B=1")
     p.add_argument("--lr", type=float, default=None,
                    help="学习率（不传=model.config 集中默认 2e-4）")
     p.add_argument("--eval-samples", type=int, default=64)
@@ -823,8 +828,8 @@ def parse_args():
                    help="resume 时若 --steps 不大于 ckpt 步数，自动追加的训练步数（默认 10000）")
     p.add_argument("--save-every", type=int, default=0,
                    help="每 N 步原子落盘（0=仅结束时）；长跑防中断丢进度")
-    p.add_argument("--grad-accum", type=int, default=1,
-                   help="梯度累积步数（>1 等效增大有效 batch，稳定 VICReg 方差/协方差等 batch 统计量）")
+    p.add_argument("--grad-accum", type=int, default=None,
+                   help="梯度累积步数（不传=model.config.DEFAULTS；1 表示关闭累积，>1 增大有效 batch）")
     # —— 读出池化（math.md §2.2.8.1.2 命题 A）+ h 空间 AC buffer（§2.2.8 实现补强 item 5）——
     # 不传（None）时 run_train 不转发 → 走 config 默认（readout=attn，psi_h_ac_buffer=True），与其它入口一致
     p.add_argument("--readout-pool", type=str, default=None, choices=["mean", "attn"],

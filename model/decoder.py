@@ -55,6 +55,12 @@ class TextDecoder(nn.Module):
         self.head = nn.Linear(dim, vocab_size)
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
-    def forward(self, z):
+    def forward(self, z, return_logits=True):
+        """``return_logits=False`` 只返回 [B,L,d] 隐特征，供训练稀疏 CE 使用。
+
+        该开关位于 forward 内，保证 torch.compile 包装后仍可调用；两种取值各自
+        编译为稳定图，不随每个 batch 的有效 token 数改变结构。推理 / 生成使用
+        默认 True，仍返回完整 [B,L,V] logits。
+        """
         h = self.decoder(z + self.pos_embed[:, : z.size(1)])
-        return self.head(h)  # [B,L,V]
+        return self.head(h) if return_logits else h

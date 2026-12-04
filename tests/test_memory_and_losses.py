@@ -1,8 +1,12 @@
+import copy
 import unittest
 
 import torch
+import torch.nn.functional as F
 
 from model.config import build_config
+from model.decoder import TextDecoder
+from training.losses import text_reconstruction_loss
 from model.cumulative_memory import (
     CumulativeMemoryBank,
     aggregate,
@@ -72,6 +76,19 @@ class MemoryTests(unittest.TestCase):
         loss = spectral_from_moments(torch.tensor(2.0), C[:2, :2], kind="gauss")
         self.assertAlmostEqual(loss.item(), 1.0, places=6)
 
+    def test_gauss_frobenius_matches_eigenvalue_form_and_gradients(self):
+        torch.manual_seed(0)
+        A = torch.randn(6, 6, dtype=torch.float64)
+        C = (A @ A.t()).requires_grad_(True)
+        n = torch.tensor(20.0, dtype=torch.float64)
+        loss = spectral_from_moments(n, C, "gauss")
+        cov = 0.5 * (C / n + (C / n).t())
+        expected = (torch.linalg.eigvalsh(cov) - 1.0).square().mean()
+        grad = torch.autograd.grad(loss, C, retain_graph=True)[0]
+        expected_grad = torch.autograd.grad(expected, C, retain_graph=True)[0]
+        self.assertAlmostEqual(loss.item(), expected.item(), places=10)
+        self.assertTrue(torch.allclose(grad, expected_grad, atol=1e-10, rtol=1e-8))
+
     def test_spectral_single_sample_bypasses(self):
         C = torch.zeros(2, 2)
         self.assertEqual(spectral_from_moments(torch.tensor(1.0), C).item(), 0.0)
@@ -94,6 +111,46 @@ class MemoryTests(unittest.TestCase):
         ent = bank._entries[("image", "align")]
         self.assertAlmostEqual(ent["ema_fast_n"].item(), 4.0, places=4)
         self.assertEqual(bank._pending_ema, {})
+
+
+class SparseTextLossTests(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(0)
+        self.decoder = TextDecoder(11, 4, 16, 4, depth=1)
+        self.reference = copy.deepcopy(self.decoder)
+        self.tokens = torch.randn(3, 4, 16, requires_grad=True)
+        self.ids = torch.tensor([[2, 3, 0, 0], [4, 5, 6, 0], [7, 8, 9, 10]])
+
+    def test_sparse_ce_matches_full_loss_and_gradients(self):
+        full_logits = self.reference(self.tokens)
+        full = F.cross_entropy(
+            full_logits.reshape(-1, 11), self.ids.reshape(-1), ignore_index=0)
+        sparse, logits, valid = text_reconstruction_loss(
+            self.decoder, self.tokens, self.ids, 0)
+        self.assertEqual(logits.shape[0], int((self.ids != 0).sum()))
+        self.assertTrue(torch.equal(valid, self.ids != 0))
+        self.assertAlmostEqual(full.item(), sparse.item(), places=6)
+
+        full_grads = torch.autograd.grad(
+            full, [self.tokens, *self.reference.parameters()], retain_graph=True)
+        sparse_grads = torch.autograd.grad(
+            sparse, [self.tokens, *self.decoder.parameters()], retain_graph=True)
+        for a, b in zip(full_grads, sparse_grads):
+            if a is None or b is None:
+                self.assertIsNone(a)
+                self.assertIsNone(b)
+            else:
+                self.assertTrue(torch.allclose(a, b, atol=1e-6, rtol=1e-5))
+
+    def test_all_pad_has_zero_loss_and_empty_logits(self):
+        ids = torch.zeros_like(self.ids)
+        loss, logits, valid = text_reconstruction_loss(self.decoder, self.tokens, ids, 0)
+        self.assertEqual(loss.item(), 0.0)
+        self.assertEqual(logits.shape, (0, 11))
+        self.assertFalse(valid.any())
+        loss.backward()
+        self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
+                            for p in self.decoder.parameters()))
 
 
 class MaskAndHealthTests(unittest.TestCase):

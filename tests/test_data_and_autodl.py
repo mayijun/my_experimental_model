@@ -8,7 +8,8 @@ from unittest.mock import patch
 
 from data_prepare.ledger import Ledger
 from data_prepare import medium
-from scripts.train_on_AutoDL import select_coco_train_files
+from data_prepare.hf_datasets import prefetch_iterator
+from scripts.train_on_AutoDL import run_train, select_coco_train_files
 
 
 class LedgerTests(unittest.TestCase):
@@ -49,6 +50,54 @@ class ManifestTests(unittest.TestCase):
             loaded = json.loads(out.read_text())
             self.assertEqual(loaded["train"][0]["data_files"], [str(path)])
             self.assertTrue(Path(loaded["train"][0]["data_files"][0]).is_file())
+
+
+class PrefetchTests(unittest.TestCase):
+    def test_prefetch_preserves_order(self):
+        gen = ((i, [i]) for i in range(20))
+        self.assertEqual(list(prefetch_iterator(gen, 2)), [(i, [i]) for i in range(20)])
+
+    def test_prefetch_propagates_worker_exception(self):
+        def gen():
+            yield 1
+            raise RuntimeError("decode failed")
+
+        it = prefetch_iterator(gen(), 1)
+        self.assertEqual(next(it), 1)
+        with self.assertRaisesRegex(RuntimeError, "decode failed"):
+            next(it)
+
+
+class AutoDLArgumentTests(unittest.TestCase):
+    def _args(self, grad_accum=None):
+        return type("Args", (), {
+            "preset": "tiny", "image_size": None, "data": "real", "data_config": "",
+            "optim": "adamw", "batch_size": 2, "steps": 1, "flow_steps": 0,
+            "save": "", "save_dtype": "bf16", "eval_samples": 0, "logdir": "",
+            "lr": None, "seed": None, "readout_pool": None, "align_normalize": None,
+            "psi_h_ac_buffer": None, "uniformity_weight": None, "uniformity_temp": None,
+            "score": None, "score_dsm_weight": None, "score_anchor_weight": None,
+            "score_sigma_min": None, "score_sigma_max": None, "score_anchor_sigma": None,
+            "score_anchor_start": None, "escape_loss_weight": None,
+            "escape_loss_tau": None, "attn_layers": None, "depth": None,
+            "spectral_reg": None, "spectral_weight": None, "higher_order_weight": None,
+            "resume": "", "save_every": 0, "grad_accum": grad_accum,
+        })()
+
+    def test_grad_accum_default_and_explicit_one_are_forwarded(self):
+        for value, expected in ((None, 4), (1, 1), (3, 3)):
+            with self.subTest(value=value):
+                argv = []
+                with patch("scripts.train_on_AutoDL._bnb_ok", return_value=False), \
+                     patch("sys.argv", ["old"]):
+                    args = self._args(value)
+                    # run_train 内部替换 sys.argv；用捕获器保留实际转发参数。
+                    def capture():
+                        import sys
+                        argv.extend(sys.argv)
+                    with patch("training.train.main", side_effect=capture):
+                        run_train(args, Path("m.json"), Path("c.pt"), Path("logs"))
+                self.assertEqual(argv[argv.index("--grad-accum") + 1], str(expected))
 
 
 class AutoDLSelectionTests(unittest.TestCase):

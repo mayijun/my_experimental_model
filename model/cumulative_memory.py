@@ -171,7 +171,8 @@ def spectral_from_moments(n, C, kind="gauss", eps=1e-6):
     标量谱导数不等于 X/编码器梯度，训练逃逸仍需单独验证。
 
     三种 kind：gauss/square 与 bures 对应已验证的谱势；logdet 的零点不唯一。
-    M2 梯度局部性保持：历史矩 detach，当前 block 的梯度经 eigvalsh 回传。
+    M2 梯度局部性保持：历史矩 detach，当前 block 的梯度按各自路径回传。
+    gauss 走 Frobenius 恒等式，不经 eigvalsh；bures/logdet 仍走特征分解。
     d<2 或 n<2 时返回 0，与小 batch 旁路一致。
     """
     d = C.size(0)
@@ -184,15 +185,19 @@ def spectral_from_moments(n, C, kind="gauss", eps=1e-6):
         return zero
     cov = C / denom
     cov = 0.5 * (cov + cov.t())                       # 对称化，消除数值误差
+    if kind == "gauss":
+        # math.md §2.2.10.4 / Lean mean_gaussSpectral_eq_frobenius：
+        # (1/d) Σ(λ_i−1)² = (1/d)‖C/n−I‖_F²。同一函数的代数重写，
+        # 保留总体协方差口径、1/d 均值和 M2 梯度局部性，不做 eigvalsh。
+        eye = torch.eye(d, device=cov.device, dtype=cov.dtype)
+        return (cov - eye).square().sum() / d
     in_dtype = cov.dtype
     # CUDA 未实现 bf16/fp16 的 linalg_eigh kernel（NotImplementedError: linalg_eigh_cuda）：
     # eigh 前强制 fp32（align 维 d≤1024，单次 eigh 开销可忽略），结果转回原 dtype。
     # 数学契约不变（仅数值精度提升），M2 梯度局部性仍成立：梯度经 to(in_dtype) 回传 cov_f→cov。
     cov_f = cov.float() if cov.dtype in (torch.bfloat16, torch.float16) else cov
     eigs = torch.linalg.eigvalsh(cov_f).to(in_dtype)  # 不预加 epsI，保持 C/n=I 的精确零点
-    if kind == "gauss":
-        pen = (eigs - 1.0) ** 2
-    elif kind == "bures":
+    if kind == "bures":
         pen = (eigs.clamp_min(eps).sqrt() - 1.0) ** 2
     elif kind == "logdet":
         pen = -eigs.clamp_min(eps).log()
@@ -202,11 +207,16 @@ def spectral_from_moments(n, C, kind="gauss", eps=1e-6):
 
 
 def higher_order_from_moments(n, M4, eps=1e-8):
-    """边际四阶矩（峰度）残差：mean_j (M4_j/n − 3)²。
+    """边际四阶矩（峰度）残差：mean_j (M4_j/n − 3)²，n<2 时旁路为 0。
 
-    M4 为边际未缩放四阶中心矩求和 [D]（math.md §2.2.14.8 A3，Lean
+    M4 为边际未缩放四阶中心矩求和 [D]（math.md §2.2.14.8 A3/A5，Lean
     `kurtosisResidual`：Σ_j (m4_j − 3)²，其中 m4_j = M4_j/n）。目标 3 = 标准正态
     𝔼[z⁴]，与 gauss/cov 的 σ²→1 目标一致，同属各向同性 𝒩(0,I) 目标族。
+
+    n=1 时中心矩恒为 0，未门控公式会产生与数据无关的固定 9/d 伪惩罚；因此仅在
+    n≥2 时计算。该门控不改变 n≥2 的 A3/A4 零集与非负性（Lean
+    `gatedHigherOrderResidual_small_sample_zero` / `_eq_ungated` / `_nonneg`）。
+    n=0 时同样旁路，避免无观测窗口除零；eps 仅保护 n≥2 分支的数值除法。
 
     用 mean（除以 d）而非 Lean 的 sum，仅差正因子 1/d：A4 的非负 / 零集 / 单侧
     严格正性在正缩放下逐字保持；mean 口径与 gauss/cov/spectral 一致，便于权重
@@ -215,7 +225,10 @@ def higher_order_from_moments(n, M4, eps=1e-8):
     """
     n_safe = n.clamp_min(eps)
     m4 = M4 / n_safe                     # [D] 边际均值四阶中心矩
-    return ((m4 - 3.0) ** 2).mean()
+    # 乘性门控而非 n.item() 分支：避免每个 microbatch 的 GPU→CPU 同步，并保持
+    # torch.compile 图结构稳定。n<2 时前向严格为 0，M4 梯度也为 0。
+    valid = (n >= 2.0).to(dtype=M4.dtype)
+    return valid * ((m4 - 3.0) ** 2).mean()
 
 
 class CumulativeMemoryBank:

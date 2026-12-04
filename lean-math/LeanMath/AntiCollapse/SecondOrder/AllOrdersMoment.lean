@@ -214,4 +214,70 @@ theorem mk_aggregate_invariance {n : ℕ} (x y : Fin n → ℝ) (s₁ s₂ : Fin
   intro j hj
   rw [h_agg j hj, h_mk₂ j hj, h_mean₁, h_mean₂, h_pool_mean]
 
+/-! ## 小样本门控：n<2 时高阶峰度不可估计（math.md §2.2.14.8 命题 A5）
+
+单样本的中心矩必为零；若仍计算 `(0−3)²`，得到的是与数据和参数无关的常数伪惩罚。
+这里分别证明原 `kurtosisResidual` 在 `n=1` 的正值，以及实现实际使用的 M4 矩估计量
+在 `n<2` 时旁路、`n≥2` 时与未门控定义完全相同。 -/
+
+/-- n=1 时每个坐标的四阶中心矩为 0。 -/
+theorem fourthMoment_one (d : ℕ) (X : Fin 1 → Fin d → ℝ) (j : Fin d) :
+    GeneralizedSpectralAntiCollapse.fourthMoment 1 d X j = 0 := by
+  unfold GeneralizedSpectralAntiCollapse.fourthMoment
+    AntiCollapseRedundancy.center
+  simp
+
+/-- 原未门控高阶残差在 n=1、d=1 时恒为 9，而非观测到的非高斯信号。 -/
+theorem kurtosisResidual_one_spurious (X : Fin 1 → Fin 1 → ℝ) :
+    GeneralizedSpectralAntiCollapse.kurtosisResidual 1 1 X = 9 := by
+  unfold GeneralizedSpectralAntiCollapse.kurtosisResidual
+  simp only [Fin.sum_univ_one, fourthMoment_one]
+  norm_num
+
+/-- 与 `higher_order_from_moments` 的 sum 版本对应：M4 为未缩放四阶中心矩求和。
+    实现中的 mean over d 仅差正因子 1/d。 -/
+noncomputable def higherOrderM4Residual (n d : ℕ) (M4 : Fin d → ℝ) : ℝ :=
+  ∑ j : Fin d, (M4 j / (n : ℝ) - 3) ^ 2
+
+/-- 小样本门控：仅在 n≥2 时保留高阶残差，否则返回可微的零常数（对 M4 无依赖）。 -/
+noncomputable def gatedHigherOrderM4Residual (n d : ℕ) (M4 : Fin d → ℝ) : ℝ :=
+  if 2 ≤ n then higherOrderM4Residual n d M4 else 0
+
+/-- n=1、M4=0 时，M4 估计量的每个坐标同样产生 `(0−3)²=9`。 -/
+theorem higherOrderM4Residual_one_spurious (d : ℕ) (M4 : Fin d → ℝ)
+    (hM4 : ∀ j, M4 j = 0) : higherOrderM4Residual 1 d M4 = 9 * (d : ℝ) := by
+  unfold higherOrderM4Residual
+  calc
+    (∑ j : Fin d, (M4 j / (1 : ℝ) - 3) ^ 2)
+        = ∑ _j : Fin d, (9 : ℝ) := by
+      apply Finset.sum_congr rfl
+      intro j _
+      rw [hM4 j]
+      norm_num
+    _ = 9 * (d : ℝ) := by
+      simp [Finset.sum_const, Finset.card_univ, nsmul_eq_mul, mul_comm]
+
+/-- n<2（含 n=0 与 n=1）时门控损失严格为 0。 -/
+theorem gatedHigherOrderResidual_small_sample_zero {n d : ℕ} (hn : n < 2)
+    (M4 : Fin d → ℝ) : gatedHigherOrderM4Residual n d M4 = 0 := by
+  unfold gatedHigherOrderM4Residual
+  have h : ¬ 2 ≤ n := by omega
+  simp [h]
+
+/-- n≥2 时门控估计量逐字退回原高阶残差，因此 A3/A4 的零点与非负性保持不变。 -/
+theorem gatedHigherOrderResidual_eq_ungated {n d : ℕ} (hn : 2 ≤ n)
+    (M4 : Fin d → ℝ) :
+    gatedHigherOrderM4Residual n d M4 = higherOrderM4Residual n d M4 := by
+  unfold gatedHigherOrderM4Residual
+  simp [hn]
+
+/-- 门控高阶残差始终非负：有效样本时是平方和，小样本旁路时为 0。 -/
+theorem gatedHigherOrderResidual_nonneg {n d : ℕ} (M4 : Fin d → ℝ) :
+    0 ≤ gatedHigherOrderM4Residual n d M4 := by
+  by_cases hn : 2 ≤ n
+  · rw [gatedHigherOrderResidual_eq_ungated hn]
+    exact Finset.sum_nonneg (fun j _ => sq_nonneg _)
+  · have h : n < 2 := by omega
+    rw [gatedHigherOrderResidual_small_sample_zero h]
+
 end AllOrdersMoment

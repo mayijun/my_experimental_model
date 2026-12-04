@@ -236,6 +236,25 @@ def make_projection(readout_weight, eps=1e-6):
     return lambda v: v @ P
 
 
+def cached_projection(cache, key, readout_weight, eps=1e-6):
+    """按 key 缓存投影；满列秩时返回 None，让采样循环跳过恒等 P 的乘法。
+
+    与直接调用 make_projection 不同，这里保留“P=I 无需应用”的优化；
+    None 也会缓存，避免每次生成重复 SVD。
+    """
+    if key not in cache:
+        W = readout_weight.detach().float()
+        _, S, Vh = torch.linalg.svd(W, full_matrices=False)
+        r = int((S > eps * S.max()).sum().item())
+        if r == W.size(1):
+            cache[key] = None
+        else:
+            V_r = Vh[:r].T.contiguous()
+            P = V_r @ V_r.t()
+            cache[key] = lambda v: v @ P
+    return cache[key]
+
+
 @torch.no_grad()
 def euler_sample(velocity, z_0, n_steps, projection=None, solver="euler", c=None):
     """潜空间采样（§4.1.4）：欧氏 OT 直线基线的 ODE 积分，可选软投影 retraction（§4.1.7）。

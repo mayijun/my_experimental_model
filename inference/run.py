@@ -13,7 +13,7 @@ import torch
 from data_prepare.synthetic import CharTokenizer
 from model import MultimodalJEPA
 from model.config import config_from_checkpoint
-from model.flow import euler_sample, make_projection
+from model.flow import cached_projection, euler_sample
 from training.losses import mask_patches, block_mask_patches
 
 
@@ -87,7 +87,11 @@ def generate_text(model, n_samples, n_steps, temperature=1.0, solver="euler"):
         raise ValueError("该模型未启用 Flow（flow_enabled=False），无法生成。")
     device, dtype = _model_device_dtype(model)
     z_0 = torch.randn(n_samples, model.cfg.text_len, model.dim, device=device, dtype=dtype)
-    proj = make_projection(model.text_decoder.head.weight)
+    cache = getattr(model, "_flow_projection_cache", None)
+    if cache is None:
+        cache = {}
+        model._flow_projection_cache = cache
+    proj = cached_projection(cache, model.text_decoder, model.text_decoder.head.weight)
     z_1 = euler_sample(model.velocity, z_0, n_steps, projection=proj, solver=solver)
     return sample_logits(model.text_decoder(z_1), temperature)  # [n, L]
 
@@ -99,7 +103,11 @@ def generate_image(model, n_samples, n_steps, solver="euler"):
         raise ValueError("该模型未启用 Flow（flow_enabled=False），无法生成。")
     device, dtype = _model_device_dtype(model)
     z_0 = torch.randn(n_samples, model.cfg.text_len, model.dim, device=device, dtype=dtype)
-    proj = make_projection(model.image_decoder.head.weight)
+    cache = getattr(model, "_flow_projection_cache", None)
+    if cache is None:
+        cache = {}
+        model._flow_projection_cache = cache
+    proj = cached_projection(cache, model.image_decoder, model.image_decoder.head.weight)
     z_1 = euler_sample(model.velocity, z_0, n_steps, projection=proj, solver=solver)
     return model.image_decoder(z_1)  # [n, C, H, W]
 
@@ -125,10 +133,14 @@ def conditional_generate(model, source, n_steps, *, modality, pad_id=None,
         raise ValueError("modality 必须为 text 或 image")
     device, dtype = _model_device_dtype(model)
     z_0 = torch.randn(c.size(0), model.cfg.text_len, model.dim, device=device, dtype=dtype)
-    decoder_weight = (model.image_decoder if target == "image"
-                      else model.text_decoder).head.weight
+    decoder = model.image_decoder if target == "image" else model.text_decoder
+    cache = getattr(model, "_flow_projection_cache", None)
+    if cache is None:
+        cache = {}
+        model._flow_projection_cache = cache
+    proj = cached_projection(cache, decoder, decoder.head.weight)
     z_1 = euler_sample(model.velocity, z_0, n_steps,
-                       projection=make_projection(decoder_weight), solver=solver, c=c)
+                       projection=proj, solver=solver, c=c)
     if target == "image":
         return model.image_decoder(z_1)
     return sample_logits(model.text_decoder(z_1), temperature)
@@ -188,9 +200,11 @@ def load_checkpoint(path, device):
       1. 删除 EMA 目标编码器（share_trunk 下 3.06B），释放约一半参数显存；
       2. CUDA 下把权重转 bf16，进一步减半显存并利用 Tensor Core 提速。
     """
-    blob = torch.load(path, map_location=device, weights_only=False)
+    # 先加载到 CPU：checkpoint 含优化器状态，直接 map_location=cuda 会在删除
+    # target/anchor 前额外占用大量显存。只取模型/cfg 后再把在线部分移到 CUDA。
+    blob = torch.load(path, map_location="cpu", weights_only=False)
     cfg = config_from_checkpoint(blob["cfg"])
-    model = MultimodalJEPA(cfg, blob["vocab_size"]).to(device)
+    model = MultimodalJEPA(cfg, blob["vocab_size"])
     model.load_state_dict_for_restore(blob["model"])
     model.eval()
     # 推理只使用在线编码器、解码器和 velocity；EMA target 与冻结 anchor 均不参与。
@@ -198,8 +212,7 @@ def load_checkpoint(path, device):
                  "anchor_image", "anchor_text"):
         if getattr(model, attr, None) is not None:
             delattr(model, attr)
-    if device.type == "cuda":
-        model = model.to(torch.bfloat16)
+    model = model.to(device=device, dtype=torch.bfloat16 if device.type == "cuda" else None)
     return model, cfg, _restore_tokenizer(blob)
 
 

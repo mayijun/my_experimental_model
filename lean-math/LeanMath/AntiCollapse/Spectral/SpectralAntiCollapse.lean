@@ -541,4 +541,131 @@ theorem spectral_contract_transfers_to_backbone
       AntiCollapseRedundancy.gaussLoss X = 0 ∧ AntiCollapseRedundancy.covarianceLoss X = 0 :=
   spectralPenalty_zero_iff_gauss_cov_zero sp X hn hd lam hdiag
 
+/-! ## 10. 谱高斯的 Frobenius 重写（工程等价，不是训练动力学等价）
+
+对对称、可相似对角化的 `C`，有
+`∑ i (λ i - 1)^2 = ‖C - I‖_F^2`。因此实现可避开 `eigvalsh` 及其反向，
+直接计算逐元素平方和；这不删除或替换任何损失项。前提与 §6 的
+`Diagonalizable` 相同，不额外声称任意非对称矩阵的谱等式。 -/
+
+/-- 可逆相似不改变平方矩阵的迹：`trace ((P D P⁻¹)^2) = trace (D^2)`。 -/
+theorem trace_sq_similarity
+    (C P D : Matrix (Fin d) (Fin d) ℝ)
+    (hP : Nonempty (Invertible P))
+    (hC : C = P * D * P⁻¹) :
+    Matrix.trace (C * C) = Matrix.trace (D * D) := by
+  haveI : Invertible P := hP.some
+  have hinv : P⁻¹ * P = 1 := Matrix.inv_mul_of_invertible (A := P)
+  subst C
+  calc
+    Matrix.trace ((P * D * P⁻¹) * (P * D * P⁻¹))
+        = Matrix.trace ((P * D * P⁻¹) * P * D * P⁻¹) := by
+          congr 1
+          noncomm_ring
+    _ = Matrix.trace (P * D * (P⁻¹ * P) * D * P⁻¹) := by
+          congr 1
+          noncomm_ring
+    _ = Matrix.trace (P * D * D * P⁻¹) := by rw [hinv]; simp
+    _ = Matrix.trace (D * D) := by
+          rw [Matrix.trace_mul_cycle]
+          have hinvD : P⁻¹ * (P * D) = D := by
+            rw [← Matrix.mul_assoc, hinv, Matrix.one_mul]
+          rw [show P⁻¹ * (P * D) * D = (P⁻¹ * (P * D)) * D from rfl, hinvD]
+
+/-- 对称矩阵的平方迹等于全部元素平方和（Frobenius 范数平方）。 -/
+theorem trace_sq_eq_sum_entries_sq
+    (C : Matrix (Fin d) (Fin d) ℝ) (hC : Matrix.transpose C = C) :
+    Matrix.trace (C * C) = ∑ i : Fin d, ∑ j : Fin d, C i j ^ 2 := by
+  simp only [Matrix.trace, Matrix.diag_apply, Matrix.mul_apply]
+  calc
+    (∑ i : Fin d, ∑ k : Fin d, C i k * C k i)
+        = ∑ i : Fin d, ∑ k : Fin d, C i k * C i k := by
+          apply Finset.sum_congr rfl
+          intro i _
+          apply Finset.sum_congr rfl
+          intro k _
+          have hki : C k i = C i k := by
+            have := congrFun (congrFun hC k) i
+            simpa [Matrix.transpose_apply] using this.symm
+          rw [hki]
+    _ = ∑ i : Fin d, ∑ k : Fin d, C i k ^ 2 := by
+          apply Finset.sum_congr rfl
+          intro i _
+          apply Finset.sum_congr rfl
+          intro k _
+          ring
+
+/-- 对角矩阵平方的迹等于特征值平方和。 -/
+theorem trace_sq_diagonal (lam : Fin d → ℝ) :
+    Matrix.trace (Matrix.diagonal lam * Matrix.diagonal lam) = ∑ i : Fin d, lam i ^ 2 := by
+  simp only [Matrix.trace, Matrix.diag_apply, Matrix.mul_apply]
+  apply Finset.sum_congr rfl
+  intro i _
+  simp only [Matrix.diagonal_apply]
+  rw [Finset.sum_eq_single i]
+  · simp; ring
+  · intro j _ hji
+    simp [if_neg hji]
+  · intro hi
+    exact (hi (Finset.mem_univ i)).elim
+
+/-- **谱高斯 Frobenius 恒等式（均值版）**：
+`(1/d) ∑ i (λ_i-1)^2 = (1/d) ‖C-I‖_F^2`。 -/
+theorem mean_gaussSpectral_eq_frobenius
+    (C : Matrix (Fin d) (Fin d) ℝ) (lam : Fin d → ℝ)
+    (hC : Matrix.transpose C = C) (hdiag : Diagonalizable C lam) :
+    meanSpectralPenalty gaussSpectralPotential lam =
+      (1 / (d : ℝ)) * ∑ i : Fin d, ∑ j : Fin d, (C i j - (1 : Matrix _ _ ℝ) i j) ^ 2 := by
+  rcases hdiag with ⟨P, hP, hM⟩
+  have htrC : Matrix.trace (C * C) = ∑ i, lam i ^ 2 := by
+    calc
+      Matrix.trace (C * C) = Matrix.trace (Matrix.diagonal lam * Matrix.diagonal lam) :=
+        trace_sq_similarity C P (Matrix.diagonal lam) hP hM
+      _ = ∑ i, lam i ^ 2 := trace_sq_diagonal lam
+  -- 两边展开为 tr(C²) - 2 tr(C) + d；Frobenius 侧使用对称性展开。
+  simp only [meanSpectralPenalty, spectralPenalty, gaussSpectralPotential,
+    gaussSpectralρ]
+  have hsum : ∑ i : Fin d, (lam i - 1) ^ 2 =
+      ∑ i, lam i ^ 2 - 2 * Matrix.trace C + d := by
+    have htrace : Matrix.trace C = ∑ i, lam i := by
+      -- 由同一相似关系及 trace_mul_comm 得 tr(C)=tr(diag λ)。
+      haveI : Invertible P := hP.some
+      calc
+        Matrix.trace C = Matrix.trace (P * Matrix.diagonal lam * P⁻¹) := by rw [hM]
+        _ = Matrix.trace (P⁻¹ * P * Matrix.diagonal lam) := by
+              rw [Matrix.trace_mul_cycle]
+        _ = Matrix.trace (Matrix.diagonal lam) := by
+              rw [Matrix.inv_mul_of_invertible (A := P)]; simp
+        _ = ∑ i, lam i := Matrix.trace_diagonal lam
+    have hexpand_lam : ∀ i : Fin d, (lam i - 1) ^ 2 = lam i ^ 2 - 2 * lam i + 1 := by
+      intro i; ring
+    have hsum_expand : ∑ i : Fin d, (lam i - 1) ^ 2 =
+        ∑ i : Fin d, (lam i ^ 2 - 2 * lam i + 1) :=
+      Finset.sum_congr rfl (fun i _ => hexpand_lam i)
+    rw [hsum_expand]
+    simp [Finset.sum_sub_distrib, Finset.sum_add_distrib, Finset.mul_sum, htrace]
+  have hfrob : ∑ i : Fin d, ∑ j : Fin d, (C i j - (1 : Matrix _ _ ℝ) i j) ^ 2 =
+      Matrix.trace (C * C) - 2 * Matrix.trace C + d := by
+    have hsymm : Matrix.transpose (C - 1) = C - 1 := by
+      rw [Matrix.transpose_sub, hC, Matrix.transpose_one]
+    have htrace_sq := trace_sq_eq_sum_entries_sq (C - 1) hsymm
+    have hentries : (∑ i : Fin d, ∑ j : Fin d, (C i j - (1 : Matrix _ _ ℝ) i j) ^ 2) =
+        ∑ i : Fin d, ∑ j : Fin d, (C - 1) i j ^ 2 := by
+      apply Finset.sum_congr rfl
+      intro i _
+      apply Finset.sum_congr rfl
+      intro j _
+      rw [Matrix.sub_apply]
+    rw [hentries, ← htrace_sq]
+    have hexpand : (C - 1) * (C - 1) = C * C - (2 : ℝ) • C + 1 := by
+      rw [sub_mul, mul_sub, mul_one, one_mul]
+      simp [two_smul]
+      abel
+    rw [hexpand]
+    simp only [Matrix.trace_add, Matrix.trace_sub, Matrix.trace_one]
+    rw [Matrix.trace_smul]
+    simp [mul_comm]
+  rw [hsum, hfrob, htrC]
+  ring
+
 end SpectralAntiCollapse

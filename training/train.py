@@ -26,6 +26,7 @@ from data_prepare.hf_datasets import (
     ensure_special_tokens,
     load_hf_tokenizer,
     mixture_iterator,
+    prefetch_iterator,
     real_batch_fn,
     real_batch_iterator,
 )
@@ -58,16 +59,23 @@ class StationarityTracker:
 
     def update(self, centroid) -> None:
         if isinstance(centroid, torch.Tensor):
-            # .float() 先转 fp32：bf16 autocast 下 centroid 为 BFloat16，
-            # torch 不支持 .numpy() 直接转 bf16（TypeError: unsupported ScalarType BFloat16）。
-            centroid = centroid.detach().float().cpu().numpy()
-        self._buf.append(np.asarray(centroid, dtype=np.float32))
+            # 保留在原 device 上，避免每个 microbatch 在 backward 前强制 GPU→CPU
+            # 同步；drift() 每个 optimizer step 只取回一个标量。
+            centroid = centroid.detach().float()
+        else:
+            centroid = np.asarray(centroid, dtype=np.float32)
+        self._buf.append(centroid)
 
     def drift(self):
         if len(self._buf) < 2:
             return None
-        arr = np.stack(self._buf)  # [n, d]
-        half = max(1, len(arr) // 2)
+        half = max(1, len(self._buf) // 2)
+        if isinstance(self._buf[0], torch.Tensor):
+            arr = torch.stack(list(self._buf))  # [n, d]，与目标编码器同 device
+            recent = arr[-half:].mean(0)
+            past = arr[:half].mean(0)
+            return float(torch.linalg.vector_norm(recent - past).item())
+        arr = np.stack(self._buf)
         recent = arr[-half:].mean(0)
         past = arr[:half].mean(0)
         return float(np.linalg.norm(recent - past))
@@ -302,10 +310,23 @@ def _ema_l2(model):
     return (sq_sum / n) ** 0.5 if n else None
 
 
+def _grad_norm_without_redundant_scaling(params, max_grad_norm):
+    """记录与 clip_grad_norm_(..., max_norm=inf) 相同的 L2 范数，但不做乘 1。
+
+    max_grad_norm<=0 的语义是“只记录、不裁剪”。PyTorch 的 clip_grad_norm_ 即使
+    裁剪系数钳到 1，也会 foreach 遍历并缩放全部梯度；大模型上这是额外的显存带宽
+    与 kernel launch。这里仅跳过该次恒等缩放，范数算法保持默认 2-norm。
+    """
+    if max_grad_norm > 0:
+        return torch.nn.utils.clip_grad_norm_(params, max_grad_norm)
+    grads = [p.grad for p in params if p.grad is not None]
+    return torch.nn.utils.get_total_norm(grads, norm_type=2.0)
+
+
 def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", rank=0,
           writer=None, optimizer=None, start_step=0,
           save_path=None, save_every=0, save_dtype="fp32", vocab_size=0, tokenizer_meta=None,
-          max_grad_norm=0.0, grad_accum=1):
+          max_grad_norm=1.0, grad_accum=4, diag_every=25):
     """通用训练循环：从 batch_fn 拉 (img, txt)，跑「编码→对齐/推理→解码」。
 
     resume 时传入已恢复状态的 optimizer 与 start_step，从 start_step+1 继续；
@@ -327,18 +348,34 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
     ema_state = {}
 
     def _log_scalar(tag, val, step):
-        # 原始值 + EMA 平滑值双写：原始曲线保留诊断尖峰，_ema 曲线压平小 batch 噪声便于读趋势
+        # val 已由调用方批量转为 Python float；先 detach 可避免 EMA 状态跨 step
+        # 持有带梯度的 loss 图。原始值 + EMA 平滑值双写。
+        val = float(val.detach()) if torch.is_tensor(val) else float(val)
         prev = ema_state.get(tag, val)
         cur = 0.95 * prev + 0.05 * val
         ema_state[tag] = cur
         writer.add_scalar(tag, val, step)
         writer.add_scalar(tag + "_ema", cur, step)
 
+    def _as_float_values(mapping):
+        """把 dict 中的 CUDA 标量合并为一次 CPU 传输；保持键顺序与数值 dtype。"""
+        keys = list(mapping)
+        tensor_keys = [k for k in keys if torch.is_tensor(mapping[k])]
+        if not tensor_keys:
+            return {k: mapping[k] for k in keys}
+        stacked = torch.stack([mapping[k].detach().float().reshape(()) for k in tensor_keys])
+        values = stacked.tolist()
+        out = {k: mapping[k] for k in keys if k not in tensor_keys}
+        out.update({k: v for k, v in zip(tensor_keys, values)})
+        return out
+
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     for step in range(start_step + 1, steps + 1):
+        t_step_wall = time.time()
         t0 = time.time()
         optimizer.zero_grad()
         agg_loss = torch.zeros((), device=device)
+        samples_this_step = 0
         parts, stats = {}, {}
         # 有效 batch 反塌缩统计：清空跨 microbatch 的对齐投影缓冲（见 losses.forward_losses
         # 与 math.md §2.2.8）；grad_accum 个 microbatch 的投影在此窗口内累积、共享二阶统计。
@@ -357,14 +394,19 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                     _deltas.append(abs(_diag[1]))
             if _deltas:
                 mbar_delta_val = max(_deltas)
+        # 重诊断与进度日志同频；首尾步始终完整，健康检查/评估另行强制 full。
+        full_diagnostics = (step == start_step + 1 or step % max(1, diag_every) == 0
+                            or step == steps)
         # 梯度累积：grad_accum 个 micro-batch 累加梯度后再 step，等效增大有效 batch。
         for _ in range(grad_accum):
             img, txt = batch_fn()
+            samples_this_step += int(img.size(0))
             with maybe_autocast(device):
                 # 走 model(...)（而非直接调 forward_losses），使 DDP 能同步梯度。
                 micro_loss, parts, stats = model(img, txt, pad_id, mask_id, step=step,
                                                  total_steps=steps, drift=drift_val,
-                                                 mbar_delta=mbar_delta_val)
+                                                 mbar_delta=mbar_delta_val,
+                                                 diagnostics=full_diagnostics)
             # 用本步目标质心更新平稳性追踪器（detach，不影响反传），供下一步门控。
             if tracker is not None:
                 _c = getattr(raw, "_last_z_tgt_centroid", None)
@@ -373,10 +415,13 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             (micro_loss / grad_accum).backward()
             agg_loss = agg_loss + micro_loss.detach()
         loss = agg_loss / grad_accum
-        # 梯度范数 + 可选裁剪：max_grad_norm<=0 时不裁剪（inf 阈值），但仍记录范数，
+        # 梯度范数 + 可选裁剪：max_grad_norm<=0 时不裁剪；有 writer 时仍记录范数，
         # 用于诊断 bf16 下梯度爆炸/消失或某分支梯度为 0（多分支加权损失下 loss 曲线看不出）。
-        total_norm = torch.nn.utils.clip_grad_norm_(
-            trainable_params, max_grad_norm if max_grad_norm > 0 else float("inf")
+        # max_grad_norm>0 时必须裁剪并取得范数；只记录不裁剪且无 writer 时，
+        # total_norm 没有消费者，跳过全参数范数归约，避免纯观测开销。
+        total_norm = (
+            _grad_norm_without_redundant_scaling(trainable_params, max_grad_norm)
+            if max_grad_norm > 0 or writer is not None else None
         )
         optimizer.step()
         raw.memory_bank.commit_step_ema()
@@ -388,25 +433,31 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         if _align is not None and hasattr(_align, "flush_center"):
             _align.flush_center()
         step_time = time.time() - t0
+        t_log = time.time()
 
         if writer is not None:
-            _log_scalar("train/loss", loss.item(), step)
-            for k, v in parts.items():
-                _log_scalar(f"train/{k}", v.item(), step)
-            # 诊断统计：z_std / z_mean / cross_cos_sim / cross_mask_ratio / txt_acc 等
-            for k, v in stats.items():
-                _log_scalar(f"train/{k}", v.item() if torch.is_tensor(v) else v, step)
+            loss_value = float(loss.detach())
+            parts_cpu = _as_float_values(parts)
+            stats_cpu = _as_float_values(stats)
+            total_norm_value = float(total_norm)
+            _log_scalar("train/loss", loss_value, step)
+            for k, v in parts_cpu.items():
+                _log_scalar(f"train/{k}", v, step)
+            # 诊断统计：z_std / cross_cos_sim / txt_acc / M̄ 等（重项按 diag_every 采集）。
+            for k, v in stats_cpu.items():
+                _log_scalar(f"train/{k}", v, step)
             cur_lr = optimizer.param_groups[0].get("lr")
             if cur_lr is not None:
                 writer.add_scalar("train/lr", cur_lr, step)
-            writer.add_scalar("train/grad_norm", float(total_norm), step)
+            writer.add_scalar("train/grad_norm", total_norm_value, step)
             writer.add_scalar("train/step_time_ms", step_time * 1000.0, step)
-            writer.add_scalar("train/images_per_sec", img.size(0) / max(step_time, 1e-9), step)
+            writer.add_scalar("train/images_per_sec", samples_this_step / max(step_time, 1e-9), step)
             if device.type == "cuda":
                 writer.add_scalar("train/gpu_mem_gb", torch.cuda.max_memory_allocated() / 1e9, step)
-            ema_l2 = _ema_l2(raw)
-            if ema_l2 is not None:
-                writer.add_scalar("train/ema_l2", ema_l2, step)
+            if full_diagnostics:
+                ema_l2 = _ema_l2(raw)
+                if ema_l2 is not None:
+                    writer.add_scalar("train/ema_l2", ema_l2, step)
             if cfg.pac_enabled:
                 writer.add_scalar("train/p_anchor", pac_anchor_prob(step, steps, cfg), step)
             if getattr(cfg, "curriculum_dynamic_gating", False):
@@ -426,6 +477,10 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                     step,
                 )
 
+        log_time = time.time() - t_log
+        if writer is not None:
+            writer.add_scalar("train/log_time_ms", log_time * 1000.0, step)
+        t_ckpt = time.time()
         # 周期落盘（小磁盘友好）：先删旧文件与残留 .tmp 再写，把峰值占用从 2×（旧+新）降到 1×，
         # 使单文件滚动存盘能在仅剩约一个 ckpt 空间的磁盘上持续运行。代价：写盘中途崩溃会丢失上一个
         # checkpoint（最多倒退 save_every 步）；写完成后 os.replace 保证新文件原子可见。
@@ -441,19 +496,29 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             print(f"[ckpt] 周期保存 step {step} → {save_path}", flush=True)
 
         if rank == 0 and (step == 1 or step % 25 == 0 or step == steps):
-            detail = " ".join(f"{k}={v.item():.3f}" for k, v in parts.items())
+            if writer is None:
+                parts_cpu = _as_float_values(parts)
+                loss_value = float(loss.detach())
+            detail = " ".join(f"{k}={v:.3f}" for k, v in parts_cpu.items()
+                              if isinstance(v, (int, float)))
+            if not isinstance(loss_value, float):
+                loss_value = float(loss_value)
             extra = f" | p_anchor={pac_anchor_prob(step, steps, cfg):.3f}" if cfg.pac_enabled else ""
             stage_str = f" stage={curriculum_stage(step, steps, cfg, drift=drift_val, mbar_delta=mbar_delta_val)}" if cfg.curriculum_enabled else ""
             drift_str = (
                 (f" drift={drift_val:.4f}" if drift_val is not None else " drift=none")
                 if getattr(cfg, "curriculum_dynamic_gating", False) else ""
             )
-            print(f"step {step:4d} | loss {loss.item():.4f} | {detail}{extra}{stage_str}{drift_str}", flush=True)
+            print(f"step {step:4d} | loss {loss_value:.4f} | {detail}{extra}{stage_str}{drift_str}", flush=True)
+        if writer is not None:
+            writer.add_scalar("train/ckpt_time_ms", (time.time() - t_ckpt) * 1000.0, step)
+            writer.add_scalar("train/step_wall_ms", (time.time() - t_step_wall) * 1000.0, step)
     return model
 
 
 def train_flow_stage(model, batch_fn, device, steps, lr, optim="adamw", rank=0, writer=None,
-                     max_grad_norm=0.0, start_step=0, optimizer=None, save_callback=None):
+                     max_grad_norm=1.0, start_step=0, optimizer=None, save_callback=None,
+                     save_every=0):
     """Flow 阶段（§4.2(e)）：冻结 E_ξ/E_θ 与解码器，只训速度场 v_ψ，不 update_target。
 
     p_1（冻结目标 latent 分布）静止是 Flow Matching 运输映射 well-posed 的前提；
@@ -472,37 +537,64 @@ def train_flow_stage(model, batch_fn, device, steps, lr, optim="adamw", rank=0, 
     ema_state = {}
 
     def _log_scalar(tag, val, step):
+        val = float(val.detach()) if torch.is_tensor(val) else float(val)
         prev = ema_state.get(tag, val)
         cur = 0.95 * prev + 0.05 * val
         ema_state[tag] = cur
         writer.add_scalar(tag, val, step)
         writer.add_scalar(tag + "_ema", cur, step)
 
+    def _as_float_values(mapping):
+        tensor_keys = [k for k, v in mapping.items() if torch.is_tensor(v)]
+        if not tensor_keys:
+            return dict(mapping)
+        values = torch.stack([mapping[k].detach().float().reshape(()) for k in tensor_keys]).tolist()
+        out = {k: v for k, v in mapping.items() if k not in tensor_keys}
+        out.update(zip(tensor_keys, values))
+        return out
+
     flow_params = [p for p in raw.velocity.parameters() if p.requires_grad]
     for step in range(start_step + 1, steps + 1):
+        t_step_wall = time.time()
         t0 = time.time()
         img, txt = batch_fn()
         with maybe_autocast(device):
             loss, parts, _ = model(img, txt, mode="flow")
         optimizer.zero_grad()
         loss.backward()
-        total_norm = torch.nn.utils.clip_grad_norm_(
-            flow_params, max_grad_norm if max_grad_norm > 0 else float("inf")
+        total_norm = (
+            _grad_norm_without_redundant_scaling(flow_params, max_grad_norm)
+            if max_grad_norm > 0 or writer is not None else None
         )
         optimizer.step()
         step_time = time.time() - t0
+        t_log = time.time()
+        should_print = rank == 0 and (step == 1 or step % 25 == 0 or step == steps)
+        # 无 TensorBoard 且本步不打印时，不把 CUDA 标量拉回主机；否则每个 micro-step
+        # 都会为日志额外同步一次，破坏异步流水。需要日志或打印时才统一批量转换。
+        if writer is not None or should_print:
+            parts_cpu = _as_float_values(parts)
+            loss_value = float(loss.detach())
         if writer is not None:
-            _log_scalar("flow/loss", loss.item(), step)
-            for k, v in parts.items():
-                _log_scalar(f"flow/{k}", v.item(), step)
+            _log_scalar("flow/loss", loss_value, step)
+            for k, v in parts_cpu.items():
+                _log_scalar(f"flow/{k}", v, step)
             writer.add_scalar("flow/grad_norm", float(total_norm), step)
             writer.add_scalar("flow/step_time_ms", step_time * 1000.0, step)
             writer.add_scalar("flow/images_per_sec", img.size(0) / max(step_time, 1e-9), step)
-        if rank == 0 and (step == 1 or step % 25 == 0 or step == steps):
-            print(f"flow-stage {step:4d} | flow {parts['flow'].item():.4f} "
-                  f"| flow_cond {parts['flow_cond'].item():.4f}", flush=True)
-        if rank == 0 and step < steps and save_callback is not None:
+        if should_print:
+            print(f"flow-stage {step:4d} | flow {parts_cpu['flow']:.4f} "
+                  f"| flow_cond {parts_cpu['flow_cond']:.4f}", flush=True)
+        log_time = time.time() - t_log
+        if writer is not None:
+            writer.add_scalar("flow/log_time_ms", log_time * 1000.0, step)
+        # 与主训练共用 save_every：中间步仅按间隔保存，最终步由调用方统一保存。
+        # save_every=0 时不再每步写完整模型/优化器；需要逐 step 断点时显式设为 1。
+        if (rank == 0 and step < steps and save_callback is not None
+                and save_every > 0 and step % save_every == 0):
             save_callback(step, optimizer)
+        if writer is not None:
+            writer.add_scalar("flow/step_wall_ms", (time.time() - t_step_wall) * 1000.0, step)
     return model, optimizer
 
 
@@ -793,6 +885,8 @@ def main():
     # —— 健康断言门控（冒烟真实度优化）：训练结束检查塌缩指标，失败则 exit 1 ——
     parser.add_argument("--assert-health", action="store_true",
                         help="训练结束后断言潜空间/读出/对齐空间健康指标，任一塌缩则 exit 1")
+    parser.add_argument("--diag-every", type=int, default=None,
+                        help="重诊断/IPR/M̄ 健康统计的采集间隔（步）；首尾步始终采集，损失与 M̄ 训练状态每步更新")
     parser.add_argument("--health-samples", type=int, default=None,
                         help="健康断言平均的 batch 数（默认见 model/config.py；降低小 batch 统计噪声）")
     parser.add_argument("--health-expect-collapse", action="store_true",
@@ -811,6 +905,8 @@ def main():
     parser.add_argument("--data-dir", type=str, default=None)  # 本地 imagefolder，优先于 dataset-name
     parser.add_argument("--data-config", type=str, default=None)  # 中档 manifest（data_prepare.medium 生成）
     parser.add_argument("--shuffle-buffer", type=int, default=None)  # 流式 buffer shuffle（默认见 model/config.py；0=关）
+    parser.add_argument("--prefetch", type=int, default=None,
+                        help="真实数据后台预取样本数（有界队列；0=关闭；仅在训练/评估流独立时启用）")
     parser.add_argument("--hf-endpoint", type=str, default=None)
     args = parser.parse_args()
 
@@ -1062,7 +1158,14 @@ def main():
             )
             eval_gen = gen
             source = args.data_dir or args.dataset_name
-        batch_fn = real_batch_fn(gen, args.batch_size, device)
+        # manifest 路径的 eval_gen 是独立流，可安全预取；单生成器路径与评估共享，
+        # 后台线程会改变评估取到的样本，因此保持同步。
+        if data_cfg and data_cfg.get("train") and args.prefetch > 0:
+            gen = prefetch_iterator(gen, args.prefetch)
+        batch_fn = real_batch_fn(
+            gen, args.batch_size, device,
+            pin_memory=(device.type == "cuda"), non_blocking=(device.type == "cuda"),
+        )
         print(f"数据: 真实图文对（{source}） | tokenizer: {tok_name} | "
               f"vocab={vocab_size} pad={pad_id} mask={mask_id}")
     else:
@@ -1132,7 +1235,8 @@ def main():
           rank=rank, writer=writer, optimizer=optimizer, start_step=start_step,
           save_path=args.save or None, save_every=args.save_every, save_dtype=args.save_dtype,
           vocab_size=vocab_size, tokenizer_meta=tokenizer_meta,
-          max_grad_norm=args.max_grad_norm, grad_accum=args.grad_accum)
+          max_grad_norm=args.max_grad_norm, grad_accum=args.grad_accum,
+          diag_every=args.diag_every)
 
     flow_optimizer = None
     flow_step = int(resume_blob.get("flow_step", 0)) if resume_blob else 0
@@ -1172,7 +1276,7 @@ def main():
                 model, batch_fn, device, args.flow_stage_steps, args.lr, optim=args.optim,
                 rank=rank, writer=writer, max_grad_norm=args.max_grad_norm,
                 start_step=flow_step, optimizer=flow_optimizer,
-                save_callback=_save_flow_progress)
+                save_callback=_save_flow_progress, save_every=args.save_every)
             flow_step = args.flow_stage_steps
             flow_target_steps = args.flow_stage_steps
 

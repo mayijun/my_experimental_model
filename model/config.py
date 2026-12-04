@@ -356,14 +356,14 @@ class TrainDefaults:
     * 入口默认都「不传这些项」→ 自动取本文件默认；只有环境 / 规模特异的项才显式覆盖（AutoDL / dev 冒烟）。
     """
 
-    # —— 规模 / 优化 ——
+    # —— 规模 / 优化（机器人在线优先；云端冷启动由 AutoDL 入口显式放大 batch）——
     preset: str = "1b"  # 默认训练 1B（18 attn + 6 ssm，CUDA 生产默认）；0.3b 仍可显式指定（N>d 从 0.3b 起）
     steps: int = 200  # 冒烟步数；生产由入口覆盖（AutoDL 10000+）
-    batch_size: int = 32  # 合成冒烟；真实小 batch 由入口覆盖（B=2 硬约束）
-    grad_accum: int = 4  # §2.2.14.16.4：让 M̄ window / 向量缓冲的 B_eff 生效
-    lr: float = 2e-4  # 旧默认 2e-3 偏高，按 AutoDL 实测修正（1e-4~3e-4 区间）
+    batch_size: int = 1  # 机器人硬约束：每次前向/反向只处理 1 个样本；云端冷启动显式覆盖放大
+    grad_accum: int = 4  # 默认累积 4 个单样本微批后更新；设 1 可实验严格单样本更新，但不保证所有统计可估计
+    lr: float = 2e-4  # 旧默认 2e-3 偏高，按 AutoDL 实测修正（1e-4~3e-4 区间）；尚未按有效 batch 自动缩放
     optim: str = "adamw8bit"  # bitsandbytes 省显存；CPU/未装时 build_optimizer 自动回退 AdamW
-    max_grad_norm: float = 0.0  # 0=不裁剪，仅记录 grad_norm 供诊断
+    max_grad_norm: float = 1.0  # 小样本更新的全局梯度裁剪；0=不裁剪，仅记录 grad_norm 供诊断
 
     # —— 数据 / tokenizer ——
     data: str = "synthetic"  # synthetic=离线合成冒烟；real=HF 真实图文
@@ -390,6 +390,8 @@ class TrainDefaults:
     resume: str = ""  # 从 checkpoint 续训
     ledger: str = ""  # 数据台账 SQLite（空=关）
     logdir: str = "runs/tensorboard"  # 空字符串关闭 TensorBoard
+    diag_every: int = 25  # 重诊断/IPR/M̄ 健康统计间隔；首尾步始终采集
+    prefetch: int = 2  # 真实数据后台预取样本数（0=关；仅独立评估流启用）
     flow_stage_steps: int = 0  # >0 主训练后进入 Flow 阶段（§4.2(e)）
     health_samples: int = 4  # 健康断言平均的 batch 数
 
