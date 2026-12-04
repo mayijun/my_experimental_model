@@ -214,7 +214,7 @@ def score_anchor_loss(z, score_fn, sigma=0.1):
     if sigma_t.ndim == 1 and z.ndim >= 2 and sigma_t.numel() == z.size(0):
         sigma_t = sigma_t.view(z.size(0), *([1] * (z.ndim - 1)))
     with torch.no_grad():
-        s = score_fn(z, sigma)
+        s = score_fn(z, sigma_t)
     return (z + (1.0 + sigma_t.square()) * s).pow(2).mean()
 
 

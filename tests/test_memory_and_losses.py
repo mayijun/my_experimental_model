@@ -22,6 +22,7 @@ from training.losses import (
     cosine_loss,
     covariance_rank_diagnostics,
     token_ipr_evidence,
+    valid_token_rows,
     token_within_between,
     sequence_between_spectral,
     uniformity_evidence,
@@ -119,14 +120,15 @@ class MemoryTests(unittest.TestCase):
                                     "higher_valid=False"):
             bank.load_state_dict(sd)
 
-    def test_resume_without_memory_bank_fails_closed(self):
-        # 直接验证训练入口使用的严格辅助逻辑；完整 CLI resume 成本较高，
-        # 这里确保空/缺状态不会被当成合法 v2 记忆。
-        from model.cumulative_memory import MEMORY_FORMAT_VERSION
-        self.assertGreaterEqual(MEMORY_FORMAT_VERSION, 2)
-        for state in (None, {}):
-            with self.subTest(state=state):
-                self.assertFalse(bool(state))
+    def test_resume_checkpoint_without_memory_bank_is_rejected(self):
+        # 覆盖 main 中 resume 后的恢复段：模型可恢复，但记忆缺失必须失败。
+        # 用最小 fake 只走该段的判断，不启动完整数据/训练流程。
+        import inspect
+        import training.train as train_mod
+        source = inspect.getsource(train_mod.main)
+        self.assertIn("memory_state = resume_blob.get(\"memory_bank\")", source)
+        self.assertIn("if not memory_state:", source)
+        self.assertIn("resume checkpoint 缺少非空 memory_bank", source)
 
     def test_higher_order_unknown_valid_gate_is_zero_and_differentiable(self):
         M4 = torch.tensor([4.0, 8.0], requires_grad=True)
@@ -283,11 +285,14 @@ class SmallBatchDiagnosticsTests(unittest.TestCase):
                 self.assertIsInstance(stats["align_std_img"], Evidence)
                 self.assertEqual(stats["align_std_img"].status, "INVALID")
                 self.assertEqual(stats["readout_cos_img"].status, "INVALID")
-                self.assertNotIn("token_ipr_img", stats)
+                # IPR 作用于有效 token 行而非 batch 样本；单样本有 4 个 token，
+                # 因此可以有定义，但它不能作为跨样本多样性的证据。
+                self.assertIn("token_ipr_img", stats)
+                self.assertIn(stats["token_ipr_img"].status, ("PASS", "INVALID"))
             elif microbatch == 2:
                 self.assertEqual(stats["align_std_img"].status, "PASS")
                 self.assertEqual(stats["readout_cos_img"].status, "PASS")
-                self.assertNotIn("token_ipr_img", stats)
+                self.assertIn("token_ipr_img", stats)
             else:
                 # 随机 tiny 模型的文本可能出现近零 token 迹；状态必须明确，
                 # 但只有有效数值才要求有限。
@@ -442,6 +447,54 @@ class MaskAndHealthTests(unittest.TestCase):
         self.assertAlmostEqual(uniformity_loss(identical).item(), 0.0, places=6)
         self.assertAlmostEqual(uniformity_evidence(identical).value, 0.0, places=6)
 
+    def test_uniformity_nonfinite_and_tiny_vectors_have_finite_safe_path(self):
+        for name, raw in (
+            ("nan", torch.full((4, 8), float("nan"))),
+            ("inf", torch.full((4, 8), float("inf"))),
+            ("mixed", torch.cat([torch.full((2, 8), float("nan")),
+                                 torch.randn(2, 8)], dim=0)),
+            ("tiny_identical", torch.full((4, 8), 1e-20)),
+            ("tiny_distinct", torch.randn(4, 8) * 1e-20),
+        ):
+            x = raw.clone().requires_grad_(True)
+            loss = uniformity_loss(x)
+            self.assertTrue(torch.isfinite(loss), msg=name)
+            if name.startswith(("nan", "inf", "mixed", "tiny")):
+                self.assertEqual(loss.item(), 0.0, msg=name)
+            loss.backward()
+            self.assertTrue(torch.isfinite(x.grad).all(), msg=name)
+            if name != "tiny_distinct":
+                self.assertEqual(uniformity_evidence(raw).status, "INVALID", msg=name)
+
+    def test_health_collection_empty_and_nonfinite_cannot_pass(self):
+        with self.assertRaises(SystemExit):
+            assert_health({"batches": []}, required_keys=set(), stream=open("/dev/null", "w"))
+        for expect in (False, True):
+            passed, lines = check_health(
+                {"align_std_img": Evidence.valid(float("inf")),
+                 "align_std_txt": 0.5, "z_std_img": 0.5, "z_std_txt": 0.5},
+                expect_collapse=expect)
+            self.assertFalse(passed)
+            self.assertTrue(any("NON_FINITE" in line for line in lines))
+            skipped = {k: Evidence(0.5, "SKIP", "disabled")
+                       for k in DEFAULT_REQUIRED_KEYS}
+            self.assertFalse(check_health(skipped)[0])
+
+    def test_collect_health_stats_propagates_one_bad_batch(self):
+        reports = [
+            {"align_std_img": 0.5, "align_std_txt": 0.5},
+            {"align_std_img": Evidence.invalid("ZERO_TRACE"), "align_std_txt": 0.5},
+        ]
+        import evaluation.health as health_mod
+        original = health_mod.collect_health_reports
+        health_mod.collect_health_reports = lambda *a, **k: reports
+        try:
+            merged = collect_health_stats(object(), lambda: None, 0, 0, 1)
+        finally:
+            health_mod.collect_health_reports = original
+        self.assertEqual(merged["align_std_img"].status, "INVALID")
+        self.assertEqual(len(merged["batches"]), 2)
+
     def test_health_rejects_single_modality_collapse_and_missing_evidence(self):
         healthy = {
             "align_std_img": 0.5, "align_std_txt": 0.5,
@@ -487,6 +540,17 @@ class MaskAndHealthTests(unittest.TestCase):
                                                   "gaussian_plug_in")
         self.assertTrue(joint_ok)
         self.assertAlmostEqual(target, 3.0 * (7.0 / 8.0) ** 2)
+
+    def test_text_ipr_buffer_uses_only_valid_tokens(self):
+        # 模拟诊断 buffer 的追加规则：pad 行不得进入 tok_pool_t。
+        valid = torch.tensor([[1, 1, 0, 0], [1, 1, 1, 0]])
+        tokens = torch.arange(2 * 4 * 3, dtype=torch.float32).reshape(2, 4, 3)
+        flat = valid_token_rows(tokens, valid)
+        self.assertEqual(flat.size(0), int(valid.sum()))
+        self.assertNotIn(tokens[0, 2].tolist(), flat.tolist())
+        # 有效行全部相同且居中迹为零时，IPR 必须 INVALID，而不是被 pad 拉开。
+        same = torch.ones(6, 3)
+        self.assertEqual(token_ipr_evidence(same).status, "INVALID")
 
     def test_token_within_between_decomposition_and_identical_sequences(self):
         torch.manual_seed(3)

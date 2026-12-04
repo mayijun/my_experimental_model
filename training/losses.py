@@ -192,6 +192,16 @@ def token_rank_loss(tokens, eps=1e-12):
     return tr2 / (tr * tr).clamp_min(torch.finfo(tr.dtype).tiny)
 
 
+def valid_token_rows(tokens, valid_mask=None):
+    """把 [B,L,d] 的有效 token 展平为 [N_valid,d]；无 mask 时保留全部。"""
+    if tokens.ndim != 3:
+        raise ValueError(f"tokens 必须为 [B,L,d]，得到 {tuple(tokens.shape)}")
+    if valid_mask is None:
+        return tokens.reshape(-1, tokens.size(-1))
+    mask = valid_mask.to(device=tokens.device, dtype=torch.bool).reshape(-1)
+    return tokens.reshape(-1, tokens.size(-1))[mask]
+
+
 def token_ipr_evidence(tokens, eps=1e-12):
     """返回 IPR 数值与有效性；零迹、n<3、非有限输入均为 INVALID。"""
     from evaluation.evidence import Evidence
@@ -222,7 +232,10 @@ def _valid_unit_vectors(z, eps=1e-12):
     safe_z = torch.where(finite_rows.unsqueeze(-1), z, torch.zeros_like(z))
     norm = safe_z.norm(dim=-1)
     scale = safe_z.detach().abs().amax(dim=-1).clamp_min(eps)
-    valid = finite_rows & (norm > eps * scale) & (norm > torch.finfo(z.dtype).tiny)
+    # 除了相对阈值，还要求范数高于 float32 归一化的可靠尺度；
+    # 1e-20 虽非数学零，但在当前 fp32 路径中不能形成稳定单位方向。
+    valid = (finite_rows & (norm > eps * scale)
+             & (norm > torch.finfo(z.dtype).eps))
     # 直接除以真实范数（仅对数值零加下限），避免 1e-20 向量被 1e-12
     # 的分母压成近零、再被误读为互相正交。无效行最终会被整组掩码清零。
     unit = safe_z / norm.clamp_min(1e-30).unsqueeze(-1)
@@ -1138,8 +1151,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     if full_diagnostics:
         # IPR 的每一行必须是有效内容 token；文本 pad 先剔除，不能进入当前
         # Gram 或跨 microbatch buffer。图像无 pad，按完整样本序列展平。
-        img_tok_flat = img_tokens.reshape(img_tokens.size(0), -1).detach()
-        txt_tok_flat = txt_tokens.detach()[valid_t].reshape(-1, txt_tokens.size(-1))
+        img_tok_flat = valid_token_rows(img_tokens.detach())
+        txt_tok_flat = valid_token_rows(txt_tokens.detach(), valid_t)
         tok_buf_i = getattr(model, "_ac_buf_tok_i", None) or []
         tok_buf_t = getattr(model, "_ac_buf_tok_t", None) or []
         tok_pool_i = torch.cat([*tok_buf_i, img_tok_flat], dim=0) if tok_buf_i else img_tok_flat

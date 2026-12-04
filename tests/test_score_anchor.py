@@ -22,6 +22,15 @@ class ScoreAnchorScaleTests(unittest.TestCase):
         score = lambda x, s: -x / (old_zero_c + s * s)
         self.assertGreater(score_anchor_loss(z, score, 0.1).item(), 0.0)
 
+    def test_vector_sigma_batch_broadcasts_like_per_sample_values(self):
+        z = torch.randn(4, 3)
+        sigma = torch.tensor([0.0, 0.1, 0.2, 0.3])
+        score = lambda x, s: -x / (2.0 + s * s)
+        loss_vector = score_anchor_loss(z, score, sigma)
+        self.assertTrue(torch.isfinite(loss_vector))
+        scalar_loss = score_anchor_loss(z, score, 0.1)
+        self.assertNotEqual(loss_vector.item(), scalar_loss.item())
+
     def test_sigma_zero_matches_unscaled_and_detaches_score(self):
         z = torch.randn(4, 3, requires_grad=True)
         calls = []

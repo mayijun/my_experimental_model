@@ -1528,11 +1528,11 @@ L_r\ge\left(\frac Tr-1\right)^2\ge0.
 \]
 若恰有 \(r\) 个非零特征值且都为 1，则 \(L_r=0\)；反之 \(L_r=0\) 的必要条件为 \(T=S=r\)。它不要求未观测的 \(d-r\) 个零方向等于 1，也不证明这些方向包含有用信息或已经安全。实现使用 Frobenius 恒等式，无需 eigvalsh；但“矩阵秩≤r ⇒ 可由至多 r 个特征值位置支撑”以及完整 PSD 等号条件尚未在 Lean 中连接到矩阵接口。`spectral_smallbatch_mode="rank_adaptive"` 默认关闭；零迹或 \(r=0\) 时不把零损失称为健康，而返回 `valid=False`。
 
-**4. 高阶状态完整度。** Pébay 合并的 M4 项含 \(4\delta(n_bM3_h-n_hM3_b)/N\)，所以未知 M3 不能补零，未知 M4 也不能由 \((n,\mu,C)\) 反推。当前记忆格式版本为 2，每个 window/EMA/calib 槽保存 `higher_valid`。非空 calib 必须显式提供同一批样本的 M3/M4；旧 checkpoint 缺版本、标志或非空字段时直接抛出 `IncompleteHigherMomentsError`，不做补零迁移。空槽的 \(M3=M4=0\) 是已知精确值。内部无效槽即使被手工构造，也只能返回 `higher_valid=0` 的占位零，高阶损失必须乘该门控；它不是合法的恢复路径。
+**4. 高阶状态完整度。** Pébay 合并的 M4 项含 \(4\delta(n_bM3_h-n_hM3_b)/N\)，所以未知 M3 不能补零，未知 M4 也不能由 \((n,\mu,C)\) 反推。当前记忆格式版本为 2，每个 window/EMA/calib 槽保存 `higher_valid`。非空 calib 必须显式提供同一批样本的 M3/M4；旧 checkpoint 缺版本、标志、非空字段，或 resume 完全缺少非空 `memory_bank` 时，直接抛出 `IncompleteHigherMomentsError`，不做补零迁移。只恢复模型权重的评估/诊断入口不受训练续训限制；若确认要丢弃统计，应显式处理后作为新运行，而不是伪装成 resume。空槽的 \(M3=M4=0\) 是已知精确值。内部无效槽即使被手工构造，也只能返回 `higher_valid=0` 的占位零，高阶损失必须乘该门控；它不是合法的恢复路径。
 
 **5. IPR、uniformity 与健康证据。** 样本 IPR \(=\operatorname{tr}(G^2)/\operatorname{tr}(G)^2\) 只在 \(n\ge3\)、\(\operatorname{tr}G>0\) 且输入有限时有定义；零迹时旧 `clamp_min` 会得到伪 IPR=0。现在这些情况为 INVALID。uniformity/readout 余弦要求每个向量非零且有限；`F.normalize(0)=0` 不得被解释为单位球面上的正交/疏远方向。训练损失对无效向量组返回零贡献、零梯度，同时诊断层给出 INVALID；这个 0 不是健康损失。
 
-健康状态分为 `PASS/FAIL/INVALID/SKIP`。NaN/Inf、必需证据缺失、样本不足和无效几何均不能通过；`expect_collapse` 只反转真实 PASS/FAIL。align/readout/pooled/IPR 按图像、文本独立判断，不再用跨模态均值掩盖单侧失败。健康采集逐 batch 保留证据；eval 不写训练 window/EMA，多次 batch 不会被虚报成一个更大的 \(B_{\mathrm{eff}}\)。
+健康状态分为 `PASS/FAIL/INVALID/SKIP`。NaN/Inf、必需证据缺失、必需项 SKIP、空报告、样本不足和无效几何均不能通过；`expect_collapse` 只反转真实 PASS/FAIL。align/readout/pooled/IPR 按图像、文本独立判断，不再用跨模态均值掩盖单侧失败。健康采集逐 batch 保留证据，同一键在任一 batch 缺失或无效时聚合结果保持 INVALID；eval 不写训练 window/EMA，多次 batch 不会被虚报成一个更大的 \(B_{\mathrm{eff}}\)。文本 IPR 的当前输入和跨 microbatch buffer 都只保留 valid token 行，pad 不参与 Gram。uniformity 对非有限行先安全清零再计算，极小到当前 fp32 路径无法稳定归一化的向量也判 INVALID；这些无效组的训练贡献为 0、梯度有限。
 
 **6. token within/between 分解。** 对样本 \(g\) 的有效位置集 \(I_g\)，\(n_g=|I_g|\)、\(G\) 为非空序列数、\(N=\sum_gn_g\)，定义
 \[

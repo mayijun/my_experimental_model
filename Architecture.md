@@ -45,7 +45,7 @@ Z_m=E_m(x_m)\in\mathbb R^{L_m\times d}.
 
 解码器可以使用：
 
-- Z token / source memory；
+- Z token / Z 表征；
 - 自己的目标位置或内容查询；
 - mask、时间和噪声条件；
 - 采样随机变量；
@@ -108,7 +108,7 @@ position_ids  [B, L_T]    # 按每条序列的有效 token 顺序计算
 
 - attention 屏蔽 pad key；
 - 文本池化、JEPA、重建、score、M̄ 和其他统计只使用有效位置；
-- pad 位置不能进入跨模态 source memory；
+- pad 位置不能进入跨模态的源 Z 表征；
 - pad 的 `position_ids` 不参与有效内容的位置编码；
 - 左 pad 与右 pad 只是 batch 存储方式，不改变有效序列的位置编号和结果。
 
@@ -120,7 +120,7 @@ position_ids  [B, L_T]    # 按每条序列的有效 token 顺序计算
 
 SSM 注意事项：当前对角递推沿数组位置进行。左侧 pad 可能改变后续有效 token 的状态，因此不能只在 pooling 时排除 pad。第一版文本路径优先使用 attention 或 packing；若使用 SSM，必须实现 pad 边界的状态重置或等价的 packed 序列处理。
 
-### 3.3 目标查询 + 源 Z memory
+### 3.3 目标查询 + 源模态 Z 表征空间
 
 跨模态读取统一为：
 
@@ -128,10 +128,10 @@ SSM 注意事项：当前对角递推沿数组位置进行。左侧 pad 可能�
 Q_{\text{target}},\qquad K/V=Z_{\text{source}},
 \]
 
-并携带 source valid mask。
+并携带源 Z 的 `valid_mask`，标识其中哪些位置是真实 token。
 
-- 图像到文本：文本目标侧产生自己的查询，图像 `Z_I` 作为 source memory；
-- 文本到图像：图像目标位置产生自己的查询，文本 `Z_T` 作为 source memory；
+- 图像到文本：文本目标侧产生自己的查询，从图像 `Z_I` 中读取所需信息；
+- 文本到图像：图像目标位置产生自己的查询，从文本 `Z_T` 中读取所需信息；
 - 跨模态 JEPA（后续恢复时）：目标模态的掩码/位置查询 attending to 另一模态 Z，并预测目标有效位置的 stop-gradient latent。
 
 不再通过相同数组下标假定图文位置一一对应。对齐关系由注意力和训练学习。
@@ -161,7 +161,7 @@ Q_{\text{target}},\qquad K/V=Z_{\text{source}},
 但解码器接口应为未来保留通用形式：
 
 \[
-\logits=D_T(Q_T,Z_{\mathrm{src}},\mathrm{target\ mask},\mathrm{source\ valid\ mask}).
+\logits=D_T(Q_T,Z_{\mathrm{src}},\mathrm{target\ mask},\mathrm{Z\ valid\ mask}).
 \]
 
 这样未来可以支持：
@@ -179,7 +179,7 @@ Q_{\text{target}},\qquad K/V=Z_{\text{source}},
 第一版至少区分：
 
 - **文本自重建**：`Z_T -> D_T -> CE(T)`，保留为独立的语言/解码能力目标；
-- **图像到文本条件预测**：目标侧使用全 mask 查询或随机损坏后的文本输入，图像 `Z_I` 作为 source memory，只在选定的目标位置计算条件 CE。
+- **图像到文本条件预测**：目标侧使用全 mask 查询或随机损坏后的文本输入，图像 `Z_I` 提供源 Z 表征，只在选定的目标位置计算条件 CE。
 
 ### 4.3 文本到图像保留两条实验路径
 
@@ -214,7 +214,7 @@ Q_{\text{target}},\qquad K/V=Z_{\text{source}},
 
 ### 5.2 第一版调整或暂停
 
-- 原等长交叉重建：由可变长、目标查询/source memory 的方向路径替代；
+- 原等长交叉重建：由可变长、目标查询读取源 Z 的方向路径替代；
 - 原交叉掩码预测器：因依赖等长拼接，第一版建议关闭；后续再改为跨模态目标查询形式；
 - PAC：不能简单沿用当前的 `mscale(jepa_i, jepa_t)` 来缩放所有方向。理解损失、跨模态生成损失和正则项应分组记录；第一版可固定 PAC 或关闭 PAC 做基线，是否保留由单独消融决定；
 - 文本到图像的确定性 MSE 不作为唯一的跨模态生成目标，应与条件 Flow 对照。
