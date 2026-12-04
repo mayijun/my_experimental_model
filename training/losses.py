@@ -294,13 +294,14 @@ def curriculum_stage(step, total_steps, cfg, drift=None, mbar_delta=None):
     S4（生成/Flow）是主训练结束后独立的 train_flow_stage，不在此主预训阶段内。
     S2 原为「压/ρ」阶段，压缩子系统已移除（见 math.md §2.6 标注），且 score_anchor
     激活已解耦到独立参数 score_anchor_start（默认 0.0 全程开启），故 S2 当前无独立
-    训练内容，仅保留为课程阶段标签向后兼容；阶段链的适定性必要性仍由 S3（Ψ 改端）
-    与 S4（Flow）支撑（Curriculum.lean 实例 1/2，实例 3 ρ 记忆已随压缩移除）。
+    训练内容，仅保留为课程阶段标签向后兼容；S3 的 Ψ 有条件非 Cauchy 推论，
+    Flow 仅有目标漂移传递，完整课程链的必要性未形式化，ρ 实例已随压缩移除。
     curriculum_enabled=False 时返回 "off"（旁路，等价旧行为）；缺步数信息时按后期处理。
 
     S1→S3 边界：curriculum_dynamic_gating=True 时按指标推进（math.md §3.4.2 指标
     动态门控 / Lean CurriculumDynamicGating）：drift<ε 提前进 S3，否则待到
-    max_s1_frac 强制推进（前进性，不卡死）；drift=None（前 w 步）视为未平稳。
+    max_s1_frac 强制推进（前进性，不卡死）；drift=None（前 w 步）仅表示不满足提前
+    推进的平稳条件，不影响 t≥max_s1_frac 的强制回退。
     =False 时逐字等价旧固定比例（t 与 curriculum_s3_start 比较）。
     合成门控：curriculum_use_mbar_delta=True 时把 M̄ 尺度漂移 Δ（|Δ|<δ）合取进平稳
     判据（Lean combined_stricter_than_base 已证合成更严=只延迟、不误推进），=False 时不影响。
@@ -339,10 +340,11 @@ def curriculum_gates(step, total_steps, cfg, drift=None, mbar_delta=None):
   合成门控：curriculum_use_mbar_delta=True 时把 M̄ 尺度漂移 Δ（|Δ|<δ）合取进平稳
   判据（Lean combined_stricter_than_base 已证只延迟、不误推进），=False 时不影响。
 
-    数学根基：Curriculum.lean 定理 1（目标漂移 ⟹ 最优解非 Cauchy 不收敛）
-    + 定理 5（阶段适定性链 S1→S2→S3→S4）：在上游表征 ε-平稳前，把依赖它的下游目标门控为 0。
-      - flow：flow_in_pretrain=False 时主预训不计 flow（Flow 仅在冻结 E 的 S4 训练）；
-      - psi_change（L_consist/L_gen）：t<s3_start 时为 0（Z_tgt 未平稳，改端无稳定最优解）；
+    数学边界：Curriculum.lean 只在固定系数、逐步漂移下界和精确追踪等条件下证明
+    非 Cauchy；完整四阶段链、一般非平稳的必要性及“平稳充分”均未证。门控规则本身的
+    不误提前/回退前进性由 CurriculumDynamicGating.lean 证明，阈值仍是设计断言。
+      - flow：flow_in_pretrain=False 时主预训不计 flow（课程工程选择，不是 Lean 推论）；
+      - psi_change（L_consist/L_gen）：before_s3 时为 0，是保守调度而非收敛定理；
       - psi_read（readout/stop）：S1/S2 低权重 curriculum_psi_read_scale（学拟合 Z 的头，薄接口先接入）；
       - psi_reg（var/h_var/h_cov）：S1/S2 权重 curriculum_psi_reg_scale（纯正则、固定阈值、目标不漂移，无需薄接入）；
       - anchor/new：PAC p_anchor 缩放锚/新模态损失权重（损失权重门控近似单模态投喂，见 README 问题 14）。
@@ -358,8 +360,8 @@ def curriculum_gates(step, total_steps, cfg, drift=None, mbar_delta=None):
     # —— S3 推进判据（math.md §3.4.2 指标动态门控；Lean CurriculumDynamicGating）——
     # dynamic_gating=False ⇒ 逐字等价旧固定比例（t 与 curriculum_s3_start 比较）；
     # True ⇒ before_s3 = (not stationary) ∧ (t < max_s1_frac)：drift<ε 提前进 S3，
-    # 否则最多待到 max_s1_frac 强制推进（前进性，不卡死）。drift=None（前 w 步）视为
-    # 未平稳；评估走 t=1.0 分支已 ≥max_s1_frac 故 before_s3=False（与旧 t=1.0 一致）。
+    # 否则最多待到 max_s1_frac 强制推进。drift=None 只关闭提前推进，不阻止回退；
+    # 评估走 t=1.0 分支已 ≥max_s1_frac 故 before_s3=False。
     if getattr(cfg, "curriculum_dynamic_gating", False):
         stationary = (drift is not None) and (drift < cfg.curriculum_eps)
         if getattr(cfg, "curriculum_require_anticollapse", False):
@@ -683,17 +685,17 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         _ag_i, _ag_t = gauss_from_moments(n_i, C_i), gauss_from_moments(n_t, C_t)
         align_cov = adapt_avg(_ac_i, _ac_t)
         align_gauss = adapt_avg(_ag_i, _ag_t)
-        # —— 谱势反塌缩（math.md §2.2.10）：单一损失统一 align 空间 gauss+cov（零集等价，严格加强）——
-        # 复用 observe 已返回的 C_i/C_t（M2：梯度只回传当前 microbatch），不额外 observe；
-        # 谱高斯 (λ−1)² 在 λ→0 处梯度 −2≠0（非消失逃逸），绕开 gauss_penalty 的 σ→0 梯度消失。
+        # —— 谱势反塌缩（math.md §2.2.10）：总体协方差 C/n，均值版零集与 Lean 一致 ——
+        # 复用 observe 的 C_i/C_t（M2 梯度局部性）。不把 ρ'(0) 当作 X/编码器非零梯度证明；
+        # 精确常数批上的 dC/dt=0，实际逃逸仍需训练观察。
         if _spec_w > 0.0 and _spec_kind != "none":
             _sp_i = spectral_from_moments(n_i, C_i, _spec_kind)
             _sp_t = spectral_from_moments(n_t, C_t, _spec_kind)
             align_spectral = adapt_avg(_sp_i, _sp_t)
         # —— 谱势下放到 backbone token Z（math.md §2.2.10.6）：复用 observe 已返回的 C_tok_i/C_tok_t ——
-        # token 空间 n = B_eff×N（图像 ~2048 > d）→ 协方差可满秩、零集 {C=I} 可达（align 空间 n=B≪d 不可达）；
-        # 谱高斯 (λ−1)² 在 λ→0 导数 −2≠0（Lean gaussSpectralρ_hasDerivAt_collapse），秩亏 regime（短文本/B=1）
-        # 经 spectral_from_moments 内 εI 平移 + M̄ 累积仍良定义。走 escale（与 token var/cov 同口径），默认关闭。
+        # token 空间 n = B_eff×N，可能满秩；但 align 空间 n=B_eff 时经验协方差常秩亏，
+        # 因而 C/n=I 未必可达。n<2 时谱项旁路，秩亏时仍产生有限正损失（gauss），不声称可逃逸。
+        # 走 escale 与 token 其它模态项组合；权重由 cfg.token_spectral_weight 控制。
         if _tok_spec_w > 0.0 and _spec_kind != "none":
             _tsp_i = spectral_from_moments(n_tok_i, C_tok_i, _spec_kind)
             _tsp_t = spectral_from_moments(n_tok_t, C_tok_t, _spec_kind)

@@ -7,6 +7,7 @@ from model.cumulative_memory import (
     CumulativeMemoryBank,
     aggregate,
     chan_merge_higher,
+    spectral_from_moments,
 )
 from training.losses import cosine_loss
 from evaluation.health import check_health
@@ -58,6 +59,29 @@ class MemoryTests(unittest.TestCase):
             for suffix in ("n", "mu", "C", "M3", "M4"):
                 self.assertIn(f"{scale}_{suffix}", ent)
         bank.observe("image", "align", torch.randn(2, 3))
+
+    def test_spectral_uses_population_covariance_and_has_isotropic_zero(self):
+        # n=4、C=4I ⇒ C/n=I。旧实现的 C/(n−1)+epsI 会给出非零损失。
+        n = torch.tensor(4.0)
+        C = 4.0 * torch.eye(3)
+        for kind in ("gauss", "bures"):
+            loss = spectral_from_moments(n, C, kind=kind)
+            self.assertLess(loss.item(), 1e-10, msg=kind)
+
+        # 同一 C 在 n=2 时 C/n=2I，谱高斯均值为 (2−1)²=1。
+        loss = spectral_from_moments(torch.tensor(2.0), C[:2, :2], kind="gauss")
+        self.assertAlmostEqual(loss.item(), 1.0, places=6)
+
+    def test_spectral_single_sample_bypasses(self):
+        C = torch.zeros(2, 2)
+        self.assertEqual(spectral_from_moments(torch.tensor(1.0), C).item(), 0.0)
+
+    def test_spectral_collapse_is_finite_and_differentiable(self):
+        C = torch.zeros(2, 2, dtype=torch.float64, requires_grad=True)
+        loss = spectral_from_moments(torch.tensor(4.0), C, kind="gauss")
+        self.assertAlmostEqual(loss.item(), 1.0, places=8)
+        loss.backward()
+        self.assertTrue(torch.isfinite(C.grad).all())
 
     def test_ema_commits_once_per_step(self):
         bank = CumulativeMemoryBank(self.cfg)

@@ -164,33 +164,23 @@ def std_from_moments(n, C, eps=1e-6):
 
 
 def spectral_from_moments(n, C, kind="gauss", eps=1e-6):
-    """谱势反塌缩损失（math.md §2.2.10 / §2.2.11）：L_ρ = (1/d) Σ_i ρ(λ_i)，λ_i 为经验协方差
-    C/(n−1) 的特征值。单一损失统一「对角 gauss + 非对角 cov」分工，零集 = 两者联合零集
-    （Lean: SpectralAntiCollapse.spectralPenalty_zero_iff_gauss_cov_zero，无 sorry/axiom）。
+    """谱势损失 ``mean_i rho(lambda_i(C/n))``（math.md §2.2.10）。
 
-    谱势 ρ 满足：ρ≥0、ρ(s)=0 ⟺ s=1（唯一各向同性零点，构造排除塌缩）、ρ(0)>0（塌缩严格正）、
-    连续（保 Z 全程连续 §2.6，不引入量化瓶颈）。三种 ρ 对应 Lean 已验证的特例：
-      - "gauss"  谱高斯 (s−1)²   ：零集 ⟺ C=I；在 λ→0 处梯度 −2≠0（非消失逃逸，绕开 gauss_penalty
-                                  的 σ→0 梯度消失 DistributionReg.gaussPenalty_hasDerivAt_collapse）。
-      - "bures"  (√s − 1)²       ：Bures 协方差匹配（bures_eq_spectralPenalty）。
-      - "logdet" −log(s)         ：SACReg 全协方差 log-det，λ→0⁺ 时 → +∞（无界防低秩，比 (3) 更强）。
+    2026-12-04 修正为总体协方差 ``C/n``，与 var/gauss 一致；均值版零集见 Lean
+    ``meanGaussSpectralPenalty_zero_iff_isotropic``。logdet 零点不唯一；
+    标量谱导数不等于 X/编码器梯度，训练逃逸仍需单独验证。
 
-    归一化用 sample 协方差 C/(n−1)（与 cov_from_moments 同口径），目标 Σ=I。对 cov 对称化并加 εI：
-    分离简并谱（稳定 eigvalsh backward 的次微分）、保证 logdet 定义域（λ≥ε>0）。
-
-    M2 梯度局部性自动成立：C 中历史侧恒 detach、当前 microbatch 带梯度，eigvalsh 连续可微，
-    故梯度只回传当前 microbatch——与 var/cov/gauss 走同一条梯度路径，仅把 C.diagonal() 换成
-    eigvalsh(C)。返回标量 mean over d（量级与 var/cov/gauss 可比）。d<2 或 n<2 时返回 0（无谱信号，
-    安全旁路；B=1 单样本 C≡0 → 退化为对零特征值的惩罚，但 n<2 时 sample cov 无定义，与
-    cov_from_moments 的 n<2 旁路一致）。
+    三种 kind：gauss/square 与 bures 对应已验证的谱势；logdet 的零点不唯一。
+    M2 梯度局部性保持：历史矩 detach，当前 block 的梯度经 eigvalsh 回传。
+    d<2 或 n<2 时返回 0，与小 batch 旁路一致。
     """
     d = C.size(0)
     zero = C.sum() * 0.0  # 保持 device/dtype 的零损失
     if d < 2:
         return zero
-    denom = (n - 1.0).clamp_min(torch.tensor(1.0, device=n.device, dtype=n.dtype))
-    if (denom <= 1.0).all() and n.item() < 2.0:
-        # n<2：sample 协方差无定义（与 cov_from_moments 旁路一致），不产生误导梯度
+    denom = n.clamp_min(torch.tensor(1.0, device=n.device, dtype=n.dtype))
+    if n.item() < 2.0:
+        # 与 escape/cov 的小 batch 旁路一致；不把单样本 C=0 当作有效协方差估计。
         return zero
     cov = C / denom
     cov = 0.5 * (cov + cov.t())                       # 对称化，消除数值误差
@@ -199,12 +189,11 @@ def spectral_from_moments(n, C, kind="gauss", eps=1e-6):
     # eigh 前强制 fp32（align 维 d≤1024，单次 eigh 开销可忽略），结果转回原 dtype。
     # 数学契约不变（仅数值精度提升），M2 梯度局部性仍成立：梯度经 to(in_dtype) 回传 cov_f→cov。
     cov_f = cov.float() if cov.dtype in (torch.bfloat16, torch.float16) else cov
-    eye = torch.eye(d, device=cov.device, dtype=cov_f.dtype)
-    eigs = torch.linalg.eigvalsh(cov_f + eps * eye).to(in_dtype)  # [d]，升序；λ≥ε>0
+    eigs = torch.linalg.eigvalsh(cov_f).to(in_dtype)  # 不预加 epsI，保持 C/n=I 的精确零点
     if kind == "gauss":
         pen = (eigs - 1.0) ** 2
     elif kind == "bures":
-        pen = (eigs.clamp_min(0.0).sqrt() - 1.0) ** 2
+        pen = (eigs.clamp_min(eps).sqrt() - 1.0) ** 2
     elif kind == "logdet":
         pen = -eigs.clamp_min(eps).log()
     else:

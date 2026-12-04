@@ -512,9 +512,9 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | **谱高斯是特例**：取 $\rho(s)=(s-1)^2$，零集 $\{\forall i,\lambda_i=1\}$ | `gaussSpectralPenalty_zero_iff_isotropic` | §2.2.10.3 |
 | **log-det 同族，但非唯一零点**：$\rho(s)=-\log s$ 在全 $1$ 谱处 $=0$，$\lambda\to0^+$ 时无界防低秩；$(2,\tfrac12)$ 也使总和为 0，故不满足 `zero_iff_one` | `logdet_zero_at_isotropic` / `logdet_zero_not_imply_all_one` | §2.2.10.3 |
 | **主桥接**：可对角化矩阵 $M=I \iff$ 全部特征值 $=1$（协方差对称半正定恒可对角化） | `diagonalizable_matrix_eq_one_iff_spectrum_isotropic` | §2.2.10.3 |
-| **统一二阶族（理想总体协方差 $1/n$）**：$L_\rho=0 \iff$ gauss$=0\land$cov$=0$ $\Rightarrow$ var$=0$（零集与 gauss+cov 完全一致，严格加强）；不适用于当前未统一的 $1/(n-1)+\varepsilon I$ 实现口径 | `spectralPenalty_zero_iff_gauss_cov_zero` / `spectralPenalty_zero_implies_all_second_order_zero` / `sampleCovMatrix_eq_ratio_mul_population` | §2.2.10.3 |
+| **统一二阶族（总体协方差 $1/n$）**：$L_\rho=0 \iff$ gauss$=0\land$cov$=0$ $\Rightarrow$ var$=0$；当前谱实现已改为 $C/n$ 且不预加 $\varepsilon I$，均值版另证零集不变。诊断 cov 仍用 $n-1$，训练动力学不等价 | `spectralPenalty_zero_iff_gauss_cov_zero` / `spectralPenalty_zero_implies_all_second_order_zero` / `meanGaussSpectralPenalty_zero_iff_isotropic` / `sampleCovMatrix_eq_ratio_mul_population` | §2.2.10.3 |
 
-关键：上述统一结论针对 Lean 的总体协方差 $1/n$ 模型。当前代码的谱项使用 $1/(n-1)+\varepsilon I$，而 gauss 使用 $1/n$，故“零集完全等价”尚不是当前实现的定理。谱势族是二阶闭合下标量惩罚的一般模板；Bures 可精确还原，log-det 的零点不唯一；全分布匹配（MMD，§2.2.9 改进 1）是其向高阶矩的下一步超越。GPU 落地：每 batch 一次 `eigvalsh` 或 Newton–Schulz 迭代（$O(d^3)$，per batch 可忽略），完全 batch 并行、无跨样本串行依赖。
+关键：上述统一结论针对总体协方差 $1/n$ 模型；当前谱项已按此修正，均值化不改变零集。但“零集一致”不等于训练动力学等价，也不证明精确塌缩处的编码器梯度非零。谱势族是二阶闭合下标量惩罚的一般模板；Bures 可精确还原，log-det 的零点不唯一；全分布匹配（MMD，§2.2.9 改进 1）是其向高阶矩的下一步超越。GPU 落地：每 batch 一次 `eigvalsh` 或 Newton–Schulz 迭代（$O(d^3)$，per batch 可忽略），完全 batch 并行、无跨样本串行依赖。
 
 ### 23. 反塌缩分类、可替代性边界与更一般机制：广义谱势族 GSP（§2.2.11）
 

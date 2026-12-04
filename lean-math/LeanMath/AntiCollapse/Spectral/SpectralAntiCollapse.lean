@@ -242,6 +242,30 @@ def gaussSpectralPotential : SpectralPotential where
 def gaussSpectralPenalty {d : ℕ} (lam : Fin d → ℝ) : ℝ :=
   ∑ i : Fin d, (lam i - 1) ^ 2
 
+/-- 当前代码使用的均值版谱损失 `(1/d) Σ_i ρ(λ_i)`，`d>0`。 -/
+noncomputable def meanSpectralPenalty (sp : SpectralPotential) {d : ℕ} (lam : Fin d → ℝ) : ℝ :=
+  spectralPenalty sp lam / (d : ℝ)
+
+/-- 均值化不改变零集（`d>0`），因此代码的 `pen.mean()` 与求和版有相同的 C=I 零点。 -/
+theorem meanSpectralPenalty_zero_iff_isotropic (sp : SpectralPotential)
+    {d : ℕ} (hd : d ≠ 0) (lam : Fin d → ℝ) :
+    meanSpectralPenalty sp lam = 0 ↔ ∀ i : Fin d, lam i = 1 := by
+  unfold meanSpectralPenalty
+  have hd' : (d : ℝ) ≠ 0 := by exact_mod_cast hd
+  rw [div_eq_zero_iff]
+  constructor
+  · rintro (h | h)
+    · exact (spectralPenalty_zero_iff_isotropic sp lam).mp h
+    · exact False.elim (hd' h)
+  · intro h
+    exact Or.inl ((spectralPenalty_zero_iff_isotropic sp lam).mpr h)
+
+/-- 均值版谱高斯零集；供 `spectral_from_moments(kind="gauss")` 的 `mean` 口径直接引用。 -/
+theorem meanGaussSpectralPenalty_zero_iff_isotropic {d : ℕ} (hd : d ≠ 0)
+    (lam : Fin d → ℝ) :
+    meanSpectralPenalty gaussSpectralPotential lam = 0 ↔ ∀ i : Fin d, lam i = 1 :=
+  meanSpectralPenalty_zero_iff_isotropic gaussSpectralPotential hd lam
+
 /-- 谱高斯损失零集 ⟺ 各向同性谱（一般定理 2 的实例）。 -/
 theorem gaussSpectralPenalty_zero_iff_isotropic {d : ℕ} (lam : Fin d → ℝ) :
     gaussSpectralPenalty lam = 0 ↔ ∀ i : Fin d, lam i = 1 :=

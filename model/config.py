@@ -84,11 +84,11 @@ class MJEPAConfig:
     block_mask_num: int = 4          # I-JEPA 式多块掩码的块数
     # —— 分布正则（LeWorldModel/LeJEPA/UniJEPA，§2.2.4(b) 补强）：对齐空间高斯 χ² 正则 ——
     # —— 谱势反塌缩（math.md §2.2.10/§2.2.11/§2.2.10.7，Lean: SpectralAntiCollapse.* 无 sorry/axiom）——
-    # L_ρ = (1/d) Σ_i ρ(λ_i)，λ_i 为 M̄ 提供的空间经验协方差 C/(n−1) 的特征值。
-    # 【架构统一 · 2026-12-03】谱势是 align 与 token 两空间**唯一**的二阶反塌缩项：零集 {C=I}
-    # 等价覆盖已删的 gauss/cov/var（Lean spectralPenalty_zero_iff_gauss_cov_zero /
-    # spectralPenalty_zero_implies_all_second_order_zero），且谱高斯 (λ−1)² 在 λ→0 处梯度
-    # −2≠0（非消失逃逸，gaussSpectralρ_hasDerivAt_collapse），绕开 gauss_penalty 的 σ→0 梯度消失。
+    # L_ρ = (1/d) Σ_i ρ(λ_i)，λ_i 为 M̄ 未缩放居中 Gram 按总体 n 归一化后的特征值。
+    # 【架构统一 · 2026-12-03；口径修正 2026-12-04】谱势是 align/token 的二阶项。
+    # 当前统一使用总体协方差 C/n；均值版零集见 meanGaussSpectralPenalty_zero_iff_isotropic。
+    # 理想模型下零集可统一 gauss/cov，但这不证明训练动力学等价；标量 ρ'(0) 也不是
+    # X/编码器梯度非零的证明，逃逸仍需实测。
     # align_spectral（spectral_weight）作用投影空间；token_spectral（token_spectral_weight）作用
     # backbone token Z（n=B×N 大→协方差可满秩，零集可达）。经 M̄ observe 复用 C（M2 梯度局部性）。
     # escape_loss 保留作 onset 放大器（用户决策）；spectral_reg="none" 关闭谱势（退回仅 escape+higher+score）。
