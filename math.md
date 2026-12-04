@@ -25,6 +25,7 @@
 | M̄ 的 Chan 合并、聚合量梯度局部性与标量 DS 边界 | [§2.2.14.3](math/active.md#sec-2.2.14.3)、[§2.2.14.9](math/dev.md#sec-2.2.14.9) |
 | 高阶矩与小 batch 记忆重构 | [§2.2.14.8](math/active.md#sec-2.2.14.8)、[§2.2.14.16](math/active.md#sec-2.2.14.16) |
 | M̄ 多空间统一 / 位置条件与层级下放（DEV） | [§2.2.14.17](math/dev.md#sec-2.2.14.17)、[§2.2.14.18](math/dev.md#sec-2.2.14.18) |
+| Encoder pad 不变：反例与条件性证明（DEV） | [§2.2.14.22](math/dev.md#sec-2.2.14.22) |
 | 序列内 Gram、跨模态配对互协方差与不可反推性（DEV） | [§2.2.14.19](math/dev.md#sec-2.2.14.19) |
 | 持续训练“指南针”与更新响应记忆（DEV） | [§2.2.14.20](math/dev.md#sec-2.2.14.20) |
 | 交叉掩码与 PAC / 课程门控 | [§3.2](math/active.md#sec-3.2)、[§3.4.2](math/active.md#sec-3.4.2) |

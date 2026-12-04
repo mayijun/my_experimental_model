@@ -679,10 +679,11 @@ def sequence_between_spectral(decomp, kind="gauss", world=1):
     n = decomp["n"]
     if g < 2 or n < 2:
         return decomp["Cb"].sum() * 0.0
-    mean_len = float(n) / float(g)
-    C_scaled = decomp["Cb"] * mean_len
-    n_t = torch.tensor(float(n), device=C_scaled.device, dtype=torch.float32)
-    return spectral_from_moments(n_t, C_scaled, kind)
+    # Cb=Σ n_g(μ_g-μ)(μ_g-μ)^T；n=G 时 Σ_b=Cb/G。
+    # 等长 n_g=L 时 Cb/G=L·Cov(μ_g)，所以合理目标是 I：
+    # L·Cov(μ_g)=I ⇔ Cov(μ_g)=I/L。
+    n_t = torch.tensor(float(g), device=decomp["Cb"].device, dtype=torch.float32)
+    return spectral_from_moments(n_t, decomp["Cb"], kind)
 
 
 def covariance_rank_evidence(n, C):

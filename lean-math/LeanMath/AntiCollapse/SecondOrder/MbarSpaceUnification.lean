@@ -537,4 +537,247 @@ theorem rv_joint_eq_within_add_between (n : Fin R → ℕ) {d : ℕ}
 
 end DDP
 
+/-! ## 5. valid mask → 内容序号 q：左右 pad 的统一坐标
+
+`slot L α` 的每个位置是 `None`（pad）或 `Some token`（有效内容，包括 mask token）。
+`validPositions` 是有效物理下标的有限集合，`contentAt` 用 `orderEmbOfFin` 将其按
+物理位置递增枚举。因此第 `j` 个内容槽就是第 `j` 个有效 token，与它在左、右或中间
+的 pad 无关。
+
+本节只证明**索引与收集**的一致性，不证明 RoPE、key mask、SSM 或编码器的 pad
+不变性，也不涉及 packing 的跨序列身份。 -/
+
+section ContentPosition
+
+variable {α : Type*} [DecidableEq α] {L : ℕ}
+
+/-- 一个长度固定的文本槽位序列。 -/
+abbrev ContentSlots (L : ℕ) (α : Type*) := Fin L → Option α
+
+/-- 有效内容的物理位置集合。 -/
+def validPositions (x : ContentSlots L α) : Finset (Fin L) :=
+  Finset.univ.filter (fun l => (x l).isSome)
+
+theorem mem_validPositions (x : ContentSlots L α) (l : Fin L) :
+    l ∈ validPositions x ↔ (x l).isSome := by
+  simp [validPositions]
+
+/-- 有效 token 数，也就是 canonical 内容序列长度。 -/
+def contentCount (x : ContentSlots L α) : ℕ := (validPositions x).card
+
+/-- 第 `j` 个有效内容的物理下标。 -/
+noncomputable def contentIndex (x : ContentSlots L α) (j : Fin (contentCount x)) : Fin L :=
+  (validPositions x).orderEmbOfFin rfl j
+
+@[simp] theorem contentIndex_mem (x : ContentSlots L α) (j : Fin (contentCount x)) :
+    contentIndex x j ∈ validPositions x :=
+  Finset.orderEmbOfFin_mem _ _ j
+
+/-- 第 `j` 个有效 token；由 `contentIndex_mem` 保证该槽是 `Some`。 -/
+noncomputable def contentAt (x : ContentSlots L α) (j : Fin (contentCount x)) : α :=
+  Option.get (x (contentIndex x j))
+    ((mem_validPositions x (contentIndex x j)).mp (contentIndex_mem x j))
+
+theorem contentIndex_strictMono (x : ContentSlots L α) :
+    StrictMono (contentIndex x) :=
+  (Finset.orderEmbOfFin (validPositions x) rfl).strictMono
+
+theorem contentIndex_injective (x : ContentSlots L α) :
+    Function.Injective (contentIndex x) :=
+  (Finset.orderEmbOfFin (validPositions x) rfl).injective
+
+/-- 每个有效物理位置恰好是某个内容槽；pad 不在枚举像中。 -/
+theorem contentIndex_range (x : ContentSlots L α) :
+    Set.range (contentIndex x) = (validPositions x : Set (Fin L)) :=
+  Finset.range_orderEmbOfFin _ _
+
+/-- 全 pad / 空内容的计数为 0；此时不存在任何内容槽 `j : Fin 0`。 -/
+theorem contentCount_eq_zero_iff (x : ContentSlots L α) :
+    contentCount x = 0 ↔ ∀ l, x l = none := by
+  rw [contentCount, Finset.card_eq_zero]
+  constructor
+  · intro hempty l
+    have hl : l ∉ validPositions x := by rw [hempty]; simp
+    by_contra hne
+    exact hl ((mem_validPositions x l).mpr (Option.isSome_iff_ne_none.mpr hne))
+  · intro hnone
+    apply Finset.eq_empty_of_forall_notMem
+    intro l hl
+    have hsome := (mem_validPositions x l).mp hl
+    rw [hnone l] at hsome
+    simp at hsome
+
+/-- 内容序号 `q`：物理位置 `l` 之前（不含 `l`）的有效 token 数。
+实现上等价于 valid mask 的排他 cumsum。 -/
+noncomputable def contentQ (x : ContentSlots L α) (l : Fin L) : ℕ :=
+  ((validPositions x).filter (fun k => k < l)).card
+
+/-- **Q1（q 与保序枚举一致）**：若 `l = contentIndex x j`，则 `contentQ x l = j.val`。
+这是 `cumsum → scatter` 写入槽 `j` 的核心等式。 -/
+theorem contentQ_contentIndex (x : ContentSlots L α) (j : Fin (contentCount x)) :
+    contentQ x (contentIndex x j) = j.val := by
+  let s := validPositions x
+  let e := contentIndex x
+  have hq : contentQ x (e j) = (s.filter (fun k => k < e j)).card := by
+    rfl
+  have himage : s.filter (fun k => k < e j) = Finset.image e (Finset.Iio j) := by
+    ext k
+    constructor
+    · intro hk
+      have hks : k ∈ s := (Finset.mem_filter.mp hk).1
+      have hlt : k < e j := (Finset.mem_filter.mp hk).2
+      have hkr : k ∈ Set.range e := by
+        have hr := contentIndex_range x
+        exact (hr ▸ hks)
+      rcases hkr with ⟨i, rfl⟩
+      have hij : i < j := (contentIndex_strictMono x).lt_iff_lt.mp hlt
+      exact Finset.mem_image.mpr ⟨i, Finset.mem_Iio.mpr hij, rfl⟩
+    · intro hk
+      rcases Finset.mem_image.mp hk with ⟨i, hi, rfl⟩
+      have hij : i < j := Finset.mem_Iio.mp hi
+      exact Finset.mem_filter.mpr
+        ⟨Finset.orderEmbOfFin_mem s rfl i, contentIndex_strictMono x hij⟩
+  rw [hq, himage, Finset.card_image_of_injective _ (contentIndex_injective x),
+    Fin.card_Iio]
+
+/-- 右 pad：前 `n` 个位置是内容，其余是 `None`。 -/
+def rightPadded {n : ℕ} (c : Fin n → α) (j : Fin (n + p)) : Option α :=
+  if h : j.val < n then some (c ⟨j.val, h⟩) else none
+
+/-- 左 pad：前 `p` 个位置为空，之后依次是内容。 -/
+def leftPadded {n : ℕ} (c : Fin n → α) (j : Fin (n + p)) : Option α :=
+  if h : p ≤ j.val then some (c ⟨j.val - p, by omega⟩) else none
+
+theorem rightPadded_validPositions {n p : ℕ} (c : Fin n → α) :
+    validPositions (rightPadded c) = Finset.univ.filter (fun l : Fin (n + p) => l.val < n) := by
+  ext l
+  simp [validPositions, rightPadded]
+
+/-- 左 pad 内容槽的物理位置 `p+i`，输出长度统一为 `n+p`。 -/
+def leftShift (p n : ℕ) (i : Fin n) : Fin (n + p) :=
+  ⟨p + i.val, by omega⟩
+
+theorem leftShift_injective (p n : ℕ) : Function.Injective (leftShift p n) := by
+  intro i j h
+  apply Fin.ext
+  have hv := Fin.ext_iff.mp h
+  dsimp [leftShift] at hv
+  exact Nat.add_left_cancel hv
+
+theorem leftShift_strictMono (p n : ℕ) : StrictMono (leftShift p n) := by
+  intro i j hij
+  exact Nat.add_lt_add_left hij p
+
+theorem leftPadded_validPositions {n p : ℕ} (c : Fin n → α) :
+    validPositions (leftPadded c) = Finset.univ.filter (fun l : Fin (n + p) => p ≤ l.val) := by
+  ext l
+  simp [validPositions, leftPadded]
+
+theorem rightPadded_contentCount {n p : ℕ} (c : Fin n → α) :
+    contentCount (rightPadded c (p := p)) = n := by
+  unfold contentCount
+  rw [rightPadded_validPositions]
+  have h : (Finset.univ.filter (fun l : Fin (n + p) => l.val < n))
+      = Finset.image (Fin.castAdd p) Finset.univ := by
+    ext l
+    constructor
+    · intro hl
+      have hlt : l.val < n := (Finset.mem_filter.mp hl).2
+      exact Finset.mem_image.mpr ⟨⟨l.val, hlt⟩, Finset.mem_univ _, Fin.ext rfl⟩
+    · intro hl
+      rcases Finset.mem_image.mp hl with ⟨i, _, rfl⟩
+      exact Finset.mem_filter.mpr ⟨Finset.mem_univ _, i.2⟩
+  rw [h]
+  have hinj : Function.Injective (Fin.castAdd p : Fin n → Fin (n + p)) :=
+    Fin.castAdd_injective n p
+  rw [Finset.card_image_of_injective _ hinj, Finset.card_univ, Fintype.card_fin]
+
+theorem leftPadded_contentCount {n p : ℕ} (c : Fin n → α) :
+    contentCount (leftPadded c (p := p)) = n := by
+  unfold contentCount
+  rw [leftPadded_validPositions]
+  have h : (Finset.univ.filter (fun l : Fin (n + p) => p ≤ l.val))
+      = Finset.image (leftShift p n) Finset.univ := by
+    ext l
+    constructor
+    · intro hl
+      have hle : p ≤ l.val := (Finset.mem_filter.mp hl).2
+      have hlt : l.val - p < n := by
+        have hlL : l.val < n + p := l.2
+        omega
+      refine Finset.mem_image.mpr ⟨⟨l.val - p, hlt⟩, Finset.mem_univ _, ?_⟩
+      apply Fin.ext
+      simp [leftShift, hle]
+    · intro hl
+      rcases Finset.mem_image.mp hl with ⟨i, _, rfl⟩
+      exact Finset.mem_filter.mpr ⟨Finset.mem_univ _, Nat.le_add_right _ _⟩
+  rw [h]
+  rw [Finset.card_image_of_injective _ (leftShift_injective p n), Finset.card_univ,
+    Fintype.card_fin]
+
+/-- **Q2R（右 pad 的物理下标就是内容序号）**。 -/
+theorem rightPadded_contentIndex {n p : ℕ} (c : Fin n → α) (j : Fin n) :
+    contentIndex (rightPadded c (p := p))
+      (Fin.cast (rightPadded_contentCount c).symm j) = Fin.castAdd p j := by
+  have hmem : ∀ i : Fin n, Fin.castAdd p i ∈ validPositions (rightPadded c (p := p)) := by
+    intro i
+    rw [mem_validPositions]
+    simp [rightPadded, i.isLt]
+  have hfun := Finset.orderEmbOfFin_unique
+    (s := validPositions (rightPadded c (p := p))) (rightPadded_contentCount c)
+    hmem (Fin.strictMono_castAdd p)
+  exact (congrFun (by simpa [contentIndex, Function.comp_def] using hfun) j).symm
+
+/-- **Q2L（左 pad 的第 j 个内容位于 p+j）**。 -/
+theorem leftPadded_contentIndex {n p : ℕ} (c : Fin n → α) (j : Fin n) :
+    contentIndex (leftPadded c (p := p))
+      (Fin.cast (leftPadded_contentCount c).symm j) = leftShift p n j := by
+  have hmem : ∀ i : Fin n, leftShift p n i ∈ validPositions (leftPadded c (p := p)) := by
+    intro i
+    rw [mem_validPositions]
+    simp [leftPadded, leftShift]
+  have hfun := Finset.orderEmbOfFin_unique
+    (s := validPositions (leftPadded c (p := p))) (leftPadded_contentCount c)
+    hmem (leftShift_strictMono p n)
+  exact (congrFun (by simpa [contentIndex, Function.comp_def] using hfun) j).symm
+
+/-- **Q3R**：右 pad 第 j 个 canonical 内容恰为 `c j`。 -/
+theorem rightPadded_contentAt {n p : ℕ} (c : Fin n → α) (j : Fin n) :
+    contentAt (rightPadded c (p := p)) (Fin.cast (rightPadded_contentCount c).symm j) = c j := by
+  unfold contentAt
+  simp only [rightPadded_contentIndex, rightPadded, Fin.castAdd, Fin.castLE]
+  split_ifs with hj
+  · simp only [Option.get_some]
+  · exact (hj j.isLt).elim
+
+/-- **Q3L**：左 pad 第 j 个 canonical 内容也恰为 `c j`。 -/
+theorem leftPadded_contentAt {n p : ℕ} (c : Fin n → α) (j : Fin n) :
+    contentAt (leftPadded c (p := p)) (Fin.cast (leftPadded_contentCount c).symm j) = c j := by
+  unfold contentAt
+  simp only [leftPadded_contentIndex, leftPadded, leftShift]
+  split_ifs with hj
+  · simp only [Option.get_some]
+    congr 1
+    apply Fin.ext
+    simp
+  · exact (hj (Nat.le_add_right p j.val)).elim
+
+/-- **Q3（左右 pad 的 canonical 内容相同）**：相同原始内容 `c` 的两种布局，
+在共同的内容序号 `j : Fin n` 下逐槽相等。这里用计数等式把 `j` 迁入各自的 `Fin n`。 -/
+theorem left_right_padded_contentAt_eq {n p : ℕ} (c : Fin n → α) (j : Fin n) :
+    contentAt (rightPadded c (p := p)) (Fin.cast (rightPadded_contentCount c).symm j)
+      = contentAt (leftPadded c (p := p)) (Fin.cast (leftPadded_contentCount c).symm j) := by
+  rw [rightPadded_contentAt, leftPadded_contentAt]
+
+/-- **Q4（packing 中 q 不是全局序列身份）**：两个不同 sequence id 的第 0 个内容
+具有相同的 `q=0`，但 `(sequence_id,q)` 不同。因此 per-sequence 状态必须保留
+sequence id；若统计目标是跨序列共享的“相对位置桶”，则应明确按 `q` 合并，
+不能把这两种键混用。 -/
+theorem packing_q_needs_sequence_id :
+    (0 : Fin 2) ≠ 1 ∧ (0 : Fin 1) = 0 ∧
+      ((0 : Fin 2), (0 : Fin 1)) ≠ ((1 : Fin 2), (0 : Fin 1)) := by
+  decide
+
+end ContentPosition
+
 end MbarSpaceUnification

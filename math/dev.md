@@ -1494,6 +1494,25 @@ Lean `withinPositionGram_batch_one_zero` 证明了 \(b=1\) 的情形。此时它
 
 **6. 推荐的验证顺序与停止条件。** 先在不改变训练目标的前提下，对同一批前向同时记录全局与位置内诊断，确认“全局健康但位置内持续为零”是否真实存在，以及它是否比现有 `token_ipr`、pooled/readout 指标更早预测后续塌缩。随后才考虑把位置内谱作为**并行补充项**，而不是直接替换全局谱，因为位置均值也可能携带合法的位置/模态信息。
 
+**7. valid mask → 内容序号 \(q\)：左右 pad 的统一坐标（Q1–Q4 已 Lean 验证）。** 当前训练数据为右 pad，但推理、外部 tokenizer 和未来 packing 可能采用不同布局，因此不能把物理下标 \(l\) 直接当成语义位置。对每个有效 token 定义
+
+\[
+q_{b,l}=\sum_{k<l}v_{b,k},
+\qquad v_{b,l}=\mathbf 1[\mathrm{ids}_{b,l}\ne\mathrm{pad\_id}],
+\]
+
+即物理位置之前（不含自身）的有效 token 数。`mask_id` 仍是有效内容；全 pad 行不产生内容槽。
+
+Lean `ContentSlots` 用 `Option α` 表示槽位，`validPositions` 收集有效物理位置，`contentIndex` 用 `orderEmbOfFin` 按位置递增枚举。已证明：
+
+- **Q1（`contentQ_contentIndex`）**：若 \(l=\mathrm{contentIndex}(x,j)\)，则 \(q(x,l)=j\)。因此排他 cumsum 的输出就是 canonical 内容槽编号，可直接用于 `scatter_add`，不会错位或重复覆盖。
+- **Q2R/Q2L**：相同内容 \(c:\mathrm{Fin}\,n\to\alpha\)、任意 pad 数 \(p\) 下，右 pad 的第 \(j\) 个内容物理位置是 \(j\)，左 pad 是 \(p+j\)；两种布局的有效计数都为 \(n\)。
+- **Q3（`left_right_padded_contentAt_eq`）**：两种布局在共同内容序号 \(j\) 下的 canonical token 都等于 \(c_j\)。这是“先按 \(q\) 收集，再计算 \(\mu_q,W_q\)”的索引正确性依据；它对左、右、混合 pad 都使用同一保序枚举模型，不依赖只在一端补 pad 的假设。
+- **空内容（`contentCount_eq_zero_iff`）**：有效计数为 0 当且仅当所有槽为 `None`；此时不存在 `Fin 0` 内容槽，实现必须走零计数旁路。
+- **Q4（`packing_q_needs_sequence_id`）**：不同序列可以有相同 \(q=0\)，所以 packing 后不能把 \(q\) 单独当作跨序列身份。per-sequence 状态需用 `(sequence_id,q)`；若目标是跨序列共享的“相对位置桶”，则应明确只按 \(q\) 合并。
+
+这些定理只覆盖**索引、计数与 canonical 收集**，不直接证明编码器表示的 pad 不变性。当前文本编码器仍使用绝对 `pos_embed`，主干没有 key padding mask，SSM 还会传递 pad 前缀状态；因此同一内容在左右 pad 下即使 canonical token 相同，其 \(Z\) 仍可能不同。RoPE 可提供内容相对位置编码，但不能替代 key mask 与 SSM 边界策略，也不自动解决 packing 的序列隔离。满足显式条件后的有效内容 \(Z\) 与池化不变性见 [§2.2.14.22](dev.md#sec-2.2.14.22)。
+
 实施前仍需要：把 valid mask 转成每个位置的 \(n_l\) 与紧凑序列；\(B=1,g=1\) 零梯度旁路；\(B=1,g=4\) 的梯度有限性和数值测试；按选定口径实现 DDP all-gather（V6 只给代数恒等式，不验证通信/梯度代码）；三档显存/通信核算；长程 A/B。若位置内指标与现有指标高度重复、不能提前预警，或剔除位置均值后损害位置/语义信息，则应停止该方向并记录为 DEV 否定结果，而不是为“统一”强行增加每层 M̄。
 
 
@@ -1717,6 +1736,57 @@ G,N,t_{\mathrm{last}},v_\theta,\mathrm{valid}\}.
 | 旧梯度/全量样本记忆 | 参数梯度 EMA、token 队列或 replay 样本 | 可能提供低方差方向或旧分布回放 | 陈旧梯度与当前参数不一致；显存/隐私/分布漂移；容易把长期平均置于当前塌缩之上 |
 
 建议顺序：先补齐 M3/M4 与任何新增分量的 valid/schema；再实现**只读的多目标响应账本 + 小型固定探针**，保持默认损失不变；随后检验响应与后续 held-out 改善的相关性；最后才决定是否启用有界控制或选择性 replay。若响应不能比现有 loss、grad norm、drift 和 M̄ 指标更早预警，或其控制收益不覆盖额外前向与调参成本，则应停止“指南针反馈”，只保留通用诊断。
+
+
+<a id="sec-2.2.14.22"></a>
+#### 2.2.14.22 Encoder Z 的 pad 不变性：当前反例与条件性逐层证明（候选，未实施）
+
+> **状态（2026-12-04）**：用户要求补充“encoder Z 对 pad 不变”的证明。核对当前 [TextEncoder](file:///home/simon-ma/JEPA/model/encoder.py#L576-L597) 后确认：**当前实现不满足无条件 pad 不变**，不能把目标写成现有性质。新文件 [`Encoder/EncoderPaddingInvariance.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/Encoder/EncoderPaddingInvariance.lean) 已通过 Lean：N1 给出当前绝对位置路径的反例；E1/E1S/E2/E3/E4/E5 证明显式前提下的有效内容表示与池化不变。**RoPE、key mask、SSM skip 和 canonical 输入尚未实现，本节不是当前架构契约。**
+
+**1. 比较口径。** pad 不变只能定义为：对相同内容序列 \(c=(c_0,\dots,c_{n-1})\) 的两种 pad 布局，在共同的内容序号 \(j\) 上，
+
+\[
+Z^{\mathrm{right}}_{j}=Z^{\mathrm{left}}_{j},
+\qquad
+P^{\mathrm{right}}=P^{\mathrm{left}},
+\]
+
+其中 \(Z_j\) 是第 \(j\) 个**有效内容槽**，\(P\) 是 pad-aware pooled 读出。pad 物理槽没有共同的内容语义，不要求它们的 \(Z_l\) 相等；不同总长度的物理位置集合也不能逐坐标比较。全 pad 是特殊空序列，应由池化的零计数分支定义，不能声称存在内容不变量。
+
+**2. N1：当前绝对位置编码使不变性为假。** 当前输入为 \(x_l=\mathrm{embed}(\mathrm{id}_l)+p_l^{\mathrm{abs}}\)，其中 \(p_l^{\mathrm{abs}}\) 只依赖物理下标。取长度 2、内容 \(c=0\)、嵌入恒等、\(p_0=0,p_1=1\)：
+
+- 右 pad `[c,pad]` 的内容在 \(l=0\)，输入位置值为 0；
+- 左 pad `[pad,c]` 的内容在 \(l=1\)，输入位置值为 1。
+
+Lean `absolute_position_not_padding_invariant` 直接证明二者不等。即使去掉位置编码，无 key mask 的注意力仍让内容注意 pad key/value，SSM 也会把 pad 输入和状态传入后续位置；这些路径同样不能默认满足不变性。因此“只改 M̄ 的 \(q\) 分组”不会改变 \(Z\)，也不会修复该反例。
+
+**3. 条件性定理的算子契约。** 先把两种布局经 §2.2.14.18-Q3 的 canonical 收集变成同一内容函数 \(x,y:\mathrm{Fin}\,n\to V\)，并令所有有效位 `valid=true`。一个 `ContentSafeOp` 满足：若两组有效位相同且所有有效槽输入逐点相同，则对任意有效槽 \(j\)，
+
+\[
+\mathrm{run}(x,v_x,j)=\mathrm{run}(y,v_y,j).
+\]
+
+该契约只约束有效槽，不要求 pad 槽本身相等。以下实现可满足它，但必须逐个核验：
+
+- **嵌入、MLP、输出 head、逐点归一化/残差**：只作用当前槽，天然满足；
+- **内容位置编码 / RoPE**：坐标必须是 \(q\)，同一 \(q\) 的旋转或加性偏置相同。RoPE 在 Q/K 内作用时，也由注意力算子的这一前提承担；不能继续使用物理绝对位置；
+- **注意力**：key/value mask 必须排除 pad，且查询只来自有效内容；softmax 的有效集合和权重只能由共同内容决定。仅在 pool 阶段使用 `pad_mask` 不够；
+- **SSM**：pad 位必须跳过并保持扫描状态，或在每条序列边界重置；只把 pad 输入置零并不够，因为已有状态仍会传播；
+- **packing**：还需要 sequence boundary / sequence id，不能让一条序列注意或扫描到另一条。
+
+Lean `pointwiseContentSafe`、`identityContentSafe` 和 `compContentSafe` 给出逐点层与复合构造；`fold_contentSafe` 证明任意有限个内容安全层顺序复合后，所有有效槽仍一致。`scanSkipPad_filter_invalid` 另证：若扫描步在无效项上保持状态且不输出，则过滤无效项不改变有效输出序列。
+
+**4. E3–E5：左右 pad 的直接结论。** `canonicalEmbed` 将 Q3 的 `contentAt`、嵌入和内容位置变换组合起来；`left_right_canonicalEmbed_eq` 证明左右 pad 的规范输入相同。随后：
+
+- **E4 `left_right_encoder_z_eq`**：同一内容、同一 `positionEncode`、同一串 `ContentSafeOp` 下，左右 pad 的第 \(j\) 个有效 Encoder 输出相同；
+- **E5 `left_right_pooled_eq`**：再接满足 `ContentSafePool` 的读出后，pooled 表示相同；
+- **E2 `maskedMean_content_invariant`**：有效位集合相同且有效槽状态相同时，masked mean 相同；计数为 0 时两边都返回零向量。注意力池化需单独满足 `ContentSafePool`，现有 `AttnPool` 的 pad query/key mask 还需与 canonical 坐标和全 pad 行为一起核验。
+
+**5. 从条件定理到真实实现的门禁。** 若采用“编码前 right-compaction”，可保证同一内容的左右 pad id 序列一致，从而消除绝对位置差异；但 suffix pad 对注意力/SSM 的影响仍需 mask/边界处理。若直接在原物理布局上使用 q/RoPE，则必须同时实现 key mask 与 SSM skip/reset，并统一干净、masked、target、anchor、推理和评测入口。
+
+验收至少应包含：同一内容的左/右/混合 pad 在有效位置的 \(Z\) 逐点一致；pooled/readout 一致；全 pad 不产生 NaN 且按约定旁路；mask token 不被误判为 pad；packing 不跨序列泄漏；DDP 与 target/EMA 使用同一有效位协议。旧 checkpoint 的绝对 `pos_embed` 与 RoPE 不等价，切换属于模型结构变更，需要独立训练/验证，不能称为无损兼容。
+
+**边界：**上述定理是有限序列的组合代数与列表扫描结论，不证明 SDPA/FlashAttention、mamba kernel、`associative_scan` 或 DDP 代码已经满足契约，也不证明训练收敛、语义质量或 pad 数变化时所有下游重建 logits 不变。解码器、JEPA 预测器和跨模态 token 网格若仍读取物理位置，也需单独审计。
 
 
 <a id="math-L2579"></a>

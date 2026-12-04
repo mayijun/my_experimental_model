@@ -48,7 +48,7 @@
 | `BatchRobustRefactor.lean` / `SharedMemoryMasking.lean` | §2.2.14.15–.16：小 batch 重构的实例化；共享私有+跨模态矩的 S1/S2，其中 S2 给出“合并矩掩盖单侧塌缩”的否定反例 |
 | `FiniteSampleGeometry.lean` | §2.2.14.21：中心化秩 ≤n−1 与 `C=I_d` 的必要条件；n=2 时 `m4=m2²`、`m2=1⇒m4=1`；score 噪声尺度代数；变长 token 离差分解；显式特征值支撑上的秩自适应下界/零集必要条件。**未覆盖** n=3,4 一般峰度上界、高斯期望、PSD 矩阵到特征值支撑的完整转换 |
 | `CalibrationRefresh.lean` | §2.2.14 Calib-R：**同一表示映射下** Chan 合并等于全量直接 Gram；旧样本仅经聚合量中介；“当前常数块降低合并方差、健康缓存块掩盖”的限定标量 witness。跨编码器历史不满足同映射前提，部分刷新不等于当前全集精确重编码 |
-| `MbarSpaceUnification.lean` | §2.2.14.17–.18（DEV 候选）：gauss 谱 = 对角 gauss + 总体口径非对角 cov 的逐点恒等式；var/escape 不可与 gauss 逐项等价替代；M̄ 历史均值组间项的聚合路径反例；全局 token Gram = 位置内 Gram + 位置均值项；`B=1` 位置内 Gram 恒零；变 `n_l`/空块的逐位置 Chan、token 加权与位置等权合并；总 `W` 不足以恢复位置等权的反例；DDP 多 rank 组间项。不证明训练动力学、真实 pad/DDP 代码或层级收益 |
+| `MbarSpaceUnification.lean` | §2.2.14.17–.18（DEV 候选）：gauss 谱 = 对角 gauss + 总体口径非对角 cov 的逐点恒等式；var/escape 不可与 gauss 逐项等价替代；M̄ 历史均值组间项的聚合路径反例；全局 token Gram = 位置内 Gram + 位置均值项；`B=1` 位置内 Gram 恒零；变 `n_l`/空块的逐位置 Chan、token 加权与位置等权合并；总 `W` 不足以恢复位置等权的反例；DDP 多 rank 组间项；`q` 与保序枚举、左右 pad canonical 收集及 packing 身份边界。不证明训练动力学、编码器 pad 不变性、真实 pad/DDP 代码或层级收益 |
 
 ### `LeanMath/AntiCollapse/Spectral/` — 谱势族推广（§2.2.10 / §2.2.11）
 
@@ -89,6 +89,7 @@
 | `LeanMath/Encoder/ModalityAlignment.lean` | §2.11（实现已移除，证明归档）：方向 A 可逆仿射标定、B 健康调制、C per-modality λ 的有限代数核心；“共享 λ 一般不可行”只有具体 witness，不证明 genericity；A3 的 Lean 界不含 math.md 中额外的 $\sqrt H$ 因子 |
 | `LeanMath/Encoder/InferenceCompress.lean` | §2.6.1（实现已移除，证明归档）：训练–推理开关在决策空间投影下的 KKT 不变性，以及有损推理 keep 对批内统计依赖的 witness；恒等推理的 batch 不变性 |
 | `LeanMath/Encoder/SharedPrivateSplit.lean` | §2.12：理想精确恢复 S、等权联合 MSE 下，分解的联合误差为 0，严格小于全共享 $v_S$ 与全混合 LMMSE 残差；另证私有混入增加跨模态残差。不是一般最优编码器定理 |
+| `LeanMath/Encoder/EncoderPaddingInvariance.lean` | §2.2.14.22（DEV 候选）：N1 反例说明当前绝对物理位置路径不具有左右 pad 不变性；`ContentSafeOp` 层链复合、SSM 无效项 skip、masked mean、canonical 嵌入/内容位置及左右 pad 的有效 \(Z\)/pooled 条件性不变。**不证明现有 SDPA/RoPE/SSM/DDP 已满足契约** |
 | `LeanMath/Encoder/BackboneArchitecture.lean` | §2.13：$L^2d$ 与 $Ld^2$ 的交叉/preset 代数、固定线性映射不能实现指定内容交换、局部层 reach 复合与深度下界；完整主干成本、attention 唯一性和深度经验最优未证 |
 
 ### `LeanMath/Reasoning/` — 阶段二·对齐与推理 / 算子谱系（§3.4 / §3.7 / §3.9–§3.16）
@@ -721,8 +722,27 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | V4：位置等权精确合并 | `vnl_equalWeighted_merge_exact` | 必须先更新每个 `W_l,n_l`，再按 `n_l≥2` 的活动位置重新归一化 |
 | V5：逐位置 `n_l` + 总 W 不足以恢复位置等权 | `vnl_aggregates_insufficient_for_equalWeight` | 相同 `n=(2,3)`、相同 `ΣW=5`，不同逐位置 W 给出 1 与 7/6；需 `O(Ld²)` 逐位置矩阵或等价状态 |
 | V6：DDP 多 rank 全局组间项 | `rv_joint_eq_within_add_between` | 各 rank `n_r` 可不同/为 0；不验证 all-gather 通信、detach 或梯度代码 |
+| Q1：`q` 等于有效位置的保序枚举下标 | `contentQ_contentIndex` | 排他 cumsum → canonical 槽号；不验证具体 GPU kernel |
+| Q2/Q3：左右 pad 计数、物理位置和 canonical 内容一致 | `rightPadded_contentCount` / `leftPadded_contentCount` / `rightPadded_contentIndex` / `leftPadded_contentIndex` / `left_right_padded_contentAt_eq` | 只保证索引与收集一致，不保证编码器 `Z` 对 pad 不变 |
+| 全 pad / 空内容无内容槽 | `contentCount_eq_zero_iff` | 实现需走零计数旁路 |
+| Q4：packing 不能只用 `q` 作全局序列身份 | `packing_q_needs_sequence_id` | per-sequence 用 `(sequence_id,q)`；跨序列相对位置桶需另行明确 |
 
 完整设计、秩上界、真实 pad/DDP 接入待办和逐层显存估算见 [DEV §2.2.14.17](../math/dev.md#sec-2.2.14.17) 与 [§2.2.14.18](../math/dev.md#sec-2.2.14.18)。[§2.2.14.19](../math/dev.md#sec-2.2.14.19) 的任意序列组分解/矩形互协方差合并仅引用上述双线性核作为代数依据，尚无独立 Lean 封装；[§2.2.14.20](../math/dev.md#sec-2.2.14.20) 的更新响应框架没有动力学或收益定理。二者均未修改模型或训练代码。
+
+### 35. Encoder Z 的 pad 不变：当前反例与条件性证明（§2.2.14.22）
+
+`Encoder/EncoderPaddingInvariance.lean` 不把“pad 不变”强加给当前模型，而是区分：
+
+| 断言 | 定理 | 边界 |
+|------|------|------|
+| 当前绝对物理位置编码可使同一内容在左右 pad 下得到不同表示 | `absolute_position_not_padding_invariant` | 长度 2、内容 0、位置向量 `(0,1)` 的有限反例；不是完整主干唯一反例 |
+| 内容安全层的有限复合保持有效槽一致 | `compContentSafe` / `fold_contentSafe` | 每层必须满足 `ContentSafeOp`；不自动证明注意力/SSM 实现安全 |
+| SSM 无效项跳过且保持状态时，过滤无效项不改变有效扫描输出 | `scanSkipPad_filter_invalid` | “置零但仍更新状态”不满足前提 |
+| masked mean 只依赖有效内容；全 pad 走零计数分支 | `maskedMean_content_invariant` | 注意力池化另需 `ContentSafePool` |
+| 左右 pad 的 canonical 嵌入与内容位置一致 | `left_right_canonicalEmbed_eq` | 复用 Q3；不保证原物理布局或编码器已完成 canonical 化 |
+| 条件性有效 Encoder \(Z\) 与 pooled 不变 | `left_right_encoder_z_eq` / `left_right_pooled_eq` | 同一内容、同一位置函数、同一安全层链/池化；不覆盖 pad 槽、下游 logits、训练收益或 kernel 实现 |
+
+完整实现门禁见 [DEV §2.2.14.22](../math/dev.md#sec-2.2.14.22)。未修改模型或训练代码。
 
 ## 数值校验结果
 

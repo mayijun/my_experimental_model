@@ -23,6 +23,7 @@ from training.losses import (
     covariance_rank_diagnostics,
     token_ipr_evidence,
     token_within_between,
+    sequence_between_spectral,
     uniformity_evidence,
     uniformity_loss,
 )
@@ -491,6 +492,22 @@ class MaskAndHealthTests(unittest.TestCase):
         same = token_within_between(repeated)
         self.assertLess(same["Cb"].abs().max().item(), 1e-6)
         self.assertGreater(same["Cw"].abs().sum().item(), 0.0)
+
+        # 等长、每序列内部各维方差 1，且序列均值协方差为 I/L 时，
+        # L·Cov(mean)=I，between 谱损失应为 0。
+        g, length, dim = 9, 4, 3
+        base = torch.randn(g, length, dim)
+        initial = token_within_between(base)
+        means = initial["means"].detach().clone()
+        means -= means.mean(dim=0, keepdim=True)
+        cov = means.t() @ means / g
+        eigvals, eigvecs = torch.linalg.eigh(cov)
+        means = means @ (eigvecs @ torch.diag(eigvals.clamp_min(1e-6).rsqrt()) @ eigvecs.t())
+        means = means / length ** 0.5  # L·Cov(actual sequence mean)=I
+        # 只替换序列均值，组内残差保持为 initial 的中心化 token。
+        tokens = base - initial["means"].unsqueeze(1) + means.unsqueeze(1)
+        between = sequence_between_spectral(token_within_between(tokens), "gauss")
+        self.assertLess(between.item(), 1e-5)
 
 
 if __name__ == "__main__":
