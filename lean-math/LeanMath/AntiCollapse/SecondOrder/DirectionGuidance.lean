@@ -12,11 +12,13 @@ open scoped Topology
 （AGENTS.md「先数学推导 + Lean 验证，否定即停止」）。全部为纯线性代数 / 级数 /
 连续性论证，无测度论、无 sorry / 无新增公理：
 
-  - **Direction-D**（§2.2.14.9）：小 batch 反塌缩梯度的「盲区方向」与累积记忆的恢复。
-    *修正记录*：原初表述「满秩 C ⇒ (C−I) 满秩」经核查为假（反例 C=diag(2,1,…,1)：
-    C 满秩、C≠I，但 C−I 秩 1）。本文件把命题修正为可证且有意义的版本：小 batch 时
-    梯度被限制在当前 batch 样本张成的真子空间内（盲区方向存在）；累积协方差满秩时
-    任一「方差未达标」方向都获得非零梯度作用。这才是「记忆指引学习方向」的代数实质。
+  - **Direction-D**（§2.2.14.9）：样本张成子空间、Gram 像空间与矩阵 C−I 的代数性质。
+    *修正记录 1*：「满秩 C ⇒ (C−I) 满秩」为假（反例 C=diag(2,1,…,1)：
+    C 满秩、C≠I，但 C−I 秩 1）。
+    *修正记录 2（2026-12-04）*：`directionD_offtarget_direction_has_gradient` 只证明
+    `uᵀCu≠1 ⇒ (C−I)u≠0`，不证明 ∂L/∂X 或 ∂L/∂θ 非零。对合并均值 μ 的 gauss
+    谱损失，当前块第 i 行梯度正比于 `(xᵢ−μ)ᵀ(C/n−I)`；当前 xᵢ=μ 时直接梯度为 0，
+    即使 C 有未达标方向。历史 C 可改变梯度权重，不能保证当前梯度非零或满秩。
   - **Forget-F**（§2.2.14.10）：EMA 有效窗 = 1/α 有界（不被海量数据淹没）；精确 Welford
     新样本权重 1/(n+1) → 0（塑性丧失），故 EMA 遗忘是增量塑性的必要条件。
   - **Adapt-M5**（§2.2.14.11）：sigmoid 自适应门控有正下界 λ_min > 0 ⇒ M5 逐点成立
@@ -174,14 +176,13 @@ theorem adaptM5_gating_preserves_escape_direction
     (adaptGate lamMin lamMax β γ deficit delta)
     (adaptGate_pos lamMin lamMax β γ deficit delta hlo hhi) hlt hle
 
-/-! ## Direction-D：小 batch 梯度盲区 vs 累积记忆恢复（修正版）
+/-! ## Direction-D：样本张成限制与矩阵算子非零性（两次收紧）
 
-  ⚠ 修正记录：math.md 初稿曾写「满秩 C ⇒ (C−I) 满秩」，该命题为假
+  ⚠ 修正记录 1：「满秩 C ⇒ (C−I) 满秩」为假
   （反例 C = diag(2,1,…,1)：C 满秩、C≠I，但 rank(C−I)=1）。
-  本文件以可证的正确命题取代：
-    小 batch 时反塌缩候选梯度 `(C−I)(zᵢ−μ)` 被限制在「当前 batch 中心化样本张成的
-    真子空间」内，该子空间的正交补 = 零方差方向（盲区）；当样本数 n < d 时盲区非零。
-    累积记忆使协方差满秩 ⇒ 任一「方差未达标」方向都获得非零梯度作用（D7）。 -/
+  修正记录 2：D7 只表示 `(C−I)u` 这个矩阵向量积非零，不是真实 X/θ 梯度非零。
+  D2–D4 描述当前 Gram 及其与向量的乘积属于当前中心化样本张成的子空间；n<d 时
+  该子空间有非零正交补。它们不是任意批统计损失或编码器参数梯度的普遍零化定理。 -/
 
 open Matrix
 
@@ -315,11 +316,11 @@ theorem directionD_small_batch_has_blind_directions {n d : ℕ} (z : Fin n → (
     dot_ortho_iff_span.mpr hv_ortho_all
   exact ⟨v, hv0, hall⟩
 
-/-- **D7（累积记忆恢复：任一未达标方向获得梯度作用）**：与协方差矩阵 `C` 沿单位方向 `u`
-    的方差 `dot u (C u) ≠ 1`（未达标），则梯度方向 `(C−I)u` 非零——损失对该方向有非零推动。
-    纯代数（无需对称）：逆否 `(C−I)u = 0 ⟹ C u = u ⟹ dot u (C u) = dot u u = 1`。
-    对比 D6：小 batch 时 `C` 来自秩亏的 `G/n`，存在盲区方向 `u` 本应推动但梯度被限制在
-    `S ⊥ u` 而无法推动；累积 `C` 满秩时 D7 保证所有未达标方向都能被推动。 -/
+/-- **D7（仅矩阵算子非零；不是 X/θ 梯度非零）**：若 `dot u (C u) ≠ 1`，则 `(C−I)u ≠ 0`。
+    证明只需逆否：`(C−I)u=0 ⇒ C u=u ⇒ dot u (C u)=dot u u=1`。
+    对真实谱损失，当前样本梯度还含有当前行相对合并均值的残差与编码器 Jacobian；
+    即使 `C` 有未达标方向，当前 `xᵢ=μ` 时 `∂L/∂xᵢ=0`。因此本定理不能解释为
+    “累积记忆使每个方向获得当前样本或参数梯度”。 -/
 theorem directionD_offtarget_direction_has_gradient {d : ℕ} (C : Matrix (Fin d) (Fin d) ℝ)
     (u : Fin d → ℝ) (hunit : dot u u = 1) (hoff : dot u (Matrix.mulVec C u) ≠ 1) :
     Matrix.mulVec C u - u ≠ 0 := by

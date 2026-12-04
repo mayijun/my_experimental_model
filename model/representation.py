@@ -47,8 +47,14 @@ class CrossMaskPredictor(nn.Module):
 
 
 def _ema_params(online, target, decay):
-    """对两个同构模块逐参数 EMA：target ← μ·target + (1−μ)·online。"""
+    """对两个同构模块逐参数 EMA：target ← μ·target + (1−μ)·online。
+
+    在线冻结参数（如共享的 SigLIP 视觉塔）不是学生，不参与 EMA；其 target 可能
+    与 online 是同一对象，若不跳过会每步被 μ 缩小。可训练投影层不在此列。
+    """
     for o, t in zip(online.parameters(), target.parameters()):
+        if not o.requires_grad:
+            continue
         t.mul_(decay).add_(o, alpha=1.0 - decay)
 
 
@@ -70,6 +76,8 @@ def _ema_thin_params(online, target, decay):
         o = online_params.get(nt)
         if o is None:
             raise RuntimeError(f"EMA 薄接口参数 {nt} 在在线编码器中不存在")
+        if not o.requires_grad:
+            continue
         t.mul_(decay).add_(o, alpha=1.0 - decay)
 
 

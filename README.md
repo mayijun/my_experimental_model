@@ -112,7 +112,7 @@ lean-math/       math.md 核心命题的 Lean 4 形式化验证（lake build 通
 
 ## 反塌缩：本仓库的工程重心
 
-机器人在线训练以单样本前向（microbatch $B=1$）为硬约束，默认累积 4 个微批后更新（单卡有效 batch $B_{\text{eff}}=\text{grad\_accum}\cdot B$；DDP 下再乘 world size）；云端冷启动可由 AutoDL 入口放大 microbatch。经验协方差在 $B\ll d$ 时秩亏、gauss 惩罚在 $\sigma\to0$ 处梯度消失、mean-pool 读出的结构性共模塌缩——任何单一项都压不住，故当前实现是一套**纵深防御**，全部默认配置可在 `model/config.py` 切换、三档（tiny→7b）同构：
+机器人在线训练必须支持单样本前向（microbatch $B=1$），默认累积 4 个微批后更新（单卡有效 batch $B_{\text{eff}}=\text{grad\_accum}\cdot B$；DDP 下再乘 world size）；但 $B=1$ 不是强制上限：存在多路样本、短轨迹或 replay 样本，且显存、更新延迟与样本独立性允许时，可显式使用 $B>1$，云端冷启动也可由 AutoDL 入口放大 microbatch。经验协方差在 $B\ll d$ 时秩亏、gauss 惩罚在 $\sigma\to0$ 处梯度消失、mean-pool 读出的结构性共模塌缩——任何单一项都压不住，故当前实现是一套**纵深防御**，全部默认配置可在 `model/config.py` 切换、三档（tiny→7b）同构：
 
 | 层 | 损失 / 机制 | 作用空间 | math.md | 默认 |
 |---|---|---|---|---|
@@ -241,6 +241,17 @@ AutoDL 单卡全流程（环境自举 + ImageNet-1K 定位 + 训练 + 评测，A
 ```bash
 python scripts/train_on_AutoDL.py --steps 20000 --batch-size 2
 ```
+
+本地 SSH / SCP / rsync / 远程诊断的当前实例入口放在 `.env.autodl`（已被 Git 忽略），字段模板见 `.env.autodl.example`：
+
+```bash
+cp .env.autodl.example .env.autodl
+chmod 600 .env.autodl
+# 编辑 .env.autodl 填入 AutoDL 控制台给出的当前主机、端口和密钥路径
+source .env.autodl
+```
+
+该文件不随 Git 同步；更换租用实例后需要更新，历史文档或会话中的连接地址可能已失效。
 
 ---
 

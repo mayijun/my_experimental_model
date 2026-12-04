@@ -42,11 +42,12 @@
 | `LeanMath/AntiCollapse/SecondOrder/IConE.lean` | §2.2.9 IConE：instance anchor 表塌缩 $\Rightarrow$ 多样性距离 $=0$、存在不同实例 $\Rightarrow >0$、anchor 表参数 $n\cdot d$ 严格大于无参数均匀性 |
 | `LeanMath/AntiCollapse/SecondOrder/CovarianceReg.lean` | §2.2.9 全协方差升级：Bures–Wasserstein 惩罚非负 / 零 $\Leftrightarrow\Sigma=I$ / 塌缩 $(\lambda_i=0)$ 时惩罚**值** $\ge 1$（不是“梯度有界”）；log-det 全 $1$ 时 $=0$、下界 $d-\mathrm{tr}(\lambda)$（$\lambda\to 0$ 无界防低秩），并用 `logdet_zero_not_imply_all_one` 证明其零集不唯一（$(2,1/2)$ 也为 0） |
 | `LeanMath/AntiCollapse/SecondOrder/Uniformity.lean` | §2.2.9 Wang–Isola 均匀性：均匀性损失塌缩时 $=0$（最大值）、非塌缩时 $<0$；对齐损失塌缩时 $=0$（对齐单独无法检测塌缩，均匀性不可省） |
-| `AllOrdersMoment.lean` / `CumulativeMemory.lean` | §2.2.14 M1–M6、方向 A/C：Welford/Chan 均值、二阶 Gram、三阶/四阶及任意 $k$ 阶中心矩的在线等价、梯度局部性、固定目标不陈旧掩盖、训练–推理解耦、模态正门控、高阶职责分离和多尺度记忆；均为有限批代数，不是随机梯度收敛证明 |
-| `DirectionGuidance.lean` / `DualTimeScale.lean` | §2.2.14.9–.11、DS-1–DS-3：梯度落样本张成子空间与小 batch 盲区、EMA 容量/塑性、sigmoid 正门控；快慢 EMA 阶跃差、无漂移趋零、检测/噪声权衡及可分离 α |
+| `AllOrdersMoment.lean` / `CumulativeMemory.lean` | §2.2.14 M1–M6、方向 A/C：Welford/Chan 均值、二阶 Gram、三阶/四阶及任意 $k$ 阶中心矩的在线等价、对当前聚合量的梯度局部性、**标量** EMA 包络与收敛、训练–推理解耦、模态正门控、高阶职责分离和多尺度记忆；均为有限批代数，不是随机梯度收敛证明。M3/C1 不覆盖矩阵 Chan-EMA 总协方差或平均标准差 |
+| `DirectionGuidance.lean` / `DualTimeScale.lean` | §2.2.14.9–.11、DS-1–DS-3：当前 Gram 的作用向量落样本张成子空间与小 batch 正交补、矩阵 $(C-I)u$ 非零、EMA 容量/塑性、sigmoid 正门控；**同一标量序列**的快慢 EMA 阶跃差、最终常值趋同、检测/噪声权衡及可分离 α。D7 不等于当前 $X$/θ 梯度非零；DS 不直接覆盖矩阵矩 EMA 后的 $\Delta_m$ |
 | `EmaVarianceEstimator.lean` / `AsymmetricEscapeWeighting.lean` | §2.2.8 项目 9/11：EMA 方差估计的代数性质与真机死路边界；正标量非对称 escape 不改变零集、不反转方向。原 `..._safe_remark : True` 占位已删除，不作为组合定理 |
 | `BatchRobustRefactor.lean` / `SharedMemoryMasking.lean` | §2.2.14.15–.16：小 batch 重构的实例化；共享私有+跨模态矩的 S1/S2，其中 S2 给出“合并矩掩盖单侧塌缩”的否定反例 |
-| `CalibrationRefresh.lean` | §2.2.14 Calib-R：当前编码器重编码校准块与 Chan 合并的精确性，以及“重编码可检出、旧编码缓存会掩盖”的有限代数 witness |
+| `CalibrationRefresh.lean` | §2.2.14 Calib-R：**同一表示映射下** Chan 合并等于全量直接 Gram；旧样本仅经聚合量中介；“当前常数块降低合并方差、健康缓存块掩盖”的限定标量 witness。跨编码器历史不满足同映射前提，部分刷新不等于当前全集精确重编码 |
+| `MbarSpaceUnification.lean` | §2.2.14.17–.18（DEV 候选）：gauss 谱 = 对角 gauss + 总体口径非对角 cov 的逐点恒等式；var/escape 不可与 gauss 逐项等价替代；M̄ 历史均值组间项的聚合路径反例；全局 token Gram = 位置内 Gram + 位置均值项；`B=1` 位置内 Gram 恒零；变 `n_l`/空块的逐位置 Chan、token 加权与位置等权合并；总 `W` 不足以恢复位置等权的反例；DDP 多 rank 组间项。不证明训练动力学、真实 pad/DDP 代码或层级收益 |
 
 ### `LeanMath/AntiCollapse/Spectral/` — 谱势族推广（§2.2.10 / §2.2.11）
 
@@ -701,6 +702,26 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | 小 batch 友善：批量 $\mathcal L_{\mathrm{repel}}$ 按序列分解，塌缩 floor 不随 batch 缩小（区别于 gauss / cov 的批协方差秩亏） | `batchRoughness_zero_iff` | §2.2.15.5 |
 
 **结论**：SFC-1 的有限 witness 精确刻画现有体系在**条件轴**上的盲区——与 §2.2.12（阶数轴：二阶不可区分但核 MMD 可区分）、§2.2.13（谱轴：二阶谱不可区分但核谱可区分）形成互补三联，本节补全第三轴（边缘含核不可区分但时间维可区分）。SFC-2 证明 time repulsion 是作用在**时间维联合律**上的有效 barrier，正交于全部边缘正则，必须与边缘正则叠加（单独使用任一方都有盲区）。hinge 变体把纯 $\mathcal L_{\mathrm{repel}}$（会惩罚健康慢变、与 §3.13 冲突）改造成只惩罚帧间差分**过小**的下界，与慢特征保护兼容且保 $Z$ 连续。**诚实边界**：只形式化了「区分方向」的代数核心，「时间退化 ⇒ $I(Z;Y)=0$」的信息论完备方向需测度论（同 README 问题 4，以 prose 记录，不夸大为已形式化）；hinge 最优 $\tau$、权重平衡、是否引入训练不稳定需实验验证（落地门禁 §2.2.15.10 步骤 3 / 4，未做 ⏳）；不替代跨模态对齐（§2.2.15.8）。仅数学推导 + Lean 验证，**未落地模型代码**。完整推导见 math.md §2.2.15。
+
+### 34. 多空间 M̄ 统一与位置条件 token 统计（§2.2.14.17–.20，DEV 候选）
+
+`MbarSpaceUnification.lean` 只验证有限样本代数，不构成损失删除或层级下放的训练安全性证明：
+
+| 断言 | 定理 | 边界 |
+|------|------|------|
+| gauss Frobenius = 对角 gauss + 总体口径非对角 cov | `gaussFrobenius_eq_diagGauss_add_offDiagCov` | 逐点恒等式；要求同一 `1/n`、`1/d` 与权重；当前 `cov_from_moments` 的 `n−1` 口径需换算 |
+| var/escape 不与 gauss 等价 | `var_not_equivalent_to_gauss` | 引用 σ=2 时 var=0、gauss≠0 的 witness；不是训练动力学比较 |
+| M̄ 历史使“当前常数块均值路径零导数”失效 | `mbar_constant_current_block_mean_path_has_nonzero_deriv` | 仅对聚合均值路径求导，不是完整 `dL/dX` 或编码器参数梯度 |
+| 全局 token Gram = 位置内 Gram + 位置均值组间项 | `globalTokenGram_eq_within_add_between` | 等样本数 `b`；变 `n_l` 的跨块合并由 V1 另证 |
+| `B=1` 时位置内 Gram 恒零 | `withinPositionGram_batch_one_zero` | 严格单样本 window 无位置内离散度信号；`g>1` 需另有 window 历史 |
+| 固定位置模板可让全局总体方差为 1、位置内为 0 | `fixedPositionWitness_global_variance_one` / `fixedPositionWitness_within_zero` | 仅说明全局协方差健康不等于样本特异变化；不证明位置内目标足够或必要 |
+| V1–V2：变 `n_l` 两块 Chan 合并，允许任一侧空块；逐位置求和得总 W | `vb_jointAtMean_eq_chan` / `vnl_total_joint_eq_mergedW` | 独立 `Fin nA`/`Fin nB` 索引；零计数分母 `max(nA+nB,1)`；不是 pad 内核实现 |
+| V3：token 加权总 W 精确合并 | `vnl_tokenWeighted_merge_exact` | 分母为 `max(Σ_l n_l,1)`；只需聚合 W，不代表位置等权 |
+| V4：位置等权精确合并 | `vnl_equalWeighted_merge_exact` | 必须先更新每个 `W_l,n_l`，再按 `n_l≥2` 的活动位置重新归一化 |
+| V5：逐位置 `n_l` + 总 W 不足以恢复位置等权 | `vnl_aggregates_insufficient_for_equalWeight` | 相同 `n=(2,3)`、相同 `ΣW=5`，不同逐位置 W 给出 1 与 7/6；需 `O(Ld²)` 逐位置矩阵或等价状态 |
+| V6：DDP 多 rank 全局组间项 | `rv_joint_eq_within_add_between` | 各 rank `n_r` 可不同/为 0；不验证 all-gather 通信、detach 或梯度代码 |
+
+完整设计、秩上界、真实 pad/DDP 接入待办和逐层显存估算见 [DEV §2.2.14.17](../math/dev.md#sec-2.2.14.17) 与 [§2.2.14.18](../math/dev.md#sec-2.2.14.18)。[§2.2.14.19](../math/dev.md#sec-2.2.14.19) 的任意序列组分解/矩形互协方差合并仅引用上述双线性核作为代数依据，尚无独立 Lean 封装；[§2.2.14.20](../math/dev.md#sec-2.2.14.20) 的更新响应框架没有动力学或收益定理。二者均未修改模型或训练代码。
 
 ## 数值校验结果
 

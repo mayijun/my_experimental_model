@@ -78,7 +78,8 @@ theorem init_term_tendsto_zero (α : ℝ) (v0 : ℝ) (h : |1 - α| < 1) :
 权重平方和 `Σ_{k<n} ((1-α)^2)^k` 收敛到 `1 / (1 - (1-α)^2) = 1 / (α * (2 - α))`。
 结合独立观测方差可加性（mathlib `ProbabilityTheory`，与命题 B 引用 Chebyshev 同方式），
 得稳态 `Var(V_t) → γ² * α/(2-α)`，即 EMA 把瞬时估计的方差降到 `α/(2-α)` 倍。
-注意这是「估计量噪声降低」，不依赖拼接样本成 buffer（无陈旧掩盖）。 -/
+注意这是「标量估计量的噪声降低」，不依赖拼接样本成 buffer；它本身不是矩阵 M̄
+总协方差或跨编码器摘要的“无陈旧掩盖”证明。 -/
 theorem weight_sq_sum_tendsto (α : ℝ) (h : |1 - α| < 1) :
     Tendsto (fun n : ℕ => ∑ k ∈ range n, ((1 - α)^2)^k) atTop
       (𝓝 (1 / (1 - (1 - α)^2))) := by

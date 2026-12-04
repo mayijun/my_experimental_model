@@ -169,16 +169,35 @@ def prefetch_iterator(gen, buffer_size=2):
 
 
 def real_batch_fn(gen, batch_size, device, pin_memory=False, non_blocking=False):
-    """真实数据：从流式生成器里取一批，拼成 (img, txt) 张量。"""
+    """真实数据：从流式生成器取一批，始终返回 ``(img, txt)``。
+
+    生成器可选 yield 第三项 ``source``。出现来源时，批次的来源 tuple 保存在
+    ``fn.last_sources``，供训练循环记录数据占比；不把第三项塞进 batch 返回值，
+    从而保持评估、健康检查、flow 与探针的既有二元调用契约。
+    """
     def fn():
-        imgs, ids = [], []
+        imgs, ids, sources = [], [], []
+        has_source = None
         for _ in range(batch_size):
             try:
-                im, tids = next(gen)
+                item = next(gen)
             except StopIteration:
                 break
+            if len(item) == 3:
+                im, tids, source = item
+                item_has_source = True
+            else:
+                im, tids = item
+                source = None
+                item_has_source = False
+            if has_source is None:
+                has_source = item_has_source
+            elif item_has_source != has_source:
+                raise ValueError("同一数据流不能混用带来源与不带来源的样本")
             imgs.append(im)
             ids.append(tids)
+            if has_source:
+                sources.append(str(source))
         if not imgs:
             raise StopIteration("真实数据生成器未产生任何样本")
         images = torch.stack(imgs)
@@ -186,9 +205,11 @@ def real_batch_fn(gen, batch_size, device, pin_memory=False, non_blocking=False)
         if pin_memory and device.type == "cuda":
             images = images.pin_memory()
             text = text.pin_memory()
+        fn.last_sources = tuple(sources) if has_source else None
         return (images.to(device, non_blocking=non_blocking),
                 text.to(device, non_blocking=non_blocking))
 
+    fn.last_sources = None
     return fn
 
 
@@ -336,7 +357,7 @@ def _load_spec_dataset(spec, seed, shuffle_buffer):
 
 
 def mixture_iterator(specs, tokenizer, pad_id, text_len, image_size, seed=42,
-                     shuffle_buffer=10000, ledger=None):
+                     shuffle_buffer=10000, ledger=None, include_source=False):
     """多个数据集的加权混合流：每步按 weight 抽样选数据集，再从该数据集取一个样本，无限循环。
 
     等价于「有放回地按比例混合多个无限数据集」，而非顺序遍历各数据集。每个数据集各自维护
@@ -346,10 +367,13 @@ def mixture_iterator(specs, tokenizer, pad_id, text_len, image_size, seed=42,
 
     spec 三种来源：远程 HF（name/config/split）、本地 parquet（data_files）、
     本地 ImageFolder（type="imagefolder" + root，类名模板生成文本）。
+
+    ``include_source=True`` 时 yield ``(image, ids, source_label)``，供训练记录实际
+    数据源占比；默认 False，保持评估/探针的二元样本契约。
     """
     rng = random.Random(seed)
-    streams, weights = [], []
-    for spec in specs:
+    streams, weights, source_labels = [], [], []
+    for source_index, spec in enumerate(specs):
         if spec.get("type") == "imagefolder":
             stream = _imagefolder_stream(spec, tokenizer, pad_id, text_len, image_size, seed,
                                          ledger=ledger)
@@ -361,10 +385,18 @@ def mixture_iterator(specs, tokenizer, pad_id, text_len, image_size, seed=42,
             )
         streams.append(stream)
         weights.append(float(spec.get("weight", 1.0)))
+        label = str(spec.get("name") or spec.get("root") or f"source_{source_index}")
+        if spec.get("config"):
+            label += f":{spec['config']}"
+        source_labels.append(label)
 
     def gen():
         while True:
             i = rng.choices(range(len(streams)), weights=weights, k=1)[0]
-            yield next(streams[i])
+            image, text_ids = next(streams[i])
+            if include_source:
+                yield image, text_ids, source_labels[i]
+            else:
+                yield image, text_ids
 
     return gen()

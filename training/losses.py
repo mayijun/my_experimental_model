@@ -26,7 +26,8 @@ def adapt_lambdas(model, device):
 
     λ_m = λ_min + (λ_max−λ_min)·sigmoid(β·def_m − γ·Δ_m)。
     返回 (λ_image, λ_text)，均为带 device 的 fp32 标量张量——从 detach 的 EMA 算出，
-    不引入新梯度路径，故只缩放逃逸力强度、不改变梯度方向（M2）。
+    不引入新梯度路径，故只缩放损失幅度；λ>0 不反转已有梯度的符号，但不保证该梯度非零。
+    Δ 的符号与平稳性没有矩阵 DS 定理保证，β、γ 反馈仍是启发式。
     关闭时返回 (1,1)（完全旧行为）；冷启动无诊断时 λ=λ_min（保守，保 M5 逐点成立）。
     """
     cfg = model.cfg
@@ -546,13 +547,37 @@ def maybe_autocast(device):
     return nullcontext()
 
 
-def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None, drift=None,
-                   mbar_delta=None, diagnostics=True):
-    """跑通「编码 → 对齐/推理 → 解码」，返回 (总损失, 分项损失 dict, 诊断统计 dict)。
+def covariance_rank_diagnostics(n, C):
+    """仅用于监控的协方差谱几何：top1 能量占比与归一化参与比。
 
-    诊断统计（第三项）不参与反传，仅为 TensorBoard 观测服务：潜空间 std、跨模态余弦、
-    文本重建准确率与塌缩诊断，用于验证 math.md 核心命题是否成立。重诊断项只在
-    ``diagnostics=True`` 时计算；未启用的模块对应键不出现（而非写 0），避免曲线噪声。
+    使用与谱势相同的总体协方差 ``Σ=C/n``。设特征值 λ_j≥0、T=Σλ_j，则
+    ``top1=max λ_j/T``、``PR=T²/Σλ_j²``；返回 ``PR/d``，便于跨维度比较。
+    T=0 时两者均记 0。``n`` 必须一并记录：n≪d 时经验协方差秩至多 n−1，
+    低 PR 可能主要来自样本不足，不能单独作为编码器坍塌证据。
+    """
+    d = C.size(-1)
+    cov = C.detach().float() / n.detach().float().clamp_min(1.0)
+    cov = 0.5 * (cov + cov.t())
+    total = cov.diagonal().sum().clamp_min(0.0)
+    safe_total = total.clamp_min(torch.finfo(cov.dtype).tiny)
+    # PR = tr(Σ)² / ||Σ||_F² 对对称 PSD 协方差等于 (Σλ)²/Σλ²，无需求全部特征值。
+    frob_sq = cov.square().sum().clamp_min(torch.finfo(cov.dtype).tiny)
+    pr_frac = (total.square() / frob_sq) / float(d)
+    largest = torch.linalg.eigvalsh(cov)[-1].clamp_min(0.0)
+    top1 = largest / safe_total
+    return top1, pr_frac
+
+
+def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None, drift=None,
+                   mbar_delta=None, diagnostics=True, return_contrib=False):
+    """跑通「编码 → 对齐/推理 → 解码」；默认返回 (总损失, 原始分项, 诊断统计)。
+
+    ``return_contrib=True`` 时第四项返回与总损失逐项对应的**实际加权贡献**，包括
+    PAC/模态缩放、课程 gate、warmup、Adapt-M5、DDP world size 和损失权重。第四项只
+    记录 detach 标量，不参与反向；训练循环据此跨 microbatch 求均值并与总损失对账。
+
+    诊断统计不参与反传：潜空间 std、跨模态余弦、文本有效 token/pad 比例与塌缩诊断。
+    重诊断项只在 ``diagnostics=True`` 时计算；样本数不足的跨样本指标直接缺席而非写 0。
 
     step/total_steps 供交叉掩码递进 ρ_mask(t) 与 PAC 锚概率调度使用；None 时取中值。
     """
@@ -937,44 +962,78 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         model._ac_buf_tok_t = tok_buf_t + [txt_tok_flat.clone()]
 
     # —— 组装总损失：PAC 模态门控（mscale）× 课程阶段门控（gates）——
-    total = (
-        cfg.jepa_weight * mscale(jepa_i, jepa_t)
-        + cfg.recon_weight * mscale(recon_img_self, recon_txt_self)
-        + cfg.cross_weight * mscale(recon_img_cross, recon_txt_cross)
-        + align_w * align
+    # base 只缓存已经算过的张量组合，不重复执行任何编码器/解码器前向。total 保持原有
+    # 分组与相加顺序；return_contrib 时另生成逐模态、实际加权后的 detached 归因表。
+    world = ddp_world_size()
+    base = {
+        "jepa": cfg.jepa_weight * mscale(jepa_i, jepa_t),
+        "recon": cfg.recon_weight * mscale(recon_img_self, recon_txt_self),
+        "cross": cfg.cross_weight * mscale(recon_img_cross, recon_txt_cross),
+        "align": align_w * align,
         # 二阶反塌缩统一由谱势承担（math.md §2.2.10.7，2026-12-03 架构精简）：
         # token_spectral（backbone Z）+ align_spectral（投影），零集 {C=I} 等价覆盖已删的
         # var/cov/align_gauss/align_cov/align_ema_var/token_rank，且塌缩点逃逸梯度非消失。
         # escape_loss 保留作 onset 放大器（用户决策）。
-        + ddp_world_size() * (
-            _spec_w * align_spectral
-            + _tok_spec_w * token_spectral
-            + _esc_w * escape_loss
-            + _higher_w * align_higher
+        "align_spectral": _spec_w * align_spectral,
+        "token_spectral": _tok_spec_w * token_spectral,
+        "escape_loss": _esc_w * escape_loss,
+        "align_higher": _higher_w * align_higher,
+        "ssm_spec": _ssm_spec_w * ssm_spec,
+        "align_unif": cfg.uniformity_weight * align_unif,
+        "readout_unif": cfg.readout_unif_weight * readout_unif,
+        "pair_readout_align": cfg.pair_readout_align_weight * pair_readout_align,
+        "gram_anchor": cfg.gram_anchor_weight * mscale(gram_i, gram_t),
+        "cls_readout": cfg.cls_readout_weight * mscale(cls_readout_i, cls_readout_t),
+        "cross_pred": cfg.cross_mask_weight * mscale(cross_pred_i, cross_pred_t),
+        "psi_readout": cfg.psi_readout_weight * mscale(psi_readout_i, psi_readout_t),
+        "psi_stop": cfg.psi_stop_weight * mscale(psi_stop_i, psi_stop_t),
+        "psi_var": cfg.psi_var_weight * escale(psi_var_i, psi_var_t),
+        "psi_h_var": cfg.psi_h_var_weight * escale(psi_h_var_i, psi_h_var_t),
+        "psi_h_cov": cfg.psi_h_cov_weight * escale(psi_h_cov_i, psi_h_cov_t),
+        "psi_pooled_var": cfg.psi_pooled_var_weight * escale(pooled_var_i, pooled_var_t),
+        "psi_pooled_cov": cfg.psi_pooled_cov_weight * escale(pooled_cov_i, pooled_cov_t),
+        "psi_consist": cfg.psi_consist_weight * mscale(psi_consist_i, psi_consist_t),
+        "psi_nontriv": cfg.psi_nontriv_weight * mscale(psi_nontriv_i, psi_nontriv_t),
+        "psi_gen": cfg.psi_gen_weight * mscale(psi_gen_i, psi_gen_t),
+        "flow": cfg.flow_weight * mscale(flow_i, flow_t),
+        "flow_cond": cfg.flow_cond_weight * mscale(flow_cond_i, flow_cond_t),
+        "score_dsm": cfg.score_dsm_weight * mscale(score_dsm_i, score_dsm_t),
+        "score_anchor": cfg.score_anchor_weight * mscale(score_anchor_i, score_anchor_t),
+    }
+    total = (
+        base["jepa"]
+        + base["recon"]
+        + base["cross"]
+        + base["align"]
+        + world * (
+            base["align_spectral"]
+            + base["token_spectral"]
+            + base["escape_loss"]
+            + base["align_higher"]
         )
-        + _ssm_spec_w * ssm_spec
-        + cfg.uniformity_weight * align_unif
-        + cfg.readout_unif_weight * readout_unif
-        + cfg.pair_readout_align_weight * pair_readout_align
-        + cfg.gram_anchor_weight * mscale(gram_i, gram_t)
-        + cfg.cls_readout_weight * mscale(cls_readout_i, cls_readout_t)
-        + cfg.cross_mask_weight * mscale(cross_pred_i, cross_pred_t)
-        + cfg.psi_readout_weight * mscale(psi_readout_i, psi_readout_t) * gates["psi_read"]
-        + cfg.psi_stop_weight * mscale(psi_stop_i, psi_stop_t) * gates["psi_read"]
-        + ddp_world_size() * gates["psi_reg"] * (
-            cfg.psi_var_weight * escale(psi_var_i, psi_var_t)
-            + cfg.psi_h_var_weight * escale(psi_h_var_i, psi_h_var_t)
-            + cfg.psi_h_cov_weight * escale(psi_h_cov_i, psi_h_cov_t)
-            + cfg.psi_pooled_var_weight * escale(pooled_var_i, pooled_var_t)
-            + cfg.psi_pooled_cov_weight * escale(pooled_cov_i, pooled_cov_t)
+        + base["ssm_spec"]
+        + base["align_unif"]
+        + base["readout_unif"]
+        + base["pair_readout_align"]
+        + base["gram_anchor"]
+        + base["cls_readout"]
+        + base["cross_pred"]
+        + base["psi_readout"] * gates["psi_read"]
+        + base["psi_stop"] * gates["psi_read"]
+        + world * gates["psi_reg"] * (
+            base["psi_var"]
+            + base["psi_h_var"]
+            + base["psi_h_cov"]
+            + base["psi_pooled_var"]
+            + base["psi_pooled_cov"]
         )
-        + cfg.psi_consist_weight * mscale(psi_consist_i, psi_consist_t) * gates["psi_change"]
-        + cfg.psi_nontriv_weight * mscale(psi_nontriv_i, psi_nontriv_t) * gates["psi_change"]
-        + cfg.psi_gen_weight * mscale(psi_gen_i, psi_gen_t) * gates["psi_change"]
-        + cfg.flow_weight * mscale(flow_i, flow_t)
-        + cfg.flow_cond_weight * mscale(flow_cond_i, flow_cond_t)
-        + cfg.score_dsm_weight * mscale(score_dsm_i, score_dsm_t)
-        + cfg.score_anchor_weight * mscale(score_anchor_i, score_anchor_t) * gates["score_anchor"]
+        + base["psi_consist"] * gates["psi_change"]
+        + base["psi_nontriv"] * gates["psi_change"]
+        + base["psi_gen"] * gates["psi_change"]
+        + base["flow"]
+        + base["flow_cond"]
+        + base["score_dsm"]
+        + base["score_anchor"] * gates["score_anchor"]
     )
     parts = {
         "jepa": jepa_i + jepa_t, "recon_img": recon_img_self, "recon_txt": recon_txt_self,
@@ -1023,6 +1082,14 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         # pad 不是文本内容，不能用同质 pad 表征稀释 token 方差。
         if valid_t.any():
             stats["z_std_txt"] = txt_tokens.detach()[valid_t].std(dim=0).mean()
+        # 数据效率口径：non-pad 含 BOS/EOS 等特殊符号，不等同纯语义词数。
+        # 固定 text_len 下 pad 比例可直接解释 98% 填充是否仍存在。
+        stats["txt_nonpad_tokens"] = valid_t.sum()
+        stats["txt_nonpad_frac"] = valid_t.float().mean()
+        stats["txt_pad_frac"] = 1.0 - valid_t.float().mean()
+        stats["txt_len_mean"] = valid_t.sum(dim=1).float().mean()
+        stats["txt_len_min"] = valid_t.sum(dim=1).min()
+        stats["txt_len_max"] = valid_t.sum(dim=1).max()
         with torch.no_grad():
             # 复用已算的在线表示；detach 防止诊断额外保留计算图。
             ai = align_rep_i.detach() if align_rep_i is not None else model.embed(img_cls.detach())
@@ -1036,6 +1103,23 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 stats["align_std"] = 0.5 * (
                     std_from_moments(n_i, C_i).mean() + std_from_moments(n_t, C_t).mean()
                 )
+                stats["align_n"] = 0.5 * (n_i + n_t)
+                top1_i, pr_i = covariance_rank_diagnostics(n_i, C_i)
+                top1_t, pr_t = covariance_rank_diagnostics(n_t, C_t)
+                stats["align_top1_energy"] = 0.5 * (top1_i + top1_t)
+                stats["align_pr_over_d"] = 0.5 * (pr_i + pr_t)
+                # 与 M̄ 同窗口的逐样本方向几何；样本数 n 同时写出，n=2 时余弦只有一对。
+                for mod, pool in (("img", locals().get("pool_i")),
+                                  ("txt", locals().get("pool_t"))):
+                    if pool is None or pool.size(0) < 2:
+                        continue
+                    rep = F.normalize(pool.detach().float(), dim=-1)
+                    cos = rep @ rep.t()
+                    n_samples = rep.size(0)
+                    stats[f"align_pair_cos_{mod}"] = (
+                        (cos.sum() - cos.diagonal().sum())
+                        / float(n_samples * (n_samples - 1))
+                    )
     # 文本自重建 token 准确率（排除 pad）：recon_txt 是 CE，曲线看不出实际解码正确率。
     # argmax 要遍历有效位置×词表，属于纯监控；与其他重诊断项同频，避免非诊断步额外扫描 logits。
     if full_diagnostics:
@@ -1063,8 +1147,16 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                     )
             if n_p_i is not None and n_p_i.item() >= 2:
                 stats["pooled_std_img"] = std_from_moments(n_p_i, C_p_i).mean()
+                stats["pooled_n_img"] = n_p_i
+                top1, pr = covariance_rank_diagnostics(n_p_i, C_p_i)
+                stats["pooled_top1_energy_img"] = top1
+                stats["pooled_pr_over_d_img"] = pr
             if n_p_t is not None and n_p_t.item() >= 2:
                 stats["pooled_std_txt"] = std_from_moments(n_p_t, C_p_t).mean()
+                stats["pooled_n_txt"] = n_p_t
+                top1, pr = covariance_rank_diagnostics(n_p_t, C_p_t)
+                stats["pooled_top1_energy_txt"] = top1
+                stats["pooled_pr_over_d_txt"] = pr
             # B_eff=2 时居中 Gram 恒为秩 1、IPR 恒为 1；至少 3 个样本才有诊断价值。
             if token_rank_i is not None and tok_pool_i.size(0) >= 3:
                 stats["token_ipr_img"] = token_rank_i.detach()
@@ -1088,4 +1180,29 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                     stats[f"mbar_def_{mod}_{space}"] = float(def_m)
                     stats[f"mbar_delta_{mod}_{space}"] = float(delta_m)
 
+    if return_contrib:
+        # 与 total 使用完全相同的 gate/world-size；recon/cross 在原始 parts 中拆成
+        # 图像与文本，这里保留总损失的组合键，便于逐项求和与总 loss 对账。
+        gate_factor = {
+            "jepa": 1.0, "recon": 1.0, "cross": 1.0, "align": 1.0,
+            "align_spectral": world, "token_spectral": world,
+            "escape_loss": world, "align_higher": world,
+            "ssm_spec": 1.0, "align_unif": 1.0, "readout_unif": 1.0,
+            "pair_readout_align": 1.0, "gram_anchor": 1.0,
+            "cls_readout": 1.0, "cross_pred": 1.0,
+            "psi_readout": gates["psi_read"], "psi_stop": gates["psi_read"],
+            "psi_var": world * gates["psi_reg"],
+            "psi_h_var": world * gates["psi_reg"],
+            "psi_h_cov": world * gates["psi_reg"],
+            "psi_pooled_var": world * gates["psi_reg"],
+            "psi_pooled_cov": world * gates["psi_reg"],
+            "psi_consist": gates["psi_change"], "psi_nontriv": gates["psi_change"],
+            "psi_gen": gates["psi_change"], "flow": 1.0, "flow_cond": 1.0,
+            "score_dsm": 1.0, "score_anchor": gates["score_anchor"],
+        }
+        contrib = {
+            f"loss_contrib_{key}": (value * gate_factor[key]).detach()
+            for key, value in base.items()
+        }
+        return total, parts, stats, contrib
     return total, parts, stats

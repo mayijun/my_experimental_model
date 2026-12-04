@@ -362,17 +362,42 @@ class SigLIP2Frontend(nn.Module):
     联网下载 SigLIP-2 权重；图像预处理用 F.interpolate + SigLIP 归一化，无需 pillow。
     """
 
-    def __init__(self, model_name, hidden_dim, image_size, freeze=True):
+    def __init__(self, model_name, hidden_dim, image_size, freeze=True, shared_vision=None):
         super().__init__()
-        from transformers import Siglip2VisionModel
+        if shared_vision is not None:
+            self.vision = shared_vision
+        else:
+            from transformers import AutoConfig
 
-        self.vision = Siglip2VisionModel.from_pretrained(model_name)
+            hf_cfg = AutoConfig.from_pretrained(model_name)
+            model_type = getattr(hf_cfg, "model_type", "")
+            if model_type == "siglip2":
+                from transformers import Siglip2VisionModel
+                vision_cls = Siglip2VisionModel
+            elif model_type == "siglip":
+                # 固定分辨率 SigLIP-2（含 base-patch16-224）沿用 SigLIP 结构与 model_type；
+                # NaFlex/变长版本才是 siglip2。二者输入格式不同，不能按名字强行选类。
+                from transformers import SiglipVisionModel
+                vision_cls = SiglipVisionModel
+            else:
+                raise ValueError(f"不支持的 SigLIP 视觉 checkpoint 类型: {model_type!r}")
+            self.vision = vision_cls.from_pretrained(model_name)
         self.freeze = freeze
         if freeze:
             self.vision.eval()
             for p in self.vision.parameters():
                 p.requires_grad_(False)
         vision_dim = self.vision.config.hidden_size
+        self.vision_patch_size = int(getattr(self.vision.config, "patch_size", 16))
+        if self.vision_patch_size != 16:
+            raise ValueError(
+                "SigLIP2Frontend 当前要求 patch_size=16，与 MJEPAConfig.vision_patch 一致；"
+                f"实际模型为 {self.vision_patch_size}。"
+            )
+        # Transformers 新版 SigLIP-2 接收已 patchify 的 pixel_values + spatial_shapes；
+        # 旧版接收 [B,C,H,W]。patch embedding 为 Linear 是新版输入约定的可靠结构标记。
+        patch_embed = getattr(getattr(self.vision, "embeddings", None), "patch_embedding", None)
+        self._expects_patch_inputs = isinstance(patch_embed, nn.Linear)
         self.image_size = image_size
         self.proj = nn.Sequential(
             nn.Linear(vision_dim, vision_dim * 4),
@@ -380,15 +405,61 @@ class SigLIP2Frontend(nn.Module):
             nn.Linear(vision_dim * 4, hidden_dim),
         )
 
-    def forward(self, x):
-        # x: [B, C, H, W]，值域 [0,1]；resize 到 image_size 并按 SigLIP 归一化 ((x-0.5)/0.5)。
+    def train(self, mode=True):
+        super().train(mode)
+        if self.freeze:
+            self.vision.eval()
+        return self
+
+    def _prepare_inputs(self, x, patch_mask=None):
+        """图像 [B,C,H,W] → 视觉塔输入；patch_mask=True 表示在 patchify 前遮蔽。
+
+        必须在冻结双向 ViT 的注意力之前遮蔽原始 patch。若先提取完整图像特征再替换
+        mask token，被掩内容已经通过注意力泄漏到可见位置，JEPA 上下文预测会走捷径。
+        """
         x = F.interpolate(x, size=(self.image_size, self.image_size), mode="bilinear", align_corners=False)
         x = (x - 0.5) / 0.5
+        p = self.vision_patch_size
+        b, c, h, w = x.shape
+        if h % p != 0 or w % p != 0:
+            raise ValueError(f"SigLIP-2 图像边长必须能被 patch_size={p} 整除，实际 {h}x{w}")
+        gh, gw = h // p, w // p
+        if patch_mask is not None:
+            patch_mask = patch_mask.to(device=x.device, dtype=torch.bool)
+            if patch_mask.shape != (b, gh * gw):
+                raise ValueError(
+                    f"patch mask 形状应为 {(b, gh * gw)}，实际 {tuple(patch_mask.shape)}"
+                )
+            # SigLIP 像素归一化后的零点；mask patch 不含原图信息。
+            patches = x.reshape(b, c, gh, p, gw, p).permute(0, 2, 4, 3, 5, 1)
+            patches = patches.reshape(b, gh * gw, p * p * c)
+            patches = torch.where(patch_mask.unsqueeze(-1), torch.zeros_like(patches), patches)
+            x = patches.reshape(b, gh, gw, p, p, c).permute(0, 5, 1, 3, 2, 4)
+            x = x.reshape(b, c, h, w)
+        if not self._expects_patch_inputs:
+            # 固定分辨率 checkpoint 原生为 224/196；实验使用 256/256 时按 HF 标准
+            # 双三次插值位置编码，保持与随机 patch/16 对照组相同 token 数。
+            return {"pixel_values": x, "interpolate_pos_encoding": True}
+        patches = x.reshape(b, c, gh, p, gw, p).permute(0, 2, 4, 3, 5, 1)
+        patches = patches.reshape(b, gh * gw, p * p * c)
+        return {
+            "pixel_values": patches,
+            "pixel_attention_mask": torch.ones(
+                b, gh * gw, dtype=torch.long, device=x.device
+            ),
+            "spatial_shapes": torch.tensor(
+                [gh, gw], dtype=torch.long, device=x.device
+            ).expand(b, 2),
+        }
+
+    def forward(self, x, patch_mask=None):
+        # x: [B, C, H, W]，值域 [0,1]；resize 到 image_size 并按 SigLIP 归一化。
+        inputs = self._prepare_inputs(x, patch_mask=patch_mask)
         if self.freeze:
             with torch.no_grad():
-                feat = self.vision(pixel_values=x).last_hidden_state  # [B, n_patches, vision_dim]
+                feat = self.vision(**inputs).last_hidden_state  # [B, n_patches, vision_dim]
         else:
-            feat = self.vision(pixel_values=x).last_hidden_state
+            feat = self.vision(**inputs).last_hidden_state
         return self.proj(feat)  # [B, n_patches, hidden_dim]
 
 
@@ -406,13 +477,17 @@ class ImageEncoder(nn.Module):
                  image_frontend="patch", siglip2_model="google/siglip2-base-patch16-224",
                  freeze_vision=True, grad_checkpoint=False, shared_encoder=None,
                  readout_pool="mean", ssm_selective=False, ssm_delta_min=0.001,
-                 ssm_delta_max=1.0, ssm_spec_gamma=0.05):
+                 ssm_delta_max=1.0, ssm_spec_gamma=0.05, shared_vision=None):
         super().__init__()
         hidden_dim = hidden_dim or dim
         self.frontend = image_frontend
         if image_frontend == "siglip2":
             # LLaDA-V 前端：冻结 SigLIP-2 + MLP 投影 → [B, n_patches, d_hidden]。
-            self.patch_embed = SigLIP2Frontend(siglip2_model, hidden_dim, image_size, freeze_vision)
+            # shared_vision 只复用固定视觉塔；各编码器的 proj 仍独立创建。
+            self.patch_embed = SigLIP2Frontend(
+                siglip2_model, hidden_dim, image_size, freeze_vision,
+                shared_vision=shared_vision,
+            )
             self.n_patches = (image_size // 16) ** 2
         else:
             # B″-1（math.md §2.2.8.1）：patch_embed 不加 bias。Conv2d 默认非零 bias 是
@@ -441,11 +516,12 @@ class ImageEncoder(nn.Module):
 
     def forward(self, x, mask=None):
         if self.frontend == "siglip2":
-            tokens = self.patch_embed(x)  # [B,N,d_hidden]
+            # 原始 patch 掩码必须在双向视觉塔注意力之前生效；不能先编码完整图像再覆盖特征。
+            tokens = self.patch_embed(x, patch_mask=mask)  # [B,N,d_hidden]
         else:
             tokens = self.patch_embed(x).flatten(2).transpose(1, 2)  # [B,N,d_hidden]
-        if mask is not None:  # mask: [B,N] bool，True 处替换为 mask_token。
-            tokens = torch.where(mask.unsqueeze(-1), self.mask_token, tokens)
+            if mask is not None:  # mask: [B,N] bool，True 处替换为 mask_token。
+                tokens = torch.where(mask.unsqueeze(-1), self.mask_token, tokens)
         # B″-2：无 CLS，主干输入即纯 token + 位置编码；readout = L2 归一化的池化读出。
         # 命题 A（§2.2.8.1.2）：默认 mean-pool；readout_pool="attn" 时换可学习 query 注意力池化，
         # 恢复被 1/L 稀释的读出方差（softmax 光滑保 Z 连续，[B,d] 契约不变）。

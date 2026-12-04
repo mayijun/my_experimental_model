@@ -89,8 +89,11 @@ class MultimodalJEPA(nn.Module):
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_online,
             readout_pool=cfg.readout_pool, **ssm_kw,
         )
-
         # —— 编码（目标，EMA、stop-gradient）——
+        shared_vision = (
+            self.image_online.patch_embed.vision
+            if cfg.image_frontend == "siglip2" and cfg.freeze_vision else None
+        )
         self.image_target = ImageEncoder(
             cfg.image_size, cfg.patch_size, cfg.image_channels, cfg.dim,
             cfg.heads, cfg.depth, cfg.mlp_ratio,
@@ -98,7 +101,7 @@ class MultimodalJEPA(nn.Module):
             image_frontend=cfg.image_frontend, siglip2_model=cfg.siglip2_model,
             freeze_vision=cfg.freeze_vision,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_target,
-            readout_pool=cfg.readout_pool, **ssm_kw,
+            readout_pool=cfg.readout_pool, shared_vision=shared_vision, **ssm_kw,
         )
         self.text_target = TextEncoder(
             vocab_size, length, cfg.dim, cfg.heads, cfg.depth, cfg.mlp_ratio,
@@ -122,7 +125,15 @@ class MultimodalJEPA(nn.Module):
         # 在线编码器的冻结副本：永不 EMA 更新，为 cls_readout（pool 目标）与 Gram-anchoring
         # （Gram teacher）提供不漂移的锚定目标，切断「在线塌缩 → EMA 目标跟塌缩 → 锚点失守」。
         if cfg.anchor_frozen:
-            self.anchor_image = copy.deepcopy(self.image_online)
+            if shared_vision is not None:
+                # deepcopy 前暂时摘下常量视觉塔，避免复制第三份预训练权重。
+                online_vision = self.image_online.patch_embed.vision
+                self.image_online.patch_embed.vision = None
+                self.anchor_image = copy.deepcopy(self.image_online)
+                self.image_online.patch_embed.vision = online_vision
+                self.anchor_image.patch_embed.vision = online_vision
+            else:
+                self.anchor_image = copy.deepcopy(self.image_online)
             self.anchor_text = copy.deepcopy(self.text_online)
             if cfg.share_trunk:
                 # deepcopy 会各自复制一份 trunk；文本锚点复用图像锚点的主干，避免重复两份。
@@ -218,7 +229,8 @@ class MultimodalJEPA(nn.Module):
         self._ac_buf_readout_t = []
 
     def forward(self, img, txt, pad_id=None, mask_id=None, step=None, total_steps=None,
-                mode="pretrain", drift=None, mbar_delta=None, diagnostics=True):
+                mode="pretrain", drift=None, mbar_delta=None, diagnostics=True,
+                return_contrib=False):
         """训练前向。mode="pretrain"：编码→对齐/推理→解码（§2-§5）；
         mode="flow"：只训速度场 v_ψ（§4.2(e)），冻结 E_ξ/E_θ，仅 velocity 产生梯度。
 
@@ -232,7 +244,7 @@ class MultimodalJEPA(nn.Module):
 
         return forward_losses(self, img, txt, pad_id, mask_id, step=step,
                               total_steps=total_steps, drift=drift, mbar_delta=mbar_delta,
-                              diagnostics=diagnostics)
+                              diagnostics=diagnostics, return_contrib=return_contrib)
 
     def embed(self, cls):
         """检索 / 评测用的对齐嵌入：byol/dino 用在线投影器输出 g_θ(CLS)（训练过的头），
@@ -278,6 +290,11 @@ class MultimodalJEPA(nn.Module):
         result = self.load_state_dict(normalized, strict=False)
         allowed_missing = ("image_target.", "text_target.", "shared_target.",
                            "anchor_image.", "anchor_text.")
+        if self.cfg.image_frontend == "siglip2" and self.cfg.freeze_vision:
+            # 固定视觉塔由 from_pretrained 恢复，不写入实验 checkpoint。
+            allowed_missing += ("image_online.patch_embed.vision.",
+                                "image_target.patch_embed.vision.",
+                                "anchor_image.patch_embed.vision.")
         if self.cfg.share_trunk:
             allowed_missing += ("image_online.encoder.", "text_online.encoder.")
         missing = [k for k in result.missing_keys if not k.startswith(allowed_missing)]
@@ -311,6 +328,11 @@ class MultimodalJEPA(nn.Module):
             skip += ("image_online.encoder.", "text_online.encoder.",
                      "image_target.encoder.", "text_target.encoder.",
                      "anchor_text.encoder.")
+        if self.cfg.image_frontend == "siglip2" and self.cfg.freeze_vision:
+            # 冻结视觉塔由 siglip2_model 重新加载；只保存各分支可训练的 proj。
+            skip += ("image_online.patch_embed.vision.",
+                     "image_target.patch_embed.vision.",
+                     "anchor_image.patch_embed.vision.")
         out = {}
         for key, value in full.items():
             if key.startswith(skip):

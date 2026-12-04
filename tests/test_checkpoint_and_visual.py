@@ -113,7 +113,7 @@ class VisualGridTests(unittest.TestCase):
                 super().__init__()
                 self.config = SimpleNamespace(hidden_size=16)
 
-            def forward(self, pixel_values):
+            def forward(self, pixel_values, interpolate_pos_encoding=False):
                 return SimpleNamespace(
                     last_hidden_state=pixel_values.new_zeros(pixel_values.size(0), 4, 16))
 
@@ -121,12 +121,102 @@ class VisualGridTests(unittest.TestCase):
                            depth=1, heads=4, flow_heads=2, psi_enabled=False,
                            cross_mask=False, anchor_frozen=False)
         self.assertEqual(cfg.n_patches, 4)
-        with patch("transformers.Siglip2VisionModel.from_pretrained",
+        with patch("transformers.AutoConfig.from_pretrained",
+                   return_value=SimpleNamespace(model_type="siglip")), \
+             patch("transformers.SiglipVisionModel.from_pretrained",
                    return_value=DummyVision()):
             model = MultimodalJEPA(cfg, 11)
         self.assertEqual(model.image_decoder.n_patches, 4)
         image = model.image_decoder(torch.randn(2, 4, 16))
         self.assertEqual(tuple(image.shape), (2, 3, 32, 32))
+
+    def test_siglip2_patch_inputs_and_mask_before_attention(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        class PatchVision(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = SimpleNamespace(hidden_size=16, patch_size=16)
+                self.embeddings = SimpleNamespace(
+                    patch_embedding=torch.nn.Linear(3 * 16 * 16, 16)
+                )
+                self.dummy = torch.nn.Parameter(torch.zeros(1))
+                self.last_inputs = None
+
+            def forward(self, **kwargs):
+                self.last_inputs = kwargs
+                patches = kwargs["pixel_values"]
+                return SimpleNamespace(
+                    last_hidden_state=patches.new_zeros(patches.size(0), patches.size(1), 16)
+                )
+
+        cfg = build_config("tiny", image_size=32, image_frontend="siglip2", dim=16,
+                           hidden_dim=16, depth=1, heads=4, flow_heads=2,
+                           psi_enabled=False, cross_mask=False, anchor_frozen=True)
+        with patch("transformers.AutoConfig.from_pretrained",
+                   return_value=SimpleNamespace(model_type="siglip2")), \
+             patch("transformers.Siglip2VisionModel.from_pretrained",
+                   return_value=PatchVision()):
+            model = MultimodalJEPA(cfg, 11)
+        mask = torch.tensor([[True, False, False, False],
+                             [False, True, False, False]])
+        model.image_online(torch.randn(2, 3, 32, 32), mask=mask)
+        inputs = model.image_online.patch_embed.vision.last_inputs
+        self.assertEqual(tuple(inputs["pixel_values"].shape), (2, 4, 3 * 16 * 16))
+        self.assertEqual(tuple(inputs["spatial_shapes"].shape), (2, 2))
+        self.assertTrue(torch.all(inputs["pixel_attention_mask"] == 1))
+        self.assertTrue(torch.count_nonzero(inputs["pixel_values"][0, 0]) == 0)
+        self.assertTrue(torch.count_nonzero(inputs["pixel_values"][1, 1]) == 0)
+        self.assertTrue(torch.count_nonzero(inputs["pixel_values"][0, 1]) > 0)
+        self.assertIs(model.image_target.patch_embed.vision,
+                      model.image_online.patch_embed.vision)
+        self.assertIs(model.anchor_image.patch_embed.vision,
+                      model.image_online.patch_embed.vision)
+        vision_param = next(model.image_online.patch_embed.vision.parameters())
+        before = vision_param.detach().clone()
+        update_target(model, decay=0.99)
+        self.assertTrue(torch.equal(vision_param, before))
+        model.train()
+        self.assertFalse(model.image_online.patch_embed.vision.training)
+        saved = model.state_dict_for_save()
+        self.assertFalse(any(".patch_embed.vision." in k for k in saved))
+        self.assertTrue(any(k.startswith("image_online.patch_embed.proj.") for k in saved))
+        with patch("transformers.AutoConfig.from_pretrained",
+                   return_value=SimpleNamespace(model_type="siglip2")), \
+             patch("transformers.Siglip2VisionModel.from_pretrained",
+                   return_value=PatchVision()):
+            restored = MultimodalJEPA(cfg, 11)
+        restored.load_state_dict_for_restore(saved)
+        self.assertIs(restored.image_target.patch_embed.vision,
+                      restored.image_online.patch_embed.vision)
+
+    def test_fixed_resolution_siglip2_uses_siglip_class(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from model.encoder import SigLIP2Frontend
+
+        class FixedVision(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = SimpleNamespace(hidden_size=16, patch_size=16)
+                self.last_interpolate = None
+
+            def forward(self, pixel_values, interpolate_pos_encoding=False):
+                self.last_interpolate = interpolate_pos_encoding
+                return SimpleNamespace(
+                    last_hidden_state=pixel_values.new_zeros(pixel_values.size(0), 4, 16))
+
+        vision = FixedVision()
+        with patch("transformers.AutoConfig.from_pretrained",
+                   return_value=SimpleNamespace(model_type="siglip")), \
+             patch("transformers.SiglipVisionModel.from_pretrained",
+                   return_value=vision) as load:
+            front = SigLIP2Frontend("fixed-siglip2", hidden_dim=32, image_size=32)
+            front(torch.zeros(1, 3, 32, 32))
+        load.assert_called_once_with("fixed-siglip2")
+        self.assertIs(front.vision, vision)
+        self.assertTrue(vision.last_interpolate)
 
 
 if __name__ == "__main__":

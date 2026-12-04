@@ -305,9 +305,29 @@ def _ema_l2(model):
     n = 0
     for online, target in pairs:
         for o, t in zip(online.parameters(), target.parameters()):
+            if not o.requires_grad:
+                continue  # 共享冻结视觉塔不是 EMA 学生，不计入在线—目标距离。
             sq_sum += (o.detach() - t.detach()).pow(2).sum().item()
             n += o.numel()
     return (sq_sum / n) ** 0.5 if n else None
+
+
+def _grad_norms_by_param_group(optimizer):
+    """裁剪前各参数组的 L2 梯度范数；无梯度组记 0，便于定位消失/爆炸分支。"""
+    norms = {}
+    for index, group in enumerate(optimizer.param_groups):
+        name = str(group.get("name") or f"group{index}")
+        grads = [p.grad for p in group["params"] if p.grad is not None]
+        norms[name] = torch.nn.utils.get_total_norm(grads, norm_type=2.0)
+    return norms
+
+
+def _source_tag(source):
+    """把数据集名称转为稳定 TensorBoard tag；长路径截断，冲突由调用方消歧。"""
+    text = str(source)
+    clean = "".join(c if c.isalnum() or c in "._-" else "_" for c in text)
+    clean = clean.strip("._") or "unknown"
+    return clean[:80]
 
 
 def _grad_norm_without_redundant_scaling(params, max_grad_norm):
@@ -359,22 +379,33 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         return out
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
+    source_tags = {}
     for step in range(start_step + 1, steps + 1):
         t_step_wall = time.time()
         t0 = time.time()
         optimizer.zero_grad()
         agg_loss = torch.zeros((), device=device)
         samples_this_step = 0
+        micro_count = 0
         parts, stats = {}, {}
+        contrib_sum = {}
+        source_counts = {}
+        # 文本长度统计按本 optimizer step 的全部 microbatch 汇总；不能只报最后一个 B=1。
+        text_nonpad = None
+        text_len_min = None
+        text_len_max = None
+        text_positions = 0
+        text_samples = 0
         parts_sum = {}
         # 有效 batch 反塌缩统计：清空跨 microbatch 的对齐投影缓冲（见 losses.forward_losses
         # 与 math.md §2.2.8）；grad_accum 个 microbatch 的投影在此窗口内累积、共享二阶统计。
         raw._reset_ac_buffer()
         # §3.4.2 指标门控用 one-step-lag drift（本步门控看 <t 的历史，避免自指）。
         drift_val = tracker.drift() if tracker is not None else None
-        # 合成门控（math.md §3.4.2）：M̄ 尺度漂移 Δ，同理 one-step-lag（读 <t 的 EMA 历史）；
+        # 合成门控（math.md §3.4.2）：M̄ 尺度差 Δ 的启发式阈值，同理 one-step-lag（读 <t 的 EMA 历史）。
         # use_mbar_delta=False 时始终 None，门控路径逐字等价旧行为。取两模态 align 空间 |Δ|
-        # 的最大值（保守：要求两模态尺度都平稳才推进；Lean combined_stricter_than_base 已证只延迟不误推进）。
+        # 的最大值，使合取在调度逻辑上更严格；Lean 只证明“更严⇒只会延迟”，不证明 Δ 能可靠
+        # 检测真实漂移或平稳。矩阵 Chan-EMA 的均值差项、C/n 与 sqrt 不在标量 DS 定理范围内。
         mbar_delta_val = None
         if getattr(cfg, "curriculum_use_mbar_delta", False) and hasattr(raw, "memory_bank"):
             _deltas = []
@@ -390,13 +421,44 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         # 梯度累积：grad_accum 个 micro-batch 累加梯度后再 step，等效增大有效 batch。
         for _ in range(grad_accum):
             img, txt = batch_fn()
+            # real_batch_fn 将可选来源放在副作用属性中，batch 本身始终保持二元，
+            # 因此训练后的健康检查/评估可安全复用同一个 batch_fn。
+            sources = getattr(batch_fn, "last_sources", None)
+            if sources:
+                for source in sources:
+                    source_counts[source] = source_counts.get(source, 0) + 1
             samples_this_step += int(img.size(0))
+            text_positions += int(txt.numel())
+            text_samples += int(txt.size(0))
+            if writer is not None:
+                # 累加设备端张量，整个 optimizer step 只在写 TensorBoard 时取回一次，
+                # 避免每个 microbatch 为文本长度触发 GPU→CPU 同步。
+                with torch.no_grad():
+                    valid_txt = txt != pad_id
+                    nonpad = valid_txt.sum()
+                    lengths = valid_txt.sum(dim=1)
+                    if text_nonpad is None:
+                        text_nonpad = nonpad
+                        text_len_min = lengths.min()
+                        text_len_max = lengths.max()
+                    else:
+                        text_nonpad = text_nonpad + nonpad
+                        text_len_min = torch.minimum(text_len_min, lengths.min())
+                        text_len_max = torch.maximum(text_len_max, lengths.max())
             with maybe_autocast(device):
                 # 走 model(...)（而非直接调 forward_losses），使 DDP 能同步梯度。
-                micro_loss, parts, stats = model(img, txt, pad_id, mask_id, step=step,
-                                                 total_steps=steps, drift=drift_val,
-                                                 mbar_delta=mbar_delta_val,
-                                                 diagnostics=full_diagnostics)
+                micro_outputs = model(
+                    img, txt, pad_id, mask_id, step=step, total_steps=steps,
+                    drift=drift_val, mbar_delta=mbar_delta_val,
+                    diagnostics=full_diagnostics, return_contrib=writer is not None,
+                )
+            if writer is not None:
+                micro_loss, parts, stats, micro_contrib = micro_outputs
+                for k, v in micro_contrib.items():
+                    contrib_sum[k] = contrib_sum.get(k, 0.0) + v
+            else:
+                micro_loss, parts, stats = micro_outputs
+            micro_count += 1
             # 用本步目标质心更新平稳性追踪器（detach，不影响反传），供下一步门控。
             if tracker is not None:
                 _c = getattr(raw, "_last_z_tgt_centroid", None)
@@ -410,12 +472,17 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                 if torch.is_tensor(v):
                     v = v.detach()
                 parts_sum[k] = parts_sum.get(k, 0.0) + v
-        loss = agg_loss / grad_accum
-        parts = {k: v / grad_accum for k, v in parts_sum.items()}
+        loss = agg_loss / micro_count
+        parts = {k: v / micro_count for k, v in parts_sum.items()}
+        contrib = {k: v / micro_count for k, v in contrib_sum.items()}
         # 梯度范数 + 可选裁剪：max_grad_norm<=0 时不裁剪；有 writer 时仍记录范数，
         # 用于诊断 bf16 下梯度爆炸/消失或某分支梯度为 0（多分支加权损失下 loss 曲线看不出）。
         # max_grad_norm>0 时必须裁剪并取得范数；只记录不裁剪且无 writer 时，
         # total_norm 没有消费者，跳过全参数范数归约，避免纯观测开销。
+        group_norms = (
+            _grad_norms_by_param_group(optimizer)
+            if writer is not None and full_diagnostics else {}
+        )
         total_norm = (
             _grad_norm_without_redundant_scaling(trainable_params, max_grad_norm)
             if max_grad_norm > 0 or writer is not None else None
@@ -443,10 +510,58 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             # 诊断统计：z_std / cross_cos_sim / txt_acc / M̄ 等（重项按 diag_every 采集）。
             for k, v in stats_cpu.items():
                 writer.add_scalar(f"train/{k}", v, step)
+            # 文本长度是整个 optimizer window 的汇总/极值，覆盖最后一个 microbatch 的
+            # 同名字段；nonpad_frac 用总 nonpad / 总位置重新计算，而非各批比例的均值。
+            if text_nonpad is not None:
+                text_nonpad_value = float(text_nonpad.detach())
+                writer.add_scalar("train/txt_nonpad_tokens", text_nonpad_value, step)
+                writer.add_scalar("train/txt_nonpad_frac",
+                                   text_nonpad_value / max(1, text_positions), step)
+                writer.add_scalar("train/txt_pad_frac",
+                                   1.0 - text_nonpad_value / max(1, text_positions), step)
+                writer.add_scalar("train/txt_len_mean",
+                                   text_nonpad_value / max(1, text_samples), step)
+                writer.add_scalar("train/txt_len_min", float(text_len_min), step)
+                writer.add_scalar("train/txt_len_max", float(text_len_max), step)
+            for source, count in source_counts.items():
+                if source not in source_tags:
+                    base = _source_tag(source)
+                    tag = base
+                    suffix = 2
+                    while tag in source_tags.values():
+                        tag = f"{base}_{suffix}"
+                        suffix += 1
+                    source_tags[source] = tag
+            if source_counts:
+                for source, tag in source_tags.items():
+                    writer.add_scalar(
+                        f"data/source_frac/{tag}",
+                        source_counts.get(source, 0) / max(1, samples_this_step), step,
+                    )
+            contrib_cpu = _as_float_values(contrib)
+            contrib_sum_value = 0.0
+            for k, v in contrib_cpu.items():
+                writer.add_scalar(f"train/{k}", v, step)
+                contrib_sum_value += v
+            writer.add_scalar("train/loss_contrib_sum", contrib_sum_value, step)
+            writer.add_scalar("train/loss_recon_residual", loss_value - contrib_sum_value, step)
+            for name, norm in _as_float_values(group_norms).items():
+                writer.add_scalar(f"train/grad_norm_{name}", norm, step)
+            for index, group in enumerate(optimizer.param_groups):
+                name = group.get("name") or f"group{index}"
+                if group.get("lr") is not None:
+                    writer.add_scalar(f"train/lr_{name}", group["lr"], step)
             cur_lr = optimizer.param_groups[0].get("lr")
             if cur_lr is not None:
                 writer.add_scalar("train/lr", cur_lr, step)
             writer.add_scalar("train/grad_norm", total_norm_value, step)
+            # 与 clip_grad_norm_ 的系数同口径；不在 optimizer.step 前额外读取 CUDA 标量。
+            clip_coef = (
+                min(1.0, max_grad_norm / (total_norm_value + 1e-6))
+                if max_grad_norm > 0 else 1.0
+            )
+            writer.add_scalar("train/grad_clipped", float(clip_coef < 1.0), step)
+            writer.add_scalar("train/grad_clip_coef", clip_coef, step)
             writer.add_scalar("train/step_time_ms", step_time * 1000.0, step)
             writer.add_scalar("train/images_per_sec", samples_this_step / max(step_time, 1e-9), step)
             if device.type == "cuda":
@@ -730,7 +845,8 @@ def main():
     # 训练编排默认值集中在 model/config.py（单一事实源；training/train_config.py 为兼容 re-export）；以下一律 default=None，
     # parse 后由 DEFAULTS 回填。不要在这里写死数值，避免与入口脚本漂移。
     parser.add_argument("--steps", type=int, default=None)
-    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=None,
+                        help="单次前向 microbatch（默认见 model/config.py=1；资源、更新延迟与样本条件允许时可显式设为 2/4）")
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--optim", choices=["adamw", "adafactor", "adamw8bit"], default=None)
     parser.add_argument("--max-grad-norm", type=float, default=None,
@@ -837,7 +953,7 @@ def main():
     parser.add_argument("--curriculum-require-anticollapse", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="是否叠加抗塌缩就绪条件才推进 S3（默认 False）")
     parser.add_argument("--curriculum-use-mbar-delta", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
-                        help="合成门控：把 M̄ 尺度漂移 Δ=σ_fast−σ_slow 合取进 S3 推进判据（默认 False；True 时需 drift<ε 且 |Δ|<δ 才推进，Lean 已证只延迟不误推进）")
+                        help="合成门控：把 M̄ 尺度差 Δ=σ_fast−σ_slow 的启发式阈值合取进 S3 推进判据（默认 False；True 时需 drift<ε 且 |Δ|<δ 才提前推进。Lean 只证合取使调度更严、只延迟；未证 Δ 是平稳证书）")
     parser.add_argument("--curriculum-mbar-delta-eps", type=float, default=None,
                         help="合成门控 Δ 平稳阈值 δ（默认 0.1，设计断言，tiny 冒烟标定）")
     parser.add_argument("--escape-loss-weight", type=float, default=None,
@@ -1133,7 +1249,7 @@ def main():
             gen = mixture_iterator(
                 train_specs, tokenizer, pad_id, cfg.text_len, cfg.image_size,
                 seed=args.seed + rank, shuffle_buffer=args.shuffle_buffer,
-                ledger=ledger,
+                ledger=ledger, include_source=True,
             )
             eval_gen = mixture_iterator(
                 eval_specs, tokenizer, pad_id, cfg.text_len, cfg.image_size,

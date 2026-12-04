@@ -277,7 +277,7 @@ $L=(\text{image\_size}/\text{patch\_size})^2$，$d=d_{\text{hidden}}$（主干�
 1. **内容路由探针**（命题 N1）：构造输入内容触发位置交换的任务，验证 attention 段是否不可替代——若不可替代，`attn_layers` 不得减到 0；
 2. **长程依赖探针**（命题 N2 / C）：验证目标是否要求远距离耦合；若否，SSM 段无收益，可减 SSM 占比甚至纯 `transformer`；
 3. **复杂度 profiling**：确认 attention 矩阵是否为显存 / 耗时瓶颈（§9 三条信号）——仅 3b / 7b 的 $L$ 才可能触发；
-4. **小 batch 深度敏感性扫描**：`depth` 上调时梯度信噪比 $\propto 1/\sqrt{T\cdot B}$ 是否恶化（§2.13.4，本仓库硬约束 $B=1/2/4$），决定 `depth` 上界。
+4. **小 batch 深度敏感性扫描**：`depth` 上调时梯度信噪比 $\propto 1/\sqrt{T\cdot B}$ 是否恶化（§2.13.4；至少覆盖 $B=1$，并按实测比较 $B=1/2/4$），决定 `depth` 上界。
 
 通过上述实测后，走独立门禁周期（先同步 `math.md`、若涉及结构命题再 Lean 验证、最后改 `PRESETS`）。
 

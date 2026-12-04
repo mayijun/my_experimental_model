@@ -15,7 +15,7 @@ from model.cumulative_memory import (
     higher_order_from_moments,
     spectral_from_moments,
 )
-from training.losses import cosine_loss
+from training.losses import cosine_loss, covariance_rank_diagnostics
 from evaluation.health import check_health
 
 
@@ -174,6 +174,18 @@ class SparseTextLossTests(unittest.TestCase):
 
 
 class SmallBatchDiagnosticsTests(unittest.TestCase):
+    def test_rank_diagnostics_distinguish_isotropic_and_rank_one(self):
+        n = torch.tensor(4.0)
+        eye = torch.eye(4)
+        top1, pr = covariance_rank_diagnostics(n, 4.0 * eye)
+        self.assertAlmostEqual(top1.item(), 0.25, places=6)
+        self.assertAlmostEqual(pr.item(), 1.0, places=6)
+        rank_one = torch.outer(torch.tensor([1.0, 0.0, 0.0, 0.0]),
+                               torch.tensor([1.0, 0.0, 0.0, 0.0]))
+        top1, pr = covariance_rank_diagnostics(n, 4.0 * rank_one)
+        self.assertAlmostEqual(top1.item(), 1.0, places=6)
+        self.assertAlmostEqual(pr.item(), 0.25, places=6)
+
     def test_cross_sample_metrics_skip_insufficient_window(self):
         cfg = build_config(
             "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
@@ -192,6 +204,10 @@ class SmallBatchDiagnosticsTests(unittest.TestCase):
             _loss, _parts, stats = model(
                 img, txt, pad_id=0, mask_id=10, step=1, total_steps=10,
             )
+            self.assertIn("txt_pad_frac", stats)
+            self.assertAlmostEqual(
+                stats["txt_nonpad_frac"].item(), 4.0 / 4.0)
+            self.assertEqual(stats["txt_len_mean"].item(), 4.0)
             if microbatch == 1:
                 self.assertNotIn("align_std", stats)
                 self.assertNotIn("pooled_std_img", stats)
@@ -205,6 +221,87 @@ class SmallBatchDiagnosticsTests(unittest.TestCase):
             else:
                 self.assertIn("token_ipr_img", stats)
                 self.assertIn("token_ipr_txt", stats)
+
+
+class RecordingWriter:
+    def __init__(self):
+        self.scalars = {}
+
+    def add_scalar(self, tag, value, step):
+        self.scalars[(tag, int(step))] = float(value)
+
+
+class TrainLoopDiagnosticsTests(unittest.TestCase):
+    def test_window_contributions_group_norms_and_text_stats(self):
+        from training.train import train
+
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
+            patch_size=8, flow_heads=2, flow_depth=1, psi_enabled=False,
+            anchor_frozen=False, cross_mask=False, flow_enabled=False,
+            score_enabled=False, spectral_weight=0.0, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            uniformity_weight=0.0, cls_readout_weight=0.0,
+            curriculum_enabled=False, pac_enabled=False,
+        )
+        model = MultimodalJEPA(cfg, 11)
+        samples = iter([
+            (torch.randn(1, 3, 16, 16), torch.tensor([[1, 4, 0, 0]])),
+            (torch.randn(1, 3, 16, 16), torch.tensor([[1, 4, 5, 2]])),
+        ])
+
+        def batch_fn():
+            return next(samples)
+
+        batch_fn.last_sources = ("coco",)
+
+        writer = RecordingWriter()
+        train(model, batch_fn, pad_id=0, mask_id=10, device=torch.device("cpu"),
+              steps=1, lr=1e-4, optim="adamw", writer=writer,
+              max_grad_norm=1e-6, grad_accum=2, diag_every=1)
+        value = lambda tag: writer.scalars[(tag, 1)]
+        self.assertAlmostEqual(value("train/txt_nonpad_tokens"), 6.0)
+        self.assertAlmostEqual(value("train/txt_nonpad_frac"), 6.0 / 8.0)
+        self.assertAlmostEqual(value("train/txt_len_min"), 2.0)
+        self.assertAlmostEqual(value("train/txt_len_max"), 4.0)
+        self.assertAlmostEqual(value("data/source_frac/coco"), 1.0)
+        self.assertEqual(value("train/grad_clipped"), 1.0)
+        self.assertAlmostEqual(value("train/grad_norm_group0"),
+                               value("train/grad_norm"), places=5)
+        self.assertGreater(value("train/grad_norm"), 1.0)
+        self.assertLess(abs(value("train/loss_recon_residual")), 2e-5)
+        self.assertIn(("train/loss_contrib_recon", 1), writer.scalars)
+        self.assertIn(("train/lr_group0", 1), writer.scalars)
+
+
+class LossContributionTests(unittest.TestCase):
+    def test_detached_weighted_contributions_reconcile_with_total(self):
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
+            patch_size=8, flow_heads=2, flow_depth=1, psi_enabled=True,
+            anchor_frozen=False, cross_mask=True, flow_enabled=False,
+            score_enabled=False, spectral_weight=0.3, token_spectral_weight=0.3,
+            escape_loss_weight=0.5, higher_order_weight=0.1,
+            uniformity_weight=0.1, readout_unif_weight=0.2,
+            pair_readout_align_weight=0.1, cls_readout_weight=0.3,
+            curriculum_enabled=True, curriculum_s1_end=0.0,
+            curriculum_s3_start=0.0,
+        )
+        model = MultimodalJEPA(cfg, 11)
+        model.train()
+        img = torch.randn(1, 3, 16, 16)
+        txt = torch.tensor([[1, 4, 5, 2]])
+        total, _parts, _stats, contrib = model(
+            img, txt, pad_id=0, mask_id=10, step=10, total_steps=10,
+            return_contrib=True,
+        )
+        self.assertTrue(contrib)
+        self.assertTrue(all(not v.requires_grad for v in contrib.values()))
+        torch.testing.assert_close(
+            sum(contrib.values()), total.detach(), atol=2e-5, rtol=2e-5)
+        # 课程已到 S3，psi_gen 的贡献必须包含实际 gate 与权重，而非原始值。
+        self.assertIn("loss_contrib_psi_gen", contrib)
+        self.assertIn("loss_contrib_token_spectral", contrib)
 
 
 class MaskAndHealthTests(unittest.TestCase):

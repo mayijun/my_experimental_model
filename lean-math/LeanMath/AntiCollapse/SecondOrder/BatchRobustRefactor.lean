@@ -11,7 +11,7 @@ open scoped Topology
 
 本次代码重构针对「小 batch 下反塌缩统计量退化」，四处改动对应数学命题：
 
-  (A) **psi_var 接入 M̄**（新增私有 space "psi"）：等价性 / 梯度局部性 / 无陈旧掩盖 /
+  (A) **psi_var 接入 M̄**（新增私有 space "psi"）：等价性 / 梯度局部性 / 标量 M3 实例 /
       塌缩排除——分别由 M1 / M2 / M3b / M5 保证。本文件给出实例化引理，使门禁可逐行追溯。
   (B) **DINO centering 改为「窗口池化均值 → 跨 step EMA」**：centering EMA 的平稳偏差
       闭式、渐近无偏、偏差几何衰减、稳态方差降低的代数核，以及信号期望保持（塌缩不动点
@@ -25,7 +25,7 @@ open scoped Topology
 
 namespace BatchRobustRefactor
 
-/-! ## A. psi_var 接入 M̄：等价性 / 梯度局部性 / 无陈旧掩盖 / 塌缩排除（引用 M1/M2/M3b/M5） -/
+/-! ## A. psi_var 接入 M̄：等价性 / 梯度局部性 / 标量 M3 实例 / 塌缩排除（引用 M1/M2/M3b/M5） -/
 
 /-- **A1（M1 实例化）**：psi 空间的 M̄ Chan 合并矩精确还原「历史 ∪ 当前 microbatch」的
     中心化 Gram 对角元，故 `var_from_moments`（逐维 `relu(1 − √(C_jj/n))`）在合并矩上 ≡
@@ -51,9 +51,9 @@ theorem a2_psi_var_grad_local (nA mA mA2 nB mB mB2 : ℝ) (hN : nA + nB ≠ 0) :
       (2 * (CumulativeMemory.pooled_var nA mA mA2 nB mB mB2 - 1) / (nA + nB)) mB2 :=
   CumulativeMemory.m2_grad_wrt_mB2 1 nA mA mA2 nB mB mB2 hN
 
-/-- **A3（M3b 实例化：无陈旧掩盖）**：M̄ 的 ema 尺度矩是遗忘型 EMA（凸组合），陈旧高值不
-    会被永久记住从而掩盖当前塌缩——若观测包络 `c < τ`，每一步固定目标损失都严格为正。
-    psi 空间的 ema 诊断与其余空间共用此保证。 -/
+/-- **A3（仅 M3b 的标量实例化）**：这里的 `x` 是同一标量观测序列，`ema` 是普通标量 EMA。
+    若 `x n ≤ c`、`v0 ≤ c` 且 `c < τ`，每步固定目标损失严格为正。
+    这不是 psi 矩阵 Chan-EMA 总协方差/平均标准差的定理；矩阵均值差交叉项不在此命题内。 -/
 theorem a3_psi_ema_no_stale_masking (α c τ : ℝ) (hα0 : 0 ≤ α) (hα1 : α ≤ 1)
     (x : ℕ → ℝ) (hx : ∀ n, x n ≤ c) (v0 : ℝ) (hv0 : v0 ≤ c) (hct : c < τ) :
     ∀ n, (EmaVarianceEstimator.ema α x v0 n - τ) ^ 2 > 0 :=

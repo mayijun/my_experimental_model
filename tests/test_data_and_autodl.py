@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from data_prepare.ledger import Ledger
 from data_prepare import medium
-from data_prepare.hf_datasets import prefetch_iterator
+from data_prepare.hf_datasets import prefetch_iterator, real_batch_fn
 from scripts.train_on_AutoDL import run_train, select_coco_train_files
 
 
@@ -68,6 +68,27 @@ class PrefetchTests(unittest.TestCase):
             next(it)
 
 
+class RealBatchTests(unittest.TestCase):
+    def test_legacy_two_item_stream_unchanged(self):
+        import torch
+        gen = iter([(torch.zeros(3, 4, 4), [1, 2, 0, 0])])
+        batch = real_batch_fn(gen, 1, torch.device("cpu"))()
+        self.assertEqual(len(batch), 2)
+        self.assertEqual(batch[1].tolist(), [[1, 2, 0, 0]])
+
+    def test_optional_source_labels_do_not_change_batch_contract(self):
+        import torch
+        gen = iter([
+            (torch.zeros(3, 4, 4), [1, 2, 0, 0], "coco"),
+            (torch.ones(3, 4, 4), [3, 4, 5, 0], "imagenet"),
+        ])
+        fn = real_batch_fn(gen, 2, torch.device("cpu"))
+        images, text = fn()
+        self.assertEqual(tuple(images.shape), (2, 3, 4, 4))
+        self.assertEqual(text.shape, (2, 4))
+        self.assertEqual(fn.last_sources, ("coco", "imagenet"))
+
+
 class RobotDefaultTests(unittest.TestCase):
     def test_single_sample_forward_and_accumulated_update_defaults(self):
         from model.config import DEFAULTS
@@ -88,6 +109,8 @@ class AutoDLArgumentTests(unittest.TestCase):
             "score_sigma_min": None, "score_sigma_max": None, "score_anchor_sigma": None,
             "score_anchor_start": None, "escape_loss_weight": None,
             "escape_loss_tau": None, "attn_layers": None, "depth": None,
+            "patch_size": 16, "image_frontend": "siglip2", "siglip2_model": None,
+            "freeze_vision": None,
             "spectral_reg": None, "spectral_weight": None, "higher_order_weight": None,
             "resume": "", "save_every": 0, "grad_accum": grad_accum,
         })()
@@ -106,6 +129,21 @@ class AutoDLArgumentTests(unittest.TestCase):
                     with patch("training.train.main", side_effect=capture):
                         run_train(args, Path("m.json"), Path("c.pt"), Path("logs"))
                 self.assertEqual(argv[argv.index("--grad-accum") + 1], str(expected))
+
+    def test_vision_frontend_overrides_are_forwarded(self):
+        argv = []
+        with patch("scripts.train_on_AutoDL._bnb_ok", return_value=False), \
+             patch("sys.argv", ["old"]):
+            args = self._args()
+
+            def capture():
+                import sys
+                argv.extend(sys.argv)
+
+            with patch("training.train.main", side_effect=capture):
+                run_train(args, Path("m.json"), Path("c.pt"), Path("logs"))
+        for flag, value in (("--patch-size", "16"), ("--image-frontend", "siglip2")):
+            self.assertEqual(argv[argv.index(flag) + 1], value)
 
 
 class AutoDLSelectionTests(unittest.TestCase):

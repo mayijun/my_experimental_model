@@ -5,6 +5,7 @@ Usage: python dev/monitor_remote.py <target_step> <logdir_name> [logfile]
   - logfile: remote stdout log, default /root/train_<logdir_name>.log
   - host: --host or SSH_HOST，支持 host 或 user@host；用户也可用 --user/SSH_USER。
   - key: --key 或 SSH_KEY；未提供时使用 ssh 默认身份，不传 -i。
+  - 当前 AutoDL 实例入口：先 source 本地 .env.autodl（已 Gitignore；模板 .env.autodl.example）。
 Exits when: step >= target, process dead, or errors found in log.
 Prints heartbeats every poll so the background log shows progress.
 """
@@ -45,7 +46,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     if not args.host:
-        parser.error("必须提供 --host 或设置 SSH_HOST（可使用 [user@]host）")
+        parser.error("必须提供 --host 或设置 SSH_HOST；可先 source .env.autodl（可使用 [user@]host）")
 
     ssh = ["ssh"]
     if args.key:

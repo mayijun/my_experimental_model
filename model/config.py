@@ -122,17 +122,19 @@ class MJEPAConfig:
     # 三档同构、纯配置切换；矩以 fp32 存储、与权重精度解耦，由 train.py 单独落盘/恢复。
     mbar_enabled: bool = True
     mbar_ema_alpha: float = 1.0   # ema 尺度指数遗忘系数 α∈(0,1]；1=瞬时（M̄ 双时间常数的 base）
-    # —— 双时间常数（math.md §2.2.14.3 / DS 命题：单一 α 不可能同时最优检测速度与平滑性）——
-    # fast（α_f 大）跟当前分布、及时触发逃逸；slow（α_s 小）锚长期、抗单 batch 噪声；
-    # Δ = σ_fast − σ_slow 是分布漂移的自参照信号（DS-1），无漂移时趋零（DS-2）。
+    # —— 双时间常数（math.md §2.2.14.3；DS 仅证明同一标量序列的响应/噪声权衡）——
+    # fast（α_f 大）与 slow（α_s 小）提供两种时间尺度的诊断；Δ = σ_fast − σ_slow 只是
+    # 启发式尺度差。矩阵 Chan-EMA 含均值差交叉项，再经 C/n 与 sqrt，故一般塌缩不保证
+    # Δ<0，无漂移加噪声也不保证 Δ 精确趋零；|Δ| 不是已证明的平稳充分证书。
     # 两者都 =0 → 回退 mbar_ema_alpha（=1 瞬时），fast==slow，Δ≡0，等价旧单一 ema。
     # 默认非零（§2.2.14.16.4）：维护 DS 双时间常数矩（Δ=σ_fast−σ_slow），α_f=0.1 跟当前、α_s=0.01 锚长期；
     # 逐空间 TB 诊断只在 Adapt-M5 或 Δ 课程门控启用时记录，完整状态可用 dev/diag_mbar.py 离线查看。
     mbar_ema_fast_alpha: float = 0.1   # α_f∈(0,1]；0=回退 mbar_ema_alpha
     mbar_ema_slow_alpha: float = 0.01  # α_s∈(0,1]；0=回退 mbar_ema_alpha
     # —— Adapt-M5 自适应模态门控（math.md §2.2.14.11，Lean adaptM5_* 已证）——
-    # λ_m(t)=λ_min+(λ_max−λ_min)·sigmoid(β·def_m − γ·Δ_m)，调制该模态反塌缩逃逸项强度：
-    # 塌缩模态（def 高 / Δ<0）→λ↑→逃逸力倾斜；健康模态→λ≈λ_min 保持基线。λ_min>0 保 M5 逐点成立。
+    # λ_m(t)=λ_min+(λ_max−λ_min)·sigmoid(β·def_m − γ·Δ_m)，调制该模态反塌缩项强度：
+    # def 高会提高 λ；Δ 对 λ 的影响取决于启发式权重与实际符号，不能假定塌缩必 Δ<0。
+    # λ_min>0 只保 M5 的正权重零点契约，不保证真实梯度非零或反馈环稳定。
     # 默认关闭（False）⇒ 所有 λ≡1，完全旧行为，向后兼容；GPU 友善（仅几个标量 sigmoid，无额外前向）。
     adapt_gate_enabled: bool = False
     adapt_gate_lambda_min: float = 0.5
@@ -357,11 +359,11 @@ class TrainDefaults:
     * 入口默认都「不传这些项」→ 自动取本文件默认；只有环境 / 规模特异的项才显式覆盖（AutoDL / dev 冒烟）。
     """
 
-    # —— 规模 / 优化（机器人在线优先；云端冷启动由 AutoDL 入口显式放大 batch）——
+    # —— 规模 / 优化（机器人默认 B=1；满足资源、延迟与样本独立性时可放宽，云端冷启动显式放大）——
     preset: str = "1b"  # 默认训练 1B（18 attn + 6 ssm，CUDA 生产默认）；0.3b 仍可显式指定（N>d 从 0.3b 起）
     steps: int = 200  # 冒烟步数；生产由入口覆盖（AutoDL 10000+）
-    batch_size: int = 1  # 机器人硬约束：每次前向/反向只处理 1 个样本；云端冷启动显式覆盖放大
-    grad_accum: int = 4  # 默认累积 4 个单样本微批后更新；设 1 可实验严格单样本更新，但不保证所有统计可估计
+    batch_size: int = 1  # 默认单样本前向，保证机器人显存/延迟底线；多路样本、短轨迹或 replay 可显式设为 2/4
+    grad_accum: int = 4  # 默认累积 4 个 microbatch 后更新，B>1 时可同步调整；设 1 为严格单样本更新实验，不保证所有统计可估计
     lr: float = 2e-4  # 旧默认 2e-3 偏高，按 AutoDL 实测修正（1e-4~3e-4 区间）；尚未按有效 batch 自动缩放
     optim: str = "adamw8bit"  # bitsandbytes 省显存；CPU/未装时 build_optimizer 自动回退 AdamW
     max_grad_norm: float = 1.0  # 小样本更新的全局梯度裁剪；0=不裁剪，仅记录 grad_norm 供诊断

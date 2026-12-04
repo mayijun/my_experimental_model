@@ -32,6 +32,7 @@ import LeanMath.AntiCollapse.SecondOrder.DualTimeScale
 import LeanMath.AntiCollapse.SecondOrder.AsymmetricEscapeWeighting
 import LeanMath.AntiCollapse.SecondOrder.DirectionGuidance
 import LeanMath.AntiCollapse.SecondOrder.CalibrationRefresh
+import LeanMath.AntiCollapse.SecondOrder.MbarSpaceUnification
 
 -- 反塌缩：谱势族推广
 import LeanMath.AntiCollapse.Spectral.SpectralAntiCollapse

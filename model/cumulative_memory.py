@@ -5,18 +5,20 @@
 - **M1（Chan 精确合并）**：window 尺度把 detach 后的历史矩与当前 microbatch 矩合并，等价于
   把历史样本与当前样本拼接后重算二阶矩，但只存 (n, μ, C) 而非全量样本 → 显存 O(d²)、与
   microbatch 数无关。Lean 验证见 ``CumulativeMemory.m1_matrix_gram``（M1d）。
-- **M2（梯度局部性）**：:meth:`observe` 返回的合并矩中，历史 C/μ 恒 ``detach``，当前
-  microbatch 带梯度，故由该矩算出的损失的梯度只回传当前 microbatch（与 BatchNorm 同语义：
-  统计量跨样本共享、梯度只回传当前样本）。Lean 验证见 ``CumulativeMemory.m2_grad_wrt_mB``。
+- **M2（聚合量偏导局部性）**：:meth:`observe` 返回的合并矩中，历史 C/μ 恒 ``detach``，
+  当前 microbatch 带梯度，故损失对当前聚合量的偏导不含历史原始样本，实际 X/参数梯度只
+  回传当前块。这不保证梯度非零或满秩；同 step 内先前块已 detach，逐次部分窗口的梯度和
+  也不等于最终完整窗口联合损失的梯度。Lean 验证见 ``CumulativeMemory.m2_grad_wrt_mB``。
 - **M3（小 batch 不退化）**：B=1 下 window 累积到 B_eff 后才估二阶矩；协方差的 (n−1) 分母
   在 n≥2 才非平凡，单样本时 C≡0 → 协方差损失=0（不误导）、方差损失取 relu(1−0)=1（推动铺开）。
 - **M4（eval 旁路）**：非训练时 observe 只返回当前 microbatch 矩、不读不写历史。
 - **§2.2.14.3 矩阵 EMA**：ema 尺度用带 Chan 交叉项 δδᵀ 的指数遗忘合并（α=1 退化为瞬时），
   替代旧的逐维方差 EMA 缓冲 ``_ema_var_buf_*``。
-- **Calib-R（§2.2.14.14）**：可选校准集刷新——外部把少量原始输入用当前编码器重编码得到
-  新鲜聚合矩，经 :meth:`set_calibration` 注入；observe 时与 window 历史一同（detach）并入。
-  旧样本只通过其聚合矩参与（CR1'），重编码保证历史永不陈旧（CR2）。Lean 验证见
-  ``CalibrationRefresh``。
+- **Calib-R（§2.2.14.14）**：可选校准矩注入——外部可把新编码块的聚合矩经
+  :meth:`set_calibration` 注入，observe 时与 window 历史一同（detach）合并。CR1 的
+  “全量重算”只适用于同一表示映射下的两块；旧编码器 calib 与当前 window 合并只是异构
+  摘要混合，不保证整个 calib 反映当前编码器，也不保证“永不陈旧”。CR2 是限定标量
+  witness。Lean 验证见 ``CalibrationRefresh``。
 
 本类是纯对象（非 ``nn.Module``）：矩是统计量、不参与梯度，不入模型 ``state_dict``，
 由 train.py 显式在 checkpoint 的 ``memory_bank`` 键下以 fp32 落盘 / 恢复。
@@ -391,9 +393,11 @@ class CumulativeMemoryBank:
     def health_diagnostics(self, modality, space):
         """Adapt-M5 健康诊断（math.md §2.2.14.11）：返回 (def_m, Δ_m) 两个 python float。
 
-        - ``def_m`` = mean_j relu(1 − σ_j^slow)：slow 尺度的方差赤字（塌缩→大）。
-        - ``Δ_m`` = mean(σ^fast) − mean(σ^slow)：DS 漂移信号（塌缩 onset→负；无漂移→0，DS-2）。
-        两者均从 detach 的 EMA 读出，故由此算出的 λ_m 不带梯度——只缩放逃逸力、不改梯度方向（M2）。
+        - ``def_m`` = mean_j relu(1 − σ_j^slow)：slow 尺度的方差赤字，只是诊断量。
+        - ``Δ_m`` = mean(σ^fast) − mean(σ^slow)：启发式尺度差，不是已证明的漂移方向证书。
+          DS-1/DS-2 只覆盖同一标量观测的普通 EMA；这里还含矩阵 Chan 合并的均值差项、
+          C/n 与平方根，故一般塌缩不保证 Δ<0，无漂移加噪声也不保证 Δ 精确趋 0。
+        两者均从 detach 的 EMA 读出，故由此算出的 λ_m 不带梯度，只缩放损失幅度。
         slow 尚未累积（n==0）时返回 None（调用方应退化为 λ_min 保 M5）。
         """
         ent = self._entries.get(self._key(modality, space))
@@ -466,8 +470,9 @@ class CumulativeMemoryBank:
         """注入（或覆盖）校准集新鲜聚合矩（Calib-R）。矩应已 detach。
 
         M3/M4（边际未缩放求和 [D]）无法由 (n, μ, C) 恢复（math.md §2.2.13.5），须显式
-        传入；缺省置零——表示该校准集不提供边际高阶信息，observe 合并时高阶项退化为
-        仅 window 累积。
+        传入；缺省置零只用于尚无高阶状态的兼容路径。若 n>0 且后续与 window 存在非零
+        均值差，零通常不是真实中心矩，高阶合并会有偏；调用方应在可提供时显式传入，
+        或在高阶状态未知时停用/重建该分量，而不能把缺省零当作精确摘要。
         """
         key = self._key(modality, space)
         ent = self._ensure(key, C.size(0), C.device)
@@ -526,7 +531,8 @@ class CumulativeMemoryBank:
             mod, sp, field = full.split("::", 2)
             key = (mod, sp)
             ent = self._entries.setdefault(key, {})
-            # 旧 ckpt 兼容：单一 ema_*（无前缀）→ 同时写入 ema_fast_* 与 ema_slow_*（冷启动等价，Δ=0）。
+            # 旧 ckpt 兼容：单一 ema_*（无前缀）→ 同时写入 ema_fast_* 与 ema_slow_*，
+            # 因而加载瞬间两槽相同、Δ=0；后续按各自 α 更新，不保证与旧单一 EMA 全程等价。
             if field in ("ema_n", "ema_mu", "ema_C"):
                 suffix = field[len("ema"):]          # "_n" / "_mu" / "_C"
                 ent["ema_fast" + suffix] = val
@@ -552,8 +558,11 @@ class CumulativeMemoryBank:
                 if f"{scale}_C" not in ent:
                     ent[f"{scale}_C"] = torch.zeros(D, D, device=dev, dtype=torch.float32)
                 if f"{scale}_M3" not in ent:
+                    # 仅为旧 ckpt 的形状兼容补零；n>0 时这通常不是真实中心矩，
+                    # 后续 Chan/Pébay 合并可能有偏，不能视为高阶状态已精确恢复。
                     ent[f"{scale}_M3"] = torch.zeros(D, device=dev, dtype=torch.float32)
                 if f"{scale}_M4" not in ent:
+                    # 同上：只有 n==0 或真实 M4=0 时补零才在数学上成立。
                     ent[f"{scale}_M4"] = torch.zeros(D, device=dev, dtype=torch.float32)
         if self._entries:
             self._device = next(iter(next(iter(self._entries.values())).values())).device

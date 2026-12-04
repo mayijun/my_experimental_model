@@ -15,6 +15,9 @@ ENV/
 .env
 .env.local
 .env.*.local
+# AutoDL 当前实例入口（含主机/端口等私密且易变信息）；仅保留 .env.autodl.example 模板。
+.env.autodl
+.env.autodl.local
 *.pem
 *.key
 

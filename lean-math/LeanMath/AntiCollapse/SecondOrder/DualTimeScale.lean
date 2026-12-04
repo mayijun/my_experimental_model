@@ -32,7 +32,14 @@ open EmaVarianceEstimator (ema)
 
 与现有结论的关系：不重证 `EmaVarianceEstimator.closed_form` / `weight_sq_sum_tendsto`、
 `CumulativeMemory.m3_tendsto_eventually_const`，而是引用并推广。纯 $\mathbb R$ 代数 +
-滤子极限，无 `sorry` / 无新增公理。前提 $\alpha\in(0,1]$ 不引入量化 / 离散瓶颈，保持
+滤子极限，无 `sorry` / 无新增公理。
+
+适用边界（2026-12-04 收紧）：以上全部定理只处理同一标量观测序列的普通 EMA，
+不直接描述矩阵 μ/C 加权 Chan 合并后再开平方的平均标准差差。矩阵合并含均值差
+交叉项，有限样本观测也有噪声；因此不能据此宣称当前 Δ=σ_fast−σ_slow 在一般
+塌缩下必为负、无漂移时必趋于 0，或 |Δ|<δ 是平稳证书。
+
+前提 $\alpha\in(0,1]$ 不引入量化 / 离散瓶颈，保持
 $Z$ 连续契约（与 M4 一并核对）。
 -/
 

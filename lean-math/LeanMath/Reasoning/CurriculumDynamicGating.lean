@@ -24,12 +24,12 @@ t_max 是有界回退上界（curriculum_max_s1_frac，默认 0.6）。
 并给出门控的充要刻画 `not_advance_iff_nonstationary_and_before_max`：不推进当且仅当
 （非平稳 且 未到回退上界）。
 
-本文件还形式化「合成门控」：把 M̄ 双时间尺度 EMA 方差尺度漂移 Δ=σ_fast−σ_slow 的平稳性
-（|Δ|<δ，依据 DS-2 `dual_scale_no_drift_tendsto_zero`：无漂移时 Δ→0）作为额外证书合取进
-推进判据。核心安全性质 `combined_stricter_than_base` 证明合成门控比基础门控**更严**
-（合成推进 ⟹ 基础推进），故加入 Δ 条件只会延迟 S3、不可能误推进——继承基础门控已证的
-定理 5 必要性方向。`combined_reduces_to_base_when_delta_zero` 证明 Δ≡0（双时间尺度
-EMA 关闭）时合成门控逐字退化为基础门控，保证配置回退与旧 run resume 安全。
+本文件还形式化「合成门控」：把外部提供的 Δ 观测以 |Δ|<δ 形式合取进推进判据。
+`combined_stricter_than_base` 只证明调度逻辑上的更严：合成推进 ⟹ 基础推进，因此同一
+时刻只会延迟提前推进；它不证明 Δ 是真实分布平稳的充分统计量。DS-2 仅覆盖同一标量
+观测的普通 EMA，而当前 Δ 来自矩阵 Chan-EMA、C/n 与标准差，故“无漂移时 Δ→0”及
+“塌缩时 Δ<0”不能作为该实现的一般定理。`combined_reduces_to_base_when_delta_zero`
+证明 Δ≡0（双时间尺度 EMA 关闭）时合成门控退化为基础门控。
 
 〔设计断言，未形式化〕ε、w、t_max 的具体取值依赖表征尺度与 batch 噪声，由 tiny/CPU
 冒烟标定，见 math.md §3.4.2 与 model/config.py 默认值。定理 1–5 只保证「漂移 ≥ δ ⟹

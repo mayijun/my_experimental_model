@@ -11,7 +11,7 @@
 1. 主表征为连续的 \(Z\in\mathbb R^{L\times d}\)。不得在 \(Z\) 内引入 FSQ/VQ/RVQ、离散码本或硬语义量化瓶颈；离散 argmax 只允许出现在 token 读出端，文本输入的 tokenization 不属于 \(Z\) 内量化。
 2. 原 token 层 \(\rho\) 压缩、私有模态记忆 \(M\)、自适应码率控制均已移除。当前 token 管线不按 \(\rho\) 丢 token；累积矩记忆 \(\bar M\) 只提供统计量，不压缩或丢弃 token。
 3. 训练与推理解耦：推理不写入 `memory_bank`，不依赖 batch 内或历史统计。
-4. 小 batch 是正式运行条件。二阶统计使用跨 microbatch 的窗口矩或固定解析锚；不得把增大 batch 当作正确性的唯一前提。
+4. 小 batch 是正式运行条件。必须支持并验证 microbatch \(B=1\)，但不要求机器人在线时严格 \(B=1\)：显存、更新延迟和样本独立性允许时，可显式使用 \(B>1\)。二阶统计使用跨 microbatch 的窗口矩或固定解析锚；不得把增大 batch 当作正确性的唯一前提。改变 \(B\)、`grad_accum` 或有效 batch 时，必须核对损失尺度、学习率及窗口梯度口径。
 5. 最终结构必须有小 batch 与 GPU 友好路径，优先 SDPA、关联扫描、`torch.compile`、bf16/AMP 和梯度检查点。GPU-only 依赖应保持可选，CPU tiny/small 仍可运行。
 6. 修改结构、损失、表征或采样前，必须先在 `active.md` 完成对应推导并通过所需 Lean 核心命题；否定结论不得绕过。流程见 [AGENTS.md](../AGENTS.md)。
 
@@ -25,6 +25,7 @@
   \mathcal L_{\mathrm{JEPA}}=1-\cos(\hat z,z_y).
   \]
 - 图像默认使用块掩码，文本使用位置/span 掩码；另有本模态重建、跨模态双向重建和交叉掩码预测。
+- `image_frontend="siglip2"` 时，图像掩码在 patchify 后、进入双向视觉塔前遮蔽原始 patch，而不是在完整图像特征上替换 mask token。固定分辨率 SigLIP-2 checkpoint（如 base-patch16-224）按 `model_type="siglip"` 使用 `SiglipVisionModel`，其 224→256 输入通过标准位置编码插值保持 256 个图像 token；NaFlex/变长 `siglip2` checkpoint 使用 patchified 输入。冻结视觉塔由在线、目标和锚点共享同一常量实例，不参与 EMA；各分支的可训练投影层独立并正常 EMA。固定视觉权重不写入 checkpoint，恢复时由同一 `siglip2_model` 重新加载。
 - 默认读出为可学习 query 的 attention pooling（`readout_pool="attn"`），不是均值池化；文本 padding 不参与有效注意力。
 - 默认软对齐为 DINOv3 路径，可选 InfoNCE/BYOL/DINO；`align_normalize=True` 时对齐损失使用归一化表征，使软对齐主要约束方向。具体公式以 [alignment.py](../model/alignment.py) 与 [§3.4](active.md#sec-3.4) 为准。
 - 冻结初始化锚 \(f_0\) 用于 `cls_readout` 与 Gram-anchoring；它不是 EMA 目标，也不随训练更新。
@@ -50,10 +51,12 @@ n=n_a+n_b,\quad
 C=C_a+C_b+\frac{n_an_b}{n}(\mu_a-\mu_b)(\mu_a-\mu_b)^\top.
 \]
 
-- `window` 在每个 optimizer step 内累积 microbatch，提供有效样本数 \(B_{\mathrm{eff}}\)；历史侧 detach，只有当前 microbatch 的 \(C\) 等统计量带梯度（M2）。
-- `ema_fast` / `ema_slow` 默认 \(\alpha_f=0.1,\alpha_s=0.01\)，供 Adapt-M5、可选 Δ 课程门控及离线诊断。默认 `adapt_gate_enabled=False`、`curriculum_use_mbar_delta=False`，所以它们不自动改变损失或课程推进，也不逐空间写 TensorBoard 曲线；需要时用 [diag_mbar.py](../dev/diag_mbar.py) 检查 checkpoint。
+- `window` 在每个 optimizer step 内累积 microbatch，提供该窗口的合并样本数 \(B_{\mathrm{eff}}\)；它不是跨 step 无限增长的样本池。默认谱势、escape 与高阶损失读取 `observe` 返回的 `calib ⊕ window` 合并矩，而不是 EMA。align/readout 空间的 \(n\) 是图像/样本行数，token 空间的 \(n\) 是有效 token 行数，不等于独立图像样本数。历史侧 detach，只有当前 microbatch 的 \(C\) 等统计量带梯度（M2）；第 \(t\) 个 microbatch 看到的是当时的部分窗口，因此逐次局部梯度平均一般不等于对最终完整窗口损失整体求导。
+- `ema_fast` / `ema_slow` 默认 \(\alpha_f=0.1,\alpha_s=0.01\)，供 Adapt-M5、可选 Δ 课程门控及离线诊断。默认 `adapt_gate_enabled=False`、`curriculum_use_mbar_delta=False`，所以它们不自动改变损失或课程推进，也不逐空间写 TensorBoard 曲线；需要时用 [diag_mbar.py](../dev/diag_mbar.py) 检查 checkpoint。EMA 槽中的 \(n\) 是加权合并的归一化计数，不是时间维度的独立有效样本量；矩阵 EMA 还含均值差交叉项，不能直接套用普通标量 EMA 的 M3/DS 结论。
 - `eval`/推理只返回当前 batch 统计，不读不写历史（M4）。
-- `calib` 与 `set_calibration` 接口仍保留，但训练入口没有周期性刷新校准时，不应当作默认已启用机制。
+- `calib` 与 `set_calibration` 接口仍保留，但训练入口没有周期性刷新校准时，不应当作默认已启用机制。Calib-R 的“合并 = 全量重算”以同一表示映射为前提；旧编码器历史矩与当前编码器新块合并，只是两个异构摘要的混合，不等于当前编码器对全集重编码。
+- 旧 checkpoint 或 calib 缺少 \(M3/M4\) 时，当前加载/注入逻辑补零只保证形状完整；当旧块 \(n>0\) 且后续合并存在非零均值差时，零一般不是真实中心矩。高阶通道在这种状态下可能有偏，不能称为“冷启动逐字等价”；完整度标志或高阶状态重建仍需另行实现。
+- **尚未实现的候选状态**：序列内 Gram \(W_{\mathrm{seq}}\)、序列均值组间 Gram \(B_{\mathrm{seq}}\) 与跨模态配对互协方差 \(C_{UV}\) 都不在当前五元组中，也没有对应损失。已知全局 \(C,\mu\) 不能反推 \(W_{\mathrm{seq}}\) 或 \(C_{UV}\)；旧 checkpoint 缺少这些新增分量时必须标记未知/无效，不能补零后声称精确恢复。合并还分别要求“完整序列不跨块拆分”和“跨模态配对关系保持”，详见 [§2.2.14.19](dev.md#sec-2.2.14.19)。
 
 详见 [§2.2.14.3](active.md#sec-2.2.14.3)、[§2.2.14.4](active.md#sec-2.2.14.4) 和 [§2.2.14.16](active.md#sec-2.2.14.16)。
 
@@ -79,6 +82,10 @@ C=C_a+C_b+\frac{n_an_b}{n}(\mu_a-\mu_b)(\mu_a-\mu_b)^\top.
 
 - \(\rho'(0)\ne0\) 不等于 \(dL/dX\ne0\)，更不等于编码器参数梯度非零。
 - 精确常数批上 \(X(t)=X+tV\) 的中心化协方差满足 \(C(X+tV)=t^2C(V)\)，故 \(dC/dt|_{t=0}=0\)。
+- 对合并后的 gauss 谱损失，令 \(A=C/n-I\)、\(\mu\) 为合并均值，则当前块第 \(i\) 行的梯度正比于 \((x_i-\mu)^\top A\)。历史 \(C\) 能改变 \(A\)，但不能保证当前残差、编码器 Jacobian 或参数梯度非零；\((C-I)u\ne0\) 只是矩阵算子结论。
+- Chan/Welford 精确还原有限并集，不等于总体协方差、峰度或梯度的无偏估计。独立高斯样本下可直接计算 \(\mathbb E[C_{jj}/n]=(n-1)/n\)、\(\mathbb E[M_{4,j}/n]=3((n-1)/n)^2\)（解析统计核算，未在本仓库做概率论 Lean 形式化）；token 相关和非高斯分布不能套用该公式。
+- 总协方差混合了序列内部变异与序列均值之间的组间变异：\(C_{\mathrm{global}}=W_{\mathrm{seq}}+B_{\mathrm{seq}}\)。当前没有单独存储或约束 \(W_{\mathrm{seq}}\)，所以总方差健康不能推出每个样本内部 token 未塌缩；但序列均值差也可能携带合法语义，不能一律视为虚假变化。严格 \(B=1,g=1\) 时只有一条序列，\(W_{\mathrm{seq}}=C_{\mathrm{global}}\)、\(B_{\mathrm{seq}}=0\)，该分解不提供新信息或新梯度；按位置跨样本中心化是另一种统计，见 [§2.2.14.18](dev.md#sec-2.2.14.18)、[§2.2.14.19](dev.md#sec-2.2.14.19)。
+- 图像与文本各自的 \(C_{UU},C_{VV}\) 不能恢复配对互协方差 \(C_{UV}\)。\(C_{UV}\approx0\) 只表示线性不相关，不证明没有共享语义；最大化其 Frobenius 范数或直接令其趋于单位阵都不是已验证的对齐目标。
 - bures/logdet 在简并/重复特征值处的特征向量选择不唯一，其次梯度和编码器梯度需单独分析；gauss 的 Frobenius 实现不经过特征向量分解。
 - 零集等价、Lean 代数命题和训练动力学等价是三件不同的事；谱势是否加速逃逸必须由真实编码器实验验证。
 
@@ -89,9 +96,10 @@ C=C_a+C_b+\frac{n_an_b}{n}(\mu_a-\mu_b)(\mu_a-\mu_b)^\top.
 - PAC 默认开启，按归一化训练步调整锚模态概率 \(p(t)\)，并用 \(p\) 与 \(1-p\) 缩放锚/新模态损失；这不是逐样本严格跳前向，损失加权与真正单模态前向的梯度等价性未形式化。
 - 主课程标签为 S1 → S2 → S3；S2 在 \(\rho\) 移除后**没有独立训练内容**，只是兼容标签。S4/Flow 通常是冻结编码器后的独立训练阶段。
 - 默认动态门控用目标表征质心的跨步漂移 `drift` 判断平稳：`drift < curriculum_eps` 可提前进入 S3；`drift=None` 只表示不满足提前条件，到 `curriculum_max_s1_frac` 仍强制推进。
-- `curriculum_use_mbar_delta=False` 时，快慢记忆差不参与推进；开启后它与平稳条件合取，只可能更保守地延迟提前推进。
+- `curriculum_use_mbar_delta=False` 时，快慢记忆差不参与推进；开启后它与质心漂移条件合取，只可能更保守地延迟提前推进。这只证明调度逻辑更严，不证明 \(\Delta\) 能可靠识别真实平稳。
 - `psi_change`（consist/nontriv/gen）在进入 S3 前为 0；`psi_read` 与 `psi_reg` 使用各自的 early scale。`flow_in_pretrain=False` 时主预训不计 Flow。
 - 已证的是门控规则的不误提前、有界回退等安全性质，以及固定系数/漂移下界下的部分课程结论；完整四阶段必要性、\(\varepsilon\)-平稳充分性、随机梯度收敛和最优解非 Cauchy 并未全部证明。
+- “更新响应指南针”仍是 [§2.2.14.20](dev.md#sec-2.2.14.20) 的候选框架：当前没有保存更新前后探针损失、逐目标 \(g_k^\top u\) 或响应 EMA，也没有用它们调整损失/PAC/课程。旧梯度不是当前梯度，不能直接累积后作为当前更新方向；任何响应反馈都需先只读验证，再有界、一步滞后并支持故障回退。
 
 详见 [§3.4](active.md#sec-3.4) 和 [§3.4.2](active.md#sec-3.4.2)。
 
@@ -195,7 +203,7 @@ P_z=V_rV_r^\top,\qquad v\leftarrow P_zv.
 | DINOv3 软对齐、attention readout | 开启 |
 | gauss 谱势（align + token）、escape、边际四阶 | 开启 |
 | \(\bar M\) window、fast/slow 矩 | 开启；快慢差按需供门控或离线诊断，默认不写逐空间 TB 曲线 |
-| adapt gate、M̄ 漂移参与课程 | 关闭 |
+| adapt gate、M̄ Δ 阈值参与课程 | 关闭；Δ 仅为启发式尺度差，非平稳证书 |
 | \(\Psi\)、线性瞬态骨架、关联扫描、readout/stop/consist/gen | 开启；MLP 残差关闭 |
 | 手写对角 SSM | 默认；`ssm_selective=False` |
 | Flow / 条件 Flow / score 头与 score 锚 | 开启；主预训 Flow 默认门控为 0 |

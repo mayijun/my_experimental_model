@@ -20,11 +20,11 @@ open scoped Topology
   - **M2（梯度局部性）**：$\bar M$ 历史部分 detach 时，固定目标损失对当前 microbatch 的
     导数只经当前块的聚合量（$\bar x_{\mathrm{cur}}, M2_{\mathrm{cur}}$）传递，旧数据只以
     常数（$n,\mu,C$）进入——与 BatchNorm / AC buffer 同语义（推广 `AcBufferH`）。
-  - **M3（固定目标下塌缩可分、不陈旧掩盖）**：目标 $\tau$ 固定、$\bar M$ 用 EMA 跟踪当前
-    分布时，塌缩观测序列使损失 $>0$（推广 `EmaVarianceEstimator.fixed_target_nonzero`）；
-    且当观测持续低于目标时 EMA 恒低于目标（每步损失恒正），观测坍缩到常数 $v\neq\tau$ 时
-    损失趋于 $(v-\tau)^2>0$——这正是规避项目 9「陈旧掩盖」死路的核心：遗忘型记忆不会把
-    塌缩伪装成已达目标。
+  - **M3（固定目标下的标量 EMA 可分性）**：以下定理的 `x : ℕ → ℝ` 与 `ema` 都是同一
+    标量观测序列的普通 EMA。目标 $\tau$ 固定时，恒零塌缩序列给出正损失；若观测与初值
+    始终不超过 $c<\tau$，则 EMA 不越过 $c$ 且每步损失严格为正；观测最终为 $v$ 时 EMA
+    收敛到 $v$。**不要把这些结论直接外推到矩阵 Chan-EMA 的总协方差或平均标准差**：
+    合并含均值差组间项，跨编码器摘要还可能不同源；那些对象需要单独的矩阵定理。
 
 与现有结论的关系：不重新证明 `AcBufferH.law_total_variance`、`EmaVarianceEstimator.*`，
 而是**引用并推广**它们，保持仓库证明无重复、可追溯。
@@ -451,16 +451,19 @@ theorem m2_grad_wrt_mB (τ nA mA mA2 nB mB mB2 : ℝ) (hN : nA + nB ≠ 0) :
     dsimp [d, pvar, pm2, pooled_var, pooled_m2]; simp [hc] <;> ring
   exact hfinal_fun ▸ hmul.congr_deriv hfinal_der
 
-/-! ### M3：固定目标 + 遗忘 EMA = 无陈旧掩盖
+/-! ### M3：固定目标下的标量 EMA 包络与收敛（不是矩阵总矩定理）
 
-复用 `EmaVarianceEstimator`：固定目标 `τ` 下，只要观测未达目标，EMA 估计量的损失
-**每一步都严格为正**，不会像「buffer 拼接陈旧健康样本」那样把塌缩 block 的池化方差
-拉高而掩盖塌缩。这是 M̄ 采用「遗忘型充分统计量 + 固定目标」而非「增长 buffer」的
-形式化依据。
+复用 `EmaVarianceEstimator`。这里的观测 `x : ℕ → ℝ` 是同一个标量序列，递推是普通
+EMA，不是 `CumulativeMemoryBank._ema_merge` 的矩阵 Chan 合并。固定目标 `τ` 与
+`x n ≤ c < τ`、`v0 ≤ c` 给出每步正损失；它说明遗忘型标量估计不会越过观测包络。
+
+矩阵总协方差还含 `β(1−β)(μ_A−μ_B)(μ_A−μ_B)ᵀ` 组间项，因此“各块内部方差低”
+不足以保证合并总方差低于同一包络。把 M3 用于 psi/多尺度等实现时，只能称为标量
+实例，不能宣称已证明矩阵总矩或平均标准差无陈旧掩盖。
 
 应用中 `α ∈ (0,1]`，故 `|1-α| < 1`（M3c 的前提）成立。
-（诚实边界：单样本 z-梯度在全塌缩 microbatch 内仍消失，由 `align_var` hinge 与
-`readout_unif`/`score_anchor`/冻结锚点等非消失逃逸通道兜底，见 math.md §2.2.14.6。） -/
+（诚实边界：单样本 z-梯度在全塌缩 microbatch 内仍可能消失，由 escape hinge 与
+`readout_unif`/`score_anchor`/冻结锚点等独立通道兜底，见 math.md §2.2.14.6。） -/
 
 /-- M3a：全塌缩观测（恒 0、初值 0）下 EMA 恒为 0。 -/
 theorem m3a_collapse_stays_collapsed (α : ℝ) (x : ℕ → ℝ) (hx : ∀ n, x n = 0)
@@ -501,9 +504,9 @@ theorem m3_stays_below (α c : ℝ) (hα0 : 0 ≤ α) (hα1 : α ≤ 1)
       mul_le_mul_of_nonneg_left ih h1
     linarith
 
-/-- M3b 推论（无陈旧掩盖）：若包络 `c < τ`，则每一步损失 `(ema n - τ)^2 > 0`。
-对比 buffer 拼接：一个陈旧健康样本会把塌缩 block 的池化方差拉回 `≈ τ` 使损失归零；
-遗忘 EMA 永不发生这种掩盖。 -/
+/-- M3b（标量包络内的固定目标严格正损失）：若 `x n ≤ c`、`v0 ≤ c` 且 `c < τ`，
+则普通标量 EMA 始终 ≤ c，故 `(ema n - τ)^2 > 0`。
+这不是矩阵总协方差定理：均值差组间项可使总方差越过块内方差的同一包络。 -/
 theorem m3b_no_stale_masking (α c τ : ℝ) (hα0 : 0 ≤ α) (hα1 : α ≤ 1)
     (x : ℕ → ℝ) (hx : ∀ n, x n ≤ c) (v0 : ℝ) (hv0 : v0 ≤ c) (hct : c < τ) :
     ∀ n, (EmaVarianceEstimator.ema α x v0 n - τ) ^ 2 > 0 := by
@@ -1223,12 +1226,12 @@ theorem a4_family_pos_if_one_pos {α : Type*} [DecidableEq α] (s : Finset α) (
 /-! ## C：多尺度时间常数记忆 —— math.md §2.2.14.8 方向 C
 
 一组 $\alpha_k\in[0,1]$ 的尺度空间，每尺度独立维护 $(\mu_k,C_k)$。C 不替代 $\bar M$，是其
-增强（仍是二阶，不解决 M6，A 才解决）。全部命题是 M3 / M5 的实例化：M3 对 $\alpha$ 参数化
-⇒ 逐尺度无陈旧掩盖；M5 对索引类型泛化 ⇒ 把「模态」换成「尺度」即得多尺度联合契约。零新增代数。 -/
+增强（仍是二阶，不解决 M6，A 才解决）。C1 是同一标量序列上的 M3 实例化；C2/C3 是 M5
+对尺度索引的泛化。C1 不覆盖矩阵 Chan-EMA 总矩，也不证明其无陈旧掩盖。 -/
 
-/-- **C1（逐尺度无陈旧掩盖）**：对任意有限尺度族，每个 $\alpha_k\in[0,1]$ 的 EMA 估计都满足
-    M3——观测持续低于目标 $c<\tau$ 时每步损失恒正，塌缩不被陈旧高值掩盖。
-    证明 = 逐尺度实例化 `m3b_no_stale_masking`。 -/
+/-- **C1（逐尺度标量包络保持）**：所有尺度接收同一标量观测 `x`，且各自初值 `v0 k ≤ c`；
+    当 `x n ≤ c < τ` 时，每个普通 EMA 的固定目标损失严格为正。
+    证明 = 逐尺度实例化 `m3b_no_stale_masking`；不是矩阵总矩结论。 -/
 theorem c1_multi_scale_no_stale_masking {α : Type*} [DecidableEq α] (s : Finset α)
     (αv : α → ℝ) (hα : ∀ k ∈ s, 0 ≤ αv k ∧ αv k ≤ 1)
     (c τ : ℝ) (x : ℕ → ℝ) (hx : ∀ n, x n ≤ c) (v0 : α → ℝ)

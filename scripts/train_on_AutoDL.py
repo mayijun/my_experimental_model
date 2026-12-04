@@ -578,7 +578,8 @@ def prepare_imagenet(root, imagenet_root=None, share_roots=(), download_urls=(),
 def build_manifest(train_dir, val_dir, classes_file, holdout, manifest_path,
                    flickr_root=None, flickr_weight=1.0, imagenet_weight=1.0,
                    coco_root=None, coco_weight=1.0,
-                   preset="3b", image_size=AUTODL_IMAGE_SIZE):
+                   preset="3b", image_size=AUTODL_IMAGE_SIZE, patch_size=None,
+                   image_frontend=None):
     """构建中档 manifest：ImageNet-1K（类名模板）+ Flickr30k + COCO（真实图文对）加权混合。
 
     Flickr30k / COCO 的 parquet 列：image（HF Image 懒加载）/ caption（Flickr 为 list[str]
@@ -629,7 +630,8 @@ def build_manifest(train_dir, val_dir, classes_file, holdout, manifest_path,
         raise SystemExit("manifest 为空：未找到 ImageNet / Flickr30k / COCO。")
     # manifest 头从 model.config 集中默认派生，不再硬编码 3b/256/1024/llada
     from model.config import DEFAULTS, build_config
-    cfg = build_config(preset, image_size=image_size)
+    cfg = build_config(preset, image_size=image_size, patch_size=patch_size,
+                       image_frontend=image_frontend)
     manifest = {
         "preset": preset, "image_size": cfg.image_size, "text_len": cfg.text_len,
         "tokenizer": DEFAULTS.tokenizer, "llada_model": DEFAULTS.llada_model,
@@ -738,6 +740,10 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--escape-loss-weight", args.escape_loss_weight),
         ("--escape-loss-tau", args.escape_loss_tau),
         ("--attn-layers", args.attn_layers),
+        ("--patch-size", getattr(args, "patch_size", None)),
+        ("--image-frontend", getattr(args, "image_frontend", None)),
+        ("--siglip2-model", getattr(args, "siglip2_model", None)),
+        ("--freeze-vision", getattr(args, "freeze_vision", None)),
         ("--depth", args.depth),
         ("--spectral-reg", args.spectral_reg),
         ("--spectral-weight", args.spectral_weight),
@@ -804,10 +810,18 @@ def parse_args():
                    help="模型预设（tiny/small/base/0.3b/1b/3b/7b；默认 1b，3b/7b 显式覆盖）")
     p.add_argument("--attn-layers", type=int, default=None,
                    help="hybrid 主干前 N 层为注意力、其余为 SSM（覆盖 preset 默认；不传走 cfg 默认 2）")
+    p.add_argument("--patch-size", type=int, default=None,
+                   help="patch 前端边长（不传=preset）；随机初始化对照可用 16 与 siglip2 对齐 token 数")
+    p.add_argument("--image-frontend", type=str, default=None, choices=["patch", "siglip2"],
+                   help="图像前端：patch=随机卷积；siglip2=预训练视觉塔 + 可训练投影")
+    p.add_argument("--siglip2-model", type=str, default=None,
+                   help="SigLIP-2 预训练权重名或本地路径（默认走 model.config）")
+    p.add_argument("--freeze-vision", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                   help="是否冻结 SigLIP-2 视觉塔（不传=config 默认 True）")
     p.add_argument("--steps", type=int, default=10000)
     p.add_argument("--flow-steps", type=int, default=1000)
     p.add_argument("--batch-size", type=int, default=4,
-                   help="云端冷启动 microbatch（默认 4，可按显存放大）；机器人在线入口应使用集中默认 B=1")
+                   help="云端冷启动 microbatch（默认 4，可按显存放大）；机器人在线默认 B=1，资源、延迟与样本独立性允许时也可显式放宽")
     p.add_argument("--lr", type=float, default=None,
                    help="学习率（不传=model.config 集中默认 2e-4）")
     p.add_argument("--eval-samples", type=int, default=64)
@@ -955,7 +969,8 @@ def main():
                    flickr_root=flickr_root, flickr_weight=args.flickr_weight,
                    imagenet_weight=args.imagenet_weight,
                    coco_root=coco_root, coco_weight=args.coco_weight,
-                   preset=args.preset, image_size=AUTODL_IMAGE_SIZE)
+                   preset=args.preset, image_size=AUTODL_IMAGE_SIZE,
+                   patch_size=args.patch_size, image_frontend=args.image_frontend)
 
     ckpt = Path(args.ckpt) if args.ckpt else root / "runs" / f"jepa_{args.preset}_l1024.pt"
     ckpt.parent.mkdir(parents=True, exist_ok=True)
