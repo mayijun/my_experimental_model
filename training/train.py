@@ -384,6 +384,9 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                 expanded[k] = v.value
                 if v.n is not None:
                     expanded[f"{k}_n"] = float(v.n)
+            elif isinstance(v, str):
+                # 原因字符串只保留在结构化 stats/健康报告中，不写 TensorBoard。
+                continue
             else:
                 expanded[k] = v
         mapping = expanded
@@ -1336,10 +1339,18 @@ def main():
         # 新 checkpoint 保存完整 target/anchor；旧 checkpoint 缺这些键时才从
         # online 重建，避免无条件覆盖已恢复的 EMA 目标与冻结 f0。
         raw.restore_missing_targets_from_online(resume_blob["model"])
-        # 恢复增量记忆 M̄ 的矩（window/ema/calib），旧 checkpoint 无此键时跳过。
-        if resume_blob.get("memory_bank") and hasattr(raw, "memory_bank"):
-            raw.memory_bank.load_state_dict(resume_blob["memory_bank"])
-            raw.memory_bank.to(device)
+        # resume 必须携带完整 v2 记忆；缺键/空 dict/旧格式一律拒绝静默从零开始。
+        if not hasattr(raw, "memory_bank"):
+            raise RuntimeError("当前模型缺少 memory_bank，无法按严格策略 resume")
+        memory_state = resume_blob.get("memory_bank")
+        if not memory_state:
+            from model.cumulative_memory import IncompleteHigherMomentsError
+            raise IncompleteHigherMomentsError(
+                "resume checkpoint 缺少非空 memory_bank（旧格式无 v2 高阶完整度）。"
+                "若只需恢复模型权重，请使用评估/诊断入口；若确认要重新初始化统计，"
+                "请显式移除 checkpoint 的 memory_bank 后作为新训练运行，而不是 resume。")
+        raw.memory_bank.load_state_dict(memory_state)
+        raw.memory_bank.to(device)
 
     # —— torch.compile 训练热路径（不改变数学，仅算子融合加速）——
     # 默认取 cfg.compile（config 默认 True，CUDA 生产开）；CPU 设备守卫自动关，

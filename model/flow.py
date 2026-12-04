@@ -211,6 +211,8 @@ def score_anchor_loss(z, score_fn, sigma=0.1):
     z=0 或共同均值 delta 塌缩：这些点上锚仍可能为 0 或只提供均值方向梯度。
     """
     sigma_t = torch.as_tensor(sigma, dtype=z.dtype, device=z.device)
+    if sigma_t.ndim == 1 and z.ndim >= 2 and sigma_t.numel() == z.size(0):
+        sigma_t = sigma_t.view(z.size(0), *([1] * (z.ndim - 1)))
     with torch.no_grad():
         s = score_fn(z, sigma)
     return (z + (1.0 + sigma_t.square()) * s).pow(2).mean()

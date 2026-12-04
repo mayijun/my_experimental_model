@@ -215,17 +215,18 @@ def token_ipr_evidence(tokens, eps=1e-12):
 
 
 def _valid_unit_vectors(z, eps=1e-12):
-    """返回归一化向量与逐行有效性；零向量不能冒充单位球面上的点。"""
+    """返回归一化向量与逐行有效性；零/非有限向量无效但不污染后续矩阵。"""
     z = z.float()
-    norm = z.norm(dim=-1)
-    finite = torch.isfinite(z).all(dim=-1) & torch.isfinite(norm)
-    # 相对判据：阈值随该行最大分量缩放，避免小尺度真实表征被固定 eps 误杀；
-    # 同时保留绝对下限，防止浮点零被当成有效方向。
-    scale = z.detach().abs().amax(dim=-1).clamp_min(eps)
-    valid = finite & (norm > eps * scale) & (norm > torch.finfo(z.dtype).tiny)
-    if not bool(valid.all()):
-        return F.normalize(z, dim=-1), valid
-    return z / norm.clamp_min(eps).unsqueeze(-1), valid
+    finite_rows = torch.isfinite(z).all(dim=-1)
+    # 非有限行先替换为 0，避免 norm/矩阵乘产生 NaN 梯度；有效性仍为 False。
+    safe_z = torch.where(finite_rows.unsqueeze(-1), z, torch.zeros_like(z))
+    norm = safe_z.norm(dim=-1)
+    scale = safe_z.detach().abs().amax(dim=-1).clamp_min(eps)
+    valid = finite_rows & (norm > eps * scale) & (norm > torch.finfo(z.dtype).tiny)
+    # 直接除以真实范数（仅对数值零加下限），避免 1e-20 向量被 1e-12
+    # 的分母压成近零、再被误读为互相正交。无效行最终会被整组掩码清零。
+    unit = safe_z / norm.clamp_min(1e-30).unsqueeze(-1)
+    return unit, valid
 
 
 def uniformity_loss(z, t=2.0):
@@ -238,9 +239,8 @@ def uniformity_loss(z, t=2.0):
     n = z.size(0)
     if n < 2:
         return z.sum() * 0.0
-    _, valid = _valid_unit_vectors(z)
-    valid_all = valid.all().to(z.dtype)
-    zn = F.normalize(z.float(), dim=-1)
+    zn, valid = _valid_unit_vectors(z)
+    valid_all = valid.all().to(zn.dtype)
     sq = zn @ zn.t()
     dist_sq = 2.0 - 2.0 * sq
     mask = ~torch.eye(n, dtype=torch.bool, device=z.device)
@@ -477,7 +477,7 @@ def curriculum_gates(step, total_steps, cfg, drift=None, mbar_delta=None):
     psi_read = cfg.curriculum_psi_read_scale if before_s3 else 1.0
     psi_reg = cfg.curriculum_psi_reg_scale if before_s3 else 1.0
     psi_change = 0.0 if before_s3 else cfg.curriculum_psi_change_scale
-    # score_anchor（EBReg encoder 反塌缩：‖z+s‖² 把 encoder 推向 N(0,I)）的激活时机由独立参数
+    # score_anchor（EBReg encoder 反塌缩：‖z+(1+σ²)s‖²，理想高斯零点 c=1）的激活时机由独立参数
     # score_anchor_start 控制（默认 0.0=全程开启），与课程阶段解耦。实测依据（无 ρ 状态下扫描）：
     # 全程开启未加剧塌缩，反而 z_std 更高、readout_cos 更低——score 头虽零初始化，s 几步内学到
     # 非零值，"拉向 0"窗口极短，被 var 正则抵消。
@@ -891,6 +891,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     token_between = None
     token_between_loss = torch.zeros((), device=device)
     _between_w = float(getattr(cfg, "token_between_weight", 0.0) or 0.0)
+    if _between_w > 0.0 and str(getattr(cfg, "spectral_reg", "gauss")) != "gauss":
+        raise ValueError("token_between_weight>0 当前仅支持 spectral_reg='gauss'；"
+                         "请显式设置 gauss 或将 token_between_weight=0")
     if full_diagnostics or _between_w > 0.0:
         token_between = {
             "image": token_within_between(img_tokens),
@@ -982,6 +985,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                     0.0 if _h_gate and not _h_ok_i else float(hv_i.detach().cpu()))
                 stats["higher_order_gate_txt"] = (
                     0.0 if _h_gate and not _h_ok_t else float(hv_t.detach().cpu()))
+                stats["higher_order_reason_img"] = _h_reason_i
+                stats["higher_order_reason_txt"] = _h_reason_t
         # —— B 类（向量型，M̄ 不可还原）：uniformity 需逐样本两两距离，保留 _ac_buf_{i,t} 拼接 ——
         buf_i = getattr(model, "_ac_buf_i", None) or []
         buf_t = getattr(model, "_ac_buf_t", None) or []
@@ -1131,8 +1136,10 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     # 完整 token 副本或计算 Gram。缓冲由 train.py 每 optimizer step 清空。
     token_rank_i = token_rank_t = None
     if full_diagnostics:
+        # IPR 的每一行必须是有效内容 token；文本 pad 先剔除，不能进入当前
+        # Gram 或跨 microbatch buffer。图像无 pad，按完整样本序列展平。
         img_tok_flat = img_tokens.reshape(img_tokens.size(0), -1).detach()
-        txt_tok_flat = txt_tokens.reshape(txt_tokens.size(0), -1).detach()
+        txt_tok_flat = txt_tokens.detach()[valid_t].reshape(-1, txt_tokens.size(-1))
         tok_buf_i = getattr(model, "_ac_buf_tok_i", None) or []
         tok_buf_t = getattr(model, "_ac_buf_tok_t", None) or []
         tok_pool_i = torch.cat([*tok_buf_i, img_tok_flat], dim=0) if tok_buf_i else img_tok_flat

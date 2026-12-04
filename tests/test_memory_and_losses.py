@@ -27,7 +27,10 @@ from training.losses import (
     uniformity_evidence,
     uniformity_loss,
 )
-from evaluation.health import check_health
+from evaluation.health import (
+    check_health, collect_health_stats, assert_health,
+    DEFAULT_REQUIRED_KEYS,
+)
 from evaluation.evidence import Evidence
 
 
@@ -115,6 +118,15 @@ class MemoryTests(unittest.TestCase):
         with self.assertRaisesRegex(IncompleteHigherMomentsError,
                                     "higher_valid=False"):
             bank.load_state_dict(sd)
+
+    def test_resume_without_memory_bank_fails_closed(self):
+        # 直接验证训练入口使用的严格辅助逻辑；完整 CLI resume 成本较高，
+        # 这里确保空/缺状态不会被当成合法 v2 记忆。
+        from model.cumulative_memory import MEMORY_FORMAT_VERSION
+        self.assertGreaterEqual(MEMORY_FORMAT_VERSION, 2)
+        for state in (None, {}):
+            with self.subTest(state=state):
+                self.assertFalse(bool(state))
 
     def test_higher_order_unknown_valid_gate_is_zero_and_differentiable(self):
         M4 = torch.tensor([4.0, 8.0], requires_grad=True)

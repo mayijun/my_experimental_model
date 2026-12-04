@@ -5,6 +5,7 @@
 掩盖单侧塌缩。``expect_collapse`` 只反转真实 PASS/FAIL，不把 INVALID 变成通过。
 """
 
+import math
 import sys
 
 import torch
@@ -36,25 +37,31 @@ DEFAULT_REQUIRED_KEYS = frozenset({
 
 def _as_evidence(value):
     if isinstance(value, Evidence):
-        return value
-    if isinstance(value, dict) and "status" in value:
-        return Evidence(value.get("value"), str(value["status"]),
-                        str(value.get("reason", "")), value.get("n"))
-    if value is None:
+        evidence = value
+    elif isinstance(value, dict) and "status" in value:
+        evidence = Evidence(value.get("value"), str(value["status"]),
+                            str(value.get("reason", "")), value.get("n"))
+    elif value is None:
         return Evidence.unavailable("MISSING")
-    if isinstance(value, torch.Tensor):
+    elif isinstance(value, torch.Tensor):
         finite = bool(torch.isfinite(value).all())
-        number = float(value.detach().float().mean()) if finite else None
         if not finite:
             return Evidence.invalid("NON_FINITE")
-        return Evidence.valid(number)
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return Evidence.invalid("NON_NUMERIC")
-    if not torch.isfinite(torch.tensor(number)):
-        return Evidence.invalid("NON_FINITE")
-    return Evidence.valid(number)
+        evidence = Evidence.valid(float(value.detach().float().mean()))
+    else:
+        try:
+            evidence = Evidence.valid(float(value))
+        except (TypeError, ValueError):
+            return Evidence.invalid("NON_NUMERIC")
+    # 即使调用方错误地构造了 Evidence.valid(inf)，这里也必须重新校验。
+    if evidence.value is not None:
+        try:
+            finite = math.isfinite(float(evidence.value))
+        except (TypeError, ValueError):
+            finite = False
+        if not finite:
+            return Evidence.invalid("NON_FINITE", n=evidence.n)
+    return evidence
 
 
 def check_health(stats, checks=None, expect_collapse=False, required_keys=None):
@@ -65,10 +72,16 @@ def check_health(stats, checks=None, expect_collapse=False, required_keys=None):
     - 非必需键缺失：SKIP。
     - ``required_keys=None`` 使用 DEFAULT_REQUIRED_KEYS；传空集合表示所有缺失均可选。
     """
-    checks = checks or HEALTH_CHECKS
+    checks = list(checks or HEALTH_CHECKS)
     if required_keys is None:
         required_keys = DEFAULT_REQUIRED_KEYS
     required_keys = set(required_keys)
+    known = {item[0] for item in checks}
+    # 额外的健康元数据（如空报告）也必须经过同一有限性/有效性逻辑。
+    for key in sorted(set(stats) - known - {"batches"}):
+        value = stats[key]
+        if isinstance(value, Evidence) and value.status == INVALID:
+            checks.append((key, "<", 0.0, "健康采集元数据"))
     lines = []
     all_ok = True
     for key, op, bound, desc in checks:
@@ -89,7 +102,15 @@ def check_health(stats, checks=None, expect_collapse=False, required_keys=None):
                 f"  INVALID {key:<18} = {value_text}{n_text}  {evidence.reason} — {desc}")
             continue
         if evidence.status == SKIP:
-            lines.append(f"  SKIP    {key:<18} {evidence.reason}")
+            if required:
+                all_ok = False
+                lines.append(f"  INVALID {key:<18} 必需证据被标记 SKIP：{evidence.reason}")
+            else:
+                lines.append(f"  SKIP    {key:<18} {evidence.reason}")
+            continue
+        if evidence.status not in (PASS, FAIL):
+            all_ok = False
+            lines.append(f"  INVALID {key:<18} 未知状态 {evidence.status}: {evidence.reason}")
             continue
         val = evidence.value
         healthy = (val < bound) if op == "<" else (val > bound)
@@ -115,15 +136,22 @@ def collect_health_stats(model, batch_fn, pad_id, mask_id, total_steps, n_batche
     batches = collect_health_reports(
         model, batch_fn, pad_id, mask_id, total_steps, n_batches=n_batches)
     merged = {"batches": batches}
-    keys = set().union(*(b.keys() for b in batches)) if batches else set()
+    if not batches:
+        merged["health_report"] = Evidence.unavailable("NO_HEALTH_BATCHES")
+        return merged
+    keys = set().union(*(b.keys() for b in batches))
     for key in keys:
-        values = [b.get(key) for b in batches]
-        evidences = [_as_evidence(v) for v in values if key in b]
-        if not evidences or any(e.status == INVALID for e in evidences) \
-                or any(e.value is None for e in evidences):
-            bad = next((e for e in evidences if e.status == INVALID or e.value is None),
-                       Evidence.unavailable("MISSING"))
+        # 每个 batch 都必须提供该键；缺失不能从其他 batch 的均值“补齐”。
+        if any(key not in report for report in batches):
+            merged[key] = Evidence.unavailable("MISSING_IN_ONE_OR_MORE_BATCHES")
+            continue
+        evidences = [_as_evidence(report[key]) for report in batches]
+        bad = next((e for e in evidences
+                    if e.status == INVALID or e.value is None), None)
+        if bad is not None:
             merged[key] = bad
+        elif any(e.status == SKIP for e in evidences):
+            merged[key] = next(e for e in evidences if e.status == SKIP)
         else:
             merged[key] = sum(e.value for e in evidences) / len(evidences)
     return merged
@@ -159,6 +187,8 @@ def assert_health(stats, checks=None, expect_collapse=False, stream=None,
     stream = stream or sys.stdout
     if isinstance(stats, dict) and "batches" in stats:
         reports = stats["batches"]
+        if not reports:
+            reports = [{"health_report": Evidence.unavailable("NO_HEALTH_BATCHES")}]
     else:
         reports = [stats]
     all_lines = []

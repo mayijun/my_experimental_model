@@ -227,8 +227,9 @@ def rank_adaptive_spectral_from_moments(n, C, r=None, eps=1e-12):
 
     对任意至多 r 个非零特征值的对称 PSD Σ，有
     ``L_r ≥ (T/r-1)² ≥ 0``；等号要求 S=T=r，即非零谱全为 1。
-    r=0（n<2）或零迹时返回零损失与有效状态 False；调用方必须同时读取
-    返回的 r/valid，不能把零损失解释为“满秩健康”。
+    r=0（n<2）时返回零损失、r=0、valid=False；r>0 但零迹时按公式
+    返回 L_r=1、valid=False。调用方必须同时读取 r/valid，不能把损失值
+    或零值解释为“满秩健康”。
     """
     d = C.size(0)
     zero = C.sum() * 0.0
