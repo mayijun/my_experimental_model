@@ -211,11 +211,15 @@ def score_anchor_loss(z, score_fn, sigma=0.1):
     z=0 或共同均值 delta 塌缩：这些点上锚仍可能为 0 或只提供均值方向梯度。
     """
     sigma_t = torch.as_tensor(sigma, dtype=z.dtype, device=z.device)
+    sigma_time = sigma_t
     if sigma_t.ndim == 1 and z.ndim >= 2 and sigma_t.numel() == z.size(0):
-        sigma_t = sigma_t.view(z.size(0), *([1] * (z.ndim - 1)))
+        # 真实 score 网络的时间嵌入需要 [B]，而逐元素缩放需要 [B,1,1]。
+        sigma_scale = sigma_t.view(z.size(0), *([1] * (z.ndim - 1)))
+    else:
+        sigma_scale = sigma_t
     with torch.no_grad():
-        s = score_fn(z, sigma_t)
-    return (z + (1.0 + sigma_t.square()) * s).pow(2).mean()
+        s = score_fn(z, sigma_time)
+    return (z + (1.0 + sigma_scale.square()) * s).pow(2).mean()
 
 
 def projection_components(readout_weight, eps=1e-6):

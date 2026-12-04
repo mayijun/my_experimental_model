@@ -89,7 +89,8 @@
 | `LeanMath/Encoder/ModalityAlignment.lean` | §2.11（实现已移除，证明归档）：方向 A 可逆仿射标定、B 健康调制、C per-modality λ 的有限代数核心；“共享 λ 一般不可行”只有具体 witness，不证明 genericity；A3 的 Lean 界不含 math.md 中额外的 $\sqrt H$ 因子 |
 | `LeanMath/Encoder/InferenceCompress.lean` | §2.6.1（实现已移除，证明归档）：训练–推理开关在决策空间投影下的 KKT 不变性，以及有损推理 keep 对批内统计依赖的 witness；恒等推理的 batch 不变性 |
 | `LeanMath/Encoder/SharedPrivateSplit.lean` | §2.12：理想精确恢复 S、等权联合 MSE 下，分解的联合误差为 0，严格小于全共享 $v_S$ 与全混合 LMMSE 残差；另证私有混入增加跨模态残差。不是一般最优编码器定理 |
-| `LeanMath/Encoder/EncoderPaddingInvariance.lean` | §2.2.14.22（DEV 候选）：N1 反例说明当前绝对物理位置路径不具有左右 pad 不变性；`ContentSafeOp` 层链复合、SSM 无效项 skip、masked mean、canonical 嵌入/内容位置及左右 pad 的有效 \(Z\)/pooled 条件性不变。**不证明现有 SDPA/RoPE/SSM/DDP 已满足契约** |
+| `LeanMath/Encoder/EncoderPaddingInvariance.lean` | §2.2.14.22（文本编码路径已实施，跨模态仍 DEV）：N1 反例；`ContentSafeOp` 层链、SSM skip、masked mean、canonical 内容位置及左右 pad 条件性不变；A1–A5 覆盖 mask key 零权重、权重和为 1、空有效归一化、变长 cross-attention 内容安全与全 pad mean；S1–S2 证明 pad 位 `a=1,b=0` 时状态保持，而仅将零输入送入 `a=1/2` 递推会改变状态。**不证明 CUDA kernel、packing、DDP 或跨模态实现已满足契约** |
+| `LeanMath/Encoder/MaskedJepaLoss.lean` | Architecture §9.2 / M2：区分 `valid`、`target` 与输入 mask；有效位置损失的分子/均值只依赖有效目标位，空集合显式为零，正计数分母为正；共享 Z-JEPA 的模态加权分解；等有效数时 microbatch/rank 等权平均等于全窗口 token 均值，并用 `N=1,100` 的有限反例说明不等有效数时二者一般不同。仅为有限求和代数，不证明零向量余弦语义、梯度非零、DDP 通信实现或训练收益 |
 | `LeanMath/Encoder/BackboneArchitecture.lean` | §2.13：$L^2d$ 与 $Ld^2$ 的交叉/preset 代数、固定线性映射不能实现指定内容交换、局部层 reach 复合与深度下界；完整主干成本、attention 唯一性和深度经验最优未证 |
 
 ### `LeanMath/Reasoning/` — 阶段二·对齐与推理 / 算子谱系（§3.4 / §3.7 / §3.9–§3.16）
@@ -741,8 +742,11 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | masked mean 只依赖有效内容；全 pad 走零计数分支 | `maskedMean_content_invariant` | 注意力池化另需 `ContentSafePool` |
 | 左右 pad 的 canonical 嵌入与内容位置一致 | `left_right_canonicalEmbed_eq` | 复用 Q3；不保证原物理布局或编码器已完成 canonical 化 |
 | 条件性有效 Encoder \(Z\) 与 pooled 不变 | `left_right_encoder_z_eq` / `left_right_pooled_eq` | 同一内容、同一位置函数、同一安全层链/池化；不覆盖 pad 槽、下游 logits、训练收益或 kernel 实现 |
+| A1/A2：pad key 权重为 0；有效 key 权重和为 1 | `maskedAttention_weights_masked_keys` / `maskedAttention_weights_sum_one` | 显式 softmax；实际 SDPA bool mask 与数值实现需运行时验证 |
+| A3/A5：空有效集合零权重、全 pad mean 为零 | `emptyValid_normalizer_zero` / `maskedMean_all_invalid_zero` | 实现中的全 pad attention 有限回退只用于避免 NaN，pool/readout 随后归零 |
+| A4：变长 source/query cross-attention 内容安全 | `maskedCrossAttention_content_safe` | \(n_q,n_s\) 独立；score/value 只在有效 source 上相同；不是 M4 代码已实现 |
 
-完整实现门禁见 [DEV §2.2.14.22](../math/dev.md#sec-2.2.14.22)。未修改模型或训练代码。
+完整实现门禁见 [DEV §2.2.14.22](../math/dev.md#sec-2.2.14.22)。本节只记录数学证明；文本编码实现状态见 `math/current-contract.md` 与 `Architecture.md`。
 
 ## 数值校验结果
 

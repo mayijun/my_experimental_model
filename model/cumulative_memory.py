@@ -645,7 +645,11 @@ class CumulativeMemoryBank:
         return self
 
     def state_dict(self):
-        out = {}
+        # 全局头使“显式禁用记忆且 entries 为空”与旧 ckpt 的缺失键可区分。
+        out = {
+            "__bank__::format_version": torch.tensor(MEMORY_FORMAT_VERSION, dtype=torch.int64),
+            "__bank__::enabled": torch.tensor(bool(self.enabled), dtype=torch.bool),
+        }
         for (mod, sp), ent in self._entries.items():
             prefix = f"{mod}::{sp}::"
             for field in ent:
@@ -659,7 +663,20 @@ class CumulativeMemoryBank:
         if not sd:
             self._device = None
             return
+        bank_version = sd.get("__bank__::format_version")
+        bank_enabled = sd.get("__bank__::enabled")
+        if bank_version is None or int(bank_version.item()) != MEMORY_FORMAT_VERSION:
+            raise IncompleteHigherMomentsError(
+                f"memory_bank 全局 format_version={None if bank_version is None else int(bank_version.item())}，"
+                f"严格要求 v{MEMORY_FORMAT_VERSION}；旧 checkpoint 不做补零迁移。")
+        if bank_enabled is not None and not bool(bank_enabled.item()) and not any(
+                "::" in key and not key.startswith("__bank__::") for key in sd):
+            self.enabled = False
+            self._device = None
+            return
         for full, val in sd.items():
+            if full.startswith("__bank__::"):
+                continue
             mod, sp, field = full.split("::", 2)
             self._entries.setdefault((mod, sp), {})[field] = val
         scales = ("window", "ema_fast", "ema_slow", "calib")

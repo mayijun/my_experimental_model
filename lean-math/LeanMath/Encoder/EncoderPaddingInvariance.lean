@@ -342,4 +342,22 @@ theorem maskedMean_all_invalid_zero {n : ℕ} {V : Type*} [AddCommGroup V] [Modu
     (x : Fin n → V) : maskedMean x (fun _ => false) = 0 := by
   simp [maskedMean]
 
+/-! ## 7. M1S：SSM pad 显式保持状态；仅把输入置零并不足够 -/
+
+/-- 一个标量仿射 SSM 步：\(s'=a s+b x\)。 -/
+def ssmStep (a b x s : ℝ) : ℝ := a * s + b * x
+
+/-- **S1（pad 门控的状态保持）**：在 pad 位令 `a=1,b=0`，则无论 pad 输入
+和旧状态是什么，状态都保持不变。这是实现必须满足的旁路契约。 -/
+theorem ssmPadSkip_preserves_state (x s : ℝ) :
+    ssmStep 1 0 x s = s := by
+  simp [ssmStep]
+
+/-- **S2（零输入 + 收缩系数仍改变状态）**：取 `a=1/2`、`b=0`、`x=0`、
+旧状态 `s=1`，更新后为 `1/2 ≠ 1`。因此“把 pad 输入置零”本身不能保证
+pad 不传播历史状态；该反例也适用于任何 `a≠1` 的常见收缩递推。 -/
+theorem ssmZeroInput_not_preserves_state :
+    ssmStep (1 / 2) 0 0 1 ≠ (1 : ℝ) := by
+  norm_num [ssmStep]
+
 end EncoderPaddingInvariance

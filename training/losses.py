@@ -217,11 +217,15 @@ def token_ipr_evidence(tokens, eps=1e-12):
     if not torch.isfinite(z).all():
         return Evidence.invalid("NON_FINITE_INPUT", n=n)
     zc = z - z.mean(dim=0, keepdim=True)
-    trace = zc.square().sum() / float(n)
-    scale = zc.square().mean().clamp_min(1.0)
-    if float(trace.cpu()) <= eps * float(scale.cpu()):
+    # 先统一缩放再平方，避免 1e38 级有限输入在 square/mean 中溢出。
+    scale = zc.detach().abs().amax().clamp_min(1e-30)
+    zs = zc / scale
+    energy = zs.square().mean()
+    if not torch.isfinite(energy).all():
+        return Evidence.invalid("NON_FINITE_CENTERED_TRACE", n=n)
+    if float(energy.cpu()) <= eps:
         return Evidence.invalid("ZERO_CENTERED_TRACE", n=n)
-    G = (zc @ zc.t()) / float(n)
+    G = (zs @ zs.t()) / float(n)
     ipr = ((G * G).sum() / (G.diagonal().sum() ** 2)).item()
     if not math.isfinite(ipr):
         return Evidence.invalid("NON_FINITE_IPR", n=n)
@@ -230,19 +234,35 @@ def token_ipr_evidence(tokens, eps=1e-12):
 
 def _valid_unit_vectors(z, eps=1e-12):
     """返回归一化向量与逐行有效性；零/非有限向量无效但不污染后续矩阵。"""
-    z = z.float()
+    # 大的有限值先在 fp64 中检查/缩放，避免诊断 detach 后 amax 或 mean 溢出；
+    # 普通训练仍在 fp32 上完成归一化和后续矩阵乘。
+    z_work = z.double() if not torch.is_grad_enabled() else z.float()
+    z = z_work.float() if z_work.dtype == torch.float64 else z_work
+    if z_work.dtype == torch.float64:
+        finite_rows = torch.isfinite(z_work).all(dim=-1)
+        max_abs = z_work.abs().amax(dim=-1)
+        scale64 = max_abs.clamp_min(1e-30)
+        scaled64 = z_work / scale64.unsqueeze(-1)
+        scaled_norm64 = scaled64.norm(dim=-1)
+        valid64 = (finite_rows & torch.isfinite(scaled_norm64)
+                   & (scale64 > eps) & (scaled_norm64 > eps)
+                   & (scale64 > torch.finfo(torch.float32).eps))
+        safe64 = torch.where(finite_rows.unsqueeze(-1), scaled64,
+                             torch.zeros_like(scaled64))
+        unit64 = safe64 / scaled_norm64.clamp_min(1e-30).unsqueeze(-1)
+        return unit64.float(), valid64
     finite_rows = torch.isfinite(z).all(dim=-1)
     # 非有限行先替换为 0，避免 norm/矩阵乘产生 NaN 梯度；有效性仍为 False。
     safe_z = torch.where(finite_rows.unsqueeze(-1), z, torch.zeros_like(z))
-    norm = safe_z.norm(dim=-1)
-    scale = safe_z.detach().abs().amax(dim=-1).clamp_min(eps)
-    # 除了相对阈值，还要求范数高于 float32 归一化的可靠尺度；
-    # 1e-20 虽非数学零，但在当前 fp32 路径中不能形成稳定单位方向。
-    valid = (finite_rows & (norm > eps * scale)
-             & (norm > torch.finfo(z.dtype).eps))
-    # 直接除以真实范数（仅对数值零加下限），避免 1e-20 向量被 1e-12
-    # 的分母压成近零、再被误读为互相正交。无效行最终会被整组掩码清零。
-    unit = safe_z / norm.clamp_min(1e-30).unsqueeze(-1)
+    scale = safe_z.detach().abs().amax(dim=-1).clamp_min(1e-30)
+    scaled = safe_z / scale.unsqueeze(-1)
+    scaled_norm = scaled.norm(dim=-1)
+    # scale>eps 与原相对判据等价；scaled_norm 必须有限，防止 1e38 输入
+    # 在平方/范数中溢出后被误判为零方向。另拒绝 fp32 无法可靠归一化的极小行。
+    valid = (finite_rows & torch.isfinite(scaled_norm)
+             & (scale > eps) & (scaled_norm > eps)
+             & (scale > torch.finfo(z.dtype).eps))
+    unit = scaled / scaled_norm.clamp_min(1e-30).unsqueeze(-1)
     return unit, valid
 
 

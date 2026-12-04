@@ -1343,10 +1343,10 @@ def main():
         if not hasattr(raw, "memory_bank"):
             raise RuntimeError("当前模型缺少 memory_bank，无法按严格策略 resume")
         memory_state = resume_blob.get("memory_bank")
-        if not memory_state:
+        if memory_state is None:
             from model.cumulative_memory import IncompleteHigherMomentsError
             raise IncompleteHigherMomentsError(
-                "resume checkpoint 缺少非空 memory_bank（旧格式无 v2 高阶完整度）。"
+                "resume checkpoint 缺少 memory_bank（旧格式无 v2 高阶完整度）。"
                 "若只需恢复模型权重，请使用评估/诊断入口；若确认要重新初始化统计，"
                 "请显式移除 checkpoint 的 memory_bank 后作为新训练运行，而不是 resume。")
         raw.memory_bank.load_state_dict(memory_state)

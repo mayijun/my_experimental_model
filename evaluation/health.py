@@ -73,6 +73,11 @@ def check_health(stats, checks=None, expect_collapse=False, required_keys=None):
     - ``required_keys=None`` 使用 DEFAULT_REQUIRED_KEYS；传空集合表示所有缺失均可选。
     """
     checks = list(checks or HEALTH_CHECKS)
+    # 空报告没有任何证据可供判定；即使调用方把 required_keys 设为空，
+    # 也不能把“没有检查项”视为健康通过。
+    numeric_check_keys = {item[0] for item in checks}
+    if not stats or not any(key in stats for key in numeric_check_keys):
+        return False, ["  INVALID health_report      空报告或没有任何可判定的健康指标"]
     if required_keys is None:
         required_keys = DEFAULT_REQUIRED_KEYS
     required_keys = set(required_keys)
@@ -93,7 +98,12 @@ def check_health(stats, checks=None, expect_collapse=False, required_keys=None):
             else:
                 lines.append(f"  SKIP    {key:<18}（未提供；对应模块未启用或本批无此诊断）")
             continue
-        evidence = _as_evidence(stats[key])
+        raw_value = stats[key]
+        if isinstance(raw_value, str):
+            # 原因字符串是元数据，不是数值健康指标；由对应 reason 字段解释。
+            lines.append(f"  INFO    {key:<18} {raw_value}")
+            continue
+        evidence = _as_evidence(raw_value)
         if evidence.status == INVALID or evidence.value is None:
             all_ok = False
             n_text = f" n={evidence.n}" if evidence.n is not None else ""
@@ -193,6 +203,21 @@ def assert_health(stats, checks=None, expect_collapse=False, stream=None,
         reports = [stats]
     all_lines = []
     passed = True
+    # 对 collect_health_stats 的结果，顶层 merged 已传播跨 batch 缺失/INVALID。
+    # 聚合时，所有 HEALTH_CHECKS 键都必须在每个 batch 出现；否则就是证据不一致，
+    # 不能在顶层当作可选缺失，再由逐 batch SKIP 抵消。
+    if isinstance(stats, dict) and stats.get("batches"):
+        required_keys = set(required_keys_for_config(None))
+        required_keys.update({item[0] for item in (checks or HEALTH_CHECKS)
+                              if item[0] in stats})
+    aggregated = stats if isinstance(stats, dict) and "batches" in stats else None
+    if aggregated is not None:
+        ok, lines = check_health(
+            {k: v for k, v in aggregated.items() if k != "batches"},
+            checks=checks, expect_collapse=expect_collapse,
+            required_keys=required_keys)
+        passed = ok
+        all_lines.extend(lines)
     for index, report in enumerate(reports, 1):
         if len(reports) > 1:
             all_lines.append(f"-- health sample {index}/{len(reports)} --")

@@ -61,6 +61,7 @@ import LeanMath.Encoder.InferenceCompress
 import LeanMath.Encoder.SharedPrivateSplit
 import LeanMath.Encoder.BackboneArchitecture
 import LeanMath.Encoder.EncoderPaddingInvariance
+import LeanMath.Encoder.MaskedJepaLoss
 
 -- 阶段二·对齐与推理 / 算子谱系
 import LeanMath.Reasoning.Affine

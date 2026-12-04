@@ -218,6 +218,10 @@
 
 初始化时 $\xi \leftarrow \theta$（[representation.py](file:///home/simon-ma/JEPA/model/representation.py) 的 `update_target`），并对 $E_\xi$ 关闭梯度（[representation.py](file:///home/simon-ma/JEPA/model/representation.py) 的 `update_target`）。
 
+**有效位置损失与共享预测器（2026-12-04 形式化）。** 令 $v_{b\ell}$ 为非 pad 有效位，$y_{b\ell}$ 为是否计入 JEPA 损失的目标位；二者必须与输入 mask 位区分。当前图像取 $y=1$，文本取 $y=v$，即从 masked context 预测全部有效目标位置，并非只计算被输入 mask 的位置。定义 $a_{b\ell}=v_{b\ell}y_{b\ell}$、$N_m=\sum a$、$S_m=\sum a\ell_{b\ell}$，则 $\bar\ell_m=S_m/N_m$（$N_m>0$），$N_m=0$ 时显式为零。若图文共享同一个预测器 $P_\theta$，总损失可写为 $\mathcal L_{\mathrm{JEPA}}=\sum_m\alpha_m\bar\ell_m$；这不证明共享参数一定优于独立参数。**当前源码仍有独立的 `image_predictor` / `text_predictor`，共享 $P_\theta$ 是 Architecture 第一阶段的待实施变更，不是已落地事实。**
+
+[`MaskedJepaLoss.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/Encoder/MaskedJepaLoss.lean) 已构建验证：无效位置损失不改变 $S_m$ 和均值、空集合为零、正计数分母为正、共享损失可分解；等有效数时 microbatch/rank 等权平均等于全窗口 token 均值，$N=1,100$ 的反例说明不等有效数时二者不同。证明仅限有限求和代数，不覆盖余弦零向量语义、梯度非零、DDP 通信实现或训练收益。梯度累积默认仍是各 microbatch 等权；DDP rank-local 均值默认是各 rank 等权，不等于全局有效 token 均值。
+
 对每个样本 $x$，构造掩码上下文 $x_c = M(x)$，掩码比例为固定值 $m$（[config.py](file:///home/simon-ma/JEPA/model/config.py) 的 `mask_ratio=0.5`）。被遮位置替换为掩码 token（图像换 `mask_token`、文本换 `mask_id`），干净目标 $x_y = x$ 保持不变（[losses.py](file:///home/simon-ma/JEPA/training/losses.py) 的 `block_mask_patches`/`mask_text`：图像为 I-JEPA 式多块掩码（`block_mask=True`），文本为逐位置独立 Bernoulli：`torch.rand(...) < ratio`）。
 
 **mask 预测的角色与必要性。** mask 不是架构的组成部分，而是**训练阶段的关系建模自监督信号**——表征、预测器、解码器都不「是」mask；推理/生成阶段的 Flow Matching（§4）完全不依赖它（§4 用噪声→潜变量，mask 只在训练时出现）。
@@ -1093,7 +1097,7 @@ $$
 | `var` $=\tfrac1d\sum_j\mathrm{relu}(1-\sigma_j)$（单边 hinge） | 总体 $1/n$ 口径已一致；理想可对角化模型下 $\{L_\rho=0\}=\{C=I\}\subsetneq\{\forall j\,\sigma_j\ge1\}=\{L_{\text{var}}=0\}$（反向 witness $\sigma=2$）→ 静态零集更强 | 仅 $\sigma$ 的标量右导数 $-1$；$\rho$ 对 $\lambda$ 导数 $-2$；均非 $dL/dX$ 证明 | **已删（工程现状）；“等价且逃逸不损失”未证** |
 | `cov` $=\tfrac1d\sum_{i\ne j}C_{ij}^2$ | 理想总体协方差模型下被谱势蕴含；$n-1$ 与 $n$ 的正缩放不改变非对角零集，因此诊断 cov 的非对角零点不受该差异影响 | 二次型在原点的导数为 0；精确常数批 $dC/dt=0$ | **已删（工程现状）；静态零集结论不可外推为动力学等价** |
 | `token_rank`（逐样本居中 Gram 的 IPR） | **不能由 $d\times d$ 协方差 $C=I$ 推出**：token_rank 作用于每个样本的 $B\times B$（或 token 数）Gram，目标是均匀谱 $1/B$ 或最小 IPR，不是 $C$ 的零集；且 $B=2$ 时居中两点恒秩 1、IPR≡1（`batchCentered_two_antisymm` / `centered_two_gram_ipr_one`）。故“零集被谱势覆盖”的删除理由不成立 | — | **撤回该数学理由**：工程上已删除不等于零集等价；若恢复需 $B_{\mathrm{eff}}\ge3$ 并单独论证 |
-| `score_anchor` $\|z+s_\psi(z)\|^2$ | 全分布匹配，收敛时蕴含全部二阶（`score_anchor_target_subsumes_second_order`），但检测谱势检测不到的跨维联合高阶（盲区 2，§2.2.11.4）→ 正交 | 塌缩处非零（`collapse_score_anchor_pos_of_ne_zero`） | **留**：补盲区 2，已默认开 |
+| `score_anchor` $\|z+(1+\sigma^2)s_\psi(z,\sigma)\|^2$（2026-12-04 尺度修正；旧版 $z+s$ 仅 $\sigma=0$ 精确） | 全分布匹配目标，但收敛时蕴含全部二阶的结论以理想 $\mathcal N(0,I)$ score 为前提；可检测部分跨维联合高阶（盲区 2，§2.2.11.4）→ 正交 | 非原点且 score=0 时非零；不覆盖原点/共同均值 delta 塌缩 | **留**：补盲区 2，已默认开；噪声尺度边界见 §2.2.14.21 |
 
 token 空间删除 `var/cov` 的**契约变化（必须显式标注，不是单纯删除）**：
 - `var` 是**单边** hinge（$\sigma\ge1$ 即零损失，放任 $\sigma>1$）；谱势是**双边**（$\sigma\ne1$ 都惩罚，目标恰好 $\sigma=1$）。这是从弱目标到正确目标的升级，与 align 空间 gauss（已双边）一致——token 用单边 var 是历史不一致，统一为双边是修正，不是削弱；
@@ -1530,7 +1534,7 @@ L_r\ge\left(\frac Tr-1\right)^2\ge0.
 
 **4. 高阶状态完整度。** Pébay 合并的 M4 项含 \(4\delta(n_bM3_h-n_hM3_b)/N\)，所以未知 M3 不能补零，未知 M4 也不能由 \((n,\mu,C)\) 反推。当前记忆格式版本为 2，每个 window/EMA/calib 槽保存 `higher_valid`。非空 calib 必须显式提供同一批样本的 M3/M4；旧 checkpoint 缺版本、标志、非空字段，或 resume 完全缺少非空 `memory_bank` 时，直接抛出 `IncompleteHigherMomentsError`，不做补零迁移。只恢复模型权重的评估/诊断入口不受训练续训限制；若确认要丢弃统计，应显式处理后作为新运行，而不是伪装成 resume。空槽的 \(M3=M4=0\) 是已知精确值。内部无效槽即使被手工构造，也只能返回 `higher_valid=0` 的占位零，高阶损失必须乘该门控；它不是合法的恢复路径。
 
-**5. IPR、uniformity 与健康证据。** 样本 IPR \(=\operatorname{tr}(G^2)/\operatorname{tr}(G)^2\) 只在 \(n\ge3\)、\(\operatorname{tr}G>0\) 且输入有限时有定义；零迹时旧 `clamp_min` 会得到伪 IPR=0。现在这些情况为 INVALID。uniformity/readout 余弦要求每个向量非零且有限；`F.normalize(0)=0` 不得被解释为单位球面上的正交/疏远方向。训练损失对无效向量组返回零贡献、零梯度，同时诊断层给出 INVALID；这个 0 不是健康损失。
+**5. IPR、uniformity 与健康证据。** 样本 IPR \(=\operatorname{tr}(G^2)/\operatorname{tr}(G)^2\) 只在有效 token 行数 \(n_{\mathrm{tok}}\ge3\)、\(\operatorname{tr}G>0\) 且输入有限时有定义；这里的 \(n_{\mathrm{tok}}\) 不是独立图像/文本样本数，序列内位置变异可能掩盖跨样本均值塌缩。零迹时旧 `clamp_min` 会得到伪 IPR=0；现在这些情况为 INVALID。uniformity/readout 余弦要求每个向量非零且有限；`F.normalize(0)=0` 不得被解释为单位球面上的正交/疏远方向。训练损失对无效向量组返回零贡献、零梯度，同时诊断层给出 INVALID；这个 0 不是健康损失。
 
 健康状态分为 `PASS/FAIL/INVALID/SKIP`。NaN/Inf、必需证据缺失、必需项 SKIP、空报告、样本不足和无效几何均不能通过；`expect_collapse` 只反转真实 PASS/FAIL。align/readout/pooled/IPR 按图像、文本独立判断，不再用跨模态均值掩盖单侧失败。健康采集逐 batch 保留证据，同一键在任一 batch 缺失或无效时聚合结果保持 INVALID；eval 不写训练 window/EMA，多次 batch 不会被虚报成一个更大的 \(B_{\mathrm{eff}}\)。文本 IPR 的当前输入和跨 microbatch buffer 都只保留 valid token 行，pad 不参与 Gram。uniformity 对非有限行先安全清零再计算，极小到当前 fp32 路径无法稳定归一化的向量也判 INVALID；这些无效组的训练贡献为 0、梯度有限。
 

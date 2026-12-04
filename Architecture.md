@@ -1,7 +1,7 @@
 # 非对称多模态共享 Z：图文最小验证设计
 
 - 日期：2026-12-04
-- 状态：设计已确认，待实施规划；本文不是已落地实现
+- 状态：第一阶段实施中；M1 文本编码路径已完成 CPU 实现与回归，其余工作包仍待实施。本文其余设计不代表已全部落地
 - 范围：第一阶段只做图像 + 文本；通用多通道、机器人多实例和持续记忆保留为后续方向
 - 维护方式：本文是项目阅读与持续追踪的主文档；`.trae/documents/asymmetric-shared-z-design.md` 保留初始讨论副本。本文不替代 `math/current-contract.md` 中的现行实现契约
 
@@ -388,15 +388,18 @@ q_{b,\ell}=\sum_{k<\ell}v_{b,k}.
 
 `lake build LeanMath.Encoder.EncoderPaddingInvariance` 已于 2026-12-04 成功完成（仅有 lint 警告）。
 
-**新增 Lean：**
+**已完成并构建通过的 Lean（2026-12-04）：**
 
-- `maskedAttention_weights_masked_keys`：有效 query 下 pad key 权重为 0，权重和为 1；
-- `maskedCrossAttention_content_safe`：把现有同长度 `ContentSafeOp` 推广为 \(n_q\neq n_s\) 的目标查询—源 Z 算子契约，并证明有效输出只依赖有效 query 和有效 source；
-- `emptyValid_normalizer_zero`：空有效集合走显式零分支，不产生伪均值。
+- `maskedAttention_weights_masked_keys`：pad key 权重为 0；`maskedAttention_weights_sum_one`：至少一个有效 key 时权重和为 1；
+- `maskedCrossAttention_content_safe`：对 \(n_q\neq n_s\) 证明输出只依赖共同 valid 及有效 source 的 score/value；
+- `emptyValid_normalizer_zero`、`maskedMean_all_invalid_zero`：空有效集合走显式零分支；
+- `ssmPadSkip_preserves_state`：\(a=1,b=0\) 时 \(s'=s\)；`ssmZeroInput_not_preserves_state`：仅令 \(x=0\)、取 \(a=1/2\) 时 \(s=1\to1/2\neq1\)。
 
-这些定理仍以“实际 SDPA/SSM 满足内容安全契约”为前提，**不证明现有 kernel、packing 或位置实现已经正确**。
+这些定理仍以“实际 SDPA/SSM 满足内容安全契约”为前提，**不证明 CUDA kernel、packing 或所有外部入口已经正确**。
 
-**工程验证：** 左/右 pad 的 \(q\)、有效 Z、pooled 和损失一致；cross-attention 在 \(L_I\neq L_T\) 时形状正确；packing 不跨序列注意或扫描；全 pad 前向和反向有限。
+**工程状态（2026-12-04）：** `content_position_ids(valid)`、文本编码器 q 索引、SDPA key mask、SSM `a=1,b=0` / `Δ=0` skip、有效位 pool 和全 pad 零读出已实现；`pad_id/valid` 已贯穿训练在线/target/anchor、Flow target、推理、评测与坍缩入口。文本自重建 decoder 可选用同一 valid，target/anchor 文本质心已排除 pad。CPU 测试覆盖三种主干左右 pad 有效 Z/pooled 一致、全 pad 前向/反向有限、形状校验、共享主干、梯度检查点、B=1/g=4 和 checkpoint 恢复；M1 直接相关的 17 项测试全部通过。完整 75 项 Python 测试曾在并行的 `flow.py/health.py` 数值修改前全部通过；最终工作区全量测试另有 `score_anchor` 与 `all_lines` 两个非 M1 错误，需由对应并行修复收尾。
+
+**尚未完成：** 真正的 \(L_I\neq L_T\) 目标查询—源 Z cross-attention（M4）、packing 序列隔离、PSCO 内部 valid 协议、CUDA/mamba kernel 数值等价与 DDP 多卡验证。图像→文本等当前等长 baseline 仍可能读取 pad 源位置，因此上述结果不等于整个模型或全部下游 logits 已 pad 不变。
 
 ### 9.2 M2：有效位置损失、多模态归一化与梯度累积
 
@@ -429,12 +432,14 @@ N_m^{-1}\sum_{b,\ell}v_{b\ell}y_{b\ell}\ell_{b\ell},&N_m>0,\\
 
 这里 \(\alpha_m\) 是可选的 PAC/模态权重。默认建议**先在每个模态内部做有效位置均值，再按模态加权**，避免文本 token 数随长度变化时自动改变图文相对权重；若改为全局 token 加权，则必须显式定义并重新核对尺度。
 
-**新增 Lean：**
+**已补充并构建通过的 Lean（2026-12-04，`MaskedJepaLoss.lean`）：**
 
-- `maskedLoss_invalid_positions_ignored`：把任意无效位置的 loss 改为有限值不改变分子；
-- `maskedLoss_all_invalid_zero`：\(N_m=0\) 时损失走零分支；
-- `maskedLoss_normalizer_positive`：\(N_m>0\) 时分母为正；
-- `sharedJepa_weighted_sum`：同一预测器的两个模态损失按指定 \(\alpha_m\) 分解。
+- `targetSum_congr_on_active`、`maskedMean_congr_on_active`：修改无效位置的 loss 不改变分子与均值；
+- `all_invalid_zero`、`all_pad_target_zero`、`maskedMean_zero_of_count_zero`：\(N_m=0\) 时损失走零分支；
+- `targetCount_pos_of_exists`、`normalizer_positive_of_count_pos`：\(N_m>0\) 时计数及其实数分母为正；
+- `sharedJepa_weighted_sum`：共享预测器的总损失按指定 \(\alpha_m\) 分解；
+- `microbatchAverage_eq_globalTokenMean_of_equal_counts`：等有效数时 microbatch/rank 等权平均等于全窗口 token 均值；
+- `unequal_counts_microbatchAverage_ne_globalTokenMean`：\(N=1,100\)、均值为 \(0,1\) 时等权平均 \(1/2\) 不等于全局 token 均值 \(100/101\)。
 
 **小 batch / DDP 边界：**
 
@@ -588,3 +593,5 @@ z_t=(1-t)z_0+tz_1,\qquad u_t=z_1-z_0,
 - 2026-12-04：进一步明确 JEPA 是共享 Z 空间中的一种预测任务，而不是每模态各有一套；第一版合并当前独立的图文预测器，共用 \(P_\theta\) 与余弦目标，掩码和有效位置统计可按模态配置。
 - 2026-12-04：明确重建与生成统一为“Z 轨迹 + 同一目标模态解码器”。恒等/零位移对应直接读出，预测、PSCO 和 Flow 对应不同 Z 变换；跨模态是独立维度。保留 Flow 端点可解码性及“不动点”用语边界。
 - 2026-12-04：新增第 9 节第一阶段数学推导与 Lean 验证清单。确认既有 pad 不变性 target 构建通过；M1–M7 区分已有定理、新增证明、工程验证和实验问题。尚未实现新增 Lean 命题或模型修正。
+- 2026-12-04：补充 M1S 与 M2 Lean 证明：`EncoderPaddingInvariance.lean` 新增 SSM 状态保持/零输入反例，新建 `MaskedJepaLoss.lean` 覆盖无效位置忽略、空集合、正计数、共享损失分解和 microbatch/DDP 等权边界；对应 target 构建通过。
+- 2026-12-04：M1 的 A1–A5 Lean 命题完成；文本编码路径实现内容 q 位置、key mask、SSM skip、有效 pool 与全 pad 安全分支，M1 直接相关 17 项测试通过。跨模态 source-valid 读取、变长 \(L_I\neq L_T\)、packing、PSCO valid 与 CUDA/DDP 验证仍未完成。

@@ -128,8 +128,17 @@ class MemoryTests(unittest.TestCase):
         import training.train as train_mod
         source = inspect.getsource(train_mod.main)
         self.assertIn("memory_state = resume_blob.get(\"memory_bank\")", source)
-        self.assertIn("if not memory_state:", source)
-        self.assertIn("resume checkpoint 缺少非空 memory_bank", source)
+        self.assertIn("if memory_state is None:", source)
+        self.assertIn("resume checkpoint 缺少 memory_bank", source)
+
+    def test_disabled_empty_bank_roundtrips_as_legal_state(self):
+        cfg = build_config("tiny", mbar_enabled=False)
+        bank = CumulativeMemoryBank(cfg)
+        sd = bank.state_dict()
+        self.assertFalse(bool(sd["__bank__::enabled"]))
+        restored = CumulativeMemoryBank(self.cfg)
+        restored.load_state_dict(sd)
+        self.assertFalse(restored.enabled)
 
     def test_higher_order_unknown_valid_gate_is_zero_and_differentiable(self):
         M4 = torch.tensor([4.0, 8.0], requires_grad=True)
@@ -491,6 +500,10 @@ class MaskAndHealthTests(unittest.TestCase):
         self.assertEqual(token_ipr_evidence(torch.randn(2, 6)).status, "INVALID")
         rank_one = torch.tensor([[-3.0], [-1.0], [1.0], [3.0]])
         self.assertAlmostEqual(token_ipr_evidence(rank_one).value, 1.0, places=5)
+        scaled = rank_one * 1e-12
+        evidence = token_ipr_evidence(scaled)
+        self.assertEqual(evidence.status, "PASS")
+        self.assertAlmostEqual(evidence.value, 1.0, places=5)
 
     def test_uniformity_zero_vectors_not_rewarded(self):
         zero = torch.zeros(4, 8, requires_grad=True)
@@ -513,15 +526,19 @@ class MaskAndHealthTests(unittest.TestCase):
                                  torch.randn(2, 8)], dim=0)),
             ("tiny_identical", torch.full((4, 8), 1e-20)),
             ("tiny_distinct", torch.randn(4, 8) * 1e-20),
+            ("huge", torch.full((4, 8), 1.215e38)),
         ):
             x = raw.clone().requires_grad_(True)
             loss = uniformity_loss(x)
             self.assertTrue(torch.isfinite(loss), msg=name)
             if name.startswith(("nan", "inf", "mixed", "tiny")):
-                self.assertEqual(loss.item(), 0.0, msg=name)
+                self.assertLess(abs(loss.item()), 1e-6, msg=name)
             loss.backward()
             self.assertTrue(torch.isfinite(x.grad).all(), msg=name)
-            if name != "tiny_distinct":
+            if name == "huge":
+                # 有限大值经按行缩放后可安全归一化，不应因平方溢出被误判。
+                self.assertEqual(uniformity_evidence(raw).status, "PASS")
+            elif name != "tiny_distinct":
                 self.assertEqual(uniformity_evidence(raw).status, "INVALID", msg=name)
 
     def test_health_collection_empty_and_nonfinite_cannot_pass(self):
@@ -537,6 +554,10 @@ class MaskAndHealthTests(unittest.TestCase):
             skipped = {k: Evidence(0.5, "SKIP", "disabled")
                        for k in DEFAULT_REQUIRED_KEYS}
             self.assertFalse(check_health(skipped)[0])
+        self.assertFalse(check_health({}, required_keys=set())[0])
+        with self.assertRaises(SystemExit):
+            assert_health({"batches": [{}]}, required_keys=set(),
+                          stream=open("/dev/null", "w"))
 
     def test_collect_health_stats_propagates_one_bad_batch(self):
         reports = [
