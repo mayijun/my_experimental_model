@@ -13,10 +13,21 @@ from model.cumulative_memory import (
     aggregate,
     chan_merge_higher,
     higher_order_from_moments,
+    higher_order_target,
+    rank_adaptive_spectral_from_moments,
     spectral_from_moments,
+    IncompleteHigherMomentsError,
 )
-from training.losses import cosine_loss, covariance_rank_diagnostics
+from training.losses import (
+    cosine_loss,
+    covariance_rank_diagnostics,
+    token_ipr_evidence,
+    token_within_between,
+    uniformity_evidence,
+    uniformity_loss,
+)
 from evaluation.health import check_health
+from evaluation.evidence import Evidence
 
 
 class MemoryTests(unittest.TestCase):
@@ -52,19 +63,66 @@ class MemoryTests(unittest.TestCase):
         self.assertIsNotNone(x.grad)
         self.assertEqual(x.grad.dtype, torch.bfloat16)
 
-    def test_legacy_ema_state_is_completed_before_observe(self):
+    def test_legacy_ema_state_is_rejected_without_higher_evidence(self):
         bank = CumulativeMemoryBank(self.cfg)
         old = {
             "image::align::ema_n": torch.tensor(2.0),
             "image::align::ema_mu": torch.zeros(3),
             "image::align::ema_C": torch.eye(3),
         }
-        bank.load_state_dict(old)
+        with self.assertRaisesRegex(IncompleteHigherMomentsError,
+                                    "format_version|缺少"):
+            bank.load_state_dict(old)
+
+    def test_legacy_higher_tensors_still_require_version_and_valid_flag(self):
+        bank = CumulativeMemoryBank(self.cfg)
+        old = {
+            "image::align::ema_n": torch.tensor(2.0),
+            "image::align::ema_mu": torch.tensor([1.0, 0.0]),
+            "image::align::ema_C": torch.diag(torch.tensor([0.0, 12.0])),
+            "image::align::ema_M3": torch.tensor([99.0, 99.0]),
+            "image::align::ema_M4": torch.tensor([99.0, 99.0]),
+        }
+        with self.assertRaisesRegex(IncompleteHigherMomentsError,
+                                    "format_version"):
+            bank.load_state_dict(old)
+
+    def test_new_format_and_complete_calibration_roundtrip(self):
+        bank = CumulativeMemoryBank(self.cfg)
+        a = aggregate(torch.tensor([[-1.0, 0.0], [1.0, 0.0]]))
+        bank.set_calibration("image", "align", *a)
         ent = bank._entries[("image", "align")]
-        for scale in ("window", "ema_fast", "ema_slow", "calib"):
-            for suffix in ("n", "mu", "C", "M3", "M4"):
-                self.assertIn(f"{scale}_{suffix}", ent)
+        self.assertTrue(ent["calib_higher_valid"].item())
+        sd = bank.state_dict()
+        restored = CumulativeMemoryBank(self.cfg)
+        restored.load_state_dict(sd)
+        rent = restored._entries[("image", "align")]
+        self.assertEqual(int(rent["format_version"].item()), 2)
+        self.assertTrue(rent["calib_higher_valid"].item())
+        for field in ("n", "mu", "C", "M3", "M4"):
+            torch.testing.assert_close(rent[f"calib_{field}"], ent[f"calib_{field}"])
+
+        # 非空 calib 缺 M3/M4 必须严格报错，不得保留伪零高阶状态。
+        with self.assertRaisesRegex(IncompleteHigherMomentsError, "缺少 M3, M4"):
+            bank.set_calibration("text", "align", a[0], a[1], a[2])
+
+    def test_nonempty_invalid_saved_slot_is_rejected(self):
+        bank = CumulativeMemoryBank(self.cfg)
         bank.observe("image", "align", torch.randn(2, 3))
+        sd = bank.state_dict()
+        sd["image::align::window_higher_valid"] = torch.tensor(False)
+        with self.assertRaisesRegex(IncompleteHigherMomentsError,
+                                    "higher_valid=False"):
+            bank.load_state_dict(sd)
+
+    def test_higher_order_unknown_valid_gate_is_zero_and_differentiable(self):
+        M4 = torch.tensor([4.0, 8.0], requires_grad=True)
+        n = torch.tensor(4.0)
+        valid = torch.tensor(0.0)
+        loss = higher_order_from_moments(n, M4, valid=valid)
+        self.assertEqual(loss.item(), 0.0)
+        loss.backward()
+        torch.testing.assert_close(M4.grad, torch.zeros_like(M4))
 
     def test_spectral_uses_population_covariance_and_has_isotropic_zero(self):
         # n=4、C=4I ⇒ C/n=I。旧实现的 C/(n−1)+epsI 会给出非零损失。
@@ -209,18 +267,21 @@ class SmallBatchDiagnosticsTests(unittest.TestCase):
                 stats["txt_nonpad_frac"].item(), 4.0 / 4.0)
             self.assertEqual(stats["txt_len_mean"].item(), 4.0)
             if microbatch == 1:
-                self.assertNotIn("align_std", stats)
-                self.assertNotIn("pooled_std_img", stats)
-                self.assertNotIn("readout_cos_img", stats)
+                self.assertIsInstance(stats["align_std_img"], Evidence)
+                self.assertEqual(stats["align_std_img"].status, "INVALID")
+                self.assertEqual(stats["readout_cos_img"].status, "INVALID")
                 self.assertNotIn("token_ipr_img", stats)
             elif microbatch == 2:
-                self.assertIn("align_std", stats)
-                self.assertIn("pooled_std_img", stats)
-                self.assertIn("readout_cos_img", stats)
+                self.assertEqual(stats["align_std_img"].status, "PASS")
+                self.assertEqual(stats["readout_cos_img"].status, "PASS")
                 self.assertNotIn("token_ipr_img", stats)
             else:
-                self.assertIn("token_ipr_img", stats)
-                self.assertIn("token_ipr_txt", stats)
+                # 随机 tiny 模型的文本可能出现近零 token 迹；状态必须明确，
+                # 但只有有效数值才要求有限。
+                self.assertIn(stats["token_ipr_img"].status, ("PASS", "INVALID"))
+                self.assertIn(stats["token_ipr_txt"].status, ("PASS", "INVALID"))
+                if stats["token_ipr_img"].value is not None:
+                    self.assertTrue(torch.isfinite(torch.tensor(stats["token_ipr_img"].value)))
 
 
 class RecordingWriter:
@@ -242,7 +303,7 @@ class TrainLoopDiagnosticsTests(unittest.TestCase):
             score_enabled=False, spectral_weight=0.0, token_spectral_weight=0.0,
             escape_loss_weight=0.0, higher_order_weight=0.0,
             uniformity_weight=0.0, cls_readout_weight=0.0,
-            curriculum_enabled=False, pac_enabled=False,
+            curriculum_enabled=True, pac_enabled=True,
         )
         model = MultimodalJEPA(cfg, 11)
         samples = iter([
@@ -258,7 +319,8 @@ class TrainLoopDiagnosticsTests(unittest.TestCase):
         writer = RecordingWriter()
         train(model, batch_fn, pad_id=0, mask_id=10, device=torch.device("cpu"),
               steps=1, lr=1e-4, optim="adamw", writer=writer,
-              max_grad_norm=1e-6, grad_accum=2, diag_every=1)
+              max_grad_norm=1e-6, grad_accum=2, diag_every=1,
+              schedule_steps=300)
         value = lambda tag: writer.scalars[(tag, 1)]
         self.assertAlmostEqual(value("train/txt_nonpad_tokens"), 6.0)
         self.assertAlmostEqual(value("train/txt_nonpad_frac"), 6.0 / 8.0)
@@ -266,12 +328,19 @@ class TrainLoopDiagnosticsTests(unittest.TestCase):
         self.assertAlmostEqual(value("train/txt_len_max"), 4.0)
         self.assertAlmostEqual(value("data/source_frac/coco"), 1.0)
         self.assertEqual(value("train/grad_clipped"), 1.0)
-        self.assertAlmostEqual(value("train/grad_norm_group0"),
-                               value("train/grad_norm"), places=5)
+        self.assertIn(("train/grad_norm_anchor", 1), writer.scalars)
+        self.assertIn(("train/grad_norm_shared", 1), writer.scalars)
         self.assertGreater(value("train/grad_norm"), 1.0)
         self.assertLess(abs(value("train/loss_recon_residual")), 2e-5)
         self.assertIn(("train/loss_contrib_recon", 1), writer.scalars)
-        self.assertIn(("train/lr_group0", 1), writer.scalars)
+        self.assertIn(("train/lr_anchor", 1), writer.scalars)
+        self.assertIn(("train/lr_shared", 1), writer.scalars)
+        self.assertGreater(value("train/p_anchor"), 0.9)
+        self.assertEqual(value("train/stage"), 1.0)
+        with self.assertRaises(ValueError):
+            train(model, batch_fn, pad_id=0, mask_id=10,
+                  device=torch.device("cpu"), steps=1, lr=1e-4,
+                  writer=None, schedule_steps=0)
 
 
 class LossContributionTests(unittest.TestCase):
@@ -329,9 +398,99 @@ class MaskAndHealthTests(unittest.TestCase):
     def test_nan_health_never_passes_even_expect_collapse(self):
         for expect in (False, True):
             passed, lines = check_health(
-                {"align_std": float("nan")}, expect_collapse=expect)
+                {"align_std_img": float("nan"), "align_std_txt": 0.5},
+                expect_collapse=expect)
             self.assertFalse(passed)
-            self.assertTrue(any("非有限值" in line for line in lines))
+            self.assertTrue(any("NON_FINITE" in line for line in lines))
+
+    def test_ipr_degenerate_traces_are_invalid(self):
+        for name, tokens in (
+            ("zeros", torch.zeros(4, 6)),
+            ("constant", torch.ones(4, 6)),
+            ("nan", torch.full((4, 6), float("nan"))),
+        ):
+            evidence = token_ipr_evidence(tokens)
+            self.assertEqual(evidence.status, "INVALID", msg=name)
+            self.assertIsNone(evidence.value, msg=name)
+        self.assertEqual(token_ipr_evidence(torch.randn(2, 6)).status, "INVALID")
+        rank_one = torch.tensor([[-3.0], [-1.0], [1.0], [3.0]])
+        self.assertAlmostEqual(token_ipr_evidence(rank_one).value, 1.0, places=5)
+
+    def test_uniformity_zero_vectors_not_rewarded(self):
+        zero = torch.zeros(4, 8, requires_grad=True)
+        loss = uniformity_loss(zero)
+        self.assertEqual(loss.item(), 0.0)
+        loss.backward()
+        self.assertTrue(torch.equal(zero.grad, torch.zeros_like(zero)))
+        self.assertEqual(uniformity_evidence(zero).status, "INVALID")
+        mixed = torch.cat([torch.zeros(2, 8), torch.randn(2, 8)], dim=0)
+        self.assertEqual(uniformity_evidence(mixed).status, "INVALID")
+        identical = torch.ones(4, 8)
+        self.assertAlmostEqual(uniformity_loss(identical).item(), 0.0, places=6)
+        self.assertAlmostEqual(uniformity_evidence(identical).value, 0.0, places=6)
+
+    def test_health_rejects_single_modality_collapse_and_missing_evidence(self):
+        healthy = {
+            "align_std_img": 0.5, "align_std_txt": 0.5,
+            "z_std_img": 0.5, "z_std_txt": 0.5,
+        }
+        self.assertTrue(check_health(healthy)[0])
+        collapsed = dict(healthy, align_std_img=0.01)
+        passed, lines = check_health(collapsed)
+        self.assertFalse(passed)
+        self.assertTrue(any("FAIL" in line and "align_std_img" in line for line in lines))
+        self.assertFalse(check_health({"z_std_img": 0.5, "z_std_txt": 0.5})[0])
+        invalid = dict(healthy, token_ipr_img=Evidence.invalid("ZERO_CENTERED_TRACE", n=4))
+        self.assertFalse(check_health(invalid)[0])
+        self.assertFalse(check_health(invalid, expect_collapse=True)[0])
+
+    def test_rank_adaptive_and_fourth_order_gates(self):
+        d = 8
+        for n_value, r_expected in ((2.0, 1), (4.0, 3), (9.0, 8)):
+            n = torch.tensor(n_value)
+            r = min(r_expected, d)
+            # 用 r 个非零特征值构造真实可达的 Σ；未观测的 d-r 个方向保持 0。
+            cov = torch.diag(torch.tensor([1.0] * r + [0.0] * (d - r)))
+            C = n_value * cov
+            loss, r_out, valid = rank_adaptive_spectral_from_moments(n, C)
+            self.assertEqual(int(r_out), r_expected)
+            self.assertTrue(valid)
+            self.assertLess(abs(loss.item()), 1e-6)
+            full = spectral_from_moments(n, C, "gauss").item()
+            self.assertAlmostEqual(full, 1.0 - r / d, places=5)
+            if n_value <= d:
+                self.assertGreaterEqual(full, 1.0 - (n_value - 1) / d - 1e-6)
+        for n_value in (2.0, 3.0, 4.0):
+            target, joint_ok, reason = higher_order_target(torch.tensor(n_value))
+            self.assertFalse(joint_ok)
+            self.assertIn("N_LT_5", reason)
+            M4 = torch.ones(3, requires_grad=True)
+            loss = higher_order_from_moments(
+                torch.tensor(n_value), M4, target=target, joint_gate=True)
+            self.assertEqual(loss.item(), 0.0)
+            loss.backward()
+            self.assertTrue(torch.equal(M4.grad, torch.zeros_like(M4)))
+        target, joint_ok, _ = higher_order_target(torch.tensor(8.0),
+                                                  "gaussian_plug_in")
+        self.assertTrue(joint_ok)
+        self.assertAlmostEqual(target, 3.0 * (7.0 / 8.0) ** 2)
+
+    def test_token_within_between_decomposition_and_identical_sequences(self):
+        torch.manual_seed(3)
+        x = torch.randn(4, 6, 5)
+        mask = torch.ones(4, 6, dtype=torch.bool)
+        mask[0, -2:] = False
+        decomp = token_within_between(x, mask)
+        xc = x - x.mean(dim=(0, 1), keepdim=True)
+        # 直接按有效 token 总均值计算未缩放 Gram。
+        flat = x[mask]
+        total = (flat - flat.mean(0)).t() @ (flat - flat.mean(0))
+        torch.testing.assert_close(decomp["Cw"] + decomp["Cb"], total,
+                                   atol=1e-5, rtol=1e-5)
+        repeated = torch.randn(1, 6, 5).repeat(4, 1, 1)
+        same = token_within_between(repeated)
+        self.assertLess(same["Cb"].abs().max().item(), 1e-6)
+        self.assertGreater(same["Cw"].abs().sum().item(), 0.0)
 
 
 if __name__ == "__main__":

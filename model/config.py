@@ -95,6 +95,12 @@ class MJEPAConfig:
     spectral_reg: str = "gauss"      # none | gauss | bures | logdet
     spectral_weight: float = 0.3     # 谱势损失权重（align 投影空间，经 adapt_avg 跨模态组合）
     token_spectral_weight: float = 0.3  # 谱势→backbone token Z（math.md §2.2.10.6/§2.2.10.7）；默认 0.3 开启，统一替代已删的 token var/cov（量级标定见 §2.2.10.7）
+    # 序列均值 between 项的独立实验权重；默认 0。启用时以每序列有效 token 数的
+    # 等长近似 L 缩放样本均值协方差，不把 Cov(mean) 直接钉到 I。
+    token_between_weight: float = 0.0
+    # full：保留完整 d×d gauss（n<d+1 时零集不可达，结构性正损失不是纯训练失败）。
+    # rank_adaptive：实验性 L_r=(||Σ||_F²-2trΣ+r)/r，r=min(n-1,d)，只约束可估计方向。
+    spectral_smallbatch_mode: str = "full"
     # —— EMA 方差估计量反塌缩（math.md §2.2.8 命题 9 / P3）——已移除（2026-12-03 架构精简）——
     # align_ema_weight / align_ema_alpha：3B 实测死路（§2.2.8 项目 9），且为谱势族可等价替代项
     # （gauss 的零集子集），由谱势统一承担二阶反塌缩。M̄ 双时间常数 ema_fast/slow 仍保留作漂移
@@ -116,6 +122,11 @@ class MJEPAConfig:
     # 默认 0.1 开启（1b/18attn+6ssm 300 步对照：0.5 过大——loss 贡献 ~4.5 且 pooled_std/z_std 反而低于 ctrl，
     # 故降到 0.1 保留四阶反塌缩信号而不主导优化；0=关闭退回旧行为）。
     higher_order_weight: float = 0.1   # w_higher；默认 0.1（实验 0.5 的 1/5）。0=关闭（逐字等价旧行为）
+    # plug_in 保留 m4=3；gaussian_plug_in 使用 3((n-1)/n)^2 校正高斯 plug-in 期望偏差。
+    higher_order_target_mode: str = "plug_in"
+    # True 时 n=2,3,4 跳过四阶项，因为边际方差=1 与 m4=3 的联合目标不可达。
+    # 默认开启以避免冲突目标；显式 False 仅用于复现旧实验。
+    higher_order_joint_gate: bool = True
     # —— 增量记忆 M̄（math.md §2.2.14）：跨 microbatch/step 的矩 (n,μ,C) 累积，提供 B_eff 反塌缩估计 ——
     # window 尺度每 step 由 _reset_ac_buffer 重置（替代旧 _ac_buf_* 拼接对矩的估计）；
     # ema 尺度跨 step 持久（替代旧 _ema_var_buf_*）。mbar_enabled=False 退回 per-microbatch 矩（单因子对照）。

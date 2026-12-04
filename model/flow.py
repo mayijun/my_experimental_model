@@ -201,19 +201,19 @@ def denoising_score_loss(velocity, z, sigma_min=0.01, sigma_max=1.0):
 
 
 def score_anchor_loss(z, score_fn, sigma=0.1):
-    """EBReg 熵最大化（§2.2.9）：‖z + s_ψ(z)‖²（s detach），把 encoder 的 z 推向最大熵目标 N(0,I)。
+    """EBReg 尺度修正锚：‖z + (1+σ²) s_ψ(z,σ)‖²，score 网络 stop-gradient。
 
-    核心：N(0,I) 的 score 是 s=-z（Lean `gauss_score_anchor_zero`），故 ‖z+s‖² 的固定点是
-    s=-z 即 N(0,I)（最大熵 + 单位方差），且天然有界不膨胀：
-      - 塌缩 δ_c：score 指向聚集中心 c，-s 把 z 从 c 推开（熵增，Lean `collapse_score_anchor_pos_of_ne_zero`）；
-      - 膨胀 N(0,cI)（c>1）：s=-z/c，z+s=z(1-1/c)≠0，梯度把 z 拉回单位方差；
-      - N(0,I)：s=-z，z+s=0，固定点（无偏置、无膨胀）。
-    比 sᵀz 形式（无约束熵增、会方差发散）更稳。s_ψ 用 stop-gradient（由 denoising_score_loss
-    训练），此处只驱动 encoder 沿 -s 铺开。
+    对 Z~N(0,cI) 加独立高斯噪声 σ，平滑分布为 N(0,(c+σ²)I)，最优 score 为
+    s*=-z/(c+σ²)。原公式 z+s* 的高斯零点是 c+σ²=1；乘 (1+σ²) 后，理想锚为
+    z(1-(1+σ²)/(c+σ²))，其非零高斯样本零点回到 c=1。σ=0 时退化为 z+s。
+
+    这只是理想高斯 score 的尺度结论，不保证近似 score 已收敛，也不排除
+    z=0 或共同均值 delta 塌缩：这些点上锚仍可能为 0 或只提供均值方向梯度。
     """
+    sigma_t = torch.as_tensor(sigma, dtype=z.dtype, device=z.device)
     with torch.no_grad():
         s = score_fn(z, sigma)
-    return (z + s).pow(2).mean()
+    return (z + (1.0 + sigma_t.square()) * s).pow(2).mean()
 
 
 def projection_components(readout_weight, eps=1e-6):

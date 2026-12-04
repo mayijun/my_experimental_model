@@ -1403,7 +1403,7 @@ $M4$ 合并：$M4=M4_1+M4_2+\frac{4\delta}{N}(c_2 M3_1-c_1 M3_2)+\frac{6\delta^2
 
 **命题 A4（不破坏 M3 / M5 契约）**：高阶损失非负（平方和，`kurtosisResidual_nonneg`）、零集 $=\{\forall j,\,m4_j=3\}$。作为 M5 有限族中的一项加入：有限个非负项之和 $=0\iff$ 每项 $=0$（`a4_family_zero_iff`，`Finset.sum_eq_zero_iff_of_nonneg`）；任一项严格正 ⇒ 和严格正（`a4_family_pos_if_one_pos`，`single_le_sum`）。故叠加高阶项**只加强**检测，不改变二阶项已有的联合零集与单侧塌缩检出（M3 / M5 逐字成立）。
 
-**诚实边界（A）**：边际高阶矩只约束每维边际形状，不约束跨维联合分布（copula）；仍可能存在「边际高阶健康、跨维高阶退化」的塌缩，由核谱势 / `score_anchor`（全分布匹配）负责——与 M6 的职责分离一致，A 只是把 $\bar M$ 的表达力从二阶提到边际高阶，不宣称完备。Pébay 公式只保证已知 $M3/M4$ 时的合并精确性；旧 checkpoint 或 calib 的高阶矩未知而补零时，非零均值差下交叉项一般错误，故“补零后仍精确”不成立。另需区分有限样本目标与无限总体高斯目标：独立高斯下 $\mathbb E[M_{4,j}/n]=3((n-1)/n)^2$，小 $n$ 时健康样本也有正残差；token 相关时有效样本量还小于 token 行数。
+**诚实边界（A）**：边际高阶矩只约束每维边际形状，不约束跨维联合分布（copula）；仍可能存在「边际高阶健康、跨维高阶退化」的塌缩，由核谱势 / `score_anchor`（全分布匹配）负责——与 M6 的职责分离一致，A 只是把 $\bar M$ 的表达力从二阶提到边际高阶，不宣称完备。Pébay 公式只保证已知 $M3/M4$ 时的合并精确性；旧 checkpoint 或 calib 的高阶矩未知而补零时，非零均值差下交叉项一般错误，故“补零后仍精确”不成立。**2026-12-04 起** memory format v2 为每槽保存 `higher_valid` 和 `format_version=2`，并采用严格恢复：旧格式缺版本/valid、非空槽缺 M3/M4 或 valid=False 时直接抛出 `IncompleteHigherMomentsError`，不做补零迁移；当前早期阶段不要求旧记忆向前兼容。新 calib 必须显式提供完整 M3/M4。运行时 observe 对无效历史保留防御性 `valid=0` 旁路，使高阶损失及当前输入梯度为零，而二阶 $n,\mu,C$ 仍可参与原有损失；但无效非空状态不能通过 checkpoint 恢复。另需区分有限样本目标与无限总体高斯目标：独立高斯下 $\mathbb E[M_{4,j}/n]=3((n-1)/n)^2$，小 $n$ 时健康样本也有正残差；token 相关时有效样本量还小于 token 行数。
 
 ---
 
@@ -1486,6 +1486,75 @@ $m=0$ 退化为瞬时 centering（旧行为），$m=0.9$（默认 `dino_center_m
 | C2（§.3） | 超集嵌入保持非恒定（不掩盖逃逸） | 一阶逻辑 | `c2_superset_preserves_nonconst` | ✅ 已证 |
 
 **结论**：(A)(B)(C) 经 Lean 验证不破坏 $Z$ 连续性、不引入语义量化瓶颈、保持 M5 塌缩排除；(D) 激活已验证机制。按 AGENTS.md 门禁准予落地。
+
+<a id="sec-2.2.14.21"></a>
+#### 2.2.14.21 有限样本可达子空间、证据有效性与 token 分解（2026-12-04，部分实施）
+
+> **状态**：P0 几何/健康修复、高阶状态严格完整度、score 尺度修正与 token within/between 诊断已实施；秩自适应谱目标和四阶联合门控为显式配置，后者默认开启。核心秩界、`n=2` 峰度反例、score 代数、token 离差分解及秩自适应的**特征值列表版本**已由 [`FiniteSampleGeometry.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/FiniteSampleGeometry.lean) 验证。`n=3,4` 一般峰度上界、高斯期望公式、PSD 矩阵到特征值支撑的完整转换尚未形式化，不能写成“全部矩阵零集已 Lean 证明”。
+
+**1. 中心化秩界与完整 \(C=I_d\) 的样本条件。** 对 \(n>0\) 个样本，令 \(X_c\in\mathbb R^{n\times d}\) 为减去样本均值后的矩阵，则 \(\mathbf1_n^\top X_c=0\)，故
+\[
+\operatorname{rank}C=\operatorname{rank}(X_c^\top X_c)
+\le \min(n-1,d).
+\tag{FS1}
+\]
+因此 \(0<n\le d\) 时 \(C=I_d\) 不可能；\(C=I_d\) 的必要条件是 \(n\ge d+1\)。当 \(n<d+1\) 时，至少 \(d-r\) 个特征值为 0，\(r=\min(n-1,d)\)，从而
+\[
+L_{\mathrm{gauss}}=\frac1d\|\Sigma-I\|_F^2\ge 1-\frac rd.
+\tag{FS2}
+\]
+该下界是结构性的，不应直接解释为编码器训练失败。历史 calib/window 可增大合并 \(n\)，但那描述的是历史与当前块的混合总体，不代表当前编码器在当前样本数下满秩。
+
+**2. 二阶—四阶联合目标。** 对逐维中心矩 \(m_k=M_k/n\)，iid 高斯样本有
+\[
+\mathbb E[m_2]=\frac{n-1}{n},\qquad
+\mathbb E[m_4]=3\left(\frac{n-1}{n}\right)^2.
+\tag{FS3}
+\]
+第二式是解析统计核算，不是本仓库的概率论 Lean 定理；token 相关、非高斯或历史混合样本不能直接套用。高斯 plug-in 校正目标 \(3((n-1)/n)^2\) 只校正该期望，不保证单批零残差，也不是通用无偏峰度。
+
+在 \(m_2=1\) 条件下，样本峰度 \(m_4/m_2^2\) 在 \(n=2,3,4\) 的上界分别为 \(1,3/2,7/3\)，均小于 3；\(n=5\) 的单点离群构造可达到 \(13/4\)，所以 3 从该样本数起才可能达到。Lean 已严格证明 \(n=2\) 时 \(m_4=m_2^2\)，故 \(m_2=1\Rightarrow m_4=1\ne3\)；\(n=3,4\) 的一般上界目前只有解析/数值优化核验。当前 `higher_order_joint_gate=True` 在 \(n<5\) 时将四阶损失置零并记录 `JOINT_TARGET_UNREACHABLE_N_LT_5`；设为 `False` 可复现旧目标，但不改变其不可达性。
+
+**3. 秩自适应实验目标。** 令 \(\Sigma=C/n\)、\(T=\operatorname{tr}\Sigma\)、\(S=\|\Sigma\|_F^2\)。对至多 \(r\) 个非零特征值的谱，定义
+\[
+\boxed{L_r=\frac{S-2T+r}{r}},\qquad r=\min(n-1,d).
+\tag{FS4}
+\]
+当 \(r=d\) 时 \(L_r=d^{-1}\sum_i(\lambda_i-1)^2\)，与原 gauss 相同。Cauchy–Schwarz 给出 \(T^2\le rS\)，故
+\[
+L_r\ge\left(\frac Tr-1\right)^2\ge0.
+\tag{FS5}
+\]
+若恰有 \(r\) 个非零特征值且都为 1，则 \(L_r=0\)；反之 \(L_r=0\) 的必要条件为 \(T=S=r\)。它不要求未观测的 \(d-r\) 个零方向等于 1，也不证明这些方向包含有用信息或已经安全。实现使用 Frobenius 恒等式，无需 eigvalsh；但“矩阵秩≤r ⇒ 可由至多 r 个特征值位置支撑”以及完整 PSD 等号条件尚未在 Lean 中连接到矩阵接口。`spectral_smallbatch_mode="rank_adaptive"` 默认关闭；零迹或 \(r=0\) 时不把零损失称为健康，而返回 `valid=False`。
+
+**4. 高阶状态完整度。** Pébay 合并的 M4 项含 \(4\delta(n_bM3_h-n_hM3_b)/N\)，所以未知 M3 不能补零，未知 M4 也不能由 \((n,\mu,C)\) 反推。当前记忆格式版本为 2，每个 window/EMA/calib 槽保存 `higher_valid`。非空 calib 必须显式提供同一批样本的 M3/M4；旧 checkpoint 缺版本、标志或非空字段时直接抛出 `IncompleteHigherMomentsError`，不做补零迁移。空槽的 \(M3=M4=0\) 是已知精确值。内部无效槽即使被手工构造，也只能返回 `higher_valid=0` 的占位零，高阶损失必须乘该门控；它不是合法的恢复路径。
+
+**5. IPR、uniformity 与健康证据。** 样本 IPR \(=\operatorname{tr}(G^2)/\operatorname{tr}(G)^2\) 只在 \(n\ge3\)、\(\operatorname{tr}G>0\) 且输入有限时有定义；零迹时旧 `clamp_min` 会得到伪 IPR=0。现在这些情况为 INVALID。uniformity/readout 余弦要求每个向量非零且有限；`F.normalize(0)=0` 不得被解释为单位球面上的正交/疏远方向。训练损失对无效向量组返回零贡献、零梯度，同时诊断层给出 INVALID；这个 0 不是健康损失。
+
+健康状态分为 `PASS/FAIL/INVALID/SKIP`。NaN/Inf、必需证据缺失、样本不足和无效几何均不能通过；`expect_collapse` 只反转真实 PASS/FAIL。align/readout/pooled/IPR 按图像、文本独立判断，不再用跨模态均值掩盖单侧失败。健康采集逐 batch 保留证据；eval 不写训练 window/EMA，多次 batch 不会被虚报成一个更大的 \(B_{\mathrm{eff}}\)。
+
+**6. token within/between 分解。** 对样本 \(g\) 的有效位置集 \(I_g\)，\(n_g=|I_g|\)、\(G\) 为非空序列数、\(N=\sum_gn_g\)，定义
+\[
+\mu_g=\frac1{n_g}\sum_{i\in I_g}z_i,\qquad
+\mu=\frac1N\sum_gn_g\mu_g,
+\]
+\[
+C_w=\sum_g\sum_{i\in I_g}(z_i-\mu_g)(z_i-\mu_g)^\top,\qquad
+C_b=\sum_gn_g(\mu_g-\mu)(\mu_g-\mu)^\top.
+\tag{FS6}
+\]
+交叉项因每组 \(\sum_{i\in I_g}(z_i-\mu_g)=0\) 而消失，故 \(C_{\mathrm{total}}=C_w+C_b\)。图像按完整样本分组，文本排除 pad；全 pad 序列剔除。相同样本序列可使 \(C_w\) 健康而 \(C_b=0\)，所以 total/wholem 不能证明跨样本分离。
+
+当前 `token_between_weight=0`。启用时使用 \(L_{\mathrm{seq}}=N/G\) 对 \(C_b\) 做等长近似缩放，再以 \(N\) 为分母送入 gauss 谱函数：等长且序列内协方差为 \(I\) 时 \(\operatorname{Cov}(\mu_g)=I/L\)，乘 \(L\) 后目标为 \(I\)。变长文本下这是 \(n_g\) 加权设计口径，不是严格无偏的序列等权估计；跨 microbatch 的精确 \(C_w/C_b\) 尚未持久化到 M̄，当前分解只针对本次诊断/当前前向，不能与 window 的全窗口 total 矩混称。\(G<2\) 时 between 为 INVALID；\(B=1\) 时它不提供跨样本梯度。
+
+**7. score 锚尺度。** 对 \(Z\sim\mathcal N(0,cI)\) 加独立高斯噪声 \(\sigma\)，平滑 score 为 \(s^*=-z/(c+\sigma^2)\)。当前 anchor 保持干净 \(z\)，改为
+\[
+L_{\mathrm{score}}=\mathbb E\|z+(1+\sigma^2)s_\psi(z,\sigma)\|^2.
+\tag{FS7}
+\]
+理想 score 下非零高斯样本的零点为 \(c=1\)，不再是 \(c+\sigma^2=1\)。它不证明近似 score 网络收敛，也不排除 \(z=0\) 或共同均值 delta 塌缩。
+
+**8. 小 batch/GPU 与后续边界。** 所有新增矩阵量沿用 fp32、matmul 和现有 \(d\times d\) 矩，不做逐样本 Python 循环的默认损失；IPR/零向量检查主要位于诊断路径。`B=1,g=1` 时 align 跨样本项仍不可估计，token within 可有序列内信号，between 不可用。后续若把 \(C_w/C_b\) 纳入跨 step 记忆，需要新的 schema 和完整度，不能从现有 total \(C\) 反推。实际训练收益、最优权重、远程 GPU 效率及是否用秩自适应替代 full，仍需小/中/大档实验，不在本节约束内宣称。
 
 <a id="math-L3710"></a>
 <a id="sec-3.1"></a>

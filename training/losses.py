@@ -1,6 +1,7 @@
 """训练目标与损失：编码 → 对齐/推理 → 解码的前向与分项损失（math.md §2.2、§3.2–3.4）。"""
 
 from contextlib import nullcontext
+import math
 
 import torch
 import torch.nn.functional as F
@@ -17,6 +18,8 @@ from model.cumulative_memory import (
     gauss_from_moments,
     spectral_from_moments,
     higher_order_from_moments,
+    higher_order_target,
+    rank_adaptive_spectral_from_moments,
     std_from_moments,
 )
 
@@ -167,40 +170,99 @@ def gauss_penalty(z):
     return ((std ** 2 - 1.0) ** 2).mean()
 
 
-def token_rank_loss(tokens, eps=1e-8):
-    """命题 D（§2.2.8.1.4 修复 2）：居中 token 的样本有效秩倒数 IPR = tr(G²)/tr(G)²。
+def token_rank_loss(tokens, eps=1e-12):
+    """样本 Gram 的 IPR；调用方必须先排除 n<3 与零迹。
 
-    G = (1/B) Z_c Z_cᵀ 为 batch 居中、摊平 token 的样本 Gram（PSD）。IPR∈[1/B,1]：
-    1 ⟺ 秩≤1（共模吸引子，Lean `commonMode_gram_ipr_one`），1/B ⟺ 各向同性满秩。
-    最小化 IPR 直接把编码器推离共模秩-1 吸引子；连续有理函数保 Z 连续，GPU O(B²·N·d)，B 小。
+    这里不再用 ``clamp_min`` 把零迹伪装成 IPR=0。若输入不足或居中 Gram 为零，
+    返回 NaN 哨兵；诊断入口 :func:`token_ipr_evidence` 会给出明确 INVALID。
     """
-    z = tokens.reshape(tokens.size(0), -1)          # [B, N*d]
-    zc = z - z.mean(dim=0, keepdim=True)            # batch 居中
-    b = zc.size(0)
-    G = (zc @ zc.t()) / float(b)                    # [B, B] 样本 Gram
-    tr = G.diagonal().sum().clamp_min(eps)
-    tr2 = (G * G).sum()                             # tr(G²) = Σ G_ij²（G 对称）
-    ipr = tr2 / (tr * tr).clamp_min(eps)
-    return ipr
+    z = tokens.reshape(tokens.size(0), -1)
+    b = z.size(0)
+    if b < 3:
+        return z.sum() * float("nan")
+    if not torch.isfinite(z).all():
+        return z.sum() * float("nan")
+    zc = z - z.mean(dim=0, keepdim=True)
+    G = (zc @ zc.t()) / float(b)
+    tr = G.diagonal().sum()
+    scale = zc.square().mean().detach().clamp_min(1.0)
+    if float(tr.detach().cpu()) <= eps * scale:
+        return tr * float("nan")
+    tr2 = (G * G).sum()
+    return tr2 / (tr * tr).clamp_min(torch.finfo(tr.dtype).tiny)
+
+
+def token_ipr_evidence(tokens, eps=1e-12):
+    """返回 IPR 数值与有效性；零迹、n<3、非有限输入均为 INVALID。"""
+    from evaluation.evidence import Evidence
+
+    z = tokens.reshape(tokens.size(0), -1).detach().float()
+    n = int(z.size(0))
+    if n < 3:
+        return Evidence.unavailable("INSUFFICIENT_SAMPLES_N_LT_3", n=n)
+    if not torch.isfinite(z).all():
+        return Evidence.invalid("NON_FINITE_INPUT", n=n)
+    zc = z - z.mean(dim=0, keepdim=True)
+    trace = zc.square().sum() / float(n)
+    scale = zc.square().mean().clamp_min(1.0)
+    if float(trace.cpu()) <= eps * float(scale.cpu()):
+        return Evidence.invalid("ZERO_CENTERED_TRACE", n=n)
+    G = (zc @ zc.t()) / float(n)
+    ipr = ((G * G).sum() / (G.diagonal().sum() ** 2)).item()
+    if not math.isfinite(ipr):
+        return Evidence.invalid("NON_FINITE_IPR", n=n)
+    return Evidence.valid(ipr, n=n)
+
+
+def _valid_unit_vectors(z, eps=1e-12):
+    """返回归一化向量与逐行有效性；零向量不能冒充单位球面上的点。"""
+    z = z.float()
+    norm = z.norm(dim=-1)
+    finite = torch.isfinite(z).all(dim=-1) & torch.isfinite(norm)
+    # 相对判据：阈值随该行最大分量缩放，避免小尺度真实表征被固定 eps 误杀；
+    # 同时保留绝对下限，防止浮点零被当成有效方向。
+    scale = z.detach().abs().amax(dim=-1).clamp_min(eps)
+    valid = finite & (norm > eps * scale) & (norm > torch.finfo(z.dtype).tiny)
+    if not bool(valid.all()):
+        return F.normalize(z, dim=-1), valid
+    return z / norm.clamp_min(eps).unsqueeze(-1), valid
 
 
 def uniformity_loss(z, t=2.0):
-    """Wang-Isola 均匀性损失（§2.2.9 EBReg/IConE 退化方案）：log Σ_{i≠j} exp(-t·‖z_i-z_j‖²)。
+    """Wang-Isola 均匀性；含零/非有限向量时返回 0（无效，零梯度）。
 
-    z 已 ℓ₂ 归一化（作用于 [CLS] 对齐嵌入）。最小化它 = 最大化特征在超球面上的铺开度，
-    构造上排除塌缩：塌缩（全同）时 ‖z_i-z_j‖=0 → 损失=log(1)=0（最大值）；存在不同样本时
-    对应 exp 项 <1 → 均值 <1 → log<0（严格更小）。Lean: EBReg.distinct_pair_implies_pos_dist。
-    无参数、O(B²) batch 内两两排斥（Z @ Zᵀ 一次 matmul 矩阵化）；B<2 时退化为 0。
+    正常非零输入与旧公式一致：log mean_{i≠j} exp(-t(2-2cos))。
+    0 在这里只是安全的“无有效信号”值，不代表健康；诊断必须通过
+    :func:`uniformity_evidence` 将同一输入标为 INVALID，禁止把 0 当日志成绩。
     """
     n = z.size(0)
     if n < 2:
-        return torch.zeros((), device=z.device)
-    z = F.normalize(z, dim=-1)
-    sq = z @ z.t()  # [B,B] 余弦相似度
-    dist_sq = 2.0 - 2.0 * sq  # ‖z_i-z_j‖² = 2(1-cos)，对角线=0
+        return z.sum() * 0.0
+    _, valid = _valid_unit_vectors(z)
+    valid_all = valid.all().to(z.dtype)
+    zn = F.normalize(z.float(), dim=-1)
+    sq = zn @ zn.t()
+    dist_sq = 2.0 - 2.0 * sq
     mask = ~torch.eye(n, dtype=torch.bool, device=z.device)
-    off_diag = dist_sq.masked_select(mask)  # [B*(B-1)]
-    return torch.log(torch.exp(-t * off_diag).mean().clamp_min(1e-8))
+    off_diag = dist_sq.masked_select(mask)
+    loss = torch.log(torch.exp(-t * off_diag).mean().clamp_min(1e-8))
+    return loss * valid_all
+
+
+def uniformity_evidence(z, t=2.0):
+    """均匀性诊断；样本不足或含零/非有限向量时返回 INVALID。"""
+    from evaluation.evidence import Evidence
+
+    n = int(z.size(0))
+    if n < 2:
+        return Evidence.unavailable("INSUFFICIENT_SAMPLES_N_LT_2", n=n)
+    _, valid = _valid_unit_vectors(z.detach())
+    if not bool(valid.all()):
+        return Evidence.invalid("ZERO_OR_NON_FINITE_VECTOR", n=n)
+    value = float(uniformity_loss(z.detach(), t).cpu())
+    if not math.isfinite(value):
+        return Evidence.invalid("NON_FINITE_UNIFORMITY", n=n)
+    return Evidence.valid(value, n=n)
 
 
 def gram_anchor_loss(z_student, z_teacher, max_tokens=0):
@@ -552,20 +614,96 @@ def covariance_rank_diagnostics(n, C):
 
     使用与谱势相同的总体协方差 ``Σ=C/n``。设特征值 λ_j≥0、T=Σλ_j，则
     ``top1=max λ_j/T``、``PR=T²/Σλ_j²``；返回 ``PR/d``，便于跨维度比较。
-    T=0 时两者均记 0。``n`` 必须一并记录：n≪d 时经验协方差秩至多 n−1，
-    低 PR 可能主要来自样本不足，不能单独作为编码器坍塌证据。
+    T=0 时返回 NaN 哨兵，由 ``covariance_rank_evidence`` 判为 INVALID；
+    不得把零迹时的 PR=0 当成健康。``n`` 必须一并记录：n≪d 时经验协方差
+    秩至多 n−1，低 PR 可能主要来自样本不足，不能单独作为编码器坍塌证据。
     """
     d = C.size(-1)
     cov = C.detach().float() / n.detach().float().clamp_min(1.0)
     cov = 0.5 * (cov + cov.t())
     total = cov.diagonal().sum().clamp_min(0.0)
-    safe_total = total.clamp_min(torch.finfo(cov.dtype).tiny)
+    if float(total.cpu()) <= torch.finfo(cov.dtype).tiny:
+        nan = total * float("nan")
+        return nan, nan
     # PR = tr(Σ)² / ||Σ||_F² 对对称 PSD 协方差等于 (Σλ)²/Σλ²，无需求全部特征值。
     frob_sq = cov.square().sum().clamp_min(torch.finfo(cov.dtype).tiny)
     pr_frac = (total.square() / frob_sq) / float(d)
     largest = torch.linalg.eigvalsh(cov)[-1].clamp_min(0.0)
-    top1 = largest / safe_total
+    top1 = largest / total
     return top1, pr_frac
+
+
+def token_within_between(tokens, valid_mask=None, eps=1e-8):
+    """按样本序列分解未缩放 token 离差：C_total=C_within+C_between。
+
+    tokens: [B,L,d]；valid_mask: [B,L]，True=有效 token（图像可省略）。
+    返回 dict，其中 n=有效 token 数、g=非空序列数、Cw、Cb、counts、means。
+    全 pad 空序列被剔除；B=1 时 Cb=0，但 Cw 仍可非零。
+    """
+    if tokens.ndim != 3:
+        raise ValueError(f"tokens 必须为 [B,L,d]，得到 {tuple(tokens.shape)}")
+    b, length, d = tokens.shape
+    if valid_mask is None:
+        valid_mask = torch.ones(b, length, dtype=torch.bool, device=tokens.device)
+    valid_mask = valid_mask.to(device=tokens.device, dtype=torch.bool)
+    counts = valid_mask.sum(dim=1)
+    nonempty = counts > 0
+    if not bool(nonempty.all()):
+        tokens = tokens[nonempty]
+        valid_mask = valid_mask[nonempty]
+        counts = counts[nonempty]
+    if tokens.size(0) == 0:
+        zero = tokens.sum() * 0.0
+        return {"n": 0, "g": 0, "Cw": tokens.new_zeros(d, d),
+                "Cb": tokens.new_zeros(d, d), "counts": counts,
+                "means": tokens.new_zeros(0, d), "global_mean": tokens.new_zeros(d)}
+    xf = tokens.float()
+    mask = valid_mask.unsqueeze(-1).to(xf.dtype)
+    counts_f = counts.to(xf.dtype)
+    means = (xf * mask).sum(dim=1) / counts_f.clamp_min(1.0).unsqueeze(-1)
+    centered = (xf - means.unsqueeze(1)) * mask
+    Cw = centered.reshape(-1, d).t() @ centered.reshape(-1, d)
+    n_total = counts.sum()
+    global_mean = ((means * counts_f.unsqueeze(-1)).sum(dim=0)
+                   / counts_f.sum().clamp_min(1.0))
+    delta = means - global_mean
+    Cb = ((delta * counts_f.unsqueeze(-1)).t() @ delta)
+    return {"n": int(n_total.detach().cpu()), "g": int(tokens.size(0)),
+            "Cw": Cw, "Cb": Cb, "counts": counts,
+            "means": means, "global_mean": global_mean}
+
+
+def sequence_between_spectral(decomp, kind="gauss", world=1):
+    """序列均值协方差的可选谱损失；等长时以 L=N/G 恢复 Cov(mean) 的单位尺度。"""
+    g = decomp["g"]
+    n = decomp["n"]
+    if g < 2 or n < 2:
+        return decomp["Cb"].sum() * 0.0
+    mean_len = float(n) / float(g)
+    C_scaled = decomp["Cb"] * mean_len
+    n_t = torch.tensor(float(n), device=C_scaled.device, dtype=torch.float32)
+    return spectral_from_moments(n_t, C_scaled, kind)
+
+
+def covariance_rank_evidence(n, C):
+    """有效谱几何 + 可估计秩；零迹/非有限输入为 INVALID。"""
+    from evaluation.evidence import Evidence
+
+    n_int = int(float(n.detach().cpu()))
+    r = min(max(n_int - 1, 0), int(C.size(0)))
+    if n_int < 2:
+        return {"top1": Evidence.unavailable("INSUFFICIENT_N", n=n_int),
+                "pr_over_d": Evidence.unavailable("INSUFFICIENT_N", n=n_int),
+                "r": r}
+    if not torch.isfinite(C).all():
+        bad = Evidence.invalid("NON_FINITE_COVARIANCE", n=n_int)
+        return {"top1": bad, "pr_over_d": bad, "r": r}
+    top1, pr = covariance_rank_diagnostics(n, C)
+    if not (math.isfinite(float(top1)) and math.isfinite(float(pr))):
+        bad = Evidence.invalid("ZERO_TRACE_OR_INVALID_SPECTRUM", n=n_int)
+        return {"top1": bad, "pr_over_d": bad, "r": r}
+    return {"top1": Evidence.valid(top1, n=n_int),
+            "pr_over_d": Evidence.valid(pr, n=n_int), "r": r}
 
 
 def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None, drift=None,
@@ -729,6 +867,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     align_unif = torch.zeros((), device=device)
     escape_loss = torch.zeros((), device=device)  # L_esc（math.md §2.2.8.3）；align 空间主方差 hinge（取代被删的 align_var）
     align_higher = torch.zeros((), device=device)  # L_higher（方向 A，math.md §2.2.14.8）；weight==0 保持 0
+    # 部分实验诊断在损失计算阶段写入；统一在此初始化，避免函数末尾才创建导致 UnboundLocalError。
+    stats = {}
     # None-safe：旧 ckpt resume 时 cfg 里这些字段可能为 None（训练时尚未生效），统一回落到默认 → P_esc.3 旁路。
     _esc_w = float(getattr(cfg, "escape_loss_weight", 0.0) or 0.0)
     _spec_w = float(getattr(cfg, "spectral_weight", 0.0) or 0.0)
@@ -747,6 +887,19 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                   if isinstance(b, SelectiveSSMBlock) and b.spec_loss is not None]
         if _specs:
             ssm_spec = torch.stack(_specs).mean()
+    token_between = None
+    token_between_loss = torch.zeros((), device=device)
+    _between_w = float(getattr(cfg, "token_between_weight", 0.0) or 0.0)
+    if full_diagnostics or _between_w > 0.0:
+        token_between = {
+            "image": token_within_between(img_tokens),
+            "text": token_within_between(txt_tokens, valid_mask=valid_t),
+        }
+        if _between_w > 0.0:
+            token_between_loss = escale(
+                sequence_between_spectral(token_between["image"], _spec_kind),
+                sequence_between_spectral(token_between["text"], _spec_kind),
+            )
     if model.align is not None or cfg.alignment_method == "infonce":
         if align_rep_i is None:
             align_rep_i = model.embed(img_cls)
@@ -755,9 +908,14 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         # observe 合并 window 历史（detach）+ 当前 microbatch（带梯度），梯度只回传当前 microbatch
         # （math.md M2；与旧 _ac_buf 拼接数值等价，但只存 (n,μ,C) 不存全量样本）。eval 旁路（M4）。
         is_training = model.training
-        # 五元组 (n, μ, C, M3, M4)：M4 供方向 A 高阶损失取用（weight=0 时仅计算不使用，开销可忽略）。
-        n_i, _, C_i, _, M4_i = model.memory_bank.observe("image", "align", align_rep_i, training=is_training)
-        n_t, _, C_t, _, M4_t = model.memory_bank.observe("text", "align", align_rep_t, training=is_training)
+        # M4 供方向 A 高阶损失；valid=0 是运行时无效状态的防御性旁路。
+        # 旧 checkpoint 的不完整高阶状态会在 load_state_dict 阶段被拒绝。
+        n_i, _, C_i, _, M4_i, hv_i = model.memory_bank.observe(
+            "image", "align", align_rep_i, training=is_training,
+            return_higher_valid=True)
+        n_t, _, C_t, _, M4_t, hv_t = model.memory_bank.observe(
+            "text", "align", align_rep_t, training=is_training,
+            return_higher_valid=True)
         # align_cov/gauss 仅作监控；不参与 total，故无需构建反向图。
         if full_diagnostics:
             with torch.no_grad():
@@ -769,9 +927,18 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         # 复用 observe 的 C_i/C_t（M2 梯度局部性）。不把 ρ'(0) 当作 X/编码器非零梯度证明；
         # 精确常数批上的 dC/dt=0，实际逃逸仍需训练观察。
         if _spec_w > 0.0 and _spec_kind != "none":
-            _sp_i = spectral_from_moments(n_i, C_i, _spec_kind)
-            _sp_t = spectral_from_moments(n_t, C_t, _spec_kind)
+            if str(getattr(cfg, "spectral_smallbatch_mode", "full")) == "rank_adaptive":
+                _sp_i, _r_i, _ok_i = rank_adaptive_spectral_from_moments(n_i, C_i)
+                _sp_t, _r_t, _ok_t = rank_adaptive_spectral_from_moments(n_t, C_t)
+            else:
+                _sp_i = spectral_from_moments(n_i, C_i, _spec_kind)
+                _sp_t = spectral_from_moments(n_t, C_t, _spec_kind)
             align_spectral = adapt_avg(_sp_i, _sp_t)
+            if full_diagnostics and str(getattr(cfg, "spectral_smallbatch_mode", "full")) == "rank_adaptive":
+                stats["align_rank_r_img"] = int(_r_i)
+                stats["align_rank_r_txt"] = int(_r_t)
+                stats["align_rank_target_valid_img"] = int(_ok_i)
+                stats["align_rank_target_valid_txt"] = int(_ok_t)
         # —— 谱势下放到 backbone token Z（math.md §2.2.10.6）：复用 observe 已返回的 C_tok_i/C_tok_t ——
         # token 空间 n = B_eff×N，可能满秩；但 align 空间 n=B_eff 时经验协方差常秩亏，
         # 因而 C/n=I 未必可达。n<2 时谱项旁路，秩亏时仍产生有限正损失（gauss），不声称可逃逸。
@@ -796,9 +963,24 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         # （二阶损失=0 但边际四阶残差>0 的退化）。经 adapt_avg 跨模态组合，与 spectral 同口径。
         # weight==0 时整分支不计算（保持 0，逐字等价旧行为，TR-7.1）。
         if _higher_w > 0.0:
-            _ah_i = higher_order_from_moments(n_i, M4_i)
-            _ah_t = higher_order_from_moments(n_t, M4_t)
+            _h_mode = str(getattr(cfg, "higher_order_target_mode", "plug_in"))
+            _h_gate = bool(getattr(cfg, "higher_order_joint_gate", False))
+            _target_i, _h_ok_i, _h_reason_i = higher_order_target(n_i, _h_mode)
+            _target_t, _h_ok_t, _h_reason_t = higher_order_target(n_t, _h_mode)
+            _ah_i = higher_order_from_moments(
+                n_i, M4_i, valid=hv_i, target=_target_i, joint_gate=_h_gate)
+            _ah_t = higher_order_from_moments(
+                n_t, M4_t, valid=hv_t, target=_target_t, joint_gate=_h_gate)
             align_higher = adapt_avg(_ah_i, _ah_t)
+            if full_diagnostics:
+                stats["higher_order_target_img"] = _target_i
+                stats["higher_order_target_txt"] = _target_t
+                stats["higher_order_joint_valid_img"] = int(_h_ok_i)
+                stats["higher_order_joint_valid_txt"] = int(_h_ok_t)
+                stats["higher_order_gate_img"] = (
+                    0.0 if _h_gate and not _h_ok_i else float(hv_i.detach().cpu()))
+                stats["higher_order_gate_txt"] = (
+                    0.0 if _h_gate and not _h_ok_t else float(hv_t.detach().cpu()))
         # —— B 类（向量型，M̄ 不可还原）：uniformity 需逐样本两两距离，保留 _ac_buf_{i,t} 拼接 ——
         buf_i = getattr(model, "_ac_buf_i", None) or []
         buf_t = getattr(model, "_ac_buf_t", None) or []
@@ -976,6 +1158,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         # escape_loss 保留作 onset 放大器（用户决策）。
         "align_spectral": _spec_w * align_spectral,
         "token_spectral": _tok_spec_w * token_spectral,
+        "token_between": _between_w * token_between_loss,
         "escape_loss": _esc_w * escape_loss,
         "align_higher": _higher_w * align_higher,
         "ssm_spec": _ssm_spec_w * ssm_spec,
@@ -1008,6 +1191,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + world * (
             base["align_spectral"]
             + base["token_spectral"]
+            + base["token_between"]
             + base["escape_loss"]
             + base["align_higher"]
         )
@@ -1040,6 +1224,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "cross_img": recon_img_cross, "cross_txt": recon_txt_cross,
         "align": align, "align_spectral": align_spectral,
         "token_spectral": token_spectral,
+        "token_between": token_between_loss,
         "align_unif": align_unif,
         "escape_loss": escape_loss, "align_higher": align_higher,
         "ssm_spec": ssm_spec,
@@ -1072,16 +1257,23 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         })
 
     # —— 诊断统计（不参与反传，仅 TensorBoard 观测；验证 math.md 核心命题是否成立）——
-    stats = {}
     # 课程 gate 的实际效果已由乘 gate 的损失分项与 train/stage 覆盖；
     # align_w 用于解释对齐项的 warmup 加权，始终保留。
     stats["align_w"] = float(align_w)
     if full_diagnostics:
         # 1) 潜空间健康度与跨模态对齐：只在完整诊断步做归约/额外投影前向。
-        stats["z_std_img"] = img_tokens.detach().std(dim=(0, 1)).mean()
+        from evaluation.evidence import Evidence
+        z_img = img_tokens.detach().std(dim=(0, 1)).mean()
+        stats["z_std_img"] = (Evidence.valid(z_img) if torch.isfinite(z_img)
+                              else Evidence.invalid("NON_FINITE_Z_STD"))
         # pad 不是文本内容，不能用同质 pad 表征稀释 token 方差。
         if valid_t.any():
-            stats["z_std_txt"] = txt_tokens.detach()[valid_t].std(dim=0).mean()
+            z_txt = txt_tokens.detach()[valid_t].std(dim=0).mean()
+            stats["z_std_txt"] = (Evidence.valid(z_txt, n=int(valid_t.sum().item()))
+                                  if torch.isfinite(z_txt)
+                                  else Evidence.invalid("NON_FINITE_Z_STD"))
+        else:
+            stats["z_std_txt"] = Evidence.unavailable("NO_VALID_TEXT_TOKEN")
         # 数据效率口径：non-pad 含 BOS/EOS 等特殊符号，不等同纯语义词数。
         # 固定 text_len 下 pad 比例可直接解释 98% 填充是否仍存在。
         stats["txt_nonpad_tokens"] = valid_t.sum()
@@ -1099,15 +1291,30 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             stats["cross_cos_sim"] = (zi * zt).sum(-1).mean()
             # B=1 时当前 microbatch 的逐维 std 恒为 0，不是塌缩证据；只在累积窗口
             # 至少有两个样本时记录。C/n 与 M̄ 的 population std 同口径。
-            if n_i is not None and n_t is not None and n_i.item() >= 2 and n_t.item() >= 2:
-                stats["align_std"] = 0.5 * (
-                    std_from_moments(n_i, C_i).mean() + std_from_moments(n_t, C_t).mean()
-                )
-                stats["align_n"] = 0.5 * (n_i + n_t)
-                top1_i, pr_i = covariance_rank_diagnostics(n_i, C_i)
-                top1_t, pr_t = covariance_rank_diagnostics(n_t, C_t)
-                stats["align_top1_energy"] = 0.5 * (top1_i + top1_t)
-                stats["align_pr_over_d"] = 0.5 * (pr_i + pr_t)
+            if n_i is not None and n_t is not None:
+                from evaluation.evidence import Evidence
+                for mod, n_x, C_x in (("img", n_i, C_i), ("txt", n_t, C_t)):
+                    if n_x.item() >= 2:
+                        stats[f"align_std_{mod}"] = Evidence.valid(
+                            std_from_moments(n_x, C_x).mean(), n=int(n_x.item()))
+                    else:
+                        stats[f"align_std_{mod}"] = Evidence.unavailable(
+                            "INSUFFICIENT_N_LT_2", n=int(n_x.item()))
+                    rank = covariance_rank_evidence(n_x, C_x)
+                    stats[f"align_top1_energy_{mod}"] = rank["top1"]
+                    stats[f"align_pr_over_d_{mod}"] = rank["pr_over_d"]
+                    stats[f"align_rank_r_{mod}"] = rank["r"]
+                if n_i.item() >= 2 and n_t.item() >= 2:
+                    stats["align_std"] = 0.5 * (
+                        std_from_moments(n_i, C_i).mean() + std_from_moments(n_t, C_t).mean()
+                    )
+                    stats["align_n"] = 0.5 * (n_i + n_t)
+                    top1_i, pr_i = covariance_rank_diagnostics(n_i, C_i)
+                    top1_t, pr_t = covariance_rank_diagnostics(n_t, C_t)
+                    stats["align_top1_energy"] = 0.5 * (top1_i + top1_t)
+                    stats["align_pr_over_d"] = 0.5 * (pr_i + pr_t)
+                else:
+                    stats["align_std"] = Evidence.unavailable("INSUFFICIENT_N_LT_2")
                 # 与 M̄ 同窗口的逐样本方向几何；样本数 n 同时写出，n=2 时余弦只有一对。
                 for mod, pool in (("img", locals().get("pool_i")),
                                   ("txt", locals().get("pool_t"))):
@@ -1138,30 +1345,62 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             for mod, pool in (("img", pool_ro_i), ("txt", pool_ro_t)):
                 if pool is None:
                     continue
-                rep = F.normalize(pool.detach().float(), dim=-1)
-                n = rep.size(0)
-                if n > 1:
-                    cos = rep @ rep.t()
-                    stats[f"readout_cos_{mod}"] = (
-                        (cos.sum() - cos.diagonal().sum()) / float(n * (n - 1))
-                    )
-            if n_p_i is not None and n_p_i.item() >= 2:
-                stats["pooled_std_img"] = std_from_moments(n_p_i, C_p_i).mean()
-                stats["pooled_n_img"] = n_p_i
-                top1, pr = covariance_rank_diagnostics(n_p_i, C_p_i)
-                stats["pooled_top1_energy_img"] = top1
-                stats["pooled_pr_over_d_img"] = pr
-            if n_p_t is not None and n_p_t.item() >= 2:
-                stats["pooled_std_txt"] = std_from_moments(n_p_t, C_p_t).mean()
-                stats["pooled_n_txt"] = n_p_t
-                top1, pr = covariance_rank_diagnostics(n_p_t, C_p_t)
-                stats["pooled_top1_energy_txt"] = top1
-                stats["pooled_pr_over_d_txt"] = pr
-            # B_eff=2 时居中 Gram 恒为秩 1、IPR 恒为 1；至少 3 个样本才有诊断价值。
-            if token_rank_i is not None and tok_pool_i.size(0) >= 3:
-                stats["token_ipr_img"] = token_rank_i.detach()
-            if token_rank_t is not None and tok_pool_t.size(0) >= 3:
-                stats["token_ipr_txt"] = token_rank_t.detach()
+                n = int(pool.size(0))
+                if n <= 1:
+                    stats[f"readout_cos_{mod}"] = Evidence.unavailable(
+                        "INSUFFICIENT_SAMPLES_N_LT_2", n=n)
+                    continue
+                rep, valid = _valid_unit_vectors(pool.detach())
+                if not bool(valid.all()):
+                    stats[f"readout_cos_{mod}"] = Evidence.invalid(
+                        "ZERO_OR_NON_FINITE_READOUT", n=n)
+                    continue
+                cos = rep @ rep.t()
+                value = ((cos.sum() - cos.diagonal().sum())
+                         / float(n * (n - 1)))
+                stats[f"readout_cos_{mod}"] = (
+                    Evidence.valid(value, n=n) if torch.isfinite(value)
+                    else Evidence.invalid("NON_FINITE_READOUT_COS", n=n))
+            for mod, n_p, C_p in (("img", n_p_i, C_p_i), ("txt", n_p_t, C_p_t)):
+                if n_p is None:
+                    continue
+                n_int = int(n_p.item())
+                if n_int >= 2:
+                    std = std_from_moments(n_p, C_p).mean()
+                    stats[f"pooled_std_{mod}"] = (
+                        Evidence.valid(std, n=n_int) if torch.isfinite(std)
+                        else Evidence.invalid("NON_FINITE_POOLED_STD", n=n_int))
+                    stats[f"pooled_n_{mod}"] = n_p
+                    rank = covariance_rank_evidence(n_p, C_p)
+                    stats[f"pooled_top1_energy_{mod}"] = rank["top1"]
+                    stats[f"pooled_pr_over_d_{mod}"] = rank["pr_over_d"]
+                else:
+                    stats[f"pooled_std_{mod}"] = Evidence.unavailable(
+                        "INSUFFICIENT_N_LT_2", n=n_int)
+            # IPR 证据自带 n<3/零迹/非有限原因，不再用 clamp 伪造成有限值。
+            if token_rank_i is not None:
+                stats["token_ipr_img"] = token_ipr_evidence(tok_pool_i)
+            if token_rank_t is not None:
+                stats["token_ipr_txt"] = token_ipr_evidence(tok_pool_t)
+            if token_between is not None:
+                for mod, decomp in token_between.items():
+                    stats[f"token_within_n_{mod}"] = decomp["n"]
+                    stats[f"token_between_g_{mod}"] = decomp["g"]
+                    if decomp["n"] >= 2 and decomp["g"] >= 1:
+                        nw = torch.tensor(float(decomp["n"]))
+                        rank_w = covariance_rank_evidence(nw, decomp["Cw"])
+                        stats[f"token_within_pr_over_d_{mod}"] = rank_w["pr_over_d"]
+                        stats[f"token_within_top1_energy_{mod}"] = rank_w["top1"]
+                    if decomp["g"] >= 2:
+                        ng = torch.tensor(float(decomp["g"]))
+                        rank_b = covariance_rank_evidence(ng, decomp["Cb"])
+                        stats[f"token_between_pr_over_d_{mod}"] = rank_b["pr_over_d"]
+                        stats[f"token_between_top1_energy_{mod}"] = rank_b["top1"]
+                        mean_len = float(decomp["n"]) / float(decomp["g"])
+                        stats[f"token_between_mean_len_{mod}"] = mean_len
+                    else:
+                        stats[f"token_between_pr_over_d_{mod}"] = Evidence.unavailable(
+                            "INSUFFICIENT_SEQUENCES_G_LT_2", n=decomp["g"])
 
     # M̄ 的 slow 方差赤字与 fast−slow 漂移只在其消费者启用时记录：Adapt-M5 读取
     # adapt_gate_space，M̄ Δ 课程门控读取 align；完整逐空间状态可用 dev/diag_mbar.py
@@ -1186,7 +1425,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         gate_factor = {
             "jepa": 1.0, "recon": 1.0, "cross": 1.0, "align": 1.0,
             "align_spectral": world, "token_spectral": world,
-            "escape_loss": world, "align_higher": world,
+            "token_between": world, "escape_loss": world, "align_higher": world,
             "ssm_spec": 1.0, "align_unif": 1.0, "readout_unif": 1.0,
             "pair_readout_align": 1.0, "gram_anchor": 1.0,
             "cls_readout": 1.0, "cross_pred": 1.0,

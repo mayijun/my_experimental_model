@@ -748,9 +748,15 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--spectral-reg", args.spectral_reg),
         ("--spectral-weight", args.spectral_weight),
         ("--higher-order-weight", args.higher_order_weight),
+        ("--token-between-weight", getattr(args, "token_between_weight", None)),
+        ("--spectral-smallbatch-mode", getattr(args, "spectral_smallbatch_mode", None)),
+        ("--higher-order-target-mode", getattr(args, "higher_order_target_mode", None)),
+        ("--higher-order-joint-gate", getattr(args, "higher_order_joint_gate", None)),
     ]:
         if _v is not None:
             argv += [_k, str(_v)]
+    if getattr(args, "schedule_steps", None) is not None:
+        argv += ["--schedule-steps", str(args.schedule_steps)]
     if args.resume:
         argv += ["--resume", str(args.resume)]
     if args.save_every:
@@ -819,6 +825,8 @@ def parse_args():
     p.add_argument("--freeze-vision", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                    help="是否冻结 SigLIP-2 视觉塔（不传=config 默认 True）")
     p.add_argument("--steps", type=int, default=10000)
+    p.add_argument("--schedule-steps", type=int, default=None,
+                   help="课程/PAC/交叉掩码归一化分母（默认=steps）；短程复现长训练课程时设为原总步数")
     p.add_argument("--flow-steps", type=int, default=1000)
     p.add_argument("--batch-size", type=int, default=4,
                    help="云端冷启动 microbatch（默认 4，可按显存放大）；机器人在线默认 B=1，资源、延迟与样本独立性允许时也可显式放宽")
@@ -900,7 +908,13 @@ def parse_args():
                    help="谱势损失权重（默认 None→cfg 默认 0.3 开启；align 投影空间唯一二阶反塌缩项）")
     # —— 方向 A 边际高阶矩（math.md §2.2.14.8，Lean a1–a4 无 sorry）：闭合二阶矩 M6 缺口 ——
     p.add_argument("--higher-order-weight", type=float, default=None,
-                   help="M4 峰度残差反塌缩权重 w_higher（不传=config 默认 0.1，math.md §2.2.14.8；0=关）")
+                   help="M4 峰度残差反塌缩权重 w_higher（不传=config 默认 0.1；0=关）")
+    p.add_argument("--token-between-weight", type=float, default=None,
+                   help="token 序列均值 between 项权重（默认 0）")
+    p.add_argument("--spectral-smallbatch-mode", choices=["full", "rank_adaptive"], default=None,
+                   help="full=完整谱目标；rank_adaptive=仅可估计子空间")
+    p.add_argument("--higher-order-target-mode", choices=["plug_in", "gaussian_plug_in"], default=None)
+    p.add_argument("--higher-order-joint-gate", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     return p.parse_args()
 
 

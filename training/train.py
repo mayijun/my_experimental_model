@@ -346,15 +346,20 @@ def _grad_norm_without_redundant_scaling(params, max_grad_norm):
 def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", rank=0,
           writer=None, optimizer=None, start_step=0,
           save_path=None, save_every=0, save_dtype="fp32", vocab_size=0, tokenizer_meta=None,
-          max_grad_norm=1.0, grad_accum=4, diag_every=25):
+          max_grad_norm=1.0, grad_accum=4, diag_every=25, schedule_steps=None):
     """通用训练循环：从 batch_fn 拉 (img, txt)，跑「编码→对齐/推理→解码」。
 
     resume 时传入已恢复状态的 optimizer 与 start_step，从 start_step+1 继续；
     steps 为「绝对目标总步数」，resume 后应 > start_step，否则本函数跳过主训练。
+    ``schedule_steps`` 只提供课程/PAC/交叉掩码的归一化分母，默认等于 steps；
+    用于“按长训练课程进度跑短程诊断”，不会延长实际循环或改变任何调度公式。
 
     save_every>0 时每 save_every 步原子落盘（写 .tmp 再 os.replace），防止长跑中断
     （OOM/重启/手动停止）丢失全部进度；同一路径覆盖，磁盘只占一份 checkpoint。
     """
+    schedule_total = int(steps if schedule_steps is None else schedule_steps)
+    if schedule_total <= 0:
+        raise ValueError("schedule_steps 必须为正整数")
     model.train()
     raw = _unwrap(model)
     cfg = raw.cfg
@@ -367,7 +372,21 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         optimizer = make_optimizer(model, lr, optim)
 
     def _as_float_values(mapping):
-        """把 dict 中的 CUDA 标量合并为一次 CPU 传输；保持键顺序与数值 dtype。"""
+        """把 CUDA 标量合并取回；Evidence 仅输出有效数值，不把 None 送进 stack。"""
+        from evaluation.evidence import Evidence
+
+        expanded = {}
+        for k, v in mapping.items():
+            if isinstance(v, Evidence):
+                expanded[f"{k}_valid"] = 1.0 if v.value is not None else 0.0
+                if v.value is None:
+                    continue
+                expanded[k] = v.value
+                if v.n is not None:
+                    expanded[f"{k}_n"] = float(v.n)
+            else:
+                expanded[k] = v
+        mapping = expanded
         keys = list(mapping)
         tensor_keys = [k for k in keys if torch.is_tensor(mapping[k])]
         if not tensor_keys:
@@ -388,6 +407,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         samples_this_step = 0
         micro_count = 0
         parts, stats = {}, {}
+        stats_window = {}
         contrib_sum = {}
         source_counts = {}
         # 文本长度统计按本 optimizer step 的全部 microbatch 汇总；不能只报最后一个 B=1。
@@ -448,7 +468,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             with maybe_autocast(device):
                 # 走 model(...)（而非直接调 forward_losses），使 DDP 能同步梯度。
                 micro_outputs = model(
-                    img, txt, pad_id, mask_id, step=step, total_steps=steps,
+                    img, txt, pad_id, mask_id, step=step, total_steps=schedule_total,
                     drift=drift_val, mbar_delta=mbar_delta_val,
                     diagnostics=full_diagnostics, return_contrib=writer is not None,
                 )
@@ -472,6 +492,8 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                 if torch.is_tensor(v):
                     v = v.detach()
                 parts_sum[k] = parts_sum.get(k, 0.0) + v
+            stats_window.update(stats)
+        stats = stats_window
         loss = agg_loss / micro_count
         parts = {k: v / micro_count for k, v in parts_sum.items()}
         contrib = {k: v / micro_count for k, v in contrib_sum.items()}
@@ -489,7 +511,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         )
         optimizer.step()
         raw.memory_bank.commit_step_ema()
-        apply_pac_schedule(optimizer, step, steps, cfg)
+        apply_pac_schedule(optimizer, step, schedule_total, cfg)
         update_target(raw, cfg.ema_decay)
         # §2.2.14.16.2 (B)：DINO centering 用本窗口（grad_accum 个 microbatch）教师投影的
         # 池化均值做一次 EMA 更新（仅 dino/dinov3 有此头；byol/infonce 无，hasattr 判空）。
@@ -571,7 +593,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                 if ema_l2 is not None:
                     writer.add_scalar("train/ema_l2", ema_l2, step)
             if cfg.pac_enabled:
-                writer.add_scalar("train/p_anchor", pac_anchor_prob(step, steps, cfg), step)
+                writer.add_scalar("train/p_anchor", pac_anchor_prob(step, schedule_total, cfg), step)
             if getattr(cfg, "curriculum_dynamic_gating", False):
                 if drift_val is not None:
                     writer.add_scalar("train/z_drift", drift_val, step)
@@ -586,7 +608,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                 writer.add_scalar(
                     "train/stage",
                     {"S1": 1, "S2": 2, "S3": 3}.get(
-                        curriculum_stage(step, steps, cfg, drift=drift_val, mbar_delta=mbar_delta_val), 0
+                        curriculum_stage(step, schedule_total, cfg, drift=drift_val, mbar_delta=mbar_delta_val), 0
                     ),
                     step,
                 )
@@ -617,8 +639,8 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                               if isinstance(v, (int, float)))
             if not isinstance(loss_value, float):
                 loss_value = float(loss_value)
-            extra = f" | p_anchor={pac_anchor_prob(step, steps, cfg):.3f}" if cfg.pac_enabled else ""
-            stage_str = f" stage={curriculum_stage(step, steps, cfg, drift=drift_val, mbar_delta=mbar_delta_val)}" if cfg.curriculum_enabled else ""
+            extra = f" | p_anchor={pac_anchor_prob(step, schedule_total, cfg):.3f}" if cfg.pac_enabled else ""
+            stage_str = f" stage={curriculum_stage(step, schedule_total, cfg, drift=drift_val, mbar_delta=mbar_delta_val)}" if cfg.curriculum_enabled else ""
             drift_str = (
                 (f" drift={drift_val:.4f}" if drift_val is not None else " drift=none")
                 if getattr(cfg, "curriculum_dynamic_gating", False) else ""
@@ -845,6 +867,8 @@ def main():
     # 训练编排默认值集中在 model/config.py（单一事实源；training/train_config.py 为兼容 re-export）；以下一律 default=None，
     # parse 后由 DEFAULTS 回填。不要在这里写死数值，避免与入口脚本漂移。
     parser.add_argument("--steps", type=int, default=None)
+    parser.add_argument("--schedule-steps", type=int, default=None,
+                        help="课程/PAC/交叉掩码的归一化总步数（默认=--steps）；短程诊断可设为原长训练步数")
     parser.add_argument("--batch-size", type=int, default=None,
                         help="单次前向 microbatch（默认见 model/config.py=1；资源、更新延迟与样本条件允许时可显式设为 2/4）")
     parser.add_argument("--lr", type=float, default=None)
@@ -878,6 +902,10 @@ def main():
     parser.add_argument("--spectral-reg", type=str, default=None)            # 谱势反塌缩（math.md §2.2.10）：none|gauss|bures|logdet（默认 gauss）
     parser.add_argument("--spectral-weight", type=float, default=None)       # 谱势损失权重（align 投影空间，默认 0.3；经 M̄ C 特征值，唯一二阶反塌缩项）
     parser.add_argument("--token-spectral-weight", type=float, default=None) # 谱势→backbone token Z（§2.2.10.6/§2.2.10.7）；默认 0.3 开启，替代 token var/cov
+    parser.add_argument("--token-between-weight", type=float, default=None,
+                        help="token 序列均值 between 项权重（默认 0；独立实验，不替代 within/total）")
+    parser.add_argument("--spectral-smallbatch-mode", choices=["full", "rank_adaptive"],
+                        default=None, help="full=完整 C/n-I；rank_adaptive=只约束 r=min(n-1,d) 个可估计方向")
     parser.add_argument("--uniformity-weight", type=float, default=None)    # Wang-Isola 均匀性损失（§2.2.9 无参数超球面排斥，防 CLS 投影塌缩）
     parser.add_argument("--uniformity-temp", type=float, default=None)      # 均匀性温度 t（越大越强调远距离排斥）
     parser.add_argument("--gram-anchor-weight", type=float, default=None)    # DINOv3 Gram-anchoring 权重
@@ -961,7 +989,11 @@ def main():
     parser.add_argument("--escape-loss-tau", type=float, default=None,
                         help="L_esc 健康阈值 τ（默认 1.0，设计断言；σ_j≥τ 判健康、损失恒 0，绕开 1560× 陷阱）")
     parser.add_argument("--higher-order-weight", type=float, default=None,
-                        help="方向 A 边际高阶矩（峰度）反塌缩权重 w_higher（默认见 model/config.py=0.1；math.md §2.2.14.8，Lean a1–a4 无 sorry）")
+                        help="方向 A 边际高阶矩（峰度）反塌缩权重 w_higher（默认见 model/config.py=0.1；math.md §2.2.14.8）")
+    parser.add_argument("--higher-order-target-mode", choices=["plug_in", "gaussian_plug_in"],
+                        default=None, help="四阶目标：3 或高斯 plug-in 期望校正 3((n-1)/n)^2")
+    parser.add_argument("--higher-order-joint-gate", type=lambda s: s.lower() in ("1", "true", "yes"),
+                        default=None, help="1=在 n<5 时跳过与二阶单位方差不可联合达标的四阶项")
     parser.add_argument("--score-anchor-start", type=float, default=None,
                         help="score_anchor 激活起点（归一化步数），与课程阶段解耦（默认 0.0=全程开启）")
     parser.add_argument("--flow-in-pretrain", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
@@ -1066,6 +1098,8 @@ def main():
         spectral_reg=args.spectral_reg,
         spectral_weight=args.spectral_weight,
         token_spectral_weight=args.token_spectral_weight,
+        token_between_weight=args.token_between_weight,
+        spectral_smallbatch_mode=args.spectral_smallbatch_mode,
         uniformity_weight=args.uniformity_weight,
         uniformity_temp=args.uniformity_temp,
         gram_anchor_weight=args.gram_anchor_weight,
@@ -1126,6 +1160,8 @@ def main():
         escape_loss_weight=args.escape_loss_weight,
         escape_loss_tau=args.escape_loss_tau,
         higher_order_weight=args.higher_order_weight,
+        higher_order_target_mode=args.higher_order_target_mode,
+        higher_order_joint_gate=args.higher_order_joint_gate,
         score_anchor_start=args.score_anchor_start,
         flow_in_pretrain=args.flow_in_pretrain,
         adapt_gate_enabled=args.adapt_gate,
@@ -1166,9 +1202,17 @@ def main():
             cfg.spectral_weight = args.spectral_weight
         if args.token_spectral_weight is not None:
             cfg.token_spectral_weight = args.token_spectral_weight
+        if args.token_between_weight is not None:
+            cfg.token_between_weight = args.token_between_weight
+        if args.spectral_smallbatch_mode is not None:
+            cfg.spectral_smallbatch_mode = args.spectral_smallbatch_mode
         # 方向 A 边际高阶矩反塌缩（math.md §2.2.14.8）：纯损失标量，不影响权重形状，resume 对照需可开
         if args.higher_order_weight is not None:
             cfg.higher_order_weight = args.higher_order_weight
+        if args.higher_order_target_mode is not None:
+            cfg.higher_order_target_mode = args.higher_order_target_mode
+        if args.higher_order_joint_gate is not None:
+            cfg.higher_order_joint_gate = args.higher_order_joint_gate
         # M̄ Δ 合成门控（math.md §3.4.2）：默认关，对照可开
         if args.curriculum_use_mbar_delta is not None:
             cfg.curriculum_use_mbar_delta = bool(args.curriculum_use_mbar_delta)
@@ -1341,7 +1385,7 @@ def main():
           save_path=args.save or None, save_every=args.save_every, save_dtype=args.save_dtype,
           vocab_size=vocab_size, tokenizer_meta=tokenizer_meta,
           max_grad_norm=args.max_grad_norm, grad_accum=args.grad_accum,
-          diag_every=args.diag_every)
+          diag_every=args.diag_every, schedule_steps=args.schedule_steps)
 
     flow_optimizer = None
     flow_step = int(resume_blob.get("flow_step", 0)) if resume_blob else 0
@@ -1405,7 +1449,9 @@ def main():
         hstats = collect_health_stats(
             model, batch_fn, pad_id, mask_id, args.steps, n_batches=args.health_samples,
         )
-        assert_health(hstats, expect_collapse=args.health_expect_collapse)
+        from evaluation.health import required_keys_for_config
+        assert_health(hstats, expect_collapse=args.health_expect_collapse,
+                      required_keys=required_keys_for_config(cfg))
 
     # —— 数据台账收尾：记录本次训练会话 + 累加数据集进度（仅 rank0）——
     if rank == 0 and ledger is not None:

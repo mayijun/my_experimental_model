@@ -112,6 +112,8 @@ class AutoDLArgumentTests(unittest.TestCase):
             "patch_size": 16, "image_frontend": "siglip2", "siglip2_model": None,
             "freeze_vision": None,
             "spectral_reg": None, "spectral_weight": None, "higher_order_weight": None,
+            "token_between_weight": None, "spectral_smallbatch_mode": None,
+            "higher_order_target_mode": None, "higher_order_joint_gate": None,
             "resume": "", "save_every": 0, "grad_accum": grad_accum,
         })()
 

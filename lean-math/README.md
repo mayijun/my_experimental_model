@@ -46,6 +46,7 @@
 | `DirectionGuidance.lean` / `DualTimeScale.lean` | §2.2.14.9–.11、DS-1–DS-3：当前 Gram 的作用向量落样本张成子空间与小 batch 正交补、矩阵 $(C-I)u$ 非零、EMA 容量/塑性、sigmoid 正门控；**同一标量序列**的快慢 EMA 阶跃差、最终常值趋同、检测/噪声权衡及可分离 α。D7 不等于当前 $X$/θ 梯度非零；DS 不直接覆盖矩阵矩 EMA 后的 $\Delta_m$ |
 | `EmaVarianceEstimator.lean` / `AsymmetricEscapeWeighting.lean` | §2.2.8 项目 9/11：EMA 方差估计的代数性质与真机死路边界；正标量非对称 escape 不改变零集、不反转方向。原 `..._safe_remark : True` 占位已删除，不作为组合定理 |
 | `BatchRobustRefactor.lean` / `SharedMemoryMasking.lean` | §2.2.14.15–.16：小 batch 重构的实例化；共享私有+跨模态矩的 S1/S2，其中 S2 给出“合并矩掩盖单侧塌缩”的否定反例 |
+| `FiniteSampleGeometry.lean` | §2.2.14.21：中心化秩 ≤n−1 与 `C=I_d` 的必要条件；n=2 时 `m4=m2²`、`m2=1⇒m4=1`；score 噪声尺度代数；变长 token 离差分解；显式特征值支撑上的秩自适应下界/零集必要条件。**未覆盖** n=3,4 一般峰度上界、高斯期望、PSD 矩阵到特征值支撑的完整转换 |
 | `CalibrationRefresh.lean` | §2.2.14 Calib-R：**同一表示映射下** Chan 合并等于全量直接 Gram；旧样本仅经聚合量中介；“当前常数块降低合并方差、健康缓存块掩盖”的限定标量 witness。跨编码器历史不满足同映射前提，部分刷新不等于当前全集精确重编码 |
 | `MbarSpaceUnification.lean` | §2.2.14.17–.18（DEV 候选）：gauss 谱 = 对角 gauss + 总体口径非对角 cov 的逐点恒等式；var/escape 不可与 gauss 逐项等价替代；M̄ 历史均值组间项的聚合路径反例；全局 token Gram = 位置内 Gram + 位置均值项；`B=1` 位置内 Gram 恒零；变 `n_l`/空块的逐位置 Chan、token 加权与位置等权合并；总 `W` 不足以恢复位置等权的反例；DDP 多 rank 组间项。不证明训练动力学、真实 pad/DDP 代码或层级收益 |
 

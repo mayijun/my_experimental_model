@@ -218,29 +218,70 @@ def spectral_from_moments(n, C, kind="gauss", eps=1e-6):
     return pen.mean()
 
 
-def higher_order_from_moments(n, M4, eps=1e-8):
-    """边际四阶矩（峰度）残差：mean_j (M4_j/n − 3)²，n<2 时旁路为 0。
+def rank_adaptive_spectral_from_moments(n, C, r=None, eps=1e-12):
+    """在至多 ``r`` 个可估计方向上比较协方差与单位谱（默认关闭的实验目标）。
 
-    M4 为边际未缩放四阶中心矩求和 [D]（math.md §2.2.14.8 A3/A5，Lean
-    `kurtosisResidual`：Σ_j (m4_j − 3)²，其中 m4_j = M4_j/n）。目标 3 = 标准正态
-    𝔼[z⁴]，与 gauss/cov 的 σ²→1 目标一致，同属各向同性 𝒩(0,I) 目标族。
+    令 Σ=C/n、T=tr Σ、S=||Σ||_F²、r=min(max(n-1,0),d)，返回
+    ``(S - 2T + r)/r``。当 r=d 时与 gauss 完全相同；当 r<d 时，它只要求
+    r 个非零特征值为 1，不要求未观测的 d-r 个零特征值变成 1。
 
-    n=1 时中心矩恒为 0，未门控公式会产生与数据无关的固定 9/d 伪惩罚；因此仅在
-    n≥2 时计算。该门控不改变 n≥2 的 A3/A4 零集与非负性（Lean
-    `gatedHigherOrderResidual_small_sample_zero` / `_eq_ungated` / `_nonneg`）。
-    n=0 时同样旁路，避免无观测窗口除零；eps 仅保护 n≥2 分支的数值除法。
+    对任意至多 r 个非零特征值的对称 PSD Σ，有
+    ``L_r ≥ (T/r-1)² ≥ 0``；等号要求 S=T=r，即非零谱全为 1。
+    r=0（n<2）或零迹时返回零损失与有效状态 False；调用方必须同时读取
+    返回的 r/valid，不能把零损失解释为“满秩健康”。
+    """
+    d = C.size(0)
+    zero = C.sum() * 0.0
+    n_value = float(n.detach().cpu())
+    r_value = min(max(int(n_value) - 1, 0), d) if r is None else int(r)
+    if r_value <= 0 or d < 1:
+        return zero, torch.tensor(0, device=C.device), False
+    denom = n.clamp_min(torch.tensor(1.0, device=n.device, dtype=n.dtype))
+    cov = 0.5 * (C / denom + (C / denom).t())
+    trace = cov.diagonal().sum()
+    frob_sq = cov.square().sum()
+    loss = (frob_sq - 2.0 * trace + float(r_value)) / float(r_value)
+    valid = bool(torch.isfinite(loss.detach()) and trace.detach() > eps)
+    return loss, torch.tensor(r_value, device=C.device), valid
 
-    用 mean（除以 d）而非 Lean 的 sum，仅差正因子 1/d：A4 的非负 / 零集 / 单侧
-    严格正性在正缩放下逐字保持；mean 口径与 gauss/cov/spectral 一致，便于权重
-    调参。M2 边际（C.diagonal()）已由 gauss/cov 覆盖 σ²→1，本项专门闭合 M6 的
-    边际四阶缺口，二者叠加而非互替（math.md §2.2.14.8 诚实边界）。
+
+def higher_order_target(n, mode="plug_in"):
+    """四阶目标及联合二阶—四阶优化是否可辨识。
+
+    ``gaussian_plug_in`` 使用 3((n-1)/n)² 校正高斯 plug-in 的期望偏差；
+    它不是通用无偏峰度，也不适用于相关 token 的 iid 高斯假设。
+    n=2,3,4 时，在每维二阶中心矩为 1 的条件下不存在 m4=3，故返回
+    ``joint_valid=False``；调用方必须门控默认四阶损失并记录原因。
+    """
+    n_value = float(n.detach().cpu()) if torch.is_tensor(n) else float(n)
+    if n_value < 2:
+        return 3.0, False, "INSUFFICIENT_N"
+    target = (3.0 * ((n_value - 1.0) / n_value) ** 2
+              if mode == "gaussian_plug_in" else 3.0)
+    if n_value < 5:
+        return target, False, "JOINT_TARGET_UNREACHABLE_N_LT_5"
+    return target, True, "OK"
+
+
+def higher_order_from_moments(n, M4, eps=1e-8, valid=None, target=3.0,
+                              joint_gate=False):
+    """边际四阶矩残差；``joint_gate=True`` 时 n<5 不施加冲突目标。
+
+    默认 ``joint_gate=False`` 保留既有实验行为，但调用方应同时记录
+    :func:`higher_order_target` 的不可达原因。新实验建议开启 joint gate，
+    或使用 ``target='gaussian_plug_in'`` 对应的数值（由调用方传入）。
+    ``valid`` 是高阶状态完整度的 0/1 张量；未知时必须为 0，不能把补零当真实矩。
     """
     n_safe = n.clamp_min(eps)
-    m4 = M4 / n_safe                     # [D] 边际均值四阶中心矩
-    # 乘性门控而非 n.item() 分支：避免每个 microbatch 的 GPU→CPU 同步，并保持
-    # torch.compile 图结构稳定。n<2 时前向严格为 0，M4 梯度也为 0。
-    valid = (n >= 2.0).to(dtype=M4.dtype)
-    return valid * ((m4 - 3.0) ** 2).mean()
+    m4 = M4 / n_safe
+    gate = (n >= 2.0).to(dtype=M4.dtype)
+    if joint_gate:
+        gate = gate * (n >= 5.0).to(dtype=M4.dtype)
+    if valid is not None:
+        if not torch.is_tensor(valid):
+            valid = torch.tensor(valid, device=M4.device)
+        gate = gate * valid.to(device=M4.device, dtype=M4.dtype)
+    return gate * ((m4 - float(target)) ** 2).mean()
 
 
 class CumulativeMemoryBank:
@@ -257,7 +298,7 @@ class CumulativeMemoryBank:
       - ``calib``：可选校准集新鲜聚合矩（Calib-R；为空时不参与）。
     """
 
-    _FIELDS = ("n", "mu", "C", "M3", "M4")
+    _FIELDS = ("n", "mu", "C", "M3", "M4", "higher_valid")
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -315,29 +356,28 @@ class CumulativeMemoryBank:
         ent[f"{scale}_higher_valid"] = torch.tensor(
             bool(valid), device=M3.device, dtype=torch.bool)
 
-    def _require_higher_valid(self, ent, scale, modality, space):
-        """非空槽的高阶状态必须可信；空槽的零矩是定义上精确的。"""
+    def _higher_known(self, ent, scale):
+        """空槽的零高阶矩已知；非空槽只有显式 valid 才能参与合并/损失。"""
         n = ent[f"{scale}_n"]
-        valid = bool(ent[f"{scale}_higher_valid"].item())
-        if float(n.detach()) != 0.0 and not valid:
-            raise IncompleteHigherMomentsError(
-                f"memory_bank[{modality}::{space}::{scale}] n={float(n):g}>0 "
-                "但 M3/M4 不完整；拒绝以零或旧值继续 Pébay 合并。"
-                "请重新聚合/注入完整 M3/M4，或清空该非空槽。")
+        valid = bool(ent[f"{scale}_higher_valid"].detach().item())
+        return valid or float(n.detach()) == 0.0
 
     # ---------- 对外：观测与查询 ----------
 
-    def observe(self, modality, space, x, training=True, use_history=True):
+    def observe(self, modality, space, x, training=True, use_history=True,
+                return_higher_valid=False):
         """合并历史矩（window + calib，全部 detach）与当前 microbatch x（带梯度）。
 
-        返回 (n, μ, C, M3, M4) 供矩型反塌缩损失计算；梯度只回传 x（M2 高阶：
-        历史侧全 detach，当前 microbatch 带梯度，Lean `mk_aggregate_invariance`）。
-        M3/M4 为历史⊕当前合并矩的边际高阶（math.md §2.2.14.8）。
+        默认返回 (n, μ, C, M3, M4)；``return_higher_valid=True`` 时额外返回标量
+        0/1 张量。只有该标志为 1，M3/M4 才是已知的合并高阶矩；为 0 时返回的
+        M3/M4 只是占位零，调用方必须停用高阶损失，不能直接使用。
+        梯度只回传 x（M2 高阶：历史侧全 detach，当前 microbatch 带梯度）。
         同时把 detach(x) 提交给 window（Chan/Pébay）与 ema（指数遗忘）尺度。
 
         - ``training=False``（M4 eval 旁路）：只返回 x 自身矩，不读不写历史。
-        - ``use_history=False``：退回 per-microbatch 矩（单因子对照用，等价旧 ``psi_h_ac_buffer=False``），
-          但仍提交 ema（保持跨 step 估计连续）。
+        - ``use_history=False``：退回 per-microbatch 矩（单因子对照），但仍提交 ema。
+        - 只有内部显式标记无效的高阶槽才会返回 valid=False；正常加载/calib 注入
+          会在入口拒绝未知非空状态，不会走到伪零合并。
         """
         nb, mub, Cb, M3b, M4b = aggregate(x)
         key = self._key(modality, space)
@@ -358,18 +398,31 @@ class CumulativeMemoryBank:
                 self._ensure(key, Cb.size(0), x.device)
                 self._accumulate_pending_ema(key, nb.detach(), mub.detach(), Cb.detach(),
                                              M3b.detach(), M4b.detach())
-            return nb, mub, Cb, M3b, M4b
+            result = (nb, mub, Cb, M3b, M4b)
+            if return_higher_valid:
+                return result + (nb.new_tensor(1.0),)
+            return result
 
         ent = self._ensure(key, Cb.size(0), x.device)
 
         # 历史 = calib ⊕ window（都 detach）。calib 优先（CR：新鲜历史），window 补充同 step 累积。
-        hn, hmu, hC, hM3, hM4 = self._merged_history(ent, modality, space)
+        hn, hmu, hC, hM3, hM4, hvalid = self._merged_history(ent)
 
         if hn.item() == 0:
-            n, mu, C, M3, M4 = nb, mub, Cb, M3b, M4b
-        else:
+            n, mu, C = nb, mub, Cb
+            M3, M4 = M3b, M4b
+            valid = nb.new_tensor(1.0)
+        elif hvalid:
             n, mu, C, M3, M4 = chan_merge_higher(
                 hn, hmu, hC, hM3, hM4, nb, mub, Cb, M3b, M4b)
+            valid = nb.new_tensor(1.0)
+        else:
+            # 二阶历史仍精确参与；未知高阶量不进入 Pébay 交叉项，也不返回伪高阶矩。
+            n, mu, C = chan_merge(hn, hmu, hC, nb, mub, Cb)
+            # 乘 0 而非 detach 后 zeros_like：保留到当前 x 的零梯度路径。
+            M3 = M3b * 0
+            M4 = M4b * 0
+            valid = nb.new_tensor(0.0)
 
         # window 供同一 optimizer step 的后续 microbatch 使用；EMA 在 step 末
         # 由 commit_step_ema 统一提交一次，使 α 的时间单位是 optimizer step。
@@ -377,27 +430,42 @@ class CumulativeMemoryBank:
                             M3b.detach(), M4b.detach())
         self._accumulate_pending_ema(key, nb.detach(), mub.detach(), Cb.detach(),
                                      M3b.detach(), M4b.detach())
+        if return_higher_valid:
+            return n, mu, C, M3, M4, valid
         return n, mu, C, M3, M4
 
-    def _merged_history(self, ent, modality="?", space="?"):
-        """把 calib 与 window 两个 detach 聚合矩（含边际高阶）合并为单一历史矩。"""
-        self._require_higher_valid(ent, "calib", modality, space)
-        self._require_higher_valid(ent, "window", modality, space)
+    def _merged_history(self, ent):
+        """合并 calib/window 的二阶矩，并返回可信的高阶状态。
+
+        如果任一非空来源的高阶状态未知，二阶 Chan 合并仍继续，但返回的
+        M3/M4 为占位零、valid=False；绝不把未知零代入高阶 Pébay 公式。
+        """
         cn, cmu, cC = self._slot(ent, "calib")
         cM3, cM4 = self._slot_higher(ent, "calib")
         wn, wmu, wC = self._slot(ent, "window")
         wM3, wM4 = self._slot_higher(ent, "window")
+        cok = self._higher_known(ent, "calib")
+        wok = self._higher_known(ent, "window")
         cn0, wn0 = cn.item() == 0, wn.item() == 0
+        valid = cok and wok
         if cn0 and wn0:
-            return cn, cmu, cC, cM3, cM4  # 全零
+            return cn, cmu, cC, cM3, cM4, True
         if cn0:
-            return wn.detach(), wmu.detach(), wC.detach(), wM3.detach(), wM4.detach()
+            return (wn.detach(), wmu.detach(), wC.detach(),
+                    wM3.detach(), wM4.detach(), wok)
         if wn0:
-            return cn.detach(), cmu.detach(), cC.detach(), cM3.detach(), cM4.detach()
-        return chan_merge_higher(cn.detach(), cmu.detach(), cC.detach(),
-                                 cM3.detach(), cM4.detach(),
-                                 wn.detach(), wmu.detach(), wC.detach(),
-                                 wM3.detach(), wM4.detach())
+            return (cn.detach(), cmu.detach(), cC.detach(),
+                    cM3.detach(), cM4.detach(), cok)
+        n, mu, C = chan_merge(cn.detach(), cmu.detach(), cC.detach(),
+                              wn.detach(), wmu.detach(), wC.detach())
+        if valid:
+            M3, M4 = chan_merge_higher(
+                cn.detach(), cmu.detach(), cC.detach(), cM3.detach(), cM4.detach(),
+                wn.detach(), wmu.detach(), wC.detach(), wM3.detach(), wM4.detach())[3:]
+        else:
+            M3 = torch.zeros_like(cM3)
+            M4 = torch.zeros_like(cM4)
+        return n, mu, C, M3, M4, valid
 
     def query_ema(self, modality, space, scale="slow"):
         """返回指定 EMA 尺度的 (n, μ, C)（detach）；scale ∈ {fast, slow}，默认 slow（旧行为兼容）。
@@ -454,12 +522,18 @@ class CumulativeMemoryBank:
         if ns.item() == 0:
             n, mu, C = nb.clone(), mub.clone(), Cb.clone()
             M3, M4 = M3b.clone(), M4b.clone()
-        else:
-            self._require_higher_valid(ent, "window", "?", "?")
+            hvalid = True
+        elif self._higher_known(ent, "window"):
             n, mu, C, M3, M4 = chan_merge_higher(ns, mus, Cs, M3s, M4s,
                                                  nb, mub, Cb, M3b, M4b)
+            hvalid = True
+        else:
+            n, mu, C = chan_merge(ns, mus, Cs, nb, mub, Cb)
+            M3 = torch.zeros_like(M3b)
+            M4 = torch.zeros_like(M4b)
+            hvalid = False
         self._set_slot(ent, "window", n, mu, C)
-        self._set_slot_higher(ent, "window", M3, M4, valid=True)
+        self._set_slot_higher(ent, "window", M3, M4, valid=hvalid)
 
     def _accumulate_pending_ema(self, key, nb, mub, Cb, M3b, M4b):
         """累积同一 optimizer step 内各 microbatch 的当前矩（不更新 EMA）。"""
@@ -480,13 +554,19 @@ class CumulativeMemoryBank:
             ent = self._ensure(key, Cb.size(0), Cb.device)
             for scale, alpha in (("ema_fast", self.ema_fast_alpha),
                                  ("ema_slow", self.ema_slow_alpha)):
-                self._require_higher_valid(ent, scale, key[0], key[1])
+                hvalid = self._higher_known(ent, scale) or alpha >= 1.0
                 ne, mue, Ce = self._slot(ent, scale)
                 M3e, M4e = self._slot_higher(ent, scale)
-                n, mu, C, M3, M4 = _ema_merge_higher(
-                    ne, mue, Ce, M3e, M4e, nb, mub, Cb, M3b, M4b, alpha)
+                if hvalid:
+                    n, mu, C, M3, M4 = _ema_merge_higher(
+                        ne, mue, Ce, M3e, M4e, nb, mub, Cb, M3b, M4b, alpha)
+                else:
+                    # 矩阵 EMA 的二阶 Chan 合并保持原口径；未知旧高阶量不参与合并。
+                    n, mu, C = _ema_merge(ne, mue, Ce, nb, mub, Cb, alpha)
+                    M3 = torch.zeros_like(M3b)
+                    M4 = torch.zeros_like(M4b)
                 self._set_slot(ent, scale, n, mu, C)
-                self._set_slot_higher(ent, scale, M3, M4, valid=True)
+                self._set_slot_higher(ent, scale, M3, M4, valid=hvalid)
         self._pending_ema = {}
 
     def _commit_ema(self, key, nb, mub, Cb, M3b, M4b):
@@ -498,10 +578,10 @@ class CumulativeMemoryBank:
     # ---------- Calib-R：校准集刷新 ----------
 
     def set_calibration(self, modality, space, n, mu, C, M3=None, M4=None):
-        """注入完整校准集聚合矩（Calib-R），不接受非空高阶状态缺省。
+        """注入（或覆盖）校准集聚合矩（Calib-R）。
 
-        ``n>0`` 时必须同时提供由同一批样本、同一表示映射聚合出的 M3/M4；它们无法由
-        (n, μ, C) 恢复。只有 ``n=0`` 的空槽允许省略并写入已知的零高阶矩。
+        ``n>0`` 时必须同时提供同一批样本的 M3/M4，否则抛出
+        IncompleteHigherMomentsError；空槽省略时写入已知精确零矩。
         """
         key = self._key(modality, space)
         ent = self._ensure(key, C.size(0), C.device)
@@ -513,7 +593,8 @@ class CumulativeMemoryBank:
             missing = [name for name, value in (("M3", M3), ("M4", M4)) if value is None]
             raise IncompleteHigherMomentsError(
                 f"calib[{modality}::{space}] n={n_value:g}>0，缺少 {', '.join(missing)}；"
-                "禁止以零代替未知高阶矩。请先 aggregate 同一批样本并显式传入完整 M3/M4。")
+                "禁止以零代替未知高阶矩。")
+        higher_known = True
         if M3 is None:
             M3 = torch.zeros(D, device=C.device, dtype=torch.float32)
         if M4 is None:
@@ -526,7 +607,7 @@ class CumulativeMemoryBank:
                 f"calib[{modality}::{space}] M3/M4 必须为 [{D}]，"
                 f"得到 {tuple(M3.shape)} / {tuple(M4.shape)}")
         self._set_slot(ent, "calib", n.detach(), mu.detach(), C.detach())
-        self._set_slot_higher(ent, "calib", M3.detach(), M4.detach(), valid=True)
+        self._set_slot_higher(ent, "calib", M3.detach(), M4.detach(), valid=higher_known)
 
     def clear_calibration(self, modality=None, space=None):
         for k, ent in self._entries.items():
@@ -571,7 +652,7 @@ class CumulativeMemoryBank:
         return out
 
     def load_state_dict(self, sd):
-        """严格恢复 v2 记忆；不兼容缺少高阶完整度的 v1/旧 checkpoint。"""
+        """严格恢复 v2；旧格式或非空槽高阶证据缺失时直接报错，不做补零迁移。"""
         self._entries = {}
         self._pending_ema = {}
         if not sd:
@@ -584,19 +665,15 @@ class CumulativeMemoryBank:
         for key, ent in self._entries.items():
             mod, sp = key
             version = ent.get("format_version")
-            if version is None:
+            version_value = None if version is None else int(version.item())
+            if version_value != MEMORY_FORMAT_VERSION:
                 raise IncompleteHigherMomentsError(
-                    f"memory_bank[{mod}::{sp}] 缺少 format_version；"
-                    f"当前仅支持 v{MEMORY_FORMAT_VERSION}，拒绝静默迁移旧高阶状态。")
-            if int(version.item()) != MEMORY_FORMAT_VERSION:
-                raise IncompleteHigherMomentsError(
-                    f"memory_bank[{mod}::{sp}] format_version={int(version.item())}，"
-                    f"需要 v{MEMORY_FORMAT_VERSION}；请重新生成记忆，不做补零兼容。")
+                    f"memory_bank[{mod}::{sp}] format_version={version_value}，"
+                    f"严格要求 v{MEMORY_FORMAT_VERSION}；旧 checkpoint 不做补零迁移。")
             dims = [ent[f"{scale}_mu"].numel() for scale in scales
                     if f"{scale}_mu" in ent]
             if not dims:
-                raise IncompleteHigherMomentsError(
-                    f"memory_bank[{mod}::{sp}] 没有任何可用的 μ 状态")
+                raise ValueError(f"memory_bank[{mod}::{sp}] 没有任何可用的 μ 状态")
             if len(set(dims)) != 1:
                 raise RuntimeError(f"memory_bank {key} 的各尺度维度不一致: {dims}")
             D = dims[0]
@@ -607,11 +684,10 @@ class CumulativeMemoryBank:
                 missing = [name for name in required if name not in ent]
                 n = ent.get(f"{scale}_n")
                 is_empty = n is not None and float(n.detach()) == 0.0
-                # n=0 时缺失的高阶零矩可由定义初始化；一旦槽非空，任何字段缺失都拒绝。
                 if missing and not is_empty:
                     raise IncompleteHigherMomentsError(
                         f"memory_bank[{mod}::{sp}::{scale}] 缺少 {missing}；"
-                        "非空旧状态不能以零或默认值补全。")
+                        "非空状态禁止以零或默认值补全。")
                 ent.setdefault(f"{scale}_n", torch.zeros((), device=dev, dtype=torch.float32))
                 ent.setdefault(f"{scale}_mu", torch.zeros(D, device=dev, dtype=torch.float32))
                 ent.setdefault(f"{scale}_C", torch.zeros(D, D, device=dev, dtype=torch.float32))
@@ -619,7 +695,13 @@ class CumulativeMemoryBank:
                 ent.setdefault(f"{scale}_M4", torch.zeros(D, device=dev, dtype=torch.float32))
                 ent.setdefault(f"{scale}_higher_valid",
                                torch.tensor(True, device=dev, dtype=torch.bool))
-                self._require_higher_valid(ent, scale, mod, sp)
+                hvalid = bool(ent[f"{scale}_higher_valid"].detach().item()) or is_empty
+                if not hvalid and not is_empty:
+                    raise IncompleteHigherMomentsError(
+                        f"memory_bank[{mod}::{sp}::{scale}] higher_valid=False "
+                        "且 n>0；不能恢复未知高阶矩。")
+                ent[f"{scale}_higher_valid"] = torch.tensor(
+                    True, device=dev, dtype=torch.bool)
                 for suffix in ("n", "mu", "C", "M3", "M4"):
                     value = ent[f"{scale}_{suffix}"]
                     if not torch.isfinite(value).all():
@@ -685,4 +767,8 @@ class CumulativeMemoryBank:
             gn, gmu, gC, gM3, gM4 = self.merge_current_for_ddp(
                 n, mu, C, M3, M4, process_group=process_group)
             self._set_slot(ent, "window", gn, gmu, gC)
-            self._set_slot_higher(ent, "window", gM3, gM4)
+            # 兼容入口只能合并本 rank 已知的高阶量；未知状态不得因 all-gather
+            # 后写回而被重新标记为精确。当前训练 observe 路径不调用此方法。
+            self._set_slot_higher(
+                ent, "window", gM3, gM4,
+                valid=self._higher_known(ent, "window"))

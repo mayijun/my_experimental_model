@@ -1,122 +1,183 @@
-"""训练健康断言门控：训练结束（或周期）检查潜空间 / 读出 / 对齐空间是否塌缩。
+"""严格的健康证据门控：PASS / FAIL / INVALID / SKIP。
 
-指标全部复用 ``training.losses.forward_losses`` 已有的 ``stats`` 字典（与 TensorBoard
-同一口径，见 losses.py §诊断统计），不重复计算。阈值取自项目 memory 记录的远程实测
-塌缩 / 健康边界，而非拍脑袋：
-
-  * ``readout_cos_img`` → 1 判读出全塌缩（远程塌缩 0.9961 / 修复后健康 0.9881，阈值取中 < 0.992）；
-  * ``align_std`` → 0 判 CLS 投影塌缩（远程塌缩锁 ~0.02，健康应 > 0.05）；
-  * ``token_ipr_*`` → 1 判共模秩-1 吸引子（Lean ``commonMode_gram_ipr_one``，健康应 < 0.90）；
-  * ``pooled_std_*`` → 0 判读出塌缩（塌缩跌至 ~0.011 / 健康 0.046+，阈值 > 0.02）；
-  * ``z_std_*`` → 0 判维度塌缩（健康应 > 0.01）。
-
-``stats`` 中缺失的指标（如单样本前向且无累积窗口时无 ``readout_cos_img``、未开对齐时无
-``align_std``）自动记为 SKIP 且不影响通过判定，保证门控在任意配置下都能运行而不误报。
-
-``expect_collapse=True`` 反转判定语义，专供负向测试：确认关闭反塌缩后模型确实塌缩，
-从而证明正向冒烟的「不塌缩」是机制生效而非数据太干净没触发。
+阈值来自既有远程实测，但“有数值”不再等于“证据有效”。跨样本指标必须同时
+满足样本数、非零迹/非零向量和有限性要求；图像与文本逐模态判定，不能用平均值
+掩盖单侧塌缩。``expect_collapse`` 只反转真实 PASS/FAIL，不把 INVALID 变成通过。
 """
 
 import sys
 
 import torch
 
+from evaluation.evidence import Evidence, PASS, FAIL, INVALID, SKIP
 
-# (metric_key, op, bound, description)；op ∈ {">", "<"}，value op bound 为健康。
+
+# (metric_key, op, bound, description, required_when_present)
+# required_when_present=False 的键只在模型实际提供该诊断时检查；缺失记 SKIP。
 HEALTH_CHECKS = [
-    # readout_cos：阈值 0.992 夹在远程健康 0.9881 与塌缩 0.9961 之间，避免误杀健康配置。
-    ("readout_cos_img", "<", 0.992, "readout 两两余弦（→1 读出全塌缩；远程塌缩 0.9961 / 健康 0.9881）"),
-    ("align_std", ">", 0.05, "对齐投影空间 std（→0 CLS 投影塌缩；远程塌缩锁 ~0.02）"),
-    ("token_ipr_img", "<", 0.90, "图像 token IPR（→1 共模秩-1 吸引子）"),
-    ("token_ipr_txt", "<", 0.90, "文本 token IPR（→1 共模秩-1 吸引子）"),
-    ("pooled_std_img", ">", 0.02, "归一化前 pooled 读出 std（→0 读出塌缩；塌缩跌至 ~0.011）"),
-    ("pooled_std_txt", ">", 0.02, "归一化前 pooled 读出 std（文本侧）"),
-    ("z_std_img", ">", 0.01, "图像潜空间 token std（→0 维度塌缩）"),
-    ("z_std_txt", ">", 0.01, "文本潜空间 token std（→0 维度塌缩）"),
+    ("readout_cos_img", "<", 0.992, "图像 readout 两两余弦（→1 全塌缩）"),
+    ("readout_cos_txt", "<", 0.992, "文本 readout 两两余弦（→1 全塌缩）"),
+    ("align_std_img", ">", 0.05, "图像 align 投影 std（→0 CLS 塌缩）"),
+    ("align_std_txt", ">", 0.05, "文本 align 投影 std（→0 CLS 塌缩）"),
+    ("token_ipr_img", "<", 0.90, "图像 token IPR（→1 共模秩-1）"),
+    ("token_ipr_txt", "<", 0.90, "文本 token IPR（→1 共模秩-1）"),
+    ("pooled_std_img", ">", 0.02, "图像 pooled 读出 std"),
+    ("pooled_std_txt", ">", 0.02, "文本 pooled 读出 std"),
+    ("z_std_img", ">", 0.01, "图像 token 内部/边缘 std"),
+    ("z_std_txt", ">", 0.01, "文本有效 token std"),
 ]
 
-
-def _to_float(v):
-    if torch.is_tensor(v):
-        return v.detach().float().mean().item()
-    return float(v)
-
-
-def collect_health_stats(model, batch_fn, pad_id, mask_id, total_steps, n_batches=4):
-    """在训练后的模型上跑 ``n_batches`` 个 forward（``no_grad``），返回各健康指标的均值 dict。
-
-    多 batch 平均降低单批统计噪声（B 较小时尤其重要，与 math.md §2.2.8 小 batch 噪声结论一致）。
-    ``step`` / ``total_steps`` 传最终步数，使课程门控处于最终阶段（全权重），与远程训练结束时
-    TensorBoard 上读到的数值同口径。eval 前向不读写 M̄ 历史；若 B=1 且没有窗口样本，
-    align/pooled/readout/IPR 等跨样本指标会缺席并由 check_health 记为 SKIP，而不是伪造 0。
-    """
-    model.eval()
-    raw = model.module if hasattr(model, "module") else model
-    agg = {}
-    counts = {}
-    with torch.no_grad():
-        for _ in range(n_batches):
-            if hasattr(raw, "_reset_ac_buffer"):
-                raw._reset_ac_buffer()  # 与训练步口径一致：清空跨 microbatch 反塌缩缓冲
-            img, txt = batch_fn()
-            _loss, _parts, stats = model(img, txt, pad_id, mask_id,
-                                         step=total_steps, total_steps=total_steps)
-            for k, v in stats.items():
-                agg[k] = agg.get(k, 0.0) + _to_float(v)
-                counts[k] = counts.get(k, 0) + 1
-    # 小 batch 下样本数不足的指标会缺席（而非写 0）；各键只对实际出现的 batch 求均值。
-    return {k: v / counts[k] for k, v in agg.items()}
+# 这些是当前 assert-health 配置下的关键跨样本证据。完全未启用对应模块时，
+# 调用方可通过 required_keys=... 显式排除；默认缺失不能被当成可选 SKIP。
+DEFAULT_REQUIRED_KEYS = frozenset({
+    "align_std_img", "align_std_txt", "z_std_img", "z_std_txt",
+})
 
 
-def check_health(stats, checks=None, expect_collapse=False):
+def _as_evidence(value):
+    if isinstance(value, Evidence):
+        return value
+    if isinstance(value, dict) and "status" in value:
+        return Evidence(value.get("value"), str(value["status"]),
+                        str(value.get("reason", "")), value.get("n"))
+    if value is None:
+        return Evidence.unavailable("MISSING")
+    if isinstance(value, torch.Tensor):
+        finite = bool(torch.isfinite(value).all())
+        number = float(value.detach().float().mean()) if finite else None
+        if not finite:
+            return Evidence.invalid("NON_FINITE")
+        return Evidence.valid(number)
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return Evidence.invalid("NON_NUMERIC")
+    if not torch.isfinite(torch.tensor(number)):
+        return Evidence.invalid("NON_FINITE")
+    return Evidence.valid(number)
+
+
+def check_health(stats, checks=None, expect_collapse=False, required_keys=None):
     """返回 ``(passed, lines)``。
 
-    对每个 check：指标在 ``stats`` 中则判定，否则记为 SKIP（不影响 passed）。
-    ``expect_collapse=True`` 反转判定（负向测试用）。
+    - 数值有效且满足/违反阈值：PASS/FAIL；负向测试反转二者。
+    - Evidence.status=INVALID、非有限值、必需键缺失：INVALID，永不通过。
+    - 非必需键缺失：SKIP。
+    - ``required_keys=None`` 使用 DEFAULT_REQUIRED_KEYS；传空集合表示所有缺失均可选。
     """
     checks = checks or HEALTH_CHECKS
+    if required_keys is None:
+        required_keys = DEFAULT_REQUIRED_KEYS
+    required_keys = set(required_keys)
     lines = []
     all_ok = True
     for key, op, bound, desc in checks:
+        required = key in required_keys
         if key not in stats:
-            lines.append(f"  SKIP  {key:<16}（stats 缺失，对应模块未启用）")
+            if required:
+                all_ok = False
+                lines.append(f"  INVALID {key:<18} 缺少必需证据（不能按模块未启用跳过）")
+            else:
+                lines.append(f"  SKIP    {key:<18}（未提供；对应模块未启用或本批无此诊断）")
             continue
-        val = stats[key]
-        # NaN/Inf 永远不是有效健康证据；尤其不能在 expect_collapse 反转后
-        # 把 NaN 的 False 取反成 True。
-        if isinstance(val, torch.Tensor):
-            finite = bool(torch.isfinite(val).all())
-        else:
-            import math
-            finite = math.isfinite(float(val))
-        if not finite:
+        evidence = _as_evidence(stats[key])
+        if evidence.status == INVALID or evidence.value is None:
             all_ok = False
-            lines.append(f"  FAIL  {key:<16} = {val}  非有限值（NaN/Inf），不参与塌缩反转")
+            n_text = f" n={evidence.n}" if evidence.n is not None else ""
+            value_text = "None" if evidence.value is None else f"{evidence.value:.6g}"
+            lines.append(
+                f"  INVALID {key:<18} = {value_text}{n_text}  {evidence.reason} — {desc}")
             continue
+        if evidence.status == SKIP:
+            lines.append(f"  SKIP    {key:<18} {evidence.reason}")
+            continue
+        val = evidence.value
         healthy = (val < bound) if op == "<" else (val > bound)
+        failed = not healthy
         if expect_collapse:
             healthy = not healthy
-        mark = "PASS" if healthy else "FAIL"
+        mark = PASS if healthy else FAIL
         if not healthy:
             all_ok = False
-        lines.append(f"  {mark}  {key:<16} = {val:.4f}  阈值 {op} {bound}  — {desc}")
+        lines.append(
+            f"  {mark:<7} {key:<18} = {val:.4f}  阈值 {op} {bound}  — {desc}")
     return all_ok, lines
 
 
-def assert_health(stats, checks=None, expect_collapse=False, stream=None):
-    """打印健康报告；任一指标 FAIL 则 ``sys.exit(1)``（``expect_collapse`` 时语义反转）。"""
+def collect_health_stats(model, batch_fn, pad_id, mask_id, total_steps, n_batches=4):
+    """逐 batch 收集证据，不把独立 batch 的重置窗口平均成更大样本。
+
+    返回 ``{"batches": [stats,...], ...}``，同时保留每 batch 的原始键供日志/调试。
+    顶层标量只用于兼容旧调用：仅当某键在所有 batch 都为有效数值时给出均值；
+    任一 batch 无效则保留首个 Evidence，避免平均掩盖失败。健康断言应使用
+    ``collect_health_reports`` 或遍历 ``batches``。
+    """
+    batches = collect_health_reports(
+        model, batch_fn, pad_id, mask_id, total_steps, n_batches=n_batches)
+    merged = {"batches": batches}
+    keys = set().union(*(b.keys() for b in batches)) if batches else set()
+    for key in keys:
+        values = [b.get(key) for b in batches]
+        evidences = [_as_evidence(v) for v in values if key in b]
+        if not evidences or any(e.status == INVALID for e in evidences) \
+                or any(e.value is None for e in evidences):
+            bad = next((e for e in evidences if e.status == INVALID or e.value is None),
+                       Evidence.unavailable("MISSING"))
+            merged[key] = bad
+        else:
+            merged[key] = sum(e.value for e in evidences) / len(evidences)
+    return merged
+
+
+def required_keys_for_config(cfg):
+    """根据已启用模块生成必需健康键；未启用的可选检查仍可 SKIP。"""
+    required = {"z_std_img", "z_std_txt"}
+    if cfg is not None and getattr(cfg, "alignment_method", "infonce") != "none":
+        required.update({"align_std_img", "align_std_txt"})
+    return required
+
+
+def collect_health_reports(model, batch_fn, pad_id, mask_id, total_steps, n_batches=4):
+    """执行 n_batches 次 eval forward，返回逐 batch stats（不写训练记忆）。"""
+    model.eval()
+    raw = model.module if hasattr(model, "module") else model
+    reports = []
+    with torch.no_grad():
+        for _ in range(n_batches):
+            if hasattr(raw, "_reset_ac_buffer"):
+                raw._reset_ac_buffer()
+            img, txt = batch_fn()
+            _loss, _parts, stats = model(
+                img, txt, pad_id, mask_id, step=total_steps, total_steps=total_steps)
+            reports.append(stats)
+    return reports
+
+
+def assert_health(stats, checks=None, expect_collapse=False, stream=None,
+                  required_keys=None):
+    """打印健康报告；任一 batch FAIL/INVALID 则退出。"""
     stream = stream or sys.stdout
-    passed, lines = check_health(stats, checks, expect_collapse)
+    if isinstance(stats, dict) and "batches" in stats:
+        reports = stats["batches"]
+    else:
+        reports = [stats]
+    all_lines = []
+    passed = True
+    for index, report in enumerate(reports, 1):
+        if len(reports) > 1:
+            all_lines.append(f"-- health sample {index}/{len(reports)} --")
+        ok, lines = check_health(
+            report, checks=checks, expect_collapse=expect_collapse,
+            required_keys=required_keys)
+        passed = passed and ok
+        all_lines.extend(lines)
     title = "塌缩确认断言（负向测试 expect_collapse）" if expect_collapse else "训练健康断言"
     print(f"\n=== {title} ===", file=stream)
-    for ln in lines:
-        print(ln, file=stream)
+    for line in all_lines:
+        print(line, file=stream)
     if passed:
-        tag = "确认塌缩：负向测试通过（反塌缩关闭后模型如预期退化）" if expect_collapse \
-            else "全部健康指标通过"
-        print(f"==> {tag}", file=stream)
-    else:
-        tag = ("未观察到塌缩：负向测试失败（反塌缩可能仍在生效，或数据未触发塌缩 regime）"
-               if expect_collapse else "检测到塌缩 / 退化，训练失败（exit 1）")
-        print(f"==> {tag}", file=stream)
-        sys.exit(1)
+        tag = "确认塌缩：负向测试通过" if expect_collapse else "全部必需健康证据通过"
+        print(f"\n{tag}", file=stream)
+        return True
+    print("\n健康断言失败：FAIL/INVALID/必需证据缺失均不能被当作通过。", file=stream)
+    raise SystemExit(1)

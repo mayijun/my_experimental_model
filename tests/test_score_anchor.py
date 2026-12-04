@@ -1,0 +1,44 @@
+import unittest
+
+import torch
+
+from model.flow import score_anchor_loss
+
+
+class ScoreAnchorScaleTests(unittest.TestCase):
+    def test_noisy_gaussian_zero_is_c_one_after_scaling(self):
+        for c in (1.0, 2.0):
+            z = torch.randn(16, 8, requires_grad=True)
+            sigma = 0.1
+            score = lambda x, s: -x / (c + s * s)
+            loss = score_anchor_loss(z, score, sigma)
+            if c == 1.0:
+                self.assertLess(loss.item(), 1e-12)
+            else:
+                self.assertGreater(loss.item(), 0.0)
+
+        z = torch.randn(16, 8)
+        old_zero_c = 1.0 - 0.1 ** 2
+        score = lambda x, s: -x / (old_zero_c + s * s)
+        self.assertGreater(score_anchor_loss(z, score, 0.1).item(), 0.0)
+
+    def test_sigma_zero_matches_unscaled_and_detaches_score(self):
+        z = torch.randn(4, 3, requires_grad=True)
+        calls = []
+        score_param = torch.nn.Parameter(torch.tensor(2.0))
+
+        def score(x, sigma):
+            calls.append(sigma)
+            return x * score_param
+
+        loss = score_anchor_loss(z, score, 0.0)
+        expected = (z + z * score_param.detach()).pow(2).mean()
+        torch.testing.assert_close(loss, expected)
+        loss.backward()
+        self.assertIsNotNone(z.grad)
+        self.assertIsNone(score_param.grad)
+        self.assertEqual(calls, [0.0])
+
+
+if __name__ == "__main__":
+    unittest.main()

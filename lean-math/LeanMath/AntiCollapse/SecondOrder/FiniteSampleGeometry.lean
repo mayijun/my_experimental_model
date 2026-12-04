@@ -11,6 +11,8 @@ import LeanMath.AntiCollapse.SecondOrder.DirectionGuidance
     `m2 = 1` 强制 `m4 = 1`，与 `m4 = 3` 不相容。
   * 高斯平滑 score 的显式代数：新锚 `z + (1 + σ²) * (-z / (c + σ²))`
     在 `c = 1` 时为零；旧锚的 `c + σ² = 1` 零点一般不是 `c = 1`。
+  * 显式特征值支撑集上的秩自适应谱损失：Cauchy–Schwarz 下界、非负性、
+    零集的必要迹/能量条件、`r` 个 1 的充分零集，以及 `r=1` 的单点闭式。
   * 变长 token 分组的总离差平方和严格等于组内离差加组间加权离差；
     另给出逐维欧氏平方范数版本。
 
@@ -107,6 +109,7 @@ theorem covariance_mulVec_in_sampleSpan {n d : ℕ}
       rfl
     rw [hsum]
     rw [div_eq_mul_inv]
+    ring
   have hCw : Matrix.mulVec C w = (n : ℝ)⁻¹ • Matrix.mulVec G w := by
     calc
       Matrix.mulVec C w = Matrix.mulVec ((n : ℝ)⁻¹ • G) w :=
@@ -375,7 +378,145 @@ theorem scaledScoreAnchor_nonzero_at_old_zero
     · exact False.elim (hden h)
   exact hzσ2 hnum
 
-/-! ## 4. 变长 token 分组的 within/between 离差分解 -/
+/-! ## 4. 显式低秩谱支撑上的秩自适应损失
+
+这里的输入已经是特征值列表 `λ`，并用 `s` 显式承载至多 `r` 个可能非零的位置。
+因此下列命题不依赖对称矩阵谱定理，也不把“矩阵秩 ≤ r”自动转换成特征值支撑基数；
+该转换仍是矩阵接口层的证明义务。 -/
+
+/-- `S=∑ λ_i²`、`T=∑ λ_i` 后的秩自适应谱损失
+    `(S - 2T + r)/r`。矩阵版 `∑_{ij} Σ_ij²` 对对称矩阵等于 `S`，但此处直接使用谱量。 -/
+noncomputable def rankAdaptiveSpectralLoss (r : ℕ) (lam : Fin d → ℝ) : ℝ :=
+  ((∑ i, lam i ^ 2) - 2 * (∑ i, lam i) + r) / (r : ℝ)
+
+/-- 所有非零特征值都在 `s` 中；`s.card≤r` 是非零项至多 `r` 个的显式版本。 -/
+def SupportedOn {d : ℕ} (lam : Fin d → ℝ) (s : Finset (Fin d)) : Prop :=
+  ∀ i, i ∉ s → lam i = 0
+
+theorem sums_eq_sum_of_supportedOn {d : ℕ} (lam : Fin d → ℝ)
+    (s : Finset (Fin d)) (hs : SupportedOn lam s) :
+    ∑ i : Fin d, lam i = ∑ i ∈ s, lam i := by
+  symm
+  exact Finset.sum_subset (Finset.subset_univ s) (fun i _ hi => hs i hi)
+
+theorem sum_sq_eq_sum_of_supportedOn {d : ℕ} (lam : Fin d → ℝ)
+    (s : Finset (Fin d)) (hs : SupportedOn lam s) :
+    ∑ i : Fin d, lam i ^ 2 = ∑ i ∈ s, lam i ^ 2 := by
+  symm
+  exact Finset.sum_subset (Finset.subset_univ s) (fun i _ hi => by rw [hs i hi]; ring)
+
+/-- Cauchy–Schwarz：`T² ≤ s.card * S ≤ r*S`。不需要非负特征值。 -/
+theorem sq_sum_le_r_mul_sum_sq_of_supportedOn {d r : ℕ} (lam : Fin d → ℝ)
+    (s : Finset (Fin d)) (hs : SupportedOn lam s) (hsr : s.card ≤ r) :
+    (∑ i : Fin d, lam i) ^ 2 ≤ (r : ℝ) * ∑ i : Fin d, lam i ^ 2 := by
+  rw [sums_eq_sum_of_supportedOn lam s hs, sum_sq_eq_sum_of_supportedOn lam s hs]
+  have hcauchy := sq_sum_le_card_mul_sum_sq (s := s) (f := lam)
+  have hcard : (s.card : ℝ) ≤ (r : ℝ) := by exact_mod_cast hsr
+  have hsq_nonneg : 0 ≤ ∑ i ∈ s, lam i ^ 2 := by
+    exact Finset.sum_nonneg (fun i _ => sq_nonneg (lam i))
+  exact hcauchy.trans (mul_le_mul_of_nonneg_right hcard hsq_nonneg)
+
+/-- `r>0` 时 `L_r ≥ (T/r-1)²`。 -/
+theorem rankAdaptiveSpectralLoss_ge_sq_trace_div_sub_one {d r : ℕ}
+    (lam : Fin d → ℝ) (s : Finset (Fin d)) (hs : SupportedOn lam s)
+    (hsr : s.card ≤ r) (hr : 0 < r) :
+    ((∑ i, lam i) / (r : ℝ) - 1) ^ 2 ≤ rankAdaptiveSpectralLoss r lam := by
+  have hr0 : (r : ℝ) ≠ 0 := by exact_mod_cast hr.ne'
+  have hc := sq_sum_le_r_mul_sum_sq_of_supportedOn lam s hs hsr
+  have hmain : ((∑ i, lam i) - (r : ℝ)) ^ 2
+      ≤ (r : ℝ) * ((∑ i, lam i ^ 2) - 2 * (∑ i, lam i) + r) := by
+    nlinarith [hc, sq_nonneg (∑ i, lam i - (r : ℝ))]
+  unfold rankAdaptiveSpectralLoss
+  have hrpos : (0 : ℝ) < (r : ℝ) := by exact_mod_cast hr
+  have hleft : ((∑ i, lam i) / (r : ℝ) - 1) ^ 2
+      = ((∑ i, lam i) - (r : ℝ)) ^ 2 / (r : ℝ) ^ 2 := by
+    field_simp [hr0]
+  rw [hleft]
+  rw [div_le_div_iff₀ (sq_pos_of_ne_zero hr0) hrpos]
+  have hmul := mul_le_mul_of_nonneg_right hmain hrpos.le
+  calc
+    ((∑ i, lam i) - (r : ℝ)) ^ 2 * (r : ℝ)
+        ≤ ((r : ℝ) * ((∑ i, lam i ^ 2) - 2 * (∑ i, lam i) + r)) * (r : ℝ) := hmul
+    _ = ((∑ i, lam i ^ 2) - 2 * (∑ i, lam i) + r) * (r : ℝ) ^ 2 := by ring
+
+/-- 因此 `L_r ≥ 0`。 -/
+theorem rankAdaptiveSpectralLoss_nonneg {d r : ℕ}
+    (lam : Fin d → ℝ) (s : Finset (Fin d)) (hs : SupportedOn lam s)
+    (hsr : s.card ≤ r) (hr : 0 < r) : 0 ≤ rankAdaptiveSpectralLoss r lam := by
+  exact sq_nonneg _ |>.trans (rankAdaptiveSpectralLoss_ge_sq_trace_div_sub_one lam s hs hsr hr)
+
+/-- `L_r=0` 的必要条件：`T=r` 且 `S=r`。仅需实特征值和低支撑假设。 -/
+theorem rankAdaptiveSpectralLoss_eq_zero_implies_trace_and_energy {d r : ℕ}
+    (lam : Fin d → ℝ) (s : Finset (Fin d)) (hs : SupportedOn lam s)
+    (hsr : s.card ≤ r) (hr : 0 < r) (hzero : rankAdaptiveSpectralLoss r lam = 0) :
+    ∑ i, lam i = r ∧ ∑ i, lam i ^ 2 = r := by
+  have hr0 : (r : ℝ) ≠ 0 := by exact_mod_cast hr.ne'
+  have hbound := rankAdaptiveSpectralLoss_ge_sq_trace_div_sub_one lam s hs hsr hr
+  rw [hzero] at hbound
+  have htrace_ratio : (∑ i, lam i) / (r : ℝ) - 1 = 0 := by
+    have hsq : ((∑ i, lam i) / (r : ℝ) - 1) ^ 2 = 0 := by nlinarith
+    have hmul : ((∑ i, lam i) / (r : ℝ) - 1)
+        * ((∑ i, lam i) / (r : ℝ) - 1) = 0 := by simpa [pow_two] using hsq
+    rcases mul_eq_zero.mp hmul with hzero | hzero <;> exact hzero
+  have htrace : ∑ i, lam i = r := by
+    field_simp [hr0] at htrace_ratio
+    linarith
+  have henergy : ∑ i, lam i ^ 2 - 2 * (∑ i, lam i) + r = 0 := by
+    unfold rankAdaptiveSpectralLoss at hzero
+    exact (div_eq_zero_iff.mp hzero).resolve_right hr0
+  refine ⟨htrace, ?_⟩
+  rw [htrace] at henergy
+  linarith
+
+/-- 若恰有 `r` 个位置为 1、其余为 0，则 `L_r=0`。
+    `s.card=r` 与支撑条件一起明确给出“`r` 个 1”的解释；允许 `r=0` 的空支撑。 -/
+theorem rankAdaptiveSpectralLoss_eq_zero_of_ones_on {d r : ℕ}
+    (lam : Fin d → ℝ) (s : Finset (Fin d)) (hs : SupportedOn lam s)
+    (hcard : s.card = r) (hones : ∀ i ∈ s, lam i = 1) :
+    rankAdaptiveSpectralLoss r lam = 0 := by
+  have hT : ∑ i : Fin d, lam i = (r : ℝ) := by
+    rw [sums_eq_sum_of_supportedOn lam s hs]
+    have hsum : ∑ i ∈ s, lam i = ∑ _i ∈ s, (1 : ℝ) := by
+      apply Finset.sum_congr rfl
+      intro i hi
+      rw [hones i hi]
+    rw [hsum, Finset.sum_const, nsmul_eq_mul, hcard]
+    simp
+  have hS : ∑ i : Fin d, lam i ^ 2 = (r : ℝ) := by
+    rw [sum_sq_eq_sum_of_supportedOn lam s hs]
+    have hsum : ∑ i ∈ s, lam i ^ 2 = ∑ _i ∈ s, (1 : ℝ) := by
+      apply Finset.sum_congr rfl
+      intro i hi
+      rw [hones i hi]
+      norm_num
+    rw [hsum, Finset.sum_const, nsmul_eq_mul, hcard]
+    simp
+  unfold rankAdaptiveSpectralLoss
+  rw [hS, hT]
+  have hnum : (r : ℝ) - 2 * (r : ℝ) + (r : ℝ) = 0 := by ring
+  rw [hnum, zero_div]
+
+/-- `r=1` 且唯一可能非零位置为 `i0` 时，所有其他特征值为 0，
+    损失精确化为 `(λ_i0-1)²`。 -/
+theorem rankAdaptiveSpectralLoss_one_eq_single_sq {d : ℕ}
+    (lam : Fin d → ℝ) (i0 : Fin d) (hzero : ∀ i, i ≠ i0 → lam i = 0) :
+    rankAdaptiveSpectralLoss 1 lam = (lam i0 - 1) ^ 2 := by
+  let s : Finset (Fin d) := {i0}
+  have hs : SupportedOn lam s := by
+    intro i hi
+    apply hzero i
+    simpa [s] using hi
+  have hT : ∑ i : Fin d, lam i = lam i0 := by
+    rw [sums_eq_sum_of_supportedOn lam s hs]
+    simp [s]
+  have hS : ∑ i : Fin d, lam i ^ 2 = lam i0 ^ 2 := by
+    rw [sum_sq_eq_sum_of_supportedOn lam s hs]
+    simp [s]
+  unfold rankAdaptiveSpectralLoss
+  rw [hS, hT]
+  ring
+
+/-! ## 5. 变长 token 分组的 within/between 离差分解 -/
 
 /-- 第 `i` 组有效 token 的逐坐标标量均值。`N i` 是该组有效位置数。 -/
 noncomputable def tokenGroupMean {B : ℕ} {N : Fin B → ℕ}

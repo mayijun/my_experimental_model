@@ -55,8 +55,8 @@ C=C_a+C_b+\frac{n_an_b}{n}(\mu_a-\mu_b)(\mu_a-\mu_b)^\top.
 - `ema_fast` / `ema_slow` 默认 \(\alpha_f=0.1,\alpha_s=0.01\)，供 Adapt-M5、可选 Δ 课程门控及离线诊断。默认 `adapt_gate_enabled=False`、`curriculum_use_mbar_delta=False`，所以它们不自动改变损失或课程推进，也不逐空间写 TensorBoard 曲线；需要时用 [diag_mbar.py](../dev/diag_mbar.py) 检查 checkpoint。EMA 槽中的 \(n\) 是加权合并的归一化计数，不是时间维度的独立有效样本量；矩阵 EMA 还含均值差交叉项，不能直接套用普通标量 EMA 的 M3/DS 结论。
 - `eval`/推理只返回当前 batch 统计，不读不写历史（M4）。
 - `calib` 与 `set_calibration` 接口仍保留，但训练入口没有周期性刷新校准时，不应当作默认已启用机制。Calib-R 的“合并 = 全量重算”以同一表示映射为前提；旧编码器历史矩与当前编码器新块合并，只是两个异构摘要的混合，不等于当前编码器对全集重编码。
-- 旧 checkpoint 或 calib 缺少 \(M3/M4\) 时，当前加载/注入逻辑补零只保证形状完整；当旧块 \(n>0\) 且后续合并存在非零均值差时，零一般不是真实中心矩。高阶通道在这种状态下可能有偏，不能称为“冷启动逐字等价”；完整度标志或高阶状态重建仍需另行实现。
-- **尚未实现的候选状态**：序列内 Gram \(W_{\mathrm{seq}}\)、序列均值组间 Gram \(B_{\mathrm{seq}}\) 与跨模态配对互协方差 \(C_{UV}\) 都不在当前五元组中，也没有对应损失。已知全局 \(C,\mu\) 不能反推 \(W_{\mathrm{seq}}\) 或 \(C_{UV}\)；旧 checkpoint 缺少这些新增分量时必须标记未知/无效，不能补零后声称精确恢复。合并还分别要求“完整序列不跨块拆分”和“跨模态配对关系保持”，详见 [§2.2.14.19](dev.md#sec-2.2.14.19)。
+- **M3/M4 完整度（memory format v2，严格恢复）**：每个 `window/ema_fast/ema_slow/calib` 槽保存 `higher_valid` 与每 space 的 `format_version=2`。新聚合与显式传入完整 \(M3/M4\) 的非空 calib 标记有效；空槽的零高阶矩已知，允许补零初始化。当前模型仍处早期阶段，**不保留旧 `memory_bank` 的向前兼容**：旧格式缺少版本/valid、非空槽缺少 M3/M4，或非空槽 `higher_valid=False` 时，`load_state_dict` 抛出 `IncompleteHigherMomentsError`，不得把零当作真实高阶矩后继续训练。这一拒绝只针对记忆统计，不妨碍单独恢复模型权重与 optimizer；需要时可移除 checkpoint 的 `memory_bank` 键或从新观测重建。运行时 observe 仍保留 `valid=0` 的防御性旁路：未知高阶量不进入 Pébay 合并，高阶损失及其当前输入梯度为 0，二阶 \(n,\mu,C\) 照常参与谱、escape 和 EMA；但该无效状态不能通过 v2 checkpoint 的非空槽恢复校验。
+- **尚未持久化的分解状态**：序列内 Gram \(C_w\) 与序列均值组间 Gram \(C_b\) 可在当前前向中按样本 mask 计算并用于诊断/可选 between 损失，但尚未作为独立分量存入跨 step 的 M̄；跨模态配对互协方差 \(C_{UV}\) 也未实现。已知全局 \(C,\mu\) 不能反推 \(C_w/C_b\) 或 \(C_{UV}\)，旧 checkpoint 缺少这些分量时不能补零后声称精确恢复。详见 [§2.2.14.21](active.md#sec-2.2.14.21) 与 [§2.2.14.19](dev.md#sec-2.2.14.19)。
 
 详见 [§2.2.14.3](active.md#sec-2.2.14.3)、[§2.2.14.4](active.md#sec-2.2.14.4) 和 [§2.2.14.16](active.md#sec-2.2.14.16)。
 
@@ -72,9 +72,11 @@ C=C_a+C_b+\frac{n_an_b}{n}(\mu_a-\mu_b)(\mu_a-\mu_b)^\top.
 | `spectral_reg="gauss"` | \(\frac1d\|\Sigma-I\|_F^2=\frac1d\sum_i(\lambda_i-1)^2\) | 代码直接计算 Frobenius 形式，不做 `eigvalsh`；零集为 \(\Sigma=I\)。Lean 均值版零集命题只覆盖这一代数结论 |
 | `spectral_reg="bures"` | \(\frac1d\sum_i(\sqrt{\max(\lambda_i,\epsilon)}-1)^2\)，\(\epsilon=10^{-6}\) | 非负，未 clamp 的理想零集也是 \(\lambda_i=1\)；clamp 改变极小特征值区域 |
 | `spectral_reg="logdet"` | \(-\frac1d\sum_i\log(\max(\lambda_i,\epsilon))\) | **不是** \(\lambda-\log\lambda-1\)；损失可负，零点只要求 \(\det\Sigma=1\)，不唯一，不能声称各向同性零集 |
-| 边际高阶 | \(\mathbf1_{n\ge2}\frac1d\sum_j(M_{4,j}/n-3)^2\)，默认权重 0.1 | 目标为标准正态边际四阶矩；只覆盖边际，不覆盖 copula。\(n<2\) 时前向与 \(M_4\) 梯度均为 0；乘性门控避免 GPU→CPU 同步 |
-| 均匀性 / readout 均匀性 | 对归一化样本向量的两两距离作排斥 | 需逐样本向量，不能由 \((n,\mu,C)\) 还原；默认仅 align uniformity 权重 0.1，readout/pair 项默认 0 |
-| score 锚 | \(\|z+s_\psi(z)\|^2\)，\(s_\psi\) stop-gradient；另有 DSM 训练 score 头 | 解析目标为 \(\mathcal N(0,I)\)，不依赖 batch 统计；score 头冷启动和近似误差仍需实测 |
+| 边际高阶 | \(\mathbf1_{n\ge2}\mathbf1_{\mathrm{higher\_valid}}\mathbf1_{n\ge5}\frac1d\sum_j(M_{4,j}/n-\kappa_4(n))^2\)，默认权重 0.1、`joint_gate=True`、`target_mode="plug_in"` | 默认 \(\kappa_4=3\)；`gaussian_plug_in` 用 \(3((n-1)/n)^2\)。\(n=2,3,4\) 与 \(m_2=1\) 联合不可达，故默认门控为 0；显式 `joint_gate=False` 只用于复现旧实验。只覆盖边际，不覆盖 copula |
+| 秩自适应谱（可选） | \(L_r=(\|\Sigma\|_F^2-2\operatorname{tr}\Sigma+r)/r\)，\(r=\min(n-1,d)\)，`spectral_smallbatch_mode="rank_adaptive"` | 默认 `"full"`。只约束至多 \(r\) 个非零方向，不用 `epsI` 伪造零空间；零迹/r=0 为 INVALID。矩阵完整零集尚未全部 Lean 连接 |
+| token within/between | \(C_w=\sum_gC_g\)，\(C_b=\sum_gn_g(\mu_g-\mu)(\mu_g-\mu)^\top\)，\(C=C_w+C_b\) | 当前前向按完整序列计算；`token_between_weight=0`。启用时以 \(N/G\) 等长近似缩放 \(C_b\)，变长文本不是严格序列等权估计；尚未持久化跨 step 分解 |
+| 均匀性 / readout 均匀性 | 对非零有限样本向量归一化后的两两距离作排斥 | 零向量/非有限输入不产生负奖励，训练贡献为 0 且诊断 INVALID；该 0 不是健康。默认 align uniformity 权重 0.1，readout/pair 为 0 |
+| score 锚 | \(\|z+(1+\sigma^2)s_\psi(z,\sigma)\|^2\)，\(s_\psi\) stop-gradient；另有 DSM 训练 score 头 | 理想平滑高斯 score 下零点为 \(c=1\)，不再是 \(c+\sigma^2=1\)；不证明近似 score 收敛或排除 delta/共同均值塌缩 |
 
 默认 `spectral_reg="gauss"`，`spectral_weight=token_spectral_weight=0.3`，分别作用于 align 投影空间和 backbone token 空间。总损失中若干反塌缩项还乘 `ddp_world_size()`，修改分布式损失尺度时必须同步核对 [losses.py](../training/losses.py)。
 
@@ -84,7 +86,8 @@ C=C_a+C_b+\frac{n_an_b}{n}(\mu_a-\mu_b)(\mu_a-\mu_b)^\top.
 - 精确常数批上 \(X(t)=X+tV\) 的中心化协方差满足 \(C(X+tV)=t^2C(V)\)，故 \(dC/dt|_{t=0}=0\)。
 - 对合并后的 gauss 谱损失，令 \(A=C/n-I\)、\(\mu\) 为合并均值，则当前块第 \(i\) 行的梯度正比于 \((x_i-\mu)^\top A\)。历史 \(C\) 能改变 \(A\)，但不能保证当前残差、编码器 Jacobian 或参数梯度非零；\((C-I)u\ne0\) 只是矩阵算子结论。
 - Chan/Welford 精确还原有限并集，不等于总体协方差、峰度或梯度的无偏估计。独立高斯样本下可直接计算 \(\mathbb E[C_{jj}/n]=(n-1)/n\)、\(\mathbb E[M_{4,j}/n]=3((n-1)/n)^2\)（解析统计核算，未在本仓库做概率论 Lean 形式化）；token 相关和非高斯分布不能套用该公式。
-- 总协方差混合了序列内部变异与序列均值之间的组间变异：\(C_{\mathrm{global}}=W_{\mathrm{seq}}+B_{\mathrm{seq}}\)。当前没有单独存储或约束 \(W_{\mathrm{seq}}\)，所以总方差健康不能推出每个样本内部 token 未塌缩；但序列均值差也可能携带合法语义，不能一律视为虚假变化。严格 \(B=1,g=1\) 时只有一条序列，\(W_{\mathrm{seq}}=C_{\mathrm{global}}\)、\(B_{\mathrm{seq}}=0\)，该分解不提供新信息或新梯度；按位置跨样本中心化是另一种统计，见 [§2.2.14.18](dev.md#sec-2.2.14.18)、[§2.2.14.19](dev.md#sec-2.2.14.19)。
+- 总协方差混合序列内部变异与序列均值组间变异：\(C_{\mathrm{total}}=C_w+C_b\)。当前前向可独立诊断二者，between 损失默认关闭，所以 total 或 within 健康仍不能推出跨样本信息保持；序列均值差也可能携带合法语义。严格 \(B=1,g=1\) 时 \(C_b=0\)，该分解不提供跨样本新信息或新梯度；按位置跨样本中心化是另一种统计，见 [§2.2.14.18](dev.md#sec-2.2.14.18)、[§2.2.14.19](dev.md#sec-2.2.14.19)。
+- 完整 \(C=I_d\) 要求 \(n\ge d+1\)；\(n\ll d\) 时 gauss 的正损失含秩亏结构下界 \(1-r/d\)，不能直接当作训练失败。健康断言使用 `PASS/FAIL/INVALID/SKIP`：必需证据缺失、样本不足、零迹、零向量或 NaN/Inf 均不得通过；跨模态平均不能掩盖单侧失败。
 - 图像与文本各自的 \(C_{UU},C_{VV}\) 不能恢复配对互协方差 \(C_{UV}\)。\(C_{UV}\approx0\) 只表示线性不相关，不证明没有共享语义；最大化其 Frobenius 范数或直接令其趋于单位阵都不是已验证的对齐目标。
 - bures/logdet 在简并/重复特征值处的特征向量选择不唯一，其次梯度和编码器梯度需单独分析；gauss 的 Frobenius 实现不经过特征向量分解。
 - 零集等价、Lean 代数命题和训练动力学等价是三件不同的事；谱势是否加速逃逸必须由真实编码器实验验证。
