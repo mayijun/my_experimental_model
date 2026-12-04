@@ -71,10 +71,12 @@ lean-math/       math.md 核心命题的 Lean 4 形式化验证（lake build 通
 
 | 文档 | 内容 |
 |---|---|
-| [`math.md`](math.md) | **数学文档索引**：现行契约、现行推导、归档理论的入口与原 § 编号路由 |
+| [`math.md`](math.md) | **数学文档索引**：现行契约、现行推导、DEV 候选与 archive 否定理论的入口及 § 路由 |
 | [`math/current-contract.md`](math/current-contract.md) | **修改模型前的默认数学入口**：当前公式、损失口径、开关、边界与证明限制 |
-| [`math/active.md`](math/active.md) / [`math/archive.md`](math/archive.md) | 现行完整推导 / 未启用、备选、历史与否定理论归档，按 § 编号局部阅读 |
-| [`math/section-index.md`](math/section-index.md) | 全量 § 编号、现行/归档状态与原行号兼容锚点路由 |
+| [`math/active.md`](math/active.md) | 现行机制的完整推导，按 § 编号局部阅读 |
+| [`math/dev.md`](math/dev.md) | **数学 DEV 分支**：仍有潜力的候选、未证方向、开放问题与待实验理论 |
+| [`math/archive.md`](math/archive.md) | 已否定、禁止、排除、被替代或纯历史理论 |
+| [`math/section-index.md`](math/section-index.md) | 全量 § 编号、现行 / DEV / archive 状态与原行号兼容锚点路由 |
 | [`docs/backbone-selection.md`](docs/backbone-selection.md) | 编码主干选型（transformer / mamba / hybrid）与三档规模代价 |
 | [`docs/decoder-selection.md`](docs/decoder-selection.md) | 解码器选型 |
 | [`lean-math/`](lean-math/README.md) | 核心命题的 Lean 4 形式化验证（全量对照表见 [§1.0](math/active.md#sec-1.0)） |

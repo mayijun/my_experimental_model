@@ -208,7 +208,7 @@ mamba = ["mamba-ssm>=2.2"]
 
 ---
 
-## 10. 分规模选型建议（0.5b / 1b / 3b / 7b，基于 [math.md §2.13](file:///home/simon-ma/JEPA/math/archive.md#sec-2.13)）
+## 10. 分规模选型建议（0.5b / 1b / 3b / 7b，基于 [math.md §2.13](file:///home/simon-ma/JEPA/math/dev.md#sec-2.13)）
 
 > 本节把 §2.13 的命题 C（复杂度交叉 $L=d$，Lean 已证）、命题 N（无家族无条件最优，Lean 已证）、命题 B（仅局部混合有 reach 驱动的深度下界）落到四个规模的具体选型上。**所有结论均为条件性**：选型取决于目标的内容路由 / 长程压缩结构（命题 N），不存在可推导的"最优 backbone"或"最优 depth"（§2.13.4 诚实区分）。本节是选型建议，**不修改 `PRESETS` / `config.py`**；切换默认值前须先过 §10.5 的实测门禁。
 
