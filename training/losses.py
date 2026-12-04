@@ -12,6 +12,7 @@ from model.flow import (
     flow_loss,
     score_anchor_loss,
 )
+from model.encoder import masked_token_mean
 from model.cumulative_memory import (
     var_from_moments,
     cov_from_moments,
@@ -98,7 +99,7 @@ def mask_text(ids, mask_id, ratio, device, pad_id=None):
     return out
 
 
-def text_reconstruction_loss(decoder, tokens, target_ids, pad_id):
+def text_reconstruction_loss(decoder, tokens, target_ids, pad_id, source_is_text=False):
     """文本自回归式逐位置 CE 的稀疏实现：只为非 pad 位置计算大词表 logits。
 
     返回 ``(loss, valid_logits, valid_mask)``。``valid_mask`` 固定为
@@ -109,8 +110,11 @@ def text_reconstruction_loss(decoder, tokens, target_ids, pad_id):
 
     若整个 batch 都是 pad，则不调用 LM head，返回与 decoder 特征相连的零损失。
     """
-    h = decoder(tokens, return_logits=False)
     valid = target_ids != pad_id
+    if source_is_text:
+        h = decoder(tokens, return_logits=False, valid=valid)
+    else:
+        h = decoder(tokens, return_logits=False)
     valid_h = h[valid]
     if valid_h.numel() == 0:
         # 保留 decoder 图，使全 pad batch 仍产生良定义的零梯度路径。
@@ -777,7 +781,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         _, img_tgt = model.image_target(img)
         _, txt_tgt = model.text_target(txt, pad_id=pad_id)
         pool_img_tgt = img_tgt.mean(dim=1)
-        pool_txt_tgt = txt_tgt.mean(dim=1)
+        pool_txt_tgt = masked_token_mean(txt_tgt, valid_t)
         # §3.4.2 指标动态门控：目标编码器输出质心（两模态等权 + batch 均值），
         # 跨步 StationarityTracker 据此算 drift_t；detach、不建反传图、O(d)。
         # dynamic_gating=False 时不计算（零开销），不写该属性。
@@ -792,7 +796,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         else:
             img_anchor, txt_anchor = img_tgt, txt_tgt
         pool_img_anchor = img_anchor.mean(dim=1)
-        pool_txt_anchor = txt_anchor.mean(dim=1)
+        pool_txt_anchor = masked_token_mean(txt_anchor, valid_t)
 
     def mscale(img_term, txt_term):
         """按 PAC p_anchor 缩放锚/新模态损失（损失权重门控近似单模态投喂，README 问题 14）。"""
@@ -828,7 +832,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     img_self = model.image_decoder(img_tokens)
     recon_img_self = F.mse_loss(img_self, img)
     recon_txt_self, txt_self_logits, txt_valid = text_reconstruction_loss(
-        model.text_decoder, txt_tokens, txt, pad_id
+        model.text_decoder, txt_tokens, txt, pad_id, source_is_text=True
     )
 
     # —— 解码：硬对齐（双向重建，穿过同一个 Z）；按目标模态归属 ——
@@ -1094,7 +1098,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             img_gen = model.image_decoder(img_ctx_star)
             psi_gen_i = F.mse_loss(img_gen, img)
             psi_gen_t, _, _ = text_reconstruction_loss(
-                model.text_decoder, txt_ctx_star, txt, pad_id
+                model.text_decoder, txt_ctx_star, txt, pad_id, source_is_text=True
             )
 
     # —— Flow Matching（§4.1.2 + §4.1.8）：curriculum 门控（flow_in_pretrain=False 时主预训不计）——

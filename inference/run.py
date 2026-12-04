@@ -60,9 +60,9 @@ def encode_text(model, ids, pad_id=None):
 
 
 @torch.no_grad()
-def text_to_image(model, ids):
+def text_to_image(model, ids, pad_id=None):
     """文本 id → 共享 Z → 图像 [B,C,H,W]。"""
-    return model.image_decoder(encode_text(model, ids))
+    return model.image_decoder(encode_text(model, ids, pad_id=pad_id))
 
 
 @torch.no_grad()
@@ -295,7 +295,7 @@ def main():
         if tokenizer is None:
             raise ValueError("该 checkpoint 未保存字符词表，无法把文本编码成 id。")
         ids = torch.tensor([tokenizer.encode(args.text, cfg.text_len)], device=device)
-        image = text_to_image(model, ids)[0].cpu().numpy()
+        image = text_to_image(model, ids, pad_id=tokenizer.pad_id)[0].cpu().numpy()
         print(f"文本 → 图像: {args.text!r} -> shape {image.shape}, "
               f"range [{image.min():.2f}, {image.max():.2f}]")
         if args.out:

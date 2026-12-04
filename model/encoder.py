@@ -18,6 +18,36 @@ from .scan import get_mamba_selective_scan
 log = logging.getLogger(__name__)
 
 
+def content_position_ids(valid):
+    """有效内容的排他序号 q[b,l]=#{k<l: valid[b,k]}（Architecture §3.2/M1）。
+
+    ``valid`` 为 bool ``[B,L]``。pad 槽统一返回 0，避免 cumsum-1 在首位产生 -1；
+    这些位置不参与有效内容的位置编码。mask token 必须仍标为 valid。
+    """
+    valid = valid.to(dtype=torch.bool)
+    q = valid.to(dtype=torch.long).cumsum(dim=1) - 1
+    return torch.where(valid, q.clamp_min(0), torch.zeros_like(q))
+
+
+def masked_token_mean(x, valid):
+    """沿 token 维做有效位均值；全 pad 行返回与 x 同 dtype 的零向量。"""
+    weights = valid.unsqueeze(-1).to(dtype=x.dtype)
+    return (x * weights).sum(dim=1) / weights.sum(dim=1).clamp_min(1.0)
+
+
+def _sdpa_key_mask(valid):
+    """返回 SDPA bool key mask ``[B,1,1,L]``，True=允许注意。
+
+    全 pad 行没有任何有效 query；为避免全 False 行触发 softmax NaN，这些行临时
+    允许全部 key，保证有限输出。其 pool/损失会再按 ``has_valid`` 置零或排除，
+    因此该回退不会成为有效内容的注意力依据。
+    """
+    valid = valid.to(dtype=torch.bool)
+    has_valid = valid.any(dim=1, keepdim=True)
+    safe_valid = torch.where(has_valid, valid, torch.ones_like(valid))
+    return safe_valid.unsqueeze(1).unsqueeze(1)
+
+
 def _ckpt(fn, *args, enabled, training):
     """梯度检查点（显存优化）：训练且开启时重计算该层，省激活显存；否则直接前向。
 
@@ -59,13 +89,16 @@ class SelfAttention(nn.Module):
         self.qkv = nn.Linear(dim, 3 * dim, bias=True)
         self.out = nn.Linear(dim, dim, bias=True)
 
-    def forward(self, x):
+    def forward(self, x, valid=None):
         B, L, _ = x.shape
         q, k, v = self.qkv(x).chunk(3, dim=-1)
         q = q.view(B, L, self.heads, self.head_dim).transpose(1, 2)
         k = k.view(B, L, self.heads, self.head_dim).transpose(1, 2)
         v = v.view(B, L, self.heads, self.head_dim).transpose(1, 2)
-        y = F.scaled_dot_product_attention(q, k, v)  # [B, heads, L, head_dim]
+        attn_mask = _sdpa_key_mask(valid) if valid is not None else None
+        y = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=attn_mask
+        )  # [B, heads, L, head_dim]
         y = y.transpose(1, 2).contiguous().view(B, L, self.dim)
         return self.out(y)
 
@@ -98,10 +131,14 @@ class AttnPool(nn.Module):
         v = x.unsqueeze(1)   # [B,1,L,d]
         attn_mask = None
         if pad_mask is not None:
-            # SDPA bool mask：True=允许注意；形状 [B,1,1,L]，broadcast 到单头。
-            attn_mask = pad_mask.unsqueeze(1).unsqueeze(1)
+            # 全 pad 行使用有限回退，返回值随后按 has_valid 归零。
+            attn_mask = _sdpa_key_mask(pad_mask)
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, scale=self.scale)
-        return y.squeeze(1).squeeze(1)  # [B, d]
+        pooled = y.squeeze(1).squeeze(1)  # [B, d]
+        if pad_mask is not None:
+            # 全 pad 行走 _sdpa_key_mask 的有限回退，但没有有效内容；读出显式归零。
+            pooled = pooled * pad_mask.any(dim=1, keepdim=True).to(pooled.dtype)
+        return pooled
 
 
 class TransformerBlock(nn.Module):
@@ -118,8 +155,8 @@ class TransformerBlock(nn.Module):
         _rescale_residual(self.attn.out, residual_scale)
         _rescale_residual(self.mlp[-1], residual_scale)
 
-    def forward(self, x):
-        x = x + self.attn(self.norm1(x))
+    def forward(self, x, valid=None):
+        x = x + self.attn(self.norm1(x), valid=valid)
         x = x + self.mlp(self.norm2(x))
         return x
 
@@ -135,9 +172,9 @@ class TransformerEncoder(nn.Module):
         self.norm = nn.LayerNorm(dim)
         self.grad_checkpoint = grad_checkpoint
 
-    def forward(self, x):
+    def forward(self, x, valid=None):
         for block in self.blocks:
-            x = _ckpt(block, x, enabled=self.grad_checkpoint, training=self.training)
+            x = _ckpt(block, x, valid, enabled=self.grad_checkpoint, training=self.training)
         return self.norm(x)
 
 
@@ -161,15 +198,20 @@ class SSMBlock(nn.Module):
         # B″-2：SSM 扫描分支的增益已由谱夹层 a∈(δ,1-γ) 控制（§3.7.3），只缩放 MLP 残差分支。
         _rescale_residual(self.mlp[-1], residual_scale)
 
-    def forward(self, x):
-        x = x + self._scan(self.norm1(x))
+    def forward(self, x, valid=None):
+        x = x + self._scan(self.norm1(x), valid=valid)
         x = x + self.mlp(self.norm2(x))
         return x
 
-    def _scan(self, h):
+    def _scan(self, h, valid=None):
         ab = self.in_proj(h)  # [B, L, 2d]
         a_raw, b = ab.chunk(2, dim=-1)
         a = self.delta + (1.0 - self.gamma - self.delta) * torch.sigmoid(a_raw)
+        if valid is not None:
+            # pad 位 a=1,b=0：保持前缀状态且不注入 pad 输入（E1S skip 契约）。
+            keep = valid.unsqueeze(-1)
+            a = torch.where(keep, a, torch.ones_like(a))
+            b = b * keep.to(b.dtype)
         # 并行前缀扫描：psco.associative_scan 沿第 0 维（序列）扫描 [L, B, d]。
         a_seq = a.transpose(0, 1).contiguous()
         b_seq = b.transpose(0, 1).contiguous()
@@ -221,20 +263,33 @@ class SelectiveSSMBlock(nn.Module):
         self.spec_loss = None           # 每次 forward 填入 L_spec 标量（带梯度，供 losses 聚合）
         self._last_abar = None          # detach 后 Ā，供 dev 监控 min/max/mean（不参与反传）
 
-    def forward(self, x):
-        x = x + self._scan(self.norm1(x))
+    def forward(self, x, valid=None):
+        x = x + self._scan(self.norm1(x), valid=valid)
         x = x + self.mlp(self.norm2(x))
         return x
 
-    def _scan(self, h):
+    def _scan(self, h, valid=None):
         B, L, d = h.shape
         delta_raw, u = self.in_proj(h).chunk(2, dim=-1)                 # [B,L,d]
         delta = F.softplus(delta_raw).clamp(self.delta_min, self.delta_max)  # Δ>0
         A = -torch.exp(self.A_log)                                       # [d], <0
         abar = torch.exp(delta * A)                                      # [B,L,d] ∈(0,1) 命题0
         # L_spec：软惩罚 Ā 越过 1-γ（上界兜底；下界靠 Δ_min 硬 clip，§3.7.4 诚实边界）
-        self.spec_loss = F.relu(abar - (1.0 - self.spec_gamma)).pow(2).mean()
+        excess = F.relu(abar - (1.0 - self.spec_gamma)).pow(2)
+        if valid is None:
+            self.spec_loss = excess.mean()
+        else:
+            keep = valid.unsqueeze(-1).to(excess.dtype)
+            self.spec_loss = (excess * keep).sum() / (
+                keep.sum() * excess.size(-1)
+            ).clamp_min(1.0)
         self._last_abar = abar.detach()
+        if valid is not None:
+            # Δ=0、Ā=1：pad 位不更新状态，且不把 pad 输入注入扫描。
+            keep = valid.unsqueeze(-1)
+            delta = torch.where(keep, delta, torch.zeros_like(delta))
+            abar = torch.where(keep, abar, torch.ones_like(abar))
+            u = u * keep.to(u.dtype)
         return self._dispatch_scan(u, delta, A, abar)
 
     def _dispatch_scan(self, u, delta, A, abar):
@@ -300,9 +355,9 @@ class MambaEncoder(nn.Module):
         self.norm = nn.LayerNorm(dim)
         self.grad_checkpoint = grad_checkpoint
 
-    def forward(self, x):
+    def forward(self, x, valid=None):
         for block in self.blocks:
-            x = _ckpt(block, x, enabled=self.grad_checkpoint, training=self.training)
+            x = _ckpt(block, x, valid, enabled=self.grad_checkpoint, training=self.training)
         return self.norm(x)
 
 
@@ -325,9 +380,9 @@ class HybridEncoder(nn.Module):
         self.norm = nn.LayerNorm(dim)
         self.grad_checkpoint = grad_checkpoint
 
-    def forward(self, x):
+    def forward(self, x, valid=None):
         for block in self.blocks:
-            x = _ckpt(block, x, enabled=self.grad_checkpoint, training=self.training)
+            x = _ckpt(block, x, valid, enabled=self.grad_checkpoint, training=self.training)
         return self.norm(x)
 
 
@@ -573,21 +628,41 @@ class TextEncoder(nn.Module):
         self.last_pooled = None  # 命题 D（§2.2.8.1.4）：最近一次归一化前 pooled [B,d]，供逃逸损失前移
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
-    def forward(self, ids, pad_id=None):
+    def forward(self, ids, pad_id=None, valid=None, position_ids=None):
+        """ids ``[B,L]``；``valid=True`` 表示真实内容（mask token 仍有效）。
+
+        给 ``valid``/``pad_id`` 时启用 key mask、SSM skip 和有效位 pooling，
+        并默认使用内容序号 q 作为位置；全有效时 q 等于 arange(L)。
+        ``pad_id=None`` 且未给 valid/position_ids 时保留完全旧路径。
+        """
+        if valid is None and pad_id is not None:
+            valid = ids != pad_id
+        if valid is not None:
+            valid = valid.to(device=ids.device, dtype=torch.bool)
+            if valid.shape != ids.shape:
+                raise ValueError(f"valid 形状 {tuple(valid.shape)} 必须与 ids {tuple(ids.shape)} 相同")
         x = self.embedding(ids)
         if self.embed_proj is not None:
             x = self.embed_proj(x)  # 低秩分解：F → H
-        # B″-2：无 CLS，主干输入即纯 token + 位置编码；readout = L2 归一化的（pad 感知）池化读出。
-        # 命题 A（§2.2.8.1.2）：默认 mean-pool；readout_pool="attn" 时换可学习 query 注意力池化
-        # （pad 感知：pad 位置经 attn_mask 屏蔽），恢复被 1/L 稀释的读出方差。
-        h = self.head(self.encoder(x + self.pos_embed[:, : x.size(1)]))  # [B, L, d]
-        if pad_id is not None:
-            valid = (ids != pad_id)  # [B, L] bool，True=有效 token
+        L = x.size(1)
+        if position_ids is None:
+            if valid is not None:
+                position_ids = content_position_ids(valid)
+            else:
+                position_ids = torch.arange(L, device=ids.device).unsqueeze(0).expand_as(ids)
+        else:
+            position_ids = position_ids.to(device=ids.device, dtype=torch.long)
+            if position_ids.shape != ids.shape:
+                raise ValueError(
+                    f"position_ids 形状 {tuple(position_ids.shape)} 必须与 ids {tuple(ids.shape)} 相同"
+                )
+        pos = F.embedding(position_ids, self.pos_embed[0])
+        h = self.head(self.encoder(x + pos, valid=valid))  # [B, L, d]
+        if valid is not None:
             if self.attn_pool is not None:
                 pooled = self.attn_pool(h, pad_mask=valid)
             else:
-                v = valid.unsqueeze(-1).to(h.dtype)  # [B, L, 1]
-                pooled = (h * v).sum(dim=1) / v.sum(dim=1).clamp_min(1.0)
+                pooled = masked_token_mean(h, valid)
         else:
             pooled = self.attn_pool(h) if self.attn_pool is not None else h.mean(dim=1)
         # 命题 D（§2.2.8.1.4 修复 1）：暴露归一化前 pooled（保留计算图，不 detach），

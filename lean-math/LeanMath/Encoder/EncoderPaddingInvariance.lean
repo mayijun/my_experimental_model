@@ -246,4 +246,100 @@ theorem left_right_pooled_eq {n p : ℕ} {V : Type*}
   · intro k _
     exact left_right_encoder_z_eq c embed positionEncode ops k
 
+/-! ## 6. M1：masked attention 权重、空有效集合与变长 cross-attention -/
+
+/-- 有效 key 的 softmax 分母；空集合为 0。 -/
+noncomputable def attnDenom {n : ℕ} (valid : Fin n → Bool) (score : Fin n → ℝ) : ℝ :=
+  ∑ k ∈ Finset.univ.filter (fun k => valid k), Real.exp (score k)
+
+/-- 显式零分支的 masked attention 权重。`score` 已包含 \(q\cdot k/\sqrt d\)。 -/
+noncomputable def maskedAttnWeight {n : ℕ} (valid : Fin n → Bool)
+    (score : Fin n → ℝ) (k : Fin n) : ℝ :=
+  if attnDenom valid score = 0 then 0
+  else if valid k then Real.exp (score k) / attnDenom valid score else 0
+
+/-- **A1（pad key 权重为 0）**：无效 key 不获得注意力权重。 -/
+theorem maskedAttention_weights_masked_keys {n : ℕ} (valid : Fin n → Bool)
+    (score : Fin n → ℝ) (k : Fin n) (hk : ¬ valid k) :
+    maskedAttnWeight valid score k = 0 := by
+  unfold maskedAttnWeight
+  by_cases hz : attnDenom valid score = 0
+  · simp [hz]
+  · simp [hz, hk]
+
+/-- **A2（有效 key 权重和为 1）**：只要至少一个有效 key，softmax 分母为正，
+所有位置权重之和为 1。空集合由 A3 单独处理。 -/
+theorem maskedAttention_weights_sum_one {n : ℕ} (valid : Fin n → Bool)
+    (score : Fin n → ℝ) (hne : ∃ k, valid k) :
+    ∑ k : Fin n, maskedAttnWeight valid score k = 1 := by
+  have hpos : 0 < attnDenom valid score := by
+    rcases hne with ⟨k, hk⟩
+    have hmem : k ∈ Finset.univ.filter (fun k => valid k) := by simp [hk]
+    exact Finset.sum_pos (fun i hi => Real.exp_pos _) ⟨k, hmem⟩
+  have hne0 : attnDenom valid score ≠ 0 := ne_of_gt hpos
+  unfold maskedAttnWeight
+  simp only [if_neg hne0]
+  have hsum : ∑ k : Fin n, (if valid k then Real.exp (score k) / attnDenom valid score else 0)
+      = (∑ k ∈ Finset.univ.filter (fun k => valid k), Real.exp (score k))
+        / attnDenom valid score := by
+    rw [Finset.sum_ite]
+    simp only [Finset.sum_const_zero, add_zero, Finset.filter_filter]
+    rw [Finset.sum_div]
+  rw [hsum]
+  exact div_self hne0
+
+/-- **A3（空有效集合归一化为零）**：分母为 0 时，所有注意力权重显式为 0；
+不执行 `0/0` 的 softmax，也不伪造均值。 -/
+theorem emptyValid_normalizer_zero {n : ℕ} (score : Fin n → ℝ) :
+    attnDenom (fun _ => false) score = 0 ∧
+      ∀ k, maskedAttnWeight (fun _ => false) score k = 0 := by
+  constructor
+  · simp [attnDenom]
+  · intro k
+    simp [maskedAttnWeight]
+
+/-- 一般 query/source 长度不同的 cross-attention 输出（标量 value 足以表达
+逐维计算；向量版本对每个坐标分别应用同一定理）。 -/
+noncomputable def maskedCrossAttention {nq ns : ℕ}
+    (score : Fin nq → Fin ns → ℝ) (value : Fin ns → ℝ)
+    (sourceValid : Fin ns → Bool) (j : Fin nq) : ℝ :=
+  ∑ k : Fin ns, maskedAttnWeight sourceValid (score j) k * value k
+
+/-- **A4（变长 cross-attention 内容安全）**：\(n_q\neq n_s\) 不影响证明。
+对有效 query `j`，只要 query 状态在该位置相同、source valid 相同、有效 source
+的 score/value 相同，输出就相同；无效 query/source 的内容不进入结果。 -/
+theorem maskedCrossAttention_content_safe {nq ns : ℕ}
+    (scoreX scoreY : Fin nq → Fin ns → ℝ) (valueX valueY : Fin ns → ℝ)
+    (vx vy : Fin ns → Bool) (j : Fin nq)
+    (hv : ∀ k, vx k = vy k)
+    (hscore : ∀ k, vx k → scoreX j k = scoreY j k)
+    (hvalue : ∀ k, vx k → valueX k = valueY k) :
+    maskedCrossAttention scoreX valueX vx j
+      = maskedCrossAttention scoreY valueY vy j := by
+  have hden : attnDenom vx (scoreX j) = attnDenom vy (scoreY j) := by
+    unfold attnDenom
+    have hs : Finset.univ.filter (fun k => vx k)
+        = Finset.univ.filter (fun k => vy k) := by ext k; simp [hv k]
+    rw [hs]
+    apply Finset.sum_congr rfl
+    intro k hk
+    have hky : vy k := (Finset.mem_filter.mp hk).2
+    have hk' : vx k := by rw [hv k]; exact hky
+    rw [hscore k hk']
+  unfold maskedCrossAttention maskedAttnWeight
+  rw [hden]
+  apply Finset.sum_congr rfl
+  intro k _
+  by_cases hk : vx k
+  · have hky : vy k := by rw [← hv k]; exact hk
+    simp only [hk, hky, if_false, if_true]
+    rw [hscore k hk, hvalue k hk]
+  · have hky : ¬ vy k := by rw [← hv k]; exact hk
+    simp [hk, hky]
+
+/-- **A5（全 pad mean 为零）**：与 A3 对齐，pool 的零计数分支不产生伪读出。 -/
+theorem maskedMean_all_invalid_zero {n : ℕ} {V : Type*} [AddCommGroup V] [Module ℝ V]
+    (x : Fin n → V) : maskedMean x (fun _ => false) = 0 := by
+  simp [maskedMean]
+
 end EncoderPaddingInvariance

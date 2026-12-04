@@ -35,11 +35,11 @@ def cross_mask_loss(model, img, txt, mask_id, ratio=0.5, collapse_text=False, pa
     if txt_masked is None:
         txt_masked = mask_text(txt, mask_id, ratio, device, pad_id=pad_id)
     _, img_ctx = model.image_online(img, mask=img_mask)
-    _, txt_ctx = model.text_online(txt_masked)
+    _, txt_ctx = model.text_online(txt_masked, pad_id=pad_id)
     if collapse_text:
         txt_ctx = torch.zeros_like(txt_ctx)  # 文本编码器坍缩为常数 0
     _, img_tgt = model.image_target(img)
-    _, txt_tgt = model.text_target(txt)
+    _, txt_tgt = model.text_target(txt, pad_id=pad_id)
     pred_img, pred_txt = model.cross_mask_predictor(img_ctx, txt_ctx)
     return (cosine_loss(pred_img, img_tgt) + cosine_loss(pred_txt, txt_tgt)).item()
 

@@ -7,7 +7,7 @@
 import torch
 import torch.nn as nn
 
-from .encoder import build_backbone
+from .encoder import build_backbone, content_position_ids
 
 
 class ImageDecoder(nn.Module):
@@ -55,12 +55,18 @@ class TextDecoder(nn.Module):
         self.head = nn.Linear(dim, vocab_size)
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
-    def forward(self, z, return_logits=True):
-        """``return_logits=False`` 只返回 [B,L,d] 隐特征，供训练稀疏 CE 使用。
+    def forward(self, z, return_logits=True, valid=None, position_ids=None):
+        """文本位置/有效位接口；``valid`` 只应用于文本源自 Z。
 
-        该开关位于 forward 内，保证 torch.compile 包装后仍可调用；两种取值各自
-        编译为稳定图，不随每个 batch 的有效 token 数改变结构。推理 / 生成使用
-        默认 True，仍返回完整 [B,L,V] logits。
+        图像→文本等跨模态调用不要把目标文本 mask 传给图像源：目标查询—源 Z
+        的 cross-attention 属于 Architecture M4，当前等长 baseline 仍保持原路径。
         """
-        h = self.decoder(z + self.pos_embed[:, : z.size(1)])
+        L = z.size(1)
+        if position_ids is None:
+            if valid is not None:
+                position_ids = content_position_ids(valid)
+            else:
+                position_ids = torch.arange(L, device=z.device).unsqueeze(0).expand(z.size(0), -1)
+        pos = torch.nn.functional.embedding(position_ids.long(), self.pos_embed[0])
+        h = self.decoder(z + pos, valid=valid)
         return self.head(h) if return_logits else h

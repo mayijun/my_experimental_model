@@ -239,7 +239,7 @@ class MultimodalJEPA(nn.Module):
         image_online/text_decoder 等子模块会绕过 DDP 梯度同步）。
         """
         if mode == "flow":
-            return self._forward_flow(img, txt)
+            return self._forward_flow(img, txt, pad_id=pad_id)
         from training.losses import forward_losses
 
         return forward_losses(self, img, txt, pad_id, mask_id, step=step,
@@ -253,13 +253,13 @@ class MultimodalJEPA(nn.Module):
             return self.align.representation(cls)
         return self.proj(cls)
 
-    def _forward_flow(self, img, txt):
+    def _forward_flow(self, img, txt, pad_id=None):
         """Flow 阶段前向（§4.1.2/§4.2(e)）：冻结目标编码器采样 z_1，回归 v_ψ。"""
         if self.velocity is None:
             raise ValueError("Flow 阶段需要 flow_enabled=True（模型未启用速度场 v_ψ）。")
         with torch.no_grad():
             _, img_tgt = self.image_target(img)
-            _, txt_tgt = self.text_target(txt)
+            _, txt_tgt = self.text_target(txt, pad_id=pad_id)
         flow = flow_loss(self.velocity, img_tgt) + flow_loss(self.velocity, txt_tgt)
         flow_cond = torch.zeros((), device=img_tgt.device)
         if self.cfg.flow_cond_enabled:
