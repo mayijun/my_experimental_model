@@ -227,7 +227,7 @@ theorem gradient_decay_with_K {E : Type*} [NormedAddCommGroup E] [NormedSpace �
    $\to fp$（拼接 `mrLoop_error` + `gradient_decay` + `AssocMem.real_pow_tendsto_zero`，
    `squeeze_zero`）。极限输出只依赖 $fp$（单个向量），无需留存轨迹——**DEQ $O(1)$ 激活的数学根因**。
 
-仍未形式化（诚实边界，见 math.md §2.10.7 与 README 问题 11）：常数因子的真实墙钟/访存、
+仍未形式化（诚实边界，见 math.md §2.10.7 与 §2.10.7 的工程断言边界）：常数因子的真实墙钟/访存、
 kernel 融合、非线性块表达力、DEQ 数值求解精度——这些是工程/经验断言。 -/
 
 /-- 回环迭代产生的完整激活轨迹 `[h^(0), h^(1), …, h^(T)]`，朴素反传必须全量留存。 -/

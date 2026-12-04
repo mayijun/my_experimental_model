@@ -484,7 +484,7 @@ def curriculum_gates(step, total_steps, cfg, drift=None, mbar_delta=None):
       - psi_change（L_consist/L_gen）：before_s3 时为 0，是保守调度而非收敛定理；
       - psi_read（readout/stop）：S1/S2 低权重 curriculum_psi_read_scale（学拟合 Z 的头，薄接口先接入）；
       - psi_reg（var/h_var/h_cov）：S1/S2 权重 curriculum_psi_reg_scale（纯正则、固定阈值、目标不漂移，无需薄接入）；
-      - anchor/new：PAC p_anchor 缩放锚/新模态损失权重（损失权重门控近似单模态投喂，见 README 问题 14）。
+      - anchor/new：PAC p_anchor 缩放锚/新模态损失权重（损失权重门控近似单模态投喂，见 §3.4.2 的调度边界）。
     """
     if not cfg.curriculum_enabled:
         return dict(flow=1.0, psi_read=1.0, psi_reg=1.0, psi_change=1.0,
@@ -819,7 +819,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         pool_txt_anchor = masked_token_mean(txt_anchor, valid_t)
 
     def mscale(img_term, txt_term):
-        """按 PAC p_anchor 缩放锚/新模态损失（损失权重门控近似单模态投喂，README 问题 14）。"""
+        """按 PAC p_anchor 缩放锚/新模态损失（损失权重门控近似单模态投喂，§3.4.2 的调度边界）。"""
         a = gates["anchor"] if anchor_is_img else gates["new"]
         n = gates["new"] if anchor_is_img else gates["anchor"]
         return a * img_term + n * txt_term

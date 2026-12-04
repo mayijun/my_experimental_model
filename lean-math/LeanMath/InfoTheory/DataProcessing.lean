@@ -12,7 +12,7 @@ import LeanMath.InfoTheory.InfoTheory
   · **互信息非负**：`0 ≤ I(X; Y)`（`mutualInformation_nonneg`，DPI 的副产品）。
 
 证明路线：将条件熵 `H(X|Y)` 显式分解为 `∑_b P(Y=b) · H(X|Y=b)`，再用
-`x ↦ -x log x` 在 `Set.Ici 0` 上的凹性（`Real.concaveOn_negMulLog`，README 问题 4
+`x ↦ -x log x` 在 `Set.Ici 0` 上的凹性（`Real.concaveOn_negMulLog`，§1.0 的证明边界
 背书的工具）说明合并 `Y` 的原子（粗化）只会让 `H(X|·)` 不降，从而 `I(X;·)` 不增。
 
 注：`math.md` 命题 3 的完整断言（连续率失真最优解的存在性）属于测度论，不在本文件

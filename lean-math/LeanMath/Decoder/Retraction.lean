@@ -13,7 +13,7 @@
 
 1. retraction 的两条公理（`R 0 = z`、`dR(0) = id`）作为 `Retraction` 结构；
 2. 一阶一致性的严格形式：`R(v) = z + v + o(‖v‖)`（Fréchet 导数定义直接给出；
-   文档写 O(‖v‖²) 需 R 为 C²，见 README「问题 8」）；
+   文档写 O(‖v‖²) 需 R 为 C²，见 §4.1.7 的一阶 retraction 边界）；
 3. 欧氏 retraction `R_z(v) = z + v` 满足两条公理——这是结论「欧氏 FM 是 retraction 的
    R_z(v)=z+v 退化特例」的根基；
 4. 投影 retraction 的代数核心：幂等 π = E∘g 使 `R_z(v)=π(z+v)` 的像落在不动点集（流形）

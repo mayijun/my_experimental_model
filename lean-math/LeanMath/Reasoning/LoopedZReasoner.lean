@@ -37,7 +37,7 @@
 7. **DEQ 极限**：‖M‖ < 1 时从任意初值 Z_in 迭代按范数 → 不动点 fp
    （`reasoner_tendsTo_fixedPoint`，推广 §2.10 `mrLoop_tendsTo_fixedPoint` 到任意初值）。
 
-未形式化（设计分析，如实标注，见 math.md §3.10 与 README 问题 12）：
+未形式化（设计分析，如实标注，见 math.md §3.10 与 §3.10 的未形式化边界）：
 常数因子 / 墙钟 / 访存 / kernel 融合、非线性 Ψ_h 表达力与「同参更深」泛化、
 DEQ 数值稳定性、状态依赖段 m 的最优取值——这些依赖实测，非 Lean 可机械化对象。
 -/

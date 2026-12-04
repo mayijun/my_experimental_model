@@ -57,10 +57,10 @@
 | 式 (1)–(2) 最大熵 $H(T)\le L\log_2\|\mathcal V\|$ | `InfoTheory/Entropy.lean` : `entropy_le_log_card` | ✅ 已证 |
 | 式 (3) 确定性信道 $I(Z;T)=H(T)$ | `InfoTheory/InfoTheory.lean` : `mutualInformation_eq_entropy_of_deterministic` | ✅ 已证 |
 | 式 (15) 链式法则 $H(T)=I(T;Y)+H(T\|Y)$ | `InfoTheory/InfoTheory.lean` : `entropy_marginalX_eq_mutualInformation_add_condEntropyYX` | ✅ 已证 |
-| 命题 1（有损性，离散核心） | `InfoTheory/Lossy.lean` : `exists_collision_of_card_lt` | ✅ 单向鸽笼；「任意分辨率」措辞已收紧（README 问题 5） |
+| 命题 1（有损性，离散核心） | `InfoTheory/Lossy.lean` : `exists_collision_of_card_lt` | ✅ 单向鸽笼；「任意分辨率」措辞已收紧（DEV §2.1 的单向鸽笼边界） |
 | 命题 2（失真地板，离散核心） | `InfoTheory/Lossy.lean` : `decoder_cannot_invert` | ✅ 已证 |
-| 命题 3（摘要性 / 信息瓶颈存在性） | 有限确定信道：`InfoTheory/DataProcessing.lean` : `data_processing_inequality` / `condEntropyYX_coarsening` / `mutualInformation_nonneg` / `mutualInformation_le_entropy` | ⚠️ 部分形式化：有限确定信道的 DPI（信息瓶颈的代数核心）已证；连续率失真 / 信息瓶颈最优解的**存在性**属测度论范畴（式 8–12），mathlib 暂缺、无离散核心可归约，见 README 问题 4 |
-| 命题 4（模态不对称） | 离散地板：`InfoTheory/Lossy.lean` : `decoder_cannot_invert`（同命题 2） | ⚠️ 半形式化：文本侧失真地板（命题 2）已证；连续通道失真→0 为率失真渐近（式 8–12，未形式化），完整不对称命题未单独形式化，见 README 问题 4 |
+| 命题 3（摘要性 / 信息瓶颈存在性） | 有限确定信道：`InfoTheory/DataProcessing.lean` : `data_processing_inequality` / `condEntropyYX_coarsening` / `mutualInformation_nonneg` / `mutualInformation_le_entropy` | ⚠️ 部分形式化：有限确定信道的 DPI（信息瓶颈的代数核心）已证；连续率失真 / 信息瓶颈最优解的**存在性**属测度论范畴（式 8–12），mathlib 暂缺、无离散核心可归约，见 §1.0 的证明边界 |
+| 命题 4（模态不对称） | 离散地板：`InfoTheory/Lossy.lean` : `decoder_cannot_invert`（同命题 2） | ⚠️ 半形式化：文本侧失真地板（命题 2）已证；连续通道失真→0 为率失真渐近（式 8–12，未形式化），完整不对称命题未单独形式化，见 §1.0 的证明边界 |
 | 命题 5（通道不对称的中间地带，§2.7 马赛克） | — | ⚠️ prose 分析断言：连续降采样 vs 离散码本的对比，未 Lean 形式化 |
 | 命题 10（软反馈创新的离散存在性核心） | `InfoTheory/Lossy.lean` : `non_injective_implies_feedback_nonzero` | ✅ 仅证：有碰撞时**存在**某个 $a$ 使 $E(g(a))\ne a$；未证“几乎处处/逐样本恒非零”或“当且仅当” |
 | §3.7 结论 = 变换链不动点 | `Reasoning/FixedPoint.lean` : `stabilized_is_fixed_point` / `read_only_fixes_all` | ✅ 已证 |
@@ -93,20 +93,20 @@
 | §2.12 命题 D（理想联合 MSE）：`splitJointMse=0 < sharedOnlyJointMse=vS` 且 `< mixedJointMse=r_mix>0`；另保留误差分量定理 | `Encoder/SharedPrivateSplit.lean` : `split_joint_mse_strictly_dominates_both_extremes` / `split_dominates_both_extremes` / `sharedOnly_jointMse_eq` / `mixed_jointMse_eq` / `split_jointMse_eq` | ✅ 已证（精确恢复 S、等权 MSE 的理想模型） |
 | §2.13 命题 C/N/B：单项式交叉与 preset、固定线性映射不能实现内容交换、局部 reach 复合/深度下界 | `Encoder/BackboneArchitecture.lean` : `crossover_attn_eq_ssm_iff` / `crossover_presets` / `no_linear_map_matches_content_swap` / `reach_comp` / `reach_pow` / `local_depth_lower_bound` | ✅ 代数核心已证；完整成本、attention 必要性和最优 depth 经验结论未证 |
 | 命题 11（重建 $L_0$ vs 生成 $L_{\ge1}$） | `Reasoning/Semigroup.lean` : `generation_iff_not_reconstruction` / `generation_iff_moves_some_point` | ✅ 已证 |
-| 命题 7 / 8 / 9（设计 / 诊断断言） | — | ⚠️ 非可形式化定理，见 README 问题 7 |
-| 命题 6（交叉掩码防坍缩，§3.2） | — | ⚠️ 设计断言：训练动力学断言（梯度拽回非平凡），非可形式化定理，同命题 7/8/9，见 README 问题 7 |
-| §3.7.3 谱夹层 vs §3.7.1 $\rho<1$ | `Reasoning/SpectralSandwich.lean` : `sandwich_strictly_stronger_than_rho_lt_one` / `sandwich_implies_contracting` / `contracting_implies_iterates_tendsto_zero` / `exists_contracting_not_sandwich` | ✅ 已证（谱夹层严格强于 $\rho<1$，见 README 问题 6） |
+| 命题 7 / 8 / 9（设计 / 诊断断言） | — | ⚠️ 非可形式化定理，见 §1.0 的设计断言说明 |
+| 命题 6（交叉掩码防坍缩，§3.2） | — | ⚠️ 设计断言：训练动力学断言（梯度拽回非平凡），非可形式化定理，同命题 7/8/9，见 §1.0 的设计断言说明 |
+| §3.7.3 谱夹层 vs §3.7.1 $\rho<1$ | `Reasoning/SpectralSandwich.lean` : `sandwich_strictly_stronger_than_rho_lt_one` / `sandwich_implies_contracting` / `contracting_implies_iterates_tendsto_zero` / `exists_contracting_not_sandwich` | ✅ 已证（谱夹层严格强于 $\rho<1$，见 §3.7.3 的谱夹层边界） |
 | §3.7.4 命题 0：ZOH 离散化 $\bar A_i=e^{\Delta_i A_i}$，$A_i<0\land\Delta_i>0\Rightarrow 0<\bar A_i<1$（仅逐点区间；时变扫描的一致收敛仍需统一 $\bar A_i\le1-\gamma<1$，下界 $>0$ 非单步归零） | `Reasoning/SelectiveScanSpectral.lean` : `zohCoeff_in_unit_interval` | ✅ 已证（换主干 SSM 实现为 mamba_ssm 前的门禁，无 sorry / 无新增公理） |
 | §3.7.4 命题 1：$\Delta_i\in[\Delta_{\min},\Delta_{\max}]$（$\Delta_{\min}>0$）、$A_i\in[A_{\min},A_{\max}]$（$A_{\max}<0$）⇒ 指数 $\Delta_i A_i\in[\Delta_{\max}A_{\min},\Delta_{\min}A_{\max}]$；选 $\delta,\gamma$ 使 $e^{\Delta_{\max}A_{\min}}>\delta$、$e^{\Delta_{\min}A_{\max}}<1-\gamma$ ⇒ $\bar A$ 满足 `SpectralSandwich.sandwich`（谱夹层上下界同时夹） | `Reasoning/SelectiveScanSpectral.lean` : `zohVec_exp_bounds` / `zohVec_sandwich` | ✅ 已证 |
 | §3.7.4 命题 2：上界 $\bar A_i\le 1-\gamma$（$0<\gamma\le1$）⇒ `SpectralSandwich.contracting`（$\rho<1$，齐次前缀积→0，收敛契约；上界单独足够收敛，下界 $\delta$ 另责反单步塌缩） | `Reasoning/SelectiveScanSpectral.lean` : `zohVec_upper_bound_implies_contracting` | ✅ 已证 |
 | §3.7.4 命题 3：退化等价——$\Delta,A$ 输入无关（常数）⇒ $\bar A$ 逐维为同一常数 $c\in(0,1)$，匹配 `SSMBlock.make_contractive_a` 的逐维常数 $a\in(\delta,1-\gamma)$；且任意 $a\in(0,1)$ 都可由某组 $(\Delta_0>0,A_0<0)$ 经 ZOH 精确还原（满射性）⇒ 只证明单系数满射与常数退化，不证明完整 SSMBlock 逐字等价或全部行为包含 | `Reasoning/SelectiveScanSpectral.lean` : `zoh_constant_degeneration` / `exists_zoh_realizes` | ✅ 系数命题已证；完整后端等价未证 |
-| §2.9 复杂度 $O(\cdot)$ 表 / 「超越 Mamba」经验断言 | — | ⚠️ 设计分析，非 Lean 可形式化（复杂度未机械化），见 §2.9.6 与 README 问题 10 |
+| §2.9 复杂度 $O(\cdot)$ 表 / 「超越 Mamba」经验断言 | — | ⚠️ 设计分析，非 Lean 可形式化（复杂度未机械化），见 §2.9.6 与 §2.9.6 的选型边界 |
 | §3.4.2 引理 1 / 定理 1：在固定非零回归系数 $x$、目标逐步漂移 $\ge\delta>0$ 的条件下，仿射回归最优解追踪目标且非 Cauchy | `Reasoning/Curriculum.lean` : `minimizer_tracks_target` / `minimizer_drift_lower_bound` / `minimizer_not_cauchy_of_target_drifts` / `not_cauchy_of_step_ge_eps` | ✅ 已证（非一般随机梯度收敛定理） |
 | §3.4.2 实例化：固定 $a,z,z_0,k\ne0$ 时，$\Psi$ 改端 / Flow / $\rho$ 记忆的标量回归目标追踪上游表征；$\Psi$ 有非 Cauchy 推论，Flow 有目标漂移传递定理 | `Reasoning/Curriculum.lean` : `psi_change_side_tracks_target` / `psi_change_not_cauchy_of_target_drifts` / `flow_target_tracks_encoder` / `flow_target_drifts_of_encoder_drifts` / `rho_memory_tracks_feature` | ⚠️ 代数追踪已证；$\rho$ 的“收敛要求平稳输入”原 `True` 占位已删除，完整移动目标收敛论未证 |
 | §3.4.2 定理 5：`stage_chain_well_posedness` 只证一对相邻阶段在等距追踪下的非 Cauchy；`psi_change_noncauchy_under_target_drift`（旧名 `four_stage_chain...`）只证 Ψ 单阶段 | `Reasoning/Curriculum.lean` : `stage_chain_well_posedness` / `psi_change_noncauchy_under_target_drift` | ⚠️ 非完整 S1→S2→S3→S4 链；“任一上游非平稳⟹所有下游不适定”未证 |
 | §3.4.2 指标动态门控安全性质：不误推进（非平稳 ⟹ 不进 S3）+ 前进性（到回退上界强制推进）+ 充要刻画 | `Reasoning/CurriculumDynamicGating.lean` : `no_advance_when_nonstationary` / `eventually_advances` / `not_advance_iff_nonstationary_and_before_max` | ✅ 已证 |
 | §3.4.2 合成门控（质心漂移 ∧ M̄ Δ 阈值条件）：合取使调度更严（合成推进⟹基础推进，只延迟提前推进）+ 前进性 + Δ≡0 回退等价。**只证调度逻辑，不证 Δ 是真实尺度漂移/平稳的可靠指标**；矩阵 DS 对应命题未证 | `Reasoning/CurriculumDynamicGating.lean` : `combined_stricter_than_base` / `combined_no_advance_when_nonstationary` / `combined_eventually_advances` / `combined_reduces_to_base_when_delta_zero` | ✅ 调度规则已证；诊断有效性未证 |
-| §3.4.2 $\varepsilon$ 阈值 / 滑窗 $w$ / $t_{\max}$ 回退上界 / 抗塌缩就绪阈值的**具体取值** | — | ⚠️ 设计断言：门控**规则**的安全性质已证（上一行），但阈值取值依赖表征尺度与 batch 噪声，由 tiny/CPU 冒烟标定，非可形式化定理，见 §3.4.2 与 README 问题 14 |
+| §3.4.2 $\varepsilon$ 阈值 / 滑窗 $w$ / $t_{\max}$ 回退上界 / 抗塌缩就绪阈值的**具体取值** | — | ⚠️ 设计断言：门控**规则**的安全性质已证（上一行），但阈值取值依赖表征尺度与 batch 噪声，由 tiny/CPU 冒烟标定，非可形式化定理，见 §3.4.2 与 §3.4.2 的调度边界 |
 | §3.11 慢/快谱分离：持久性 $a^k$ 随 $a$ 单调；快特征 $a\in[0,1)$ 衰减到 $0$；快慢比 $(a/b)^k\to0$ | `Reasoning/TemporalHierarchy.lean` : `persistence_mono` / `fast_decay` / `fast_slow_ratio` | ✅ 已证 |
 | §3.11 跨步 = 算子幂（加法性）：$M^{a+b}=M^a\circ M^b$（层次可组合） | `Reasoning/TemporalHierarchy.lean` : `powL_add` | ✅ 已证 |
 | §3.11 跨步保收缩：严格收缩 $f$ 的 $n$ 次迭代仍是严格收缩（常数 $K^n<1$） | `Reasoning/TemporalHierarchy.lean` : `lipschitz_iterate` / `iterate_still_contracting` | ✅ 已证 |
@@ -197,7 +197,7 @@
 | §2.2.14.22 Encoder pad 不变（**文本编码路径已实施；跨模态/下游仍为 DEV**）：N1 证明旧绝对物理位置路径在左右 pad 下可产生不同内容表示；E1/E1S/E2/E3/E4/E5、A1–A5 证明 canonical/内容位置、`ContentSafeOp`、SSM skip、masked attention 与 pooled 的条件性不变。当前文本编码器已按这些前提实现 q/key mask/SSM skip；跨模态 source-valid 读取尚未实施 | `Encoder/EncoderPaddingInvariance.lean` : `absolute_position_not_padding_invariant` / `fold_contentSafe` / `scanSkipPad_filter_invalid` / `maskedMean_content_invariant` / `left_right_canonicalEmbed_eq` / `left_right_encoder_z_eq` / `left_right_pooled_eq` / `maskedAttention_weights_masked_keys` / `maskedAttention_weights_sum_one` / `emptyValid_normalizer_zero` / `maskedCrossAttention_content_safe` / `maskedMean_all_invalid_zero` | ✅ 抽象代数与列表扫描已证；CPU 文本编码路径已有左右 pad/全 pad 回归，CUDA kernel、DDP、跨模态与完整下游未验证，见 [DEV](dev.md#sec-2.2.14.22) |
 | §2.2.14.23 t/σ 条件解耦（**最小实现已落地**）：C1 witness 证明 OT 条件 score 与高斯平滑 DSM score 一般不同；共享主干/双头不等于共用条件 MLP。`time_embed` 只服务速度，`sigma_embed` 只服务 score；旧 ckpt 从 time 复制 sigma，迁移时重置优化器动量 | `AntiCollapse/SecondOrder/EBReg.lean` : `ot_condScore_ne_gaussSmoothScore_witness` | ✅ 有限反例已证；解耦收益与长程训练未验证，见 [DEV](dev.md#sec-2.2.14.23) |
 | §3.4.2 loss U 型回升 = 课程门控（代数分解）：分量降 + 门控升 ⟹ 加权贡献可升；必要性（分量全降 + 总损升 ⟹ 必有门控升，排除分量发散）；两项实测量级见证 | `Reasoning/CurriculumGating.lean` : `single_term_gate_rise_beats_term_fall` / `gate_must_rise_when_contribution_rises_under_falling_term` / `two_term_falling_terms_rising_gates_yield_rising_sum` | ✅ 已证 |
-| 式 (2)/(4)/(26) 位计数常量机器校验（24·32=768、77^24、24log₂77≈150.40、768log₂100≈5102、高斯差分熵每维≈2.047 等） | `InfoTheory/Numeric.lean` : `example`（`norm_num` 精确校验整数部分）+ `#eval`（`Float` 近似显示对数部分） | ✅ 已证（整数位计数用 `norm_num` 精确校验；对数为 `Float` 近似显示，见 lean-math README 问题 1） |
+| 式 (2)/(4)/(26) 位计数常量机器校验（24·32=768、77^24、24log₂77≈150.40、768log₂100≈5102、高斯差分熵每维≈2.047 等） | `InfoTheory/Numeric.lean` : `example`（`norm_num` 精确校验整数部分）+ `#eval`（`Float` 近似显示对数部分） | ✅ 已证（整数位计数用 `norm_num` 精确校验；对数为 `Float` 近似显示，见 Lean 对照表的 Numeric 行） |
 | 命题 12（跨模态显著性的条件 DPI，附录 §8） | `InfoTheory/DataProcessing.lean` : `data_processing_inequality`（边际 DPI）；`InfoTheory/ConditionalDPI.lean` : `conditional_data_processing_with_context`（直接假设 $I(X;C\mid Y,Z)=0$，即 $X\!\perp\!\!\!\perp C\mid(Y,Z)$，才得 $I(X;Y\mid Z,C)\le I(X;Y\mid Z)$） | ⚠️ 有限字母表条件 DPI 已证；**式 (51) 的 $X_m\perp X_{m'}\mid W$ 不自动蕴含所需的 $(Y,Z)$ 条件独立**，桥接未证。$I_\cap>0\Rightarrow$ 严格不等式及 $L_{\mathrm{kept}}$ 严格更短也未证。XOR 仅为 README/注释中的 prose 反例，未形式化 witness；连续 MI 未证 |
 
 **成熟要点（直接引用，不重证）**：
@@ -1602,7 +1602,7 @@ $$\hat z_I,\ \hat z_T = P_\phi\big(E^I(M_I(I)),\ E^T(M_T(T))\big),\qquad
 \mathcal L_{\text{pred}} = \mathcal L(\hat z_I, E^I(I)) + \mathcal L(\hat z_T, E^T(T)). \tag{18}$$
 
 > **命题 6（交叉掩码防坍缩）**：若某模态坍缩到常数，它负责补的跨模态缺失就重建失败（其他模态无法替代，见 §3.3 互补性），梯度把它拽回非平凡。与 JEPA stop-gradient 互补：前者防**模态坍缩**，后者防**单模态表征坍缩**（§2.2.3）。
-> *(Lean 状态：⚠️ 设计断言（训练动力学），非可形式化定理，同命题 7/8/9，见 §1.0 对照表与 README 问题 7。)*
+> *(Lean 状态：⚠️ 设计断言（训练动力学），非可形式化定理，同命题 7/8/9，见 §1.0 对照表与 §1.0 的设计断言说明。)*
 
 **数据形态。** 图文对 → 状态空间 $Z$ 对齐（描述角色）；图-指令-图三元组 → 算子空间 $\Omega$ 对齐（指令角色）。纯文本语料无世界状态观测，无法提供对齐。
 
@@ -1754,7 +1754,7 @@ $$\text{advance\_S3}(t)\iff \bigl(\text{drift}_t<\varepsilon\;\wedge\;|\Delta_m(
 
 **与既有契约的兼容性。** 本课程只调整训练目标的**启用顺序与权重门控**，不改变模型结构：$Z$ 全程连续（$\rho$ 压缩作用于 token 层，不触及潜空间，§2.6）、不引入语义量化瓶颈、反塌缩约束（方差正则从 S1 即启用）保持不变。$\Psi$ 的收缩性（`Contractive.contraction_comp`）与读端锚定（$L_{\text{stop}}$）保证 S3 开启改端时不动点不漂移出界。**历史实现注记（ρ 子系统已删除）**：以下三道 ρ 门控及 `curriculum_rho_start`/`RhoCompressor` 调度只描述重构前的实现，当前不可作为配置或代码事实引用。当时「先写后压」在课程调度层落地为三道门控——(1) **forward 层** `rho_active`（S1 $t<\rho_{\text{start}}$ 时 ρ 压缩休眠：不丢 token、不产生码率信号，S2 起激活丢 token，[`model/encoder.py`](file:///home/simon-ma/JEPA/model/encoder.py) `RhoCompressor.forward(active=...)`）；(2) **参数层** `rho_memory` 独立分组（S1 冻结 `lr=0`、S2 解冻，[`training/train.py`](file:///home/simon-ma/JEPA/training/train.py) `build_param_groups`/`apply_rho_schedule`）；(3) **损失层** `rate` warmup（`curriculum_gates` 的 `rate` 门控，[`training/losses.py`](file:///home/simon-ma/JEPA/training/losses.py)）。`curriculum_enabled=False` 时三道门控全部旁路，等价旧行为（ρ 全程激活）。
 
-> **形式化边界（诚实，2026-12-04 收紧）。** 已 Lean 形式化：固定系数的引理 1/定理 1、$\Psi$ 与 Flow 的目标漂移传递、$\rho$ 的代数追踪，以及一对相邻阶段在等距追踪下的非 Cauchy。**未形式化**：完整四阶段链、Flow 最优解非 Cauchy 的独立定理、$\rho$ 的移动目标收敛、$\varepsilon$-平稳的充分性、梯度方差收敛速率、平稳性代理统计误差、阶段比例最优值、门控/跳前向的梯度等价性和共享主干 lr 比例。详见 §1.0 与 README 问题 14。
+> **形式化边界（诚实，2026-12-04 收紧）。** 已 Lean 形式化：固定系数的引理 1/定理 1、$\Psi$ 与 Flow 的目标漂移传递、$\rho$ 的代数追踪，以及一对相邻阶段在等距追踪下的非 Cauchy。**未形式化**：完整四阶段链、Flow 最优解非 Cauchy 的独立定理、$\rho$ 的移动目标收敛、$\varepsilon$-平稳的充分性、梯度方差收敛速率、平稳性代理统计误差、阶段比例最优值、门控/跳前向的梯度等价性和共享主干 lr 比例。详见 §1.0 与 §3.4.2 的调度边界。
 
 > **loss U 型回升 = 课程门控（代数分解 + Lean 验证，非塌缩信号）。** 经验观测（jepa_scratch_fix2b，3B，step 62→252）：`loss_ema` 从极小点 4.080 回升到 6.464（Δ=+2.385），但**同一窗口所有分项 EMA 都下降**——按固定基权 $w_i$ 的加权和 $\sum_i w_i\,(c_i^{\text{hi}}-c_i^{\text{lo}})=-3.978$（每一项 Δ 均为负，见归因表（一次性分析脚本已删除，原始数据留存于该 run 的 TensorBoard））。总损
 > $$L(t)=\sum_i w_i\,g_i(t)\,c_i(t),\qquad g_i(t)\in[0,1]\text{ 为课程门控},$$
