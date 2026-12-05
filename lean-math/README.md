@@ -92,6 +92,7 @@
 | `LeanMath/Encoder/InferenceCompress.lean` | §2.6.1（实现已移除，证明归档）：训练–推理开关在决策空间投影下的 KKT 不变性，以及有损推理 keep 对批内统计依赖的 witness；恒等推理的 batch 不变性 |
 | `LeanMath/Encoder/SharedPrivateSplit.lean` | §2.12：理想精确恢复 S、等权联合 MSE 下，分解的联合误差为 0，严格小于全共享 $v_S$ 与全混合 LMMSE 残差；另证私有混入增加跨模态残差。不是一般最优编码器定理 |
 | `LeanMath/Encoder/EncoderPaddingInvariance.lean` | §2.2.14.22（文本编码路径已实施，跨模态结构已出现、完整下游仍 DEV）：N1 反例；`ContentSafeOp` 层链、SSM skip、masked mean、canonical 内容位置及左右 pad 条件性不变；A1–A6 覆盖 mask key 零权重、权重和为 1、空有效归一化、不同 `nq/ns` 的 cross-attention 内容安全、空 source 零输出与全 pad mean；S1–S2 证明 pad 位 `a=1,b=0` 时状态保持，而仅将零输入送入 `a=1/2` 递推会改变状态；Q2R-q/Q2L-q 证明左右 pad 的第 j 个有效内容均有 `contentQ=j`。**不证明 CUDA kernel、packing、DDP、训练损失或完整 reader 已满足契约** |
+| `LeanMath/Encoder/PairedHSIC.lean` | [DEV §2.2.14.19](../math/dev.md#sec-2.2.14.19)：\(G=2\) 配对 HSIC 闭式、非负、单侧常数零集与置换反例；不覆盖一般 \(G\)、无偏估计、RBF 正定性、语义配对最优性、参数梯度或收敛 |
 | `LeanMath/Encoder/MaskedJepaLoss.lean` | 原 Architecture M2；现行口径见 [current-contract.md §2.1](../math/current-contract.md#21-编码与-jepa)：区分 `valid`、`target` 与输入 mask；有效位置损失的分子/均值只依赖有效目标位，空集合显式为零，正计数分母为正；`sharedJepaLossMulti` 允许两个模态使用不同位置类型/长度；共享 Z-JEPA 的模态加权分解；任意计数的全窗口 token 加权恒等式，等有效数时 microbatch/rank 等权平均等于全窗口 token 均值，并用 `N=1,100` 的有限反例说明不等有效数时二者一般不同；`maskedElementMean` 覆盖 Flow 等逐元素损失的 `N_valid*d` 分母和空集合零。2026-12-05 新增定理已分别通过 `lake env lean`。仅为有限求和代数，不证明零向量余弦语义、梯度非零、DDP 通信实现、真实 kernel 或训练收益 |
 | `LeanMath/AntiCollapse/SecondOrder/TraceEnergy.lean` | 候选平均能量 hinge \(\max(0,t-1)^2\)：非负、\(t\le1\) 零集、高低区导数；不证明协方差估计、编码器梯度或训练收益。默认关闭 |
 | `LeanMath/AntiCollapse/Spectral/SpectralLogBarrier.lean` | 候选 log-square 谱势：正谱非负/单位谱零点/导数符号与近零导数比较；clamp 内部零导数。不覆盖 eigh 反向、重根、编码器梯度、训练逃逸或语义对齐；GPU 短训未显示稳定收益 |
@@ -105,7 +106,7 @@
 | `LeanMath/Reasoning/Affine.lean` | §3.7.3 PSCO 仿射幺半群：复合律 (31) 的**表示同态**、结合律 + 单位元、线性递推闭式（式 1129 的升幂形式） |
 | `LeanMath/Reasoning/Contractive.lean` | §3.7.1 收缩算子：复合仍是收缩（Banach 根基）、Neumann 级数代数身份 `(1-a)Σaⁱ = 1-aᵏ` |
 | `LeanMath/Reasoning/FixedPoint.lean` | （纯 Lean，无 mathlib）§3.7「结论状态 = 变换链不动点」：轨迹稳定 ⟹ 不动点、读模式退化为恒等、pred 迭代收敛到 0 |
-| `LeanMath/Reasoning/SharedZAlgebra.lean` | [DEV §2.2.16](../math/dev.md#sec-2.2.16) / M3–M6：共享预测器的加权 Fréchet 梯度相加、参数平均不等于函数平均的反例；目标位统一 mask 后确定性编码器输出与这些位置的原标签无关；有限权重组的平方风险条件均值分解、Lipschitz 解码器端点误差界；非恒等 Z 变换落在解码器核内的反例。不覆盖 PyTorch 计算图、随机 dropout、一般测度条件期望、离散 token 边界、训练收敛或 checkpoint 迁移 |
+| `LeanMath/Reasoning/SharedZAlgebra.lean` | [DEV §2.2.16](../math/dev.md#sec-2.2.16) / M3–M6：共享预测器的加权 Fréchet 梯度相加、参数平均不等于函数平均的反例；目标位统一 mask 后确定性编码器输出与这些位置的原标签无关；全位置 mask 输入恒为同一 mask 序列（M4-A/M4-AE）；有限权重组的平方风险条件均值分解、Lipschitz 解码器端点误差界；非恒等 Z 变换落在解码器核内的反例。不覆盖 PyTorch 计算图、随机 dropout、一般测度条件期望、离散 token 边界、训练收敛或 checkpoint 迁移 |
 | `LeanMath/Reasoning/Semigroup.lean` | （纯 Lean，无 mathlib）§3.9 式 (29)–(30) 算子幺半群 + 命题 11 二分：`Ψ=id ⟺ 重建`、`Ψ≠id ⟺ 生成 ⟺ 移动了某点` |
 | `LeanMath/Reasoning/LoopedZReasoner.lean` | §3.10 Looped Z-Reasoner 替代结构：把 Z 内 N 步算子复合折叠为单一权重共享算子迭代到不动点；形式化表达力三层包含、参数计数、反算子塌缩、Neumann 级数极限、收缩约束代价、串行深度 big-O、DEQ 极限 |
 | `LeanMath/Reasoning/DiscreteOperator.lean` | §3.15 离散算子：$Z$ 空间算子是否支持离散变换——消歧三种「离散」（瓶颈 / 模式开关 / 软松弛）；形式化 Kind 1 有限像必非单射（量化=瓶颈，命题 1 算子内推广）、Kind 2 开关复合成 $\Omega$ 子幺半群且胞内单射（无瓶颈）、Kind 3 有限软混合保连续、Lipschitz⇒连续的逆否给硬开关非收缩边界 |

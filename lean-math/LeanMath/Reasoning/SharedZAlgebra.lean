@@ -75,6 +75,23 @@ theorem deterministic_encoder_independent_of_masked_labels {α β : Type*} {n : 
     E (applyMask rawX target maskToken) = E (applyMask rawY target maskToken) := by
   rw [applyMask_independent_of_target_labels rawX rawY target maskToken h]
 
+/-- **M4-A（全有效位置 query）**：当目标集合包含全部位置时，`applyMask`
+恒等于把每个位置写成同一个 mask token，因此与原始标签完全无关。
+这只排除 query 中的干净标签回灌，不证明源表示被使用、配对可辨识或训练收敛。 -/
+theorem applyMask_all_true_eq_const {α : Type*} {n : ℕ}
+    (raw : Fin n → α) (maskToken : α) :
+    applyMask raw (fun _ => true) maskToken = fun _ => maskToken := by
+  funext j
+  simp [applyMask]
+
+/-- **M4-AE**：两个任意原始序列在“全位置 mask”后得到相同的确定性编码器输入。 -/
+theorem allMask_encoder_independent_of_raw_labels {α β : Type*} {n : ℕ}
+    (E : (Fin n → α) → β) (rawX rawY : Fin n → α) (maskToken : α) :
+    E (applyMask rawX (fun _ => true) maskToken)
+      = E (applyMask rawY (fun _ => true) maskToken) := by
+  rw [applyMask_all_true_eq_const rawX maskToken,
+      applyMask_all_true_eq_const rawY maskToken]
+
 /-! ## M5：条件均值风险与解码端点误差 -/
 
 section Risk

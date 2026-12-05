@@ -857,6 +857,8 @@ def main():
                         help="梯度累积步数（>1 等效增大有效 batch；默认见 model/config.py=4，§2.2.14.16.4：让 M̄ B_eff 生效）")
     # 交叉掩码（§3.2 式 18）与 PAC（§3.4 式 21）
     parser.add_argument("--cross-mask", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
+    parser.add_argument("--cross-text-all-mask-query", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="文本→图像跨模态 CE 使用全 mask 文本 query（默认关闭）")
     parser.add_argument("--pac", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="覆盖 PAC 开关（默认开启；传 0 关闭）")
     parser.add_argument("--anchor-modality", choices=["image", "text"], default=None)
@@ -873,6 +875,12 @@ def main():
     parser.add_argument("--token-spectral-weight", type=float, default=None) # 谱势→有效 token Z；默认 0.3 开启
     parser.add_argument("--token-trace-weight", type=float, default=None) # 平均谱能量 >1 的 hinge²；0=关闭
     parser.add_argument("--token-within-weight", type=float, default=None) # 序列内 rank-adaptive 谱势；0=关闭
+    parser.add_argument("--paired-hsic-weight", type=float, default=None,
+                        help="当前 step 配对 masked-mean 的 RBF HSIC；G<min-pairs 为 0（默认 0）")
+    parser.add_argument("--paired-hsic-sigma", type=float, default=None,
+                        help="RBF 带宽平方；0=当前窗口非零距离中位数（默认 0）")
+    parser.add_argument("--paired-hsic-min-pairs", type=int, default=None,
+                        help="HSIC 最少配对序列数，默认 3")
     parser.add_argument("--spectral-smallbatch-mode", choices=["full", "rank_adaptive"],
                         default=None, help="full=完整 C/n-I；rank_adaptive=只约束 r=min(n-1,d) 个可估计方向")
     parser.add_argument("--gram-anchor-weight", type=float, default=None)    # 冻结锚点的逐 token Gram 权重
@@ -1064,10 +1072,14 @@ def main():
         token_spectral_weight=args.token_spectral_weight,
         token_trace_weight=args.token_trace_weight,
         token_within_weight=args.token_within_weight,
+        paired_hsic_weight=args.paired_hsic_weight,
+        paired_hsic_sigma=args.paired_hsic_sigma,
+        paired_hsic_min_pairs=args.paired_hsic_min_pairs,
         spectral_smallbatch_mode=args.spectral_smallbatch_mode,
         gram_anchor_weight=args.gram_anchor_weight,
         gram_max_tokens=args.gram_max_tokens,
         cross_mask=args.cross_mask,
+        cross_text_all_mask_query=args.cross_text_all_mask_query,
         pac_enabled=args.pac,
         anchor_modality=args.anchor_modality,
         psi_enabled=args.psi,

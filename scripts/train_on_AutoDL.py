@@ -741,6 +741,10 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--spectral-smallbatch-mode", getattr(args, "spectral_smallbatch_mode", None)),
         ("--higher-order-target-mode", getattr(args, "higher_order_target_mode", None)),
         ("--higher-order-joint-gate", getattr(args, "higher_order_joint_gate", None)),
+        ("--cross-text-all-mask-query", getattr(args, "cross_text_all_mask_query", None)),
+        ("--paired-hsic-weight", getattr(args, "paired_hsic_weight", None)),
+        ("--paired-hsic-sigma", getattr(args, "paired_hsic_sigma", None)),
+        ("--paired-hsic-min-pairs", getattr(args, "paired_hsic_min_pairs", None)),
     ]:
         if _v is not None:
             argv += [_k, str(_v)]
@@ -893,6 +897,11 @@ def parse_args():
                    help="full=完整谱目标；rank_adaptive=仅可估计子空间")
     p.add_argument("--higher-order-target-mode", choices=["plug_in", "gaussian_plug_in"], default=None)
     p.add_argument("--higher-order-joint-gate", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
+    p.add_argument("--cross-text-all-mask-query", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                   help="文本→图像跨模态 CE 使用全 mask query（实验开关，默认不传）")
+    p.add_argument("--paired-hsic-weight", type=float, default=None)
+    p.add_argument("--paired-hsic-sigma", type=float, default=None)
+    p.add_argument("--paired-hsic-min-pairs", type=int, default=None)
     return p.parse_args()
 
 

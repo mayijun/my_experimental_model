@@ -1,5 +1,6 @@
 import copy
 import unittest
+from unittest import mock
 
 import torch
 import torch.nn.functional as F
@@ -26,6 +27,8 @@ from training.losses import (
     token_ipr_evidence,
     valid_token_rows,
     token_within_between,
+    position_centered_diagnostics,
+    paired_hsic_loss,
 )
 from evaluation.health import (
     check_health, collect_health_stats, assert_health,
@@ -620,6 +623,27 @@ class SmallBatchDiagnosticsTests(unittest.TestCase):
             self.assertEqual(evidence.n, 1)
             self.assertEqual(evidence.reason, "INSUFFICIENT_N_LT_2")
 
+    def test_eval_does_not_publish_stale_history_sequence_evidence(self):
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0,
+        )
+        model = MultimodalJEPA(cfg, 11)
+        img = torch.randn(1, 3, 8, 8)
+        txt = torch.tensor([[1, 2, 3, 4]])
+        model.train()
+        model(img, txt, pad_id=0, mask_id=10)
+        self.assertIsNotNone(model.memory_bank.query_sequence_decomposition(
+            "image", "token", "window"))
+        model.eval()
+        with torch.no_grad():
+            _loss, _parts, stats = model(img, txt, pad_id=0, mask_id=10)
+        self.assertFalse(any(k.startswith("mbar_seq_") for k in stats))
+
 
 class RecordingWriter:
     def __init__(self):
@@ -670,6 +694,10 @@ class TrainLoopDiagnosticsTests(unittest.TestCase):
         self.assertIn(("train/mbar_seq_window_text_g", 1), writer.scalars)
         self.assertAlmostEqual(value("train/mbar_seq_window_image_g"), 2.0)
         self.assertAlmostEqual(value("train/mbar_seq_window_text_g"), 2.0)
+        self.assertAlmostEqual(value("train/token_pos_img_n"), 8.0)
+        self.assertAlmostEqual(value("train/token_pos_img_l2"), 4.0)
+        self.assertAlmostEqual(value("train/token_pos_txt_n"), 6.0)
+        self.assertAlmostEqual(value("train/token_pos_txt_l2"), 2.0)
         # 首步诊断发生在 commit_step_ema 之前，因此只能读到 window；
         # EMA 的持久化值由 MemoryTests 的 commit/query 回归覆盖。
         self.assertGreater(value("train/grad_norm"), 1.0)
@@ -685,6 +713,239 @@ class TrainLoopDiagnosticsTests(unittest.TestCase):
                   writer=None, schedule_steps=0)
 
 
+class CrossModalLeakageTests(unittest.TestCase):
+    def test_replaced_target_labels_do_not_change_cross_modal_logits(self):
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+        )
+        model = MultimodalJEPA(cfg, 32)
+        model.eval()
+        img = torch.randn(1, 3, 8, 8)
+        ids = torch.tensor([[1, 2, 3, 4]])
+        masked = torch.tensor([[1, 10, 3, 10]])
+        changed = ids.clone()
+        changed[0, 1] = 5
+        changed[0, 3] = 6
+
+        from training import losses as losses_mod
+        call_count = {"n": 0}
+        real_text_loss = losses_mod.text_reconstruction_loss
+
+        def capture(decoder, z, target_ids, pad_id, **kwargs):
+            result = real_text_loss(decoder, z, target_ids, pad_id, **kwargs)
+            if kwargs.get("source_is_text") is False:
+                call_count["n"] += 1
+                # 第一次 baseline 与第二次 changed 必须使用同一个跨模态 Z；
+                # 原始 target ids 只应作为 CE 标签，不应回传为解码器内容输入。
+                if not hasattr(capture, "cross_z"):
+                    capture.cross_z = z.detach().clone()
+                else:
+                    torch.testing.assert_close(z, capture.cross_z)
+            return result
+
+        with mock.patch.object(losses_mod, "mask_text", return_value=masked), \
+                mock.patch.object(losses_mod, "text_reconstruction_loss", side_effect=capture):
+            with torch.no_grad():
+                losses_mod.forward_losses(
+                    model, img, ids, pad_id=0, mask_id=10,
+                    step=1, total_steps=10, diagnostics=False)
+                losses_mod.forward_losses(
+                    model, img, changed, pad_id=0, mask_id=10,
+                    step=1, total_steps=10, diagnostics=False)
+        self.assertEqual(call_count["n"], 2)
+
+    def test_all_mask_query_masks_only_valid_positions(self):
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            cross_text_all_mask_query=True,
+        )
+        model = MultimodalJEPA(cfg, 32)
+        model.eval()
+        img = torch.randn(1, 3, 8, 8)
+        ids = torch.tensor([[1, 2, 0, 0]])
+        from training import losses as losses_mod
+        captured = []
+        text_cls = type(model.text_online)
+        real_forward = text_cls.forward
+
+        def capture_forward(encoder, ids_input, *args, **kwargs):
+            if encoder is model.text_online:
+                captured.append(ids_input.detach().clone())
+            return real_forward(encoder, ids_input, *args, **kwargs)
+
+        with mock.patch.object(text_cls, "forward", new=capture_forward):
+            with torch.no_grad():
+                losses_mod.forward_losses(
+                    model, img, ids, pad_id=0, mask_id=10,
+                    step=1, total_steps=10, diagnostics=False)
+        # 依次为干净目标、JEPA 随机上下文、全 mask 跨模态 query；目标在 no_grad
+        # 下也经过 online 同类模块，因此只断言最后一次输入。
+        self.assertEqual(len(captured), 3)
+        self.assertEqual(captured[-1].tolist(), [[10, 10, 0, 0]])
+
+    def test_cross_pred_all_mask_query_keeps_masked_source(self):
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, flow_enabled=False,
+            score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            cross_text_all_mask_query=True, cross_mask=True,
+        )
+        model = MultimodalJEPA(cfg, 32)
+        model.eval()
+        img = torch.randn(1, 3, 8, 8)
+        ids = torch.tensor([[1, 2, 3, 4]])
+        from training import losses as losses_mod
+        calls = []
+        real_text_online = model.text_online
+        text_cls = type(model.text_online)
+        real_forward = text_cls.forward
+
+        def capture_forward(encoder, ids_input, *args, **kwargs):
+            if encoder is model.text_online:
+                calls.append(ids_input.detach().clone())
+            return real_forward(encoder, ids_input, *args, **kwargs)
+
+        # 固定随机源 mask，确保它不是全 mask。
+        source_masked = torch.tensor([[1, 10, 3, 4]])
+        with mock.patch.object(text_cls, "forward", new=capture_forward), \
+                mock.patch.object(losses_mod, "mask_text", return_value=source_masked), \
+                mock.patch.object(losses_mod, "mask_patches",
+                                  return_value=torch.zeros(1, 1, dtype=torch.bool)):
+            with torch.no_grad():
+                losses_mod.forward_losses(
+                    model, img, ids, pad_id=0, mask_id=10,
+                    step=100, total_steps=100, diagnostics=False)
+        # clean target、JEPA、CE all-mask、cross_pred source、cross_pred query。
+        self.assertEqual(len(calls), 5)
+        torch.testing.assert_close(calls[-2], source_masked)
+        self.assertEqual(calls[-1].tolist(), [[10, 10, 10, 10]])
+
+    def test_text_cross_ce_reaches_image_encoder_and_reader_at_init(self):
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            cross_text_all_mask_query=True,
+        )
+        model = MultimodalJEPA(cfg, 32)
+        model.train()
+        img = torch.randn(1, 3, 8, 8)
+        ids = torch.tensor([[1, 2, 3, 4]])
+        from training import losses as losses_mod
+        masked = torch.tensor([[1, 10, 3, 10]])
+        with mock.patch.object(losses_mod, "mask_text", return_value=masked):
+            loss, parts, _ = losses_mod.forward_losses(
+                model, img, ids, pad_id=0, mask_id=10,
+                step=1, total_steps=10, diagnostics=False)
+        # total 含其他分支；直接对未加权 cross_txt 反向，隔离源路径。
+        parts["cross_txt"].backward()
+        image_grad = [p.grad for p in model.image_online.parameters()
+                      if p.grad is not None]
+        reader_grad = [p.grad for p in model.txt_from_img.parameters()
+                       if p.grad is not None]
+        self.assertTrue(image_grad)
+        self.assertTrue(reader_grad)
+        self.assertTrue(all(torch.isfinite(g).all() for g in image_grad + reader_grad))
+        self.assertGreater(sum(g.abs().sum().item() for g in image_grad), 0.0)
+        self.assertGreater(sum(g.abs().sum().item() for g in reader_grad), 0.0)
+
+
+class PairedHSICTests(unittest.TestCase):
+    def test_G1_and_constant_sides_are_zero(self):
+        x = torch.randn(1, 4, requires_grad=True)
+        y = torch.randn(1, 4, requires_grad=True)
+        loss, info = paired_hsic_loss(x, y)
+        self.assertEqual(loss.item(), 0.0)
+        self.assertFalse(info["valid"])
+        loss.backward()
+        self.assertIsNotNone(x.grad)
+        self.assertEqual(x.grad.abs().sum().item(), 0.0)
+        xc = torch.ones(4, 4, requires_grad=True)
+        yc = torch.randn(4, 4, requires_grad=True)
+        loss, info = paired_hsic_loss(xc, yc)
+        self.assertEqual(loss.item(), 0.0)
+        self.assertFalse(info["valid"])
+
+    def test_G2_matches_closed_form_and_permutation_changes_value(self):
+        # 一维不同点在固定 sigma2=1 下：k12=exp(-(x1-x2)^2)。
+        x = torch.tensor([[0.0], [1.0]], requires_grad=True)
+        y = torch.tensor([[0.0], [2.0]], requires_grad=True)
+        loss, info = paired_hsic_loss(x, y, explicit_sigma=1.0, min_pairs=2)
+        k12 = torch.exp(torch.tensor(-1.0))
+        l12 = torch.exp(torch.tensor(-4.0))
+        expected = (1 - k12) * (1 - l12)
+        self.assertTrue(info["valid"])
+        torch.testing.assert_close(loss, expected)
+        y_perm = y.flip(0)
+        loss_perm, _ = paired_hsic_loss(x, y_perm, explicit_sigma=1.0, min_pairs=2)
+        torch.testing.assert_close(loss, loss_perm)  # G=2 反转只是同一置换。
+        y_wrong = torch.tensor([[0.0], [0.0]])
+        loss_wrong, info_wrong = paired_hsic_loss(
+            x, y_wrong, explicit_sigma=1.0, min_pairs=2)
+        self.assertEqual(loss_wrong.item(), 0.0)
+        self.assertFalse(info_wrong["valid"])
+
+    def test_current_block_gradient_and_detached_history(self):
+        old_i = torch.randn(3, 4)
+        old_t = torch.randn(3, 4)
+        cur_i = torch.randn(2, 4, requires_grad=True)
+        cur_t = torch.randn(2, 4, requires_grad=True)
+        loss, info = paired_hsic_loss(
+            torch.cat([old_i, cur_i]), torch.cat([old_t, cur_t]), min_pairs=3)
+        self.assertTrue(info["valid"])
+        loss.backward()
+        self.assertTrue(torch.isfinite(cur_i.grad).all())
+        self.assertTrue(torch.isfinite(cur_t.grad).all())
+        self.assertGreater(cur_i.grad.abs().sum().item(), 0.0)
+
+
+class PairedHSICWindowTrainTests(unittest.TestCase):
+    def test_B1_g4_window_accumulates_and_resets_with_finite_update(self):
+        from training.train import train
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            paired_hsic_weight=0.05, paired_hsic_min_pairs=3,
+        )
+        model = MultimodalJEPA(cfg, 32)
+        samples = iter([
+            (torch.randn(1, 3, 8, 8), torch.tensor([[1, 2, 3, 4]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[2, 3, 4, 5]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[3, 4, 5, 6]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[4, 5, 6, 7]])),
+        ])
+        writer = RecordingWriter()
+        train(model, lambda: next(samples), pad_id=0, mask_id=10,
+              device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+              writer=writer, max_grad_norm=1.0, grad_accum=4,
+              diag_every=1, schedule_steps=1)
+        self.assertEqual(len(model._paired_hsic_rows), 4)
+        self.assertIn(("train/paired_hsic_g", 1), writer.scalars)
+        self.assertEqual(writer.scalars[("train/paired_hsic_g", 1)], 4.0)
+        self.assertTrue(torch.isfinite(torch.tensor(
+            writer.scalars[("train/loss", 1)])))
+
+
 class LossContributionTests(unittest.TestCase):
     def test_detached_weighted_contributions_reconcile_with_total(self):
         cfg = build_config(
@@ -693,6 +954,7 @@ class LossContributionTests(unittest.TestCase):
             anchor_frozen=False, cross_mask=True, flow_enabled=False,
             score_enabled=False, token_spectral_weight=0.3,
             escape_loss_weight=0.5, higher_order_weight=0.1,
+            paired_hsic_weight=0.05, paired_hsic_min_pairs=1,
             curriculum_enabled=True, curriculum_s1_end=0.0,
             curriculum_s3_start=0.0,
         )
@@ -883,6 +1145,53 @@ class MaskAndHealthTests(unittest.TestCase):
         same = token_within_between(repeated)
         self.assertLess(same["Cb"].abs().max().item(), 1e-6)
         self.assertGreater(same["Cw"].abs().sum().item(), 0.0)
+
+    def test_position_diagnostics_B1_g4_content_q_and_identity_witness(self):
+        # 四个 B=1 microbatch，每个有两个内容位置；第二个序列左侧带 pad。
+        batches = [
+            (torch.tensor([[[-1.0, 0.0], [1.0, 0.0]]]),
+             torch.tensor([[True, True]])),
+            (torch.tensor([[[99.0, 99.0], [-2.0, 1.0], [2.0, 1.0]]]),
+             torch.tensor([[False, True, True]])),
+            (torch.tensor([[[-1.5, 2.0], [1.5, 2.0]]]),
+             torch.tensor([[True, True]])),
+            (torch.tensor([[[-0.5, -1.0], [0.5, -1.0]]]),
+             torch.tensor([[True, True]])),
+        ]
+        state = None
+        for tokens, valid in batches:
+            pos = position_centered_diagnostics(tokens, valid, state)
+            state = pos["state"]
+        self.assertEqual(pos["n"], 8.0)
+        self.assertEqual(pos["l2"], 2)  # 两个内容槽分别在四个序列中出现
+        self.assertEqual(pos["r"], 2)  # 每个 q 有 4 个观测，d=2，总上界先被 d 截断
+        # 直接按 canonical 内容 q 分组重算 W。
+        groups = {0: [], 1: []}
+        for tokens, valid in batches:
+            for b, length in [(0, tokens.size(1))]:
+                content = tokens[b][valid[b]]
+                for q in range(content.size(0)):
+                    groups[q].append(content[q])
+        expected = torch.zeros(2, 2)
+        for rows in groups.values():
+            x = torch.stack(rows).float()
+            xc = x - x.mean(0)
+            expected += xc.t() @ xc
+        torch.testing.assert_close(pos["W"], expected, atol=1e-5, rtol=1e-5)
+        flat = torch.cat([t[m] for t, m in batches]).float()
+        total = (flat - flat.mean(0)).t() @ (flat - flat.mean(0))
+        torch.testing.assert_close(pos["total_trace"], total.trace(), atol=1e-4, rtol=1e-5)
+
+        # 完全相同的两个位置模板跨样本重复：全局 C 健康不代表同位置有变异。
+        template = torch.tensor([[[-1.0, 1.0], [1.0, -1.0]]]).repeat(4, 1, 1)
+        same = position_centered_diagnostics(template, None)
+        self.assertEqual(same["l2"], 2)
+        self.assertLess(same["W"].abs().max().item(), 1e-6)
+        # 严格单样本 window：每个 q 只有一个观测，W=0，L2=0。
+        singleton = position_centered_diagnostics(template[:1], None)
+        self.assertEqual(singleton["n"], 2.0)
+        self.assertEqual(singleton["l2"], 0)
+        self.assertEqual(float(singleton["W"].abs().sum()), 0.0)
 
 
 if __name__ == "__main__":

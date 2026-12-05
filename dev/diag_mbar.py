@@ -56,6 +56,8 @@ def main(argv=None):
 
     groups = {}
     for full in mb:
+        if full.startswith("__bank__::"):
+            continue
         mod, sp, field = full.split("::", 2)
         groups.setdefault((mod, sp), {})[field] = mb[full]
 

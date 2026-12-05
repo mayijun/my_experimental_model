@@ -13,7 +13,7 @@ from model.flow import (
     flow_loss,
     score_anchor_loss,
 )
-from model.encoder import masked_token_mean
+from model.encoder import content_position_ids, masked_token_mean
 from model.cumulative_memory import (
     var_from_moments,
     cov_from_moments,
@@ -507,6 +507,138 @@ def token_within_between(tokens, valid_mask=None, eps=1e-8):
             "means": means, "global_mean": global_mean}
 
 
+def position_centered_diagnostics(tokens, valid, state=None):
+    """按内容序号 q 跨样本累积的位置内离差（只读、rank-local、step window）。
+
+    对每个 q 维护 n_q、均值 μ_q 和未缩放 Gram W_q。新块先与历史 detach 状态
+    做 Chan 合并，再计算聚合 ``W=Σ_q W_q``。返回总有效 token 数 N、至少两个
+    观测的位置数 L2、W 以及逐位置均值能量等诊断量。
+
+    这不是 M̄ checkpoint 状态，不参与损失或 DDP 归并；调用方每步重置 state。
+    严格 B=1,g=1 时所有 n_q=1、W=0，必须由调用方标为证据不足而非健康。
+    """
+    if tokens.ndim != 3:
+        raise ValueError(f"tokens 必须为 [B,L,d]，得到 {tuple(tokens.shape)}")
+    b, length, d = tokens.shape
+    if valid is None:
+        valid = torch.ones(b, length, dtype=torch.bool, device=tokens.device)
+    valid = valid.to(device=tokens.device, dtype=torch.bool)
+    q = content_position_ids(valid)
+    xf = tokens.detach().float()
+    if state is None:
+        state = {}
+    n_old = state.get("n")
+    mu_old = state.get("mu")
+    W_old = state.get("W")
+    if n_old is None:
+        n_old = torch.zeros(length, device=tokens.device, dtype=torch.float32)
+        mu_old = torch.zeros(length, d, device=tokens.device, dtype=torch.float32)
+        W_old = torch.zeros(d, d, device=tokens.device, dtype=torch.float32)
+        sum_sq_old = xf.new_zeros(())
+    else:
+        sum_sq_old = state["sum_sq"]
+
+    # 先在当前 microbatch 内按 q 精确聚合；q 是内容序号，不是物理下标。
+    n_new = torch.zeros(length, device=tokens.device, dtype=torch.float32)
+    n_new.scatter_add_(0, q.reshape(-1), valid.reshape(-1).to(torch.float32))
+    mask_f = valid.unsqueeze(-1).to(xf.dtype)
+    sums = torch.zeros(length, d, device=tokens.device, dtype=torch.float32)
+    sums.index_add_(0, q.reshape(-1), (xf * mask_f).reshape(-1, d))
+    mu_new = sums / n_new.clamp_min(1.0).unsqueeze(-1)
+    centered = (xf - mu_new[q]) * mask_f
+    W_new = centered.reshape(-1, d).t() @ centered.reshape(-1, d)
+
+    # 不同 microbatch 的物理长度可能不同；缺失的内容槽按零计数补齐。
+    common_len = max(int(n_old.numel()), length)
+    if n_old.numel() < common_len:
+        pad = common_len - n_old.numel()
+        n_old = F.pad(n_old, (0, pad))
+        mu_old = F.pad(mu_old, (0, 0, 0, pad))
+    if n_new.numel() < common_len:
+        pad = common_len - n_new.numel()
+        n_new = F.pad(n_new, (0, pad))
+        mu_new = F.pad(mu_new, (0, 0, 0, pad))
+
+    n_total = n_old + n_new
+    denom = n_total.clamp_min(1.0)
+    mu_total = (n_old.unsqueeze(-1) * mu_old
+                + n_new.unsqueeze(-1) * mu_new) / denom.unsqueeze(-1)
+    delta = mu_old - mu_new
+    cross = torch.einsum("q,qi,qj->ij", n_old * n_new / denom, delta, delta)
+    W_total = W_old + W_new + cross
+    sum_sq_total = sum_sq_old + (xf * mask_f).square().sum()
+    state.update(n=n_total, mu=mu_total, W=W_total, sum_sq=sum_sq_total)
+    # 同一 rank-local 样本集的总离差迹：tr(C_total)=Σ‖z‖²−N‖μ_global‖²。
+    # 不能直接用可能已跨 rank 合并的 M̄ C 作分母。
+    n_value = n_total.sum()
+    mu_global = (n_total.unsqueeze(-1) * mu_total).sum(dim=0) / n_value.clamp_min(1.0)
+    total_trace = sum_sq_total - n_value * mu_global.square().sum()
+
+    active = n_total >= 2
+    n_positions = int(active.sum().item())
+    d = int(W_total.size(0))
+    r_q = min(d, int(torch.clamp(
+        n_total - 1.0, min=0.0, max=float(d)).sum().item()))
+    n = float(n_value.item())
+    return {
+        "n": n,
+        "l2": n_positions,
+        "r": r_q,
+        "W": W_total,
+        "total_trace": total_trace,
+        "state": state,
+        "active_n": n_total[active],
+        "mu": mu_total[active],
+    }
+
+
+def _rbf_median_bandwidth(x, explicit_sigma=0.0):
+    """detach 的非零两两距离中位数；无可用距离时返回 1。"""
+    if explicit_sigma and explicit_sigma > 0:
+        return float(explicit_sigma)
+    with torch.no_grad():
+        dist = torch.cdist(x.detach().float(), x.detach().float()).square()
+        off = ~torch.eye(x.size(0), dtype=torch.bool, device=x.device)
+        values = dist[off & (dist > 1e-12)]
+        sigma2 = values.median() if values.numel() else x.new_tensor(1.0)
+        return float(sigma2.clamp_min(1e-6))
+
+
+def paired_hsic_loss(rows_i, rows_t, explicit_sigma=0.0, min_pairs=3):
+    """配对样本的经验 HSIC（有偏 V-statistic，非无偏估计）。
+
+    rows_i/rows_t: [G,d]，第 g 行必须来自同一 paired sample 的集合均值。
+    返回 ``(loss, info)``。G<min_pairs、空配对或任一侧核矩阵近似常数时，
+    loss 为连接输入的精确零并标记 valid=False。历史行由调用方 detach。
+    """
+    if rows_i.ndim != 2 or rows_t.ndim != 2 or rows_i.shape != rows_t.shape:
+        raise ValueError("paired HSIC 需要同形 [G,d] 的两个张量")
+    G, d = rows_i.shape
+    zero = rows_i.sum() * 0.0
+    info = {"g": int(G), "valid": False, "sigma2_i": None, "sigma2_t": None}
+    if G < max(2, int(min_pairs)):
+        return zero, info
+    # 先在 fp32 计算距离和带宽，再把核带回原 dtype 以保留当前块梯度。
+    xi, xt = rows_i.float(), rows_t.float()
+    si = _rbf_median_bandwidth(xi, explicit_sigma)
+    st = _rbf_median_bandwidth(xt, explicit_sigma)
+    Ki = torch.cdist(xi, xi).square().mul(-1.0 / si).exp()
+    Kt = torch.cdist(xt, xt).square().mul(-1.0 / st).exp()
+    H = torch.eye(G, device=rows_i.device, dtype=torch.float32) - 1.0 / G
+    Kc = H @ Ki @ H
+    Lc = H @ Kt @ H
+    # 有偏 V-statistic：tr(Kc Lc)/(G-1)^2；不是无偏 HSIC。
+    loss = (Kc * Lc).sum() / ((G - 1) ** 2)
+    with torch.no_grad():
+        # 两侧都常数时 Kc/Lc≈0，HSIC=0；单侧常数同样为零，故不能单独反塌缩。
+        valid = bool((Kc.abs().sum() > 1e-8) and (Lc.abs().sum() > 1e-8)
+                     and torch.isfinite(loss))
+    info.update(valid=valid, sigma2_i=si, sigma2_t=st)
+    if not valid:
+        return zero, info
+    return loss.to(rows_i.dtype), info
+
+
 def covariance_rank_evidence(n, C):
     """有效谱几何 + 可估计秩；零迹/非有限输入为 INVALID。"""
     from evaluation.evidence import Evidence
@@ -643,9 +775,15 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     recon_img_cross = F.mse_loss(img_cross, img)
     # 文本：以文本位置为 q，读取图像 token；CE 仅监督原 token 确实被 mask 替换、
     # 且仍是非 pad 目标的位置，避免直接复制干净答案造成泄漏。
-    txt_cross_z = model.txt_from_img(
-        txt_ctx, img_tokens, q_valid=valid_t, source_valid=valid_i)
     replaced_txt = valid_t & (txt != txt_masked)
+    txt_cross_ctx = txt_ctx
+    if getattr(cfg, "cross_text_all_mask_query", False):
+        # 仅替换有效内容位置；pad 保持 pad。query 不再含可见文本答案，
+        # 但位置、mask token 与图像源仍可进入 reader。该分支额外编码一次。
+        all_txt_mask = valid_t.to(dtype=txt.dtype) * mask_id
+        txt_cross_ctx, _ = model.text_online(all_txt_mask, pad_id=pad_id)
+    txt_cross_z = model.txt_from_img(
+        txt_cross_ctx, img_tokens, q_valid=valid_t, source_valid=valid_i)
     recon_txt_cross, _, _ = text_reconstruction_loss(
         model.text_decoder, txt_cross_z, txt, pad_id,
         source_is_text=False, loss_valid=replaced_txt,
@@ -687,6 +825,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     token_spectral = torch.zeros((), device=device)
     token_trace = torch.zeros((), device=device)
     token_within_spectral = torch.zeros((), device=device)
+    paired_hsic = torch.zeros((), device=device)  # 实际加入 total 的 -HSIC
+    hsic_info = {"g": 0, "valid": False}
     escape_loss = torch.zeros((), device=device)
     align_higher = torch.zeros((), device=device)
     stats = {}
@@ -748,6 +888,39 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             return loss
         token_within_spectral = escale(_within_term(seq_i), _within_term(seq_t))
 
+    _hsic_w = float(getattr(cfg, "paired_hsic_weight", 0.0) or 0.0)
+    if _hsic_w > 0.0 and model.training:
+        # 每个 paired sequence 只贡献一个 masked mean；历史 microbatch detach，
+        # 当前块保留梯度。全 pad 行不进入，也不通过零向量伪造配对样本。
+        pi = masked_token_mean(img_tokens, valid_i)
+        pt = masked_token_mean(txt_tokens, valid_t)
+        paired = valid_i.any(dim=1) & valid_t.any(dim=1)
+        current = torch.stack([pi[paired], pt[paired]], dim=1)  # [g,2,d]
+        history = getattr(model, "_paired_hsic_rows", None) or []
+        if history:
+            old = torch.cat(history, dim=0).detach()
+            all_rows = torch.cat([old, current], dim=0) if current.numel() else old
+        else:
+            all_rows = current
+        if current.numel():
+            # 仅保存 detach 的当前块；window 复位由 train.py 每步执行。
+            model._paired_hsic_rows = history + [current.detach()]
+        if all_rows.size(0):
+            hsic_input_i = all_rows[:, 0]
+            hsic_input_t = all_rows[:, 1]
+            hsic_value, hsic_info = paired_hsic_loss(
+                hsic_input_i, hsic_input_t,
+                explicit_sigma=float(getattr(cfg, "paired_hsic_sigma", 0.0)),
+                min_pairs=int(getattr(cfg, "paired_hsic_min_pairs", 3)))
+            # HSIC 越大表示配对依赖越强；总损失最小化 -HSIC。
+            paired_hsic = -hsic_value
+            if full_diagnostics:
+                stats["paired_hsic_value"] = hsic_value.detach()
+                stats["paired_hsic_g"] = hsic_info["g"]
+                stats["paired_hsic_valid"] = int(hsic_info["valid"])
+                stats["paired_hsic_sigma2_i"] = hsic_info["sigma2_i"]
+                stats["paired_hsic_sigma2_t"] = hsic_info["sigma2_t"]
+
     if _esc_w > 0.0:
         tau = float(getattr(cfg, "escape_loss_tau", 1.0) or 1.0)
         _esc_i = var_from_moments(n_tok_i, C_tok_i, tau=tau) * (n_tok_i >= 2.0)
@@ -793,12 +966,20 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             step, total_steps, cfg.cross_mask_ratio_start, cfg.cross_mask_ratio_end)
         cm_img_mask = mask_patches(batch, cfg.n_patches, cm_ratio, device)
         cm_txt_masked = mask_text(txt, mask_id, cm_ratio, device, pad_id=pad_id)
-        cm_img_ctx, cm_valid_i = model.image_online(img, mask=cm_img_mask)
-        cm_txt_ctx, cm_valid_t = model.text_online(cm_txt_masked, pad_id=pad_id)
+        cm_src_i, cm_valid_i = model.image_online(img, mask=cm_img_mask)
+        cm_src_t, cm_valid_t = model.text_online(cm_txt_masked, pad_id=pad_id)
+        cm_q_i, cm_q_t = cm_src_i, cm_src_t
+        if getattr(cfg, "cross_text_all_mask_query", False):
+            # query 与 source 必须分开：只把目标侧 query 全 mask，源上下文
+            # 仍保留上面的随机掩码；否则会意外同时移除两侧源信息。
+            cm_q_i, _ = model.image_online(
+                img, mask=torch.ones_like(cm_img_mask, dtype=torch.bool))
+            cm_all_txt = valid_t.to(dtype=txt.dtype) * mask_id
+            cm_q_t, _ = model.text_online(cm_all_txt, pad_id=pad_id)
         cm_read_i = model.txt_from_img(
-            cm_img_ctx, cm_txt_ctx, q_valid=cm_valid_i, source_valid=cm_valid_t)
+            cm_q_i, cm_src_t, q_valid=cm_valid_i, source_valid=cm_valid_t)
         cm_read_t = model.img_from_txt(
-            cm_txt_ctx, cm_img_ctx, q_valid=cm_valid_t, source_valid=cm_valid_i)
+            cm_q_t, cm_src_i, q_valid=cm_valid_t, source_valid=cm_valid_i)
         cross_pred_i = cosine_loss(model.predictor(cm_read_i), img_tgt, valid=cm_valid_i)
         cross_pred_t = cosine_loss(model.predictor(cm_read_t), txt_tgt, valid=cm_valid_t)
 
@@ -898,6 +1079,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_spectral": _token_spec_effective_w * token_spectral,
         "token_trace": _trace_w * token_trace,
         "token_within": _within_w * token_within_spectral,
+        "paired_hsic": _hsic_w * paired_hsic,
         "escape_loss": _esc_w * escape_loss,
         "align_higher": _higher_w * align_higher,
         "ssm_spec": _ssm_spec_w * ssm_spec,
@@ -931,6 +1113,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["ssm_spec"]
         + base["gram_anchor"]
         + base["cross_pred"]
+        + base["paired_hsic"]  # rank-local 配对统计，不乘 DDP world size
         + base["psi_readout"] * gates["psi_read"]
         + base["psi_stop"] * gates["psi_read"]
         + world * gates["psi_reg"] * (
@@ -952,6 +1135,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_spectral": token_spectral,
         "token_trace": token_trace,
         "token_within": token_within_spectral,
+        "paired_hsic": paired_hsic,  # -HSIC；paired_hsic_value 是原始正值
         "escape_loss": escape_loss, "align_higher": align_higher,
         "ssm_spec": ssm_spec,
         "gram_anchor": gram_i + gram_t,
@@ -1011,6 +1195,31 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         stats["txt_len_min"] = valid_t.sum(dim=1).min()
         stats["txt_len_max"] = valid_t.sum(dim=1).max()
         with torch.no_grad():
+            # 位置条件诊断在同一 optimizer step 的 microbatch 间做 Chan 合并；
+            # 它不是 M̄/EMA checkpoint 状态，也不做 DDP 全局化。
+            old_pos_i = getattr(model, "_pos_diag_i", None) if model.training else None
+            old_pos_t = getattr(model, "_pos_diag_t", None) if model.training else None
+            pos_i = position_centered_diagnostics(img_tokens, valid_i, old_pos_i)
+            pos_t = position_centered_diagnostics(txt_tokens, valid_t, old_pos_t)
+            if model.training:
+                model._pos_diag_i, model._pos_diag_t = pos_i["state"], pos_t["state"]
+            for mod, pos in (("img", pos_i), ("txt", pos_t)):
+                prefix = f"token_pos_{mod}"
+                stats[f"{prefix}_n"] = pos["n"]
+                stats[f"{prefix}_l2"] = pos["l2"]
+                stats[f"{prefix}_rank_r"] = pos["r"]
+                top1, pr = covariance_rank_diagnostics(
+                    pos["W"].new_tensor(pos["n"]), pos["W"])
+                if pos["l2"] > 0 and math.isfinite(float(top1)) and math.isfinite(float(pr)):
+                    # 总体 token 加权口径 W/N；与全局 C/N 的差包含位置均值项。
+                    stats[f"{prefix}_pr_over_d"] = Evidence.valid(pr, n=int(pos["n"]))
+                    stats[f"{prefix}_top1_energy"] = Evidence.valid(top1, n=int(pos["n"]))
+                    stats[f"{prefix}_within_trace_frac"] = (
+                        pos["W"].diagonal().sum() / pos["total_trace"].clamp_min(1e-12))
+                else:
+                    stats[f"{prefix}_pr_over_d"] = Evidence.unavailable(
+                        "NO_POSITION_WITH_N_GE_2_OR_ZERO_WITHIN_GRAM",
+                        n=int(pos["n"]))
             # 跨模态诊断使用各自有效 token 的 masked mean，仅用于观测，不形成训练 pooled 头。
             zi = F.normalize(masked_token_mean(img_tokens.detach(), valid_i), dim=-1)
             zt = F.normalize(masked_token_mean(txt_tokens.detach(), valid_t), dim=-1)
@@ -1070,7 +1279,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                             "INSUFFICIENT_SEQUENCES_G_LT_2", n=decomp["g"])
             # 跨 microbatch/DDP 的 window 与跨 step EMA 是不同统计口径：
             # window 为精确并集；EMA 的 N/G 为分数计数，只作历史混合诊断。
-            if hasattr(model, "memory_bank"):
+            # eval 的 observe 走 training=False，不读不写历史；因此这里也不能
+            # 把上一训练步遗留的 window/EMA 当成当前 eval batch 的序列证据。
+            if model.training and hasattr(model, "memory_bank"):
                 for scale in ("window", "ema_fast", "ema_slow"):
                     for mod in ("image", "text"):
                         decomp = model.memory_bank.query_sequence_decomposition(
@@ -1089,25 +1300,40 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                         stats[f"{prefix}_g"] = g_value
                         stats[f"{prefix}_mean_len"] = n_value / max(g_value, 1.0)
                         if n_value >= 2:
+                            count = int(n_value) if scale == "window" else None
                             rank_w = covariance_rank_evidence(decomp["n"], decomp["W"])
                             stats[f"{prefix}_within_pr_over_d"] = rank_w["pr_over_d"]
                             stats[f"{prefix}_within_top1_energy"] = rank_w["top1"]
+                            if scale != "window":
+                                # EMA 的 N 是分数有效计数，不能截断成真实样本数。
+                                stats[f"{prefix}_within_pr_over_d"] = Evidence.valid(
+                                    rank_w["pr_over_d"].value, n=count)
+                                stats[f"{prefix}_within_top1_energy"] = Evidence.valid(
+                                    rank_w["top1"].value, n=count)
                             stats[f"{prefix}_within_trace_frac"] = (
                                 decomp["W"].diagonal().sum()
                                 / decomp["C"].diagonal().sum().clamp_min(1e-12))
                         else:
                             stats[f"{prefix}_within_pr_over_d"] = Evidence.unavailable(
-                                "INSUFFICIENT_N_LT_2", n=int(n_value))
+                                "INSUFFICIENT_N_LT_2",
+                                n=int(n_value) if scale == "window" else None)
                         if g_value >= 2.0:
+                            count = int(g_value) if scale == "window" else None
                             rank_b = covariance_rank_evidence(decomp["g"], decomp["B"])
                             stats[f"{prefix}_between_pr_over_d"] = rank_b["pr_over_d"]
                             stats[f"{prefix}_between_top1_energy"] = rank_b["top1"]
+                            if scale != "window":
+                                stats[f"{prefix}_between_pr_over_d"] = Evidence.valid(
+                                    rank_b["pr_over_d"].value, n=count)
+                                stats[f"{prefix}_between_top1_energy"] = Evidence.valid(
+                                    rank_b["top1"].value, n=count)
                             stats[f"{prefix}_between_trace_frac"] = (
                                 decomp["B"].diagonal().sum()
                                 / decomp["C"].diagonal().sum().clamp_min(1e-12))
                         else:
                             stats[f"{prefix}_between_pr_over_d"] = Evidence.unavailable(
-                                "INSUFFICIENT_SEQUENCES_G_LT_2", n=int(g_value))
+                                "INSUFFICIENT_SEQUENCES_G_LT_2",
+                                n=int(g_value) if scale == "window" else None)
 
     # M̄ 的 slow 方差赤字与 fast−slow 漂移只在其消费者启用时记录：Adapt-M5 读取
     # adapt_gate_space，M̄ Δ 课程门控读取 token；完整逐空间状态可用 dev/diag_mbar.py
@@ -1133,7 +1359,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         gate_factor = {
             "jepa": 1.0, "recon": 1.0, "cross": 1.0,
             "token_spectral": world, "token_trace": world,
-            "token_within": world,
+            "token_within": world, "paired_hsic": 1.0,
             "escape_loss": world, "align_higher": world,
             "ssm_spec": 1.0, "gram_anchor": 1.0, "cross_pred": 1.0,
             "psi_readout": gates["psi_read"], "psi_stop": gates["psi_read"],

@@ -1545,9 +1545,9 @@ Lean `mbar_constant_current_block_mean_path_has_nonzero_deriv` 给出标量反�
 
 
 <a id="sec-2.2.14.18"></a>
-#### 2.2.14.18 位置条件 token M̄ 与层级下放：可合并性、秩边界和成本（候选推导，未实施）
+#### 2.2.14.18 位置条件 token M̄ 与层级下放：可合并性、秩边界和成本（聚合位置诊断已实施；持久化/损失与层级探针仍 DEV）
 
-> **状态（2026-12-04）**：本节研究“M̄ 继续下放”的两个方向：按位置中心化 token 统计，以及在中间 backbone 层设置探针。P1–P3 的等样本数分解、V1–V5 的变 \(n_l\) 合并/零计数/token 加权/位置等权、V6 的 DDP 多 rank 组间项均已 Lean 通过；**训练收益、数值实现、梯度行为和真实 pad/DDP 接入尚未验证**。不是当前实现，也不替代 §2.2.15 对时间/条件联合分布盲区的结论。
+> **状态（2026-12-05）**：P1–P3 的等样本数分解、V1–V5 的变 \(n_l\) 合并/零计数/token 加权/位置等权、V6 的 DDP 多 rank 组间项均已 Lean 通过。**按内容序号 \(q\) 的聚合 \(W_q=\sum_lW_l\) 已作为只读、rank-local、当前 optimizer-step window 诊断接入**：`position_centered_diagnostics` 对当前 microbatch `detach`，跨 microbatch 做 Chan 合并，训练步开始由 `_reset_ac_buffer` 清空，不进入 M̄ EMA/calib/checkpoint、不做 DDP 全局归并、不参与损失。日志前缀为 `token_pos_{img,txt}_*`；\(L_2>0\) 且 \(W_q\) 非零迹才输出谱几何，严格 \(B=1,g=1\) 时 \(L_2=0,W_q=0\)，证据 INVALID。它使用 token 加权的 \(W_q/N\)，不是位置等权 \(L_2^{-1}\sum_{l:n_l\ge2}W_l/n_l\)，也不保存逐位置 \(W_l\)。中间 backbone 层探针、持久化、DDP 全局位置统计和任何位置谱损失仍未实施；训练收益、真实 GPU 开销和梯度行为（若未来作为损失）尚未验证。本节不替代 §2.2.15 对时间/条件联合分布盲区的结论。
 
 **1. 全局 token 协方差会把位置均值差算作多样性。** 设一个 window 有 \(b\) 个样本、\(L\) 个位置、维度 \(d\)，先假设每个位置在所有样本中都有效。定义
 
@@ -1636,9 +1636,11 @@ Lean `withinPositionGram_batch_one_zero` 证明了 \(b=1\) 的情形。此时它
 一般地，若每个位置有 \(n_l\ge1\) 个跨样本观测（\(n_l=0\) 的位置不进入），单个 \(W_l\) 的秩至多 \(\min(d,n_l-1)\)，求和后
 
 \[
-\operatorname{rank}W\le\sum_l\min(d,n_l-1)
+\operatorname{rank}W\le r_q:=\min\!\left(d,\sum_l\min(d,\max(n_l-1,0))\right)
 \le L\bigl(\max_l n_l-1\bigr).
 \]
+
+当前诊断把该上界记录为 `token_pos_*_rank_r`；它只是可估计方向数的上界，不表示这些方向均非零，也不是 PR/d 的归一化自由度。
 
 全局展平 Gram 的秩上界是 \(\min(d,bL-1)\)，不能在 \(d\) 较小时只写成 \(bL-1\)。只有在 \(d\) 不先成为瓶颈、各位置等样本数 \(n_l=b\) 时，才可比较 \(L(b-1)\) 与 \(bL-1\)：\(b=2\) 时位置内上界约为全局的一半，\(b=1\) 时直接归零。若 \(d\) 已先限制两者，则实际秩差需逐张量测量，不能由该计数推断。位置中心化还会主动舍弃位置均值方向。
 
@@ -1779,6 +1781,14 @@ S_{\mathrm{seq}}=\frac1G\sum_g\frac{C_g}{n_g}.
 **5. 成本与三档缩放。** 该结构不增加可训练参数。持久状态若只加入 window，每个模态增加一个 fp32 \(d\times d\) 矩阵；若 fast/slow/calib 也各存一份，则每份额外消耗 \(4d^2\) 字节（\(d=1024/2048/4096\) 时约为 4/16/64 MiB），还未计 DDP gather 与 autograd 临时量。当前块需要按序列 mask 求均值并做一次同量级 token Gram，计算仍为 \(O(Nd^2)\)，可由 mask 归约、matmul 和 bf16/fp32 累加实现；不应为每条序列保存完整 \(d\times d\) 矩阵。tiny/small 可验证代数与梯度，中/大档必须按真实 \(d\)、模态数、EMA 槽和通信量重新核算，不能把 tiny 的开销直接外推。
 
 **6. 跨模态配对互协方差：必须保留“哪一对”的关系。** 对同一批配对样本 \(i=1,\dots,N\)，设图像向量 \(u_i\in\mathbb R^{d_u}\)、文本向量 \(v_i\in\mathbb R^{d_v}\)，定义
+
+> **2026-12-05 新增：配对集合 HSIC 实验分支（默认关闭；核心 \(G=2\) 已 Lean 验证）。** 为避免直接令矩形 \(C_{UV}=I\) 或恢复 pooled InfoNCE，当前实现把每条 paired sequence 的有效 token masked mean 作为一个集合摘要 \(u_g,v_g\)，在**当前 optimizer step 的 rank-local window** 内计算 RBF 核 \(K,L\) 和有偏 V-statistic
+> \[
+> \widehat{\mathrm{HSIC}}_G=\frac{\operatorname{tr}(K_cL_c)}{(G-1)^2},\qquad K_c=HKH,\ L_c=HLH,\quad H=I-\frac1G\mathbf1\mathbf1^\top .
+> \]
+> 训练 total 加入 \(-w\widehat{\mathrm{HSIC}}_G\)，即最大化依赖；日志 `paired_hsic` 是该负损失，`paired_hsic_value` 是原始非负统计。历史 microbatch detach，仅当前块带梯度；每 step 清空，不进入 checkpoint/EMA，也不做 DDP 配对拼接或 world-size 缩放。\(G<\text{min\_pairs}\)（默认 3，且至少 2）、空配对或任一侧 \(K_c/L_c\) 近似零时返回精确零并标记 invalid。带宽默认取合并窗口非零平方距离中位数（detach），也可用 `paired_hsic_sigma` 固定。
+>
+> Lean `PairedHSIC.hsic2_eq_trace` 证明 \(G=2\)、对角核均为 1 时的闭式 \(\widehat{\mathrm{HSIC}}_2=(1-k_{12})(1-\ell_{12})\)；`hsic2_nonneg`、`hsic2_zero_if_left/right_eq_one`、`hsic2_pos_of_both_lt_one` 覆盖非负与单侧常数零集；`permuted_can_have_larger_hsic` 只给出反例，**不证明正确配对的 HSIC 必然大于错误配对**。未形式化一般 \(G\) 的矩阵迹恒等式、RBF 正定性、无偏性、特征核完备性、中位数带宽动力学、当前编码器参数梯度或收敛。有限窗口 HSIC 可由共同均值/位置模板或退化表示增大，不是语义对齐、检索准确率或单独反塌缩的证明；必须与现有谱势/escape 等同用。集合 masked mean 是明确的实验性统计瓶颈，不表示恢复 pooled 训练主干。GPU 成本为每 step \(O(G^2d)\) 与两个 \(G\times G\) 矩阵，不是 \(O(L^2d)\) 的 token 注意力；DDP 全局配对、跨 step 队列和无偏估计仍未实现。
 
 \[
 \mu_u=\frac1N\sum_i u_i,\quad \mu_v=\frac1N\sum_i v_i,
@@ -2655,9 +2665,11 @@ H=\operatorname{CrossAttn}(Q,K=W_KZ_s,V=W_VZ_s;v^Z),
 t_j\notin\operatorname{Dep}(q_j),\qquad j\in Y,
 \]
 
-且不存在 \(E_T(T)\to Z_T^{\mathrm{clean}}\to q_j\) 或解码器其他输入的干净全文旁路。允许的依赖包括图像 \(Z_I\)、已替换为 mask 的目标位置、其他可见文本、位置和当前生成状态。
+且不存在 \(E_T(T)\to Z_T^{\mathrm{clean}}\to q_j\) 或解码器其他输入的干净全文旁路。允许的依赖包括图像 \(Z_I\)、已替换为 mask 的目标位置、其他可见文本、位置和当前生成状态。若启用 `cross_text_all_mask_query=True`，则所有有效文本位置在**跨模态 CE query 与 cross_pred 目标 query 编码前**统一替换为 `mask_id`（图像 query 同理全 mask），pad 保持不变；这会去除本模态可见位置的答案捷径，但不改变 CE 只在原随机替换位置计算的目标集合，也不改变 JEPA 自身的随机上下文。cross_pred 的**源上下文**仍保留随机掩码，query/source 不可共用同一个全 mask 张量。该模式额外执行目标编码，默认关闭。100 步实验见 [报告](../experiments/2026-12-05_cross-text-allmask/README.md)：CE-only 无明显收益；CE+cross_pred 组的图像位置内谱与 zero-attention 条件贡献改善，但换图差异和序列间 trace 仍很弱，不能声称样本级对齐成立。
 
-一个更强的运行时不变量是：若两个 batch 只改变标签 \(t_j\)，而 mask 后的模型输入、图像和其他上下文完全相同，则条件分支在 \(j\) 处的 logits 不变。随机损坏方案只应在原 token 确实被替换的位置计算这种条件 CE；未替换位置不能冒充无泄漏目标。该性质主要通过计算图审计与扰动测试验证，不需要把完整 PyTorch 图形式化为 Lean 定理。
+**全 mask 的有限结论与非结论。** 令 \(Y=\mathcal L\) 为全部有效位置，`applyMask` 与确定性编码器满足 `applyMask_all_true_eq_const`、`allMask_encoder_independent_of_raw_labels`（`SharedZAlgebra.lean`）：任意原始文本在全位置 mask 后给出相同输入，故 query 不回灌原始标签。此结论**不**蕴含 \(\partial\mathcal L/\partial Z_I\ne0\)、源注意力权重非零、不同图像产生不同 reader 输出、跨模态配对可辨识或 CE 下降；这些需要单独的梯度、扰动与实验证据。特别地，当 attention/`out`/MLP/编码器 Jacobian 或相关参数路径近零时，即使源 \(Z_I\) 不同，条件输出仍可能几乎不变。全 mask 也不会把短文本的语言先验或解码器先验自动变成图像证据。小 batch 方面，该分支不引入跨样本统计，\(B=1,g=1\) 仍可前向/反向；其代价是一次额外文本编码与激活，不能宣称 GPU 开销可忽略。
+
+一个更强的运行时不变量是：若两个 batch 只改变标签 \(t_j\)，而 mask 后的模型输入、图像和其他上下文完全相同，则条件分支在 \(j\) 处的 logits 不变。随机损坏方案只应在原 token 确实被替换的位置计算这种条件 CE；未替换位置不能冒充无泄漏目标。当前实现已按 `valid_t & (txt != txt_masked)` 选择条件 CE 位置，并有文本稀疏 CE、reader source pad/空集合回归，以及固定 mask 下被替换标签扰动不改变跨模态解码器输入 \(Z\) 的 CPU 测试。另有临时 checkpoint 的 16 对源扰动：换图与仅移除 source attention 对 fp32 条件 CE 的平均影响约为 \(-3.6\times10^{-4}\) 与 \(-1.2\times10^{-3}\) nats/token，reader 输出差异很小；这只是该短训点的负面经验证据，不是普遍定理。后续全 mask 对照结果见上段与实验报告，仍不足以证明样本级对齐。标签扰动测试不覆盖所有可能的干净答案旁路，不能把损失掩码审查称为完整无泄漏证明。该性质主要通过计算图审计与扰动测试验证，不需要把完整 PyTorch 图形式化为 Lean 定理。
 
 **3. 条件 Flow 的目标与条件映射。** 沿用直线概率路径：
 

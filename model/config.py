@@ -44,6 +44,18 @@ class MJEPAConfig:
     jepa_weight: float = 1.0
     recon_weight: float = 1.0
     cross_weight: float = 0.5   # 硬对齐（双向重建）权重。
+    # 跨模态读取的目标 query 语义：False=沿用本模态随机掩码上下文；
+    # True=目标侧所有有效位置替换为 mask，去除可见本模态答案捷径。
+    # 当前作用于文本→图像 CE；cross_mask=True 时也作用于双向 cross_pred。
+    # 这不是源依赖性或对齐收敛保证；额外目标编码前向，默认关闭作对照。
+    cross_text_all_mask_query: bool = False
+    # 配对集合 HSIC：在当前 optimizer window 的 paired masked-mean 上估计
+    # 跨模态统计依赖；总损失为 -w*HSIC（最大化依赖）。G<min_pairs 或任一侧
+    # 无变异时为 0；不是单独反塌缩或语义证明。
+    # 默认 0；sigma>0 固定带宽平方，sigma=0 使用合并窗口距离中位数（detach）。
+    paired_hsic_weight: float = 0.0
+    paired_hsic_sigma: float = 0.0
+    paired_hsic_min_pairs: int = 3
     # —— 二阶反塌缩统一为谱势（math.md §2.2.10.7，2026-12-03 架构精简）——
     # 原 token 空间 var/cov、align 空间 gauss/cov、align_ema_var、token_rank 均为谱势族可等价替代项
     # （零集 {C=I} 被谱势覆盖，Lean spectralPenalty_zero_iff_gauss_cov_zero /

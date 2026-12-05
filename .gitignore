@@ -111,3 +111,6 @@ lean-math/.lake/
 
 #======AI 相关 ======
 .archify/
+
+#======实验相关 ======
+experiments/*

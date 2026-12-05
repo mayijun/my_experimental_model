@@ -198,15 +198,23 @@ class MultimodalJEPA(nn.Module):
         # IPR 只读诊断的 detach 有效 token 行；不参与损失，也不跨 optimizer step 保留。
         self._ac_buf_tok_i: list = []
         self._ac_buf_tok_t: list = []
+        # 按内容位置 q 的只读诊断窗口：rank-local、不参与损失、不入 checkpoint。
+        self._pos_diag_i = None
+        self._pos_diag_t = None
+        # 配对 HSIC 的当前 optimizer window：历史块 detach，当前块带梯度。
+        self._paired_hsic_rows = []
 
     def _reset_ac_buffer(self):
-        """清空本 optimizer step 的 M̄ window 与 IPR 诊断 token 缓冲。
+        """清空本 optimizer step 的 M̄ window 与只读诊断缓冲。
 
-        token 缓冲只在完整诊断步追加；ema / calib 尺度跨 step 持久，不在此重置。
+        token/位置缓冲只在完整诊断步更新；ema / calib 尺度跨 step 持久，不在此重置。
         """
         self.memory_bank.reset_window()
         self._ac_buf_tok_i = []
         self._ac_buf_tok_t = []
+        self._pos_diag_i = None
+        self._pos_diag_t = None
+        self._paired_hsic_rows = []
 
     def forward(self, img, txt, pad_id=None, mask_id=None, step=None, total_steps=None,
                 mode="pretrain", drift=None, mbar_delta=None, diagnostics=True,
