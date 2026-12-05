@@ -36,6 +36,8 @@ def main(argv=None):
     p.add_argument("--samples", type=int, default=16)
     p.add_argument("--all-mask-query", action="store_true",
                    help="诊断时把所有有效文本位置替换为 mask")
+    p.add_argument("--all-valid-targets", action="store_true",
+                   help="CE 评估全部有效文本位置，而非固定奇数内容位置")
     p.add_argument("--seed", type=int, default=123)
     p.add_argument("--output", required=True)
     args = p.parse_args(argv)
@@ -64,7 +66,8 @@ def main(argv=None):
             valid_t = ids != pad_id
             q = content_position_ids(valid_t)
             # 固定选择奇数内容槽，且至少 4 个有效 token；不随机变化。
-            replaced = valid_t & ((q[0] % 2 == 1)) & (valid_t.sum() >= 4)
+            replaced = (valid_t if args.all_valid_targets
+                        else valid_t & ((q[0] % 2 == 1)) & (valid_t.sum() >= 4))
             if int(replaced.sum()) == 0:
                 skipped += 1
                 continue
@@ -115,7 +118,8 @@ def main(argv=None):
     summary = {
         "ckpt": args.ckpt, "samples_requested": args.samples,
         "samples_used": len(records), "skipped_no_replaced_tokens": skipped,
-        "all_mask_query": bool(args.all_mask_query), "seed": args.seed,
+        "all_mask_query": bool(args.all_mask_query),
+        "all_valid_targets": bool(args.all_valid_targets), "seed": args.seed,
         "mean_n_ce": mean("n_ce"),
         "mean_own_ce": mean("own"), "mean_other_ce": mean("other"),
         "mean_zero_attention_ce": mean("zero_attention"),

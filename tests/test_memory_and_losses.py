@@ -772,7 +772,8 @@ class CrossModalLeakageTests(unittest.TestCase):
         model = MultimodalJEPA(cfg, 32)
         model.eval()
         img = torch.randn(1, 3, 8, 8)
-        ids = torch.tensor([[1, 2, 0, 0]])
+        # 非零 pad_id 复刻 LLaDA；全 mask 不得把 pad 写成 0。
+        ids = torch.tensor([[1, 2, 7, 7]])
         from training import losses as losses_mod
         captured = []
         text_cls = type(model.text_online)
@@ -786,12 +787,12 @@ class CrossModalLeakageTests(unittest.TestCase):
         with mock.patch.object(text_cls, "forward", new=capture_forward):
             with torch.no_grad():
                 losses_mod.forward_losses(
-                    model, img, ids, pad_id=0, mask_id=10,
+                    model, img, ids, pad_id=7, mask_id=10,
                     step=1, total_steps=10, diagnostics=False)
         # 依次为干净目标、JEPA 随机上下文、全 mask 跨模态 query；目标在 no_grad
         # 下也经过 online 同类模块，因此只断言最后一次输入。
         self.assertEqual(len(captured), 3)
-        self.assertEqual(captured[-1].tolist(), [[10, 10, 0, 0]])
+        self.assertEqual(captured[-1].tolist(), [[10, 10, 7, 7]])
 
     def test_cross_pred_all_mask_query_keeps_masked_source(self):
         cfg = build_config(
@@ -806,7 +807,7 @@ class CrossModalLeakageTests(unittest.TestCase):
         model = MultimodalJEPA(cfg, 32)
         model.eval()
         img = torch.randn(1, 3, 8, 8)
-        ids = torch.tensor([[1, 2, 3, 4]])
+        ids = torch.tensor([[1, 2, 3, 7]])
         from training import losses as losses_mod
         calls = []
         real_text_online = model.text_online
@@ -819,19 +820,19 @@ class CrossModalLeakageTests(unittest.TestCase):
             return real_forward(encoder, ids_input, *args, **kwargs)
 
         # 固定随机源 mask，确保它不是全 mask。
-        source_masked = torch.tensor([[1, 10, 3, 4]])
+        source_masked = torch.tensor([[1, 10, 3, 7]])
         with mock.patch.object(text_cls, "forward", new=capture_forward), \
                 mock.patch.object(losses_mod, "mask_text", return_value=source_masked), \
                 mock.patch.object(losses_mod, "mask_patches",
                                   return_value=torch.zeros(1, 1, dtype=torch.bool)):
             with torch.no_grad():
                 losses_mod.forward_losses(
-                    model, img, ids, pad_id=0, mask_id=10,
+                    model, img, ids, pad_id=7, mask_id=10,
                     step=100, total_steps=100, diagnostics=False)
         # clean target、JEPA、CE all-mask、cross_pred source、cross_pred query。
         self.assertEqual(len(calls), 5)
         torch.testing.assert_close(calls[-2], source_masked)
-        self.assertEqual(calls[-1].tolist(), [[10, 10, 10, 10]])
+        self.assertEqual(calls[-1].tolist(), [[10, 10, 10, 7]])
 
     def test_text_cross_ce_reaches_image_encoder_and_reader_at_init(self):
         cfg = build_config(
@@ -895,7 +896,7 @@ class DenseCrossModalCETests(unittest.TestCase):
         model = MultimodalJEPA(cfg, 32)
         model.eval()
         img = torch.randn(1, 3, 8, 8)
-        ids = torch.tensor([[1, 2, 0, 0]])
+        ids = torch.tensor([[1, 2, 7, 7]])
         changed = ids.clone()
         changed[0, 0] = 5  # 未被随机 mask 替换的位置也进入 dense CE。
         from training import losses as losses_mod
@@ -912,15 +913,15 @@ class DenseCrossModalCETests(unittest.TestCase):
                 })
             return result
 
-        masked = torch.tensor([[1, 10, 0, 0]])
+        masked = torch.tensor([[1, 10, 7, 7]])
         with mock.patch.object(losses_mod, "mask_text", return_value=masked), \
                 mock.patch.object(losses_mod, "text_reconstruction_loss", side_effect=capture):
             with torch.no_grad():
                 losses_mod.forward_losses(
-                    model, img, ids, pad_id=0, mask_id=10,
+                    model, img, ids, pad_id=7, mask_id=10,
                     step=1, total_steps=10, diagnostics=False)
                 losses_mod.forward_losses(
-                    model, img, changed, pad_id=0, mask_id=10,
+                    model, img, changed, pad_id=7, mask_id=10,
                     step=1, total_steps=10, diagnostics=False)
         self.assertEqual(len(captured), 2)
         for item, expected_ids in zip(captured, (ids, changed)):
@@ -968,7 +969,8 @@ class DenseCEWindowTrainTests(unittest.TestCase):
               writer=writer, max_grad_norm=1.0, grad_accum=4,
               diag_every=1, schedule_steps=1)
         self.assertEqual(writer.scalars[("train/cross_txt_dense_ce", 1)], 1.0)
-        self.assertEqual(writer.scalars[("train/cross_txt_ce_tokens", 1)], 4.0)
+        self.assertEqual(
+            writer.scalars[("train/cross_txt_ce_tokens_last_microbatch", 1)], 4.0)
         self.assertLess(abs(writer.scalars[("train/loss_recon_residual", 1)]), 2e-5)
         self.assertTrue(torch.isfinite(torch.tensor(writer.scalars[("train/loss", 1)])))
 

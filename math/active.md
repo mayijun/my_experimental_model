@@ -1412,7 +1412,7 @@ L_{\mathrm{gauss}}=\frac1d\|\Sigma-I\|_F^2\ge 1-\frac rd.
 L_r\ge\left(\frac Tr-1\right)^2\ge0.
 \tag{FS5}
 \]
-若恰有 \(r\) 个非零特征值且都为 1，则 \(L_r=0\)；反之 \(L_r=0\) 的必要条件为 \(T=S=r\)。它不要求未观测的 \(d-r\) 个零方向等于 1，也不证明这些方向包含有用信息或已经安全。实现使用 Frobenius 恒等式，无需 eigvalsh；但“矩阵秩≤r ⇒ 可由至多 r 个特征值位置支撑”以及完整 PSD 等号条件尚未在 Lean 中连接到矩阵接口。`spectral_smallbatch_mode="rank_adaptive"` 默认关闭；零迹或 \(r=0\) 时不把零损失称为健康，而返回 `valid=False`。
+若恰有 \(r\) 个非零特征值且都为 1，则 \(L_r=0\)；反之 \(L_r=0\) 的必要条件为 \(T=S=r\)。它不要求未观测的 \(d-r\) 个零方向等于 1，也不证明这些方向包含有用信息或已经安全。实现使用 Frobenius 恒等式，无需 eigvalsh；显式特征值支撑上的完整零集已由 [§2.2.14.26 R26.1](dev.md#sec-2.2.14.26) 的 `rankAdaptive_eq_zero_iff_ones_on` 补证，但“矩阵秩≤r ⇒ 可由至多 r 个特征值位置支撑”以及完整 PSD 矩阵接口的转换尚未在 Lean 中连接。`spectral_smallbatch_mode="rank_adaptive"` 默认关闭；零迹或 \(r=0\) 时不把零损失称为健康，而返回 `valid=False`。
 
 **4. 高阶状态完整度。** Pébay 合并的 M4 项含 \(4\delta(n_bM3_h-n_hM3_b)/N\)，所以未知 M3 不能补零，未知 M4 也不能由 \((n,\mu,C)\) 反推。当前记忆格式为 v3，继续保存每槽 `higher_valid`，并为 token 槽增加可选 W/G 序列证据。非空 calib 必须显式提供同一批样本的 M3/M4；v1 及更早格式、缺版本/标志、非空槽缺 M3/M4 或 resume 缺少 `memory_bank` 仍严格拒绝；v2 总矩可迁移，但缺失 W/G 标为未知。完整恢复规则以 [现行契约](current-contract.md) 和源码为准。只恢复模型权重的评估/诊断入口不受训练续训限制；若确认要丢弃统计，应显式处理后作为新运行。空槽的 \(M3=M4=0\) 是已知精确值；内部无效槽只能返回 `higher_valid=0` 的占位零，不是合法的恢复路径。
 

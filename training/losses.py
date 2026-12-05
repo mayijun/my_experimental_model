@@ -820,7 +820,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     if getattr(cfg, "cross_text_all_mask_query", False):
         # 仅替换有效内容位置；pad 保持 pad。query 不再含可见文本答案，
         # 但位置、mask token 与图像源仍可进入 reader。该分支额外编码一次。
-        all_txt_mask = valid_t.to(dtype=txt.dtype) * mask_id
+        # 必须保留原 pad id：不能用 valid*mask_id，否则非零 pad_id（LLaDA）
+        # 会被写成 0 并被 text_online 重新判为有效内容。
+        all_txt_mask = txt.masked_fill(valid_t, mask_id)
         txt_cross_ctx, _ = model.text_online(all_txt_mask, pad_id=pad_id)
     txt_cross_z = model.txt_from_img(
         txt_cross_ctx, img_tokens, q_valid=valid_t, source_valid=valid_i)
@@ -885,7 +887,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     align_higher = torch.zeros((), device=device)
     stats = {}
     if full_diagnostics:
-        stats["cross_txt_ce_tokens"] = int(cross_ce_valid.sum().detach().cpu())
+        stats["cross_txt_ce_tokens_last_microbatch"] = int(
+            cross_ce_valid.sum().detach().cpu())
         stats["cross_txt_dense_ce"] = int(_dense_cross_ce)
     _esc_w = float(getattr(cfg, "escape_loss_weight", 0.0) or 0.0)
     _higher_w = float(getattr(cfg, "higher_order_weight", 0.0) or 0.0)
@@ -1031,7 +1034,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             # 仍保留上面的随机掩码；否则会意外同时移除两侧源信息。
             cm_q_i, _ = model.image_online(
                 img, mask=torch.ones_like(cm_img_mask, dtype=torch.bool))
-            cm_all_txt = valid_t.to(dtype=txt.dtype) * mask_id
+            cm_all_txt = txt.masked_fill(valid_t, mask_id)
             cm_q_t, _ = model.text_online(cm_all_txt, pad_id=pad_id)
         cm_read_i = model.txt_from_img(
             cm_q_i, cm_src_t, q_valid=cm_valid_i, source_valid=cm_valid_t)

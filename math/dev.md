@@ -2515,9 +2515,171 @@ w_{k,t+1}=\operatorname{clip}(w_{k,t}+\Delta_{k,t},w_{k,\min},w_{k,\max}),
 1. \(G=2\)、每条序列有 \(L\) 个 token，序列内全部恒定，取值分别为 \(-1,+1\)。则 \(N=2L,W=0,B=C=2L\)，故 \(C/N=1\) 而 \(W=0\)。这是“全局/组间有变化、序列内无变化”的代数 witness。
 2. 两条序列均值都为 0，但每条内部有 \(\pm1\) 变化。则 \(B=0,W=C=N\)，故 \(C/N=1\) 而 \(B=0\)。这是“组内有变化、序列均值无分离”的 witness。
 
-它们只证明 \(C\) 不能区分这些结构，不证明所有序列都应具有相同均值、各向同性谱或最大组间分离。Lean 已覆盖：(i) 不相交完整序列的 \(W/B/C\) 合并；(ii) 单序列秩界与非零 \(qI\) 的 \(d\le n_g-1\) 必要条件；(iii) (M25.15)–(M25.18) 的双线性方向导数、组合损失链式法则、组内—组均值方向交叉和为零及常数点零导数；(iv) 自由度求和及归一化加权恒等式。**仍待证**：跨序列矩阵秩求和、between 的 \(G-1\) 秩界、完整坐标梯度的矩阵/向量整理，以及不同归一化下全部目标相容条件的形式化。(M25.7)–(M25.12) 若需要概率论严格形式化，应另按实际独立性假设处理，不能冒充现有 Lean 已覆盖。响应部分可先对二次目标精确验证 \(r=g^\top u+\tfrac12u^\top Hu\)，一般光滑目标只保留 (M25.22) 的局部解析边界；该响应命题本轮也未写入 Lean。
+它们只证明 \(C\) 不能区分这些结构，不证明所有序列都应具有相同均值、各向同性谱或最大组间分离。Lean 已覆盖：(i) 不相交完整序列的 \(W/B/C\) 合并；(ii) 单序列秩界与非零 \(qI\) 的 \(d\le n_g-1\) 必要条件；(iii) (M25.15)–(M25.18) 的双线性方向导数、组合损失链式法则、组内—组均值方向交叉和为零及常数点零导数；(iv) 自由度求和及归一化加权恒等式。跨序列矩阵秩求和、between 的 \(G-1\) 秩界及 \(V=V_2\) 已由 [§2.2.14.26](#sec-2.2.14.26) 的 `RankDeficiencyMemory.lean` 补证；完整坐标梯度的矩阵/向量整理，以及不同归一化下全部目标相容条件仍待形式化。(M25.7)–(M25.12) 若需要概率论严格形式化，应另按实际独立性假设处理，不能冒充现有 Lean 已覆盖。响应部分可先对二次目标精确验证 \(r=g^\top u+\tfrac12u^\top Hu\)，一般光滑目标只保留 (M25.22) 的局部解析边界；该响应命题本轮也未写入 Lean。
 
 推荐顺序是：**先只读保存 \(W,B,V,G,G_2,N\) 和当前块/历史块分离的证据，同时记录更新响应；确认失败确实位于哪个分量后，再选择一个有界的 \(W\) 或 \(B\) 辅助目标。** 若新项只是 \(C\) 的线性函数，或在目标失败状态下 \(A_Wx_c\)、\(A_By_g\) 与现有梯度相比没有可测的有效增益，就不增加记忆/损失。验收必须覆盖 \(B=1,g=1\)、\(B=1,g=4\)、\(B=2/4\)、变长 pad、DDP、resume、分布突变和 held-out 语义指标；不能只以 \(W/B\) 上升或总 loss 下降判定成功。三档实现应复用同一矩阵算子和配置，不新增可学习参数：当前块计算 \(W\) 与 \(C\) 同为 \(O(Nd^2)\)，每次摘要合并为 \(O(d^2)\)，基础状态为 \(O(d^2)\)，逐序列均值的临时状态为 \(O(Gd)\)。以 \(d=768\) 为例，单个 fp32 \(W\) 矩阵约 \(2.25\) MiB；若再保存 \(V\) 或多份 EMA，应按实际槽数另计。更新响应账本的主要成本是周期性固定探针的 `no_grad` 前向，而不是 \(d\times d\) 状态。CPU tiny 走相同数学，GPU 保持 fp32 累加、一次 matmul 和可选 SDPA/编译路径，不引入 \(N\times N\) 核矩阵或逐序列串行循环作为默认路径。
+
+
+<a id="sec-2.2.14.26"></a>
+#### 2.2.14.26 秩亏目标、序列等权摘要与新记忆命题包（DEV，未实施）
+
+> **状态（2026-12-05）**：本节承接上一轮“先做优先级 1/2，再为 RFF 均值和方向原型各建独立命题包”的数学审查，不改变当前模型、损失、配置、checkpoint 或训练入口。优先级 1/2 的最小代数由 [`RankDeficiencyMemory.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/RankDeficiencyMemory.lean) 覆盖；三个新文件均已通过 `lake env lean` 单文件编译和全量 `lake build LeanMath`。RFF 与方向原型分别由独立文件覆盖。证明只处理有限样本实数代数、合并和条件性一阶方向，不证明训练收敛、语义恢复、真实 GPU 效率或收益。当前运行事实仍以 [现行契约](current-contract.md) 与源码为准。
+
+**1. 优先级 1：秩自适应的完整零集与支持量。** 沿用 [§2.2.14.21](#sec-2.2.14.21) 的 \(\Sigma=C/n\)、\(T=\operatorname{tr}\Sigma\)、\(S=\|\Sigma\|_F^2\) 和
+\[
+L_r=\frac{S-2T+r}{r},\qquad r=\min(n-1,d),\quad r>0.
+\]
+此前已知 \(L_r\ge(T/r-1)^2\ge0\)，且 \(L_r=0\) 推出 \(T=S=r\)。在显式特征值支撑 \(s\) 上，若 `SupportedOn λ s` 且 \(|s|\le r\)，现在可进一步得到
+\[
+\boxed{L_r=0\iff |s|=r\ \land\ \forall i\in s,\ \lambda_i=1.}
+\tag{R26.1}
+\]
+证明不要求额外假设 \(\lambda_i\ge0\)：由 \(T=S=r\) 得 \(\sum_{i\in s}(\lambda_i-1)^2=|s|-r\)，左侧非负且 \(|s|\le r\)，故 \(|s|=r\) 且各项为零。对应 Lean：`rankAdaptive_eq_zero_iff_ones_on`。
+
+这里的 \(s\) 是**显式给出的至多 \(r\) 个可能非零特征值位置**。从“矩阵秩 \(\le r\)”经谱定理得到这样的 \(s\)，以及对称矩阵 Frobenius 范数与 \(\sum_i\lambda_i^2\) 的完整接口，仍未在本命题包中连接。因此不得把 R26.1 直接表述成“任意 PSD 矩阵的全部零集已 Lean 证明”。\(r=0\)、\(n<2\)、空集合、零迹和非有限输入仍必须是 INVALID/SKIP，而不是“零损失即健康”。
+
+\(r\) 只能由预先声明的样本支持量和 \(d\) 决定，不能随实测有效秩下调；后者会使目标跟随塌缩。对精确 window/calib 并集，\(n\) 是实际观测计数。EMA 槽的分数 \(n_\alpha\) 不满足这一前提，见第 4 小节。
+
+**2. 优先级 2A：跨序列 \(W\) 的秩求和。** 使用 [§2.2.14.25](#sec-2.2.14.25) 的完整序列组 \(g\)、\(n_g>0\)、\(N=\sum_gn_g\)，有
+\[
+\boxed{\operatorname{rank}W
+\le\min\left(d,\sum_g\min(d,n_g-1)\right)
+\le\min\left(d,\sum_g(n_g-1)\right)
+=\min(d,N-G).}
+\tag{R26.2}
+\]
+第一步是矩阵和的秩不超过各矩阵秩之和，第二步复用每条序列的 Gram 秩界。对应 Lean：`groupGram_eq_positionGram`、`withinFullMatrix_eq_pooledGram`、`within_rank_le_sum_min`、`within_rank_le_min_dim_N_sub_G`。这里允许不同序列的像空间重叠；不等式不声称这些方向互不相同，也不声称实测秩达到上界。
+
+**3. 优先级 2B：变长 \(B\) 的 \(G-1\) 秩界与 \(V=V_2\)。** 对序列均值 \(\mu_g\)、全局 token 加权均值 \(\mu\) 和
+\[
+B=\sum_gn_g(\mu_g-\mu)(\mu_g-\mu)^\top,
+\]
+有
+\[
+\boxed{\operatorname{rank}B\le\min(d,G-1).}
+\tag{R26.3}
+\]
+证明把 \(B\) 的像纳入中心化组均值的张成空间，再利用 \(\sum_gn_g(\mu_g-\mu)=0\) 删去一个非空组，故至多需要 \(G-1\) 个生成元。对应 Lean：`between_mulVec_in_meanSpan`、`between_mulVec_mem_centeredMeanSpan`、`centeredMeanSpan_eq_erase`、`between_rank_le_pred_G`、`between_rank_le_min_dim_pred_G`。前提是 \(G>0\) 且每组 \(n_g>0\)；\(G=1\) 时 \(B=0\)，空序列不进入 \(G\)。该界不要求等长序列。
+
+若要序列等权的组内摘要，定义
+\[
+V=\sum_g\frac{C_g}{n_g},\qquad
+V_2=\sum_{g:n_g\ge2}\frac{C_g}{n_g}.
+\]
+因为 \(n_g=1\Rightarrow C_g=0\)，所以
+\[
+\boxed{V=V_2.}
+\tag{R26.4}
+\]
+因此不需要保存两份矩阵；真正需要分别保存的是全部非空序列数 \(G\) 与 \(n_g\ge2\) 的序列数 \(G_2\)。序列等权平均分别是 \(V/G\) 或 \(V_2/G_2\)，二者分母不同。对应 Lean：`seqWeighted_eq_seqWeighted2`、`groupGram_zero_of_le_one`。完整序列不跨块时，\(V\) 与 \(W\) 一样对序列集合可加：`seqWeighted_union`。仅凭 \(W,N,G\) 仍不能恢复 \(V\)；若未来采用该口径，必须新增 \(d\times d\) 状态及相应完整度，不能在旧 checkpoint 上把缺失 \(V\) 补零。
+
+R26.2–R26.4 仍是统计结构与支持量命题，不证明“所有序列均值应当各向同性”，也不改变 [§2.2.14.25](#sec-2.2.14.25) 已给出的当前块梯度公式和常数点零梯度边界。当前持久化 \(W/G\) 仍主要是只读诊断；\(V/V_2\)、新损失和控制器均未实施。
+
+**4. EMA 不能套用有限并集的 \(n-1\) 秩界。** 一个抽象凸混合 witness 取
+\[
+C_A=\operatorname{diag}(2,0),\quad C_B=\operatorname{diag}(0,2),\quad
+C_\alpha=\tfrac12C_A+\tfrac12C_B=I_2,
+\]
+同时令 \(n_\alpha=5/2\)。则
+\[
+\operatorname{rank}C_\alpha=2>n_\alpha-1=\tfrac32.
+\tag{R26.5}
+\]
+对应 Lean：`ema_fractional_count_rank_counterexample`。这不是当前 `_ema_merge` 的完整 Chan 公式，只否定“把分数 \(n_\alpha\) 当成真实样本数后直接使用 R26.2/R26.3”的一般推理。EMA 的 \(W_\alpha,G_\alpha,B_\alpha\) 仍是指数混合摘要；若以后用于损失，必须另证其归一化、秩/支持量、陈旧表示混合和 resume 语义。
+
+**5. 小 batch、成本与下一道门禁。** 严格 \(B=1,g=1\) 且只有一条序列时，\(G=1,B=0\)，\(W=C\)；若该序列再完全恒定，则 \(W=0\)。\(V\) 不增加新的样本间信息。\(B=1,g>1\) 或 DDP 可增加完整序列组，但当前块梯度仍受当前残差与 Jacobian 限制。基础 \(W/V\) 各为 \(O(d^2)\)，逐序列均值临时状态为 \(O(Gd)\)，当前块计算可沿用一次 mask 聚合与 \(O(Nd^2)\) matmul；多 EMA 槽、DDP gather 和 autograd 临时量必须另计。
+
+若继续向实现推进，顺序应是：先只增加 \(G_2\) 与必要的 \(V\) 只读统计，核对直接并集恒等、空/singleton、变长 pad、跨 microbatch/DDP 和旧 checkpoint 未知状态；再决定是否使用序列等权目标。任何新训练项仍需单独推导目标尺度、零集和当前块梯度，并验证 \(B=1,g=1/g=4\)、DDP、resume 与 held-out 语义指标。本节不授权直接开启新损失。
+
+**6. 独立命题包索引。**
+
+- RFF 均值：见本节第 7 小节与 `RFFMeanMemory.lean`；它处理非中心有限特征均值的合并和单样本方向导数，不声称恢复完整分布。
+- 方向原型记忆：见本节第 8 小节与 `DirectionPrototypeMemory.lean`；它处理固定历史键直接进入表示梯度的代数，不声称满秩参数更新或陈旧目标安全。
+
+**7. RFF 均值命题包。** 固定连续特征映射 \(\phi:\mathbb R^d\to\mathbb R^m\)，保存非中心特征均值，而不是完整联合矩：
+\[
+\bar\phi(X)=\frac1n\sum_{i=1}^n\phi(x_i),\qquad n>0.
+\tag{R26.6}
+\]
+同一固定映射下，两个不相交块的精确合并为
+\[
+n=n_A+n_B,\qquad
+\bar\phi=\frac{n_A\bar\phi_A+n_B\bar\phi_B}{n}.
+\tag{R26.7}
+\]
+它不需要 Pébay 高阶交叉项，因为保存的是非中心一阶特征均值。历史块 detach、当前块带梯度时，梯度局部性仍来自“合并均值只含历史常数与当前特征均值”。
+
+若目标为固定 \(\phi_*\)，损失取
+\[
+\mathcal L_\phi=\|\bar\phi-\phi_*\|_2^2,
+\]
+固定 \(n\)、仅扰动一个当前输入 \(x_i(t)=x_i+tv\)，则
+\[
+\left.\frac{d\mathcal L_\phi}{dt}\right|_{t=0}
+=\frac2n\sum_{j=1}^m(\bar\phi_j-\phi_{*,j})\,
+D\phi_j(x_i)[v].
+\tag{R26.8}
+\]
+特别地，\(n=1\) 时无需任何跨样本中心化：
+\[
+\nabla_x\mathcal L_\phi
+=2J_\phi(x)^\top(\phi(x)-\phi_*).
+\tag{R26.9}
+\]
+所以 \(\phi(x)\ne\phi_*\) 只是损失非零；表示梯度非零还要求 \(J_\phi(x)^\top(\phi(x)-\phi_*)\ne0\)。这与协方差在当前 \(x_i=\mu\) 时的零因子不同，但仍不推出编码器参数梯度非零。
+
+对标准随机余弦特征
+\[
+\phi_j(x)=\sqrt{\frac2m}\cos(w_j^\top x+b_j),
+\]
+固定 \(w_j,b_j\)，在 \(X\sim\mathcal N(0,I_d)\) 下有
+\[
+\mathbb E\cos(w_j^\top X+b_j)
+=e^{-\|w_j\|^2/2}\cos b_j,
+\qquad
+\phi_{*,j}=\sqrt{\frac2m}e^{-\|w_j\|^2/2}\cos b_j.
+\tag{R26.10}
+\]
+因此有限特征的目标一般不是零；只有对随机相位或特征分布另取平均时，才能说某些期望为零。\(w_j,b_j\)、核带宽、特征版本和 \(\phi_*\) 必须固定并随 checkpoint 保存，否则历史均值不能与当前特征直接合并。
+
+**零集边界。** \(\mathcal L_\phi=0\) 只表示有限特征均值等于 \(\phi_*\)，不表示真实分布等于高斯，也不表示协方差满秩。一个最简单的有限反例是 \(d=m=1,\phi(x)=\cos(wx)\)、\(b=0,w\ne0\)：两个不同的常数分布 \(\delta_0\) 与 \(\delta_{2\pi/w}\) 都有 \(\phi=1\)，因而特征均值和损失完全相同。即使使用多个随机频率，也只能声称近似指定核均值，不能把有限 \(\phi\) 的零点当成完整分布健康证书。
+
+**成本与恢复。** 状态为 \(O(m)\)，特征计算为每个当前 token 一次 \(O(md)\) 投影及逐元素余弦，无需 \(N\times N\) Gram 或 \(d^3/d^4\) 联合矩。多模态/空间是否共享特征映射需明确；不同空间的 \(\bar\phi\) 不能直接合并。EMA 后的 \(\bar\phi_\alpha\) 是指数混合向量，不再是有限样本均值，不能沿用 R26.7 的精确样本并集解释。
+
+**Lean 最小命题包（已通过 `lake env lean` 单文件编译）。** [`RFFMeanMemory.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/RFFMeanMemory.lean) 已证明：`featureMean_union_merge`（同一 \(\phi\) 下两个不相交子集的加权合并）、`featureSquared_path_hasDerivAt` / `singleton_feature_loss_deriv`（给定特征坐标导数 \(D\) 的平方损失方向导数）、`cosineFeature_path_hasDerivAt`（具体余弦投影的链式导数）以及 `cosine_feature_constant_distributions_collide`（\(\delta_0\) 与周期点的特征碰撞）。文件没有形式化 RFF 的高斯相位期望 R26.10、特征近似误差、完整 \(m\) 维均值损失的有限和梯度、参数 Jacobian 或分布零集；这些仍需后续命题，不得把上述定理扩大解释。
+
+**8. 方向原型记忆命题包。** 设有 \(K\) 个 stop-gradient 历史键 \(a_j\in\mathbb R^d\)，当前表示为 \(x\)，相似度 \(s_j=a_j^\top x\)。采用带固定目标 \(c_j\) 的二次型
+\[
+\mathcal L_A(x)=\sum_{j=1}^K\omega_j(a_j^\top x-c_j)^2,
+\qquad \omega_j\ge0.
+\tag{R26.11}
+\]
+记 \(r_j=a_j^\top x-c_j\)，则
+\[
+\boxed{\nabla_x\mathcal L_A=2\sum_j\omega_jr_j a_j.}
+\tag{R26.12}
+\]
+沿固定方向 \(v\) 的路径导数为
+\[
+\left.\frac{d}{dt}\mathcal L_A(x+tv)\right|_{t=0}
+=2\sum_j\omega_jr_j(a_j^\top v).
+\tag{R26.13}
+\]
+这里没有 \(x-\mu\) 或 \(x-\mu_g\) 因子，所以历史键 \(a_j\) **直接出现在梯度方向中**。即使 \(n=1\) 或当前批完全恒定，只要某个 \(\omega_jr_j\ne0\) 且 \(a_j\ne0\)，表示梯度就可能非零。若取 \(K=d\) 且历史键构成基，所有可能的 \(\nabla_x\mathcal L_A\) 都落在整个 \(\mathbb R^d\) 中；但单次梯度仍是这些键的一个加权和向量，不等于一次更新同时覆盖 \(d\) 个独立方向。这只说明键空间的维数，不说明当前数据协方差满秩或参数更新满秩。
+
+零梯度也有明确条件：若所有 \(r_j=0\)，或者所有有效权重为零/所有 \(a_j=0\)，则该损失对 \(x\) 的梯度为零。若只使用一个键，梯度始终沿该键及其正交补中的零分量；多个键的求和还可能在编码器参数空间相互抵消。
+
+若 \(x=E_\theta(z)\)，真实参数梯度为
+\[
+\nabla_\theta\mathcal L_A
+=J_{x,\theta}^\top\nabla_x\mathcal L_A.
+\tag{R26.14}
+\]
+因此 \(\nabla_x\mathcal L_A\ne0\) 不推出 \(\nabla_\theta\mathcal L_A\ne0\)；常数编码器 \(E_\theta\equiv c\) 就是反例。历史键还必须有编码器版本、坐标变换和年龄/支持量标记；旧表示空间中的 \(a_j\) 不能无条件作为当前目标。原型数量 \(K\) 必须固定上限，不能随数据增长，也不能把原型计数当作当前样本数 \(n\)。
+
+与持久 AC buffer 的区别必须保留：本提案若继续，应是**版本化、独立评价的方向/目标记忆**，不是把 detach 旧样本混入当前 \(C\) 后宣称“统计恢复满秩”。它仍可能因陈旧或错误负样本把表示拉向错误方向；数学上的非零梯度不是语义正确性或训练收益证据。
+
+**Lean 最小命题包（已通过 `lake env lean` 单文件编译）。** [`DirectionPrototypeMemory.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/DirectionPrototypeMemory.lean) 已证明：`dot_path`（固定键的相似度沿输入路径为仿射函数）、`keyedLoss_path_hasDerivAt` / `keyedLoss_path_deriv`（单键显式方向导数）、`weightedSum_path_hasDerivAt`（多键固定权重求和）、`keyedLoss_zero_deriv_of_residual_zero` / `keyedLoss_zero_deriv_of_key_zero` / `weightedSum_zero_deriv_of_all_residual_zero`（零残差或零键时方向导数为零），以及 `singleton_zero_input_nonzero_deriv`（\(d=1,x=0,a=v=c=1\) 时导数为 \(-2\)）。这些是表示空间中的有限维方向结论；未证明 \(\nabla_\theta\) 非零、历史键版本安全、路由器可微性、满秩参数更新或训练收益。
 
 
 <a id="math-L2579"></a>
@@ -2708,7 +2870,7 @@ H=\operatorname{CrossAttn}(Q,K=W_KZ_s,V=W_VZ_s;v^Z),
 t_j\notin\operatorname{Dep}(q_j),\qquad j\in Y,
 \]
 
-且不存在 \(E_T(T)\to Z_T^{\mathrm{clean}}\to q_j\) 或解码器其他输入的干净全文旁路。允许的依赖包括图像 \(Z_I\)、已替换为 mask 的目标位置、其他可见文本、位置和当前生成状态。若启用 `cross_text_all_mask_query=True`，则所有有效文本位置在**跨模态 CE query 与 cross_pred 目标 query 编码前**统一替换为 `mask_id`（图像 query 同理全 mask），pad 保持不变；这会去除本模态可见位置的答案捷径，但不改变 CE 只在原随机替换位置计算的目标集合，也不改变 JEPA 自身的随机上下文。cross_pred 的**源上下文**仍保留随机掩码，query/source 不可共用同一个全 mask 张量。该模式额外执行目标编码，默认关闭。100 步实验见 [报告](../experiments/2026-12-05_cross-text-allmask/README.md)：CE-only 无明显收益；CE+cross_pred 组的图像位置内谱与 zero-attention 条件贡献改善，但换图差异和序列间 trace 仍很弱，不能声称样本级对齐成立。
+且不存在 \(E_T(T)\to Z_T^{\mathrm{clean}}\to q_j\) 或解码器其他输入的干净全文旁路。允许的依赖包括图像 \(Z_I\)、已替换为 mask 的目标位置、其他可见文本、位置和当前生成状态。若启用 `cross_text_all_mask_query=True`，则所有有效文本位置在**跨模态 CE query 与 cross_pred 目标 query 编码前**统一替换为 `mask_id`（图像 query 同理全 mask），pad 保持不变；2026-12-05 修复后使用 `txt.masked_fill(valid_t, mask_id)`，非零 `pad_id` 不再被写成 0 并误判为有效内容。这会去除本模态可见位置的答案捷径，但不改变 CE 只在原随机替换位置计算的目标集合，也不改变 JEPA 自身的随机上下文。cross_pred 的**源上下文**仍保留随机掩码，query/source 不可共用同一个全 mask 张量。该模式额外执行目标编码，默认关闭。100 步旧实验见 [报告](../experiments/2026-12-05_cross-text-allmask/README.md)：CE-only 无明显收益；CE+cross_pred 组的图像位置内谱与 zero-attention 条件贡献改善，但换图差异和序列间 trace 仍很弱。**这些旧 run 的 pad 保留实现有误，LLaDA 非零 pad 被写成 0 并误当有效位置，因此旧数值不能作为修复后严格对照。**
 
 **全 mask 的有限结论与非结论。** 令 \(Y=\mathcal L\) 为全部有效位置，`applyMask` 与确定性编码器满足 `applyMask_all_true_eq_const`、`allMask_encoder_independent_of_raw_labels`（`SharedZAlgebra.lean`）：任意原始文本在全位置 mask 后给出相同输入，故 query 不回灌原始标签。此结论**不**蕴含 \(\partial\mathcal L/\partial Z_I\ne0\)、源注意力权重非零、不同图像产生不同 reader 输出、跨模态配对可辨识或 CE 下降；这些需要单独的梯度、扰动与实验证据。特别地，当 attention/`out`/MLP/编码器 Jacobian 或相关参数路径近零时，即使源 \(Z_I\) 不同，条件输出仍可能几乎不变。全 mask 也不会把短文本的语言先验或解码器先验自动变成图像证据。小 batch 方面，该分支不引入跨样本统计，\(B=1,g=1\) 仍可前向/反向；其代价是一次额外文本编码与激活，不能宣称 GPU 开销可忽略。
 

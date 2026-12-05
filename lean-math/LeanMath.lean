@@ -38,6 +38,9 @@ import LeanMath.AntiCollapse.SecondOrder.SingleSampleAnchors
 import LeanMath.AntiCollapse.SecondOrder.TraceEnergy
 import LeanMath.AntiCollapse.SecondOrder.GroupedDispersion
 import LeanMath.AntiCollapse.SecondOrder.PositionPooledSpectral
+import LeanMath.AntiCollapse.SecondOrder.RankDeficiencyMemory
+import LeanMath.AntiCollapse.SecondOrder.RFFMeanMemory
+import LeanMath.AntiCollapse.SecondOrder.DirectionPrototypeMemory
 
 -- 反塌缩：谱势族推广
 import LeanMath.AntiCollapse.Spectral.SpectralAntiCollapse
