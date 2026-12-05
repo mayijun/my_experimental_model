@@ -337,6 +337,18 @@ theorem maskedCrossAttention_content_safe {nq ns : ℕ}
   · have hky : ¬ vy k := by rw [← hv k]; exact hk
     simp [hk, hky]
 
+/-- **A6（空 source 的 query 输出为零）**：没有有效 source key 时，显式零权重
+约定使每个 query 的加权和为零。真实实现还必须把残差/MLP 后的 query 状态乘
+`has_source`，否则仅让 attention 分支为零并不保证整个 reader 输出为零。 -/
+theorem maskedCrossAttention_empty_source_zero {nq ns : ℕ}
+    (score : Fin nq → Fin ns → ℝ) (value : Fin ns → ℝ) (j : Fin nq) :
+    maskedCrossAttention score value (fun _ => false) j = 0 := by
+  unfold maskedCrossAttention
+  apply Finset.sum_eq_zero
+  intro k _
+  rw [maskedAttnWeight]
+  simp [attnDenom]
+
 /-- **A5（全 pad mean 为零）**：与 A3 对齐，pool 的零计数分支不产生伪读出。 -/
 theorem maskedMean_all_invalid_zero {n : ℕ} {V : Type*} [AddCommGroup V] [Module ℝ V]
     (x : Fin n → V) : maskedMean x (fun _ => false) = 0 := by

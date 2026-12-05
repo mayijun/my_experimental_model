@@ -2,15 +2,17 @@
 
 > 本文件是修改模型、损失、训练调度或采样过程前的**最短数学入口**。它只概括当前仍在执行路径上的机制；详细推导按 § 编号读 [active.md](active.md)，仍有潜力的候选与开放问题读 [dev.md](dev.md)，已否定或纯历史理论读 [archive.md](archive.md)。
 >
-> **实现优先级：** `model/config.py` 的字段与 preset、实际训练入口、`model/` 和 `training/` 源码决定运行事实。本文件记录截至 2026-12-04 的核对结果；若与源码冲突，先以源码为准并修正文档，不得为迁就旧公式而改代码。字段默认值还可能被 preset、CLI 或 checkpoint 配置覆盖。
+> **实现优先级与验证边界：** `model/config.py` 的字段与 preset、实际训练入口、`model/` 和 `training/` 源码决定运行事实。本文件记录截至 2026-12-05 的核对结果；若与源码冲突，先以源码为准并修正文档，不得为迁就旧公式而改代码。字段默认值还可能被 preset、CLI 或 checkpoint 配置覆盖。
+>
+> **W3/W3b/W4 迁移期特别声明：** 模型组装、编码器与训练损失已切换到 \(d\) 维共享核心、单一 `predictor`、`CrossModalReader`、有效 token 统计和逐 token PSCO/Flow 条件。本次在 tiny/CPU 上实测单样本前向、反向成功，并实际运行 `python -m unittest discover -s tests -p 'test_*.py'`，84 项测试全部通过（5.62 s）。这些结果不覆盖 GPU kernel、长序列/真实数据、完整生成质量或训练收益，也不替代云端实验。旧 pooled/align 字段和日志零值仍可能作为兼容项存在，但不代表对应模块仍在主路径。
 >
 > **证明边界：** “Lean 已证”只限于相应命题及其前提，不等于完整架构、训练收敛或 GPU 实测有效。全量命题对照见 [§1.0](active.md#sec-1.0) 和 [lean-math/README.md](../lean-math/README.md)。
 
 ## 1. 不可破坏的框架前提
 
-1. 主表征为连续的 \(Z\in\mathbb R^{L\times d}\)。不得在 \(Z\) 内引入 FSQ/VQ/RVQ、离散码本或硬语义量化瓶颈；离散 argmax 只允许出现在 token 读出端，文本输入的 tokenization 不属于 \(Z\) 内量化。
-2. 原 token 层 \(\rho\) 压缩、私有模态记忆 \(M\)、自适应码率控制均已移除。当前 token 管线不按 \(\rho\) 丢 token；累积矩记忆 \(\bar M\) 只提供统计量，不压缩或丢弃 token。
-3. 训练与推理解耦：推理不写入 `memory_bank`，不依赖 batch 内或历史统计。
+1. 主表征为连续的 \(Z_m\in\mathbb R^{L_m\times d}\)，其中 \(L_I\) 与 \(L_T\) 独立，有效位置由各自 mask 给出。不得在 \(Z\) 内引入 FSQ/VQ/RVQ、离散码本或硬语义量化瓶颈；离散 argmax 只允许出现在 token 读出端，文本输入的 tokenization 不属于 \(Z\) 内量化。
+2. 原 token 层 \(\rho\) 压缩、私有模态记忆 \(M\)、自适应码率控制均已移除；其历史推导与实现注记已归档。当前 token 管线不按 \(\rho\) 丢 token；累积矩记忆 \(\bar M\) 只提供统计量，不压缩或丢弃 token。
+3. 训练与推理解耦：推理不写入 `memory_bank`，不依赖 batch 内或历史统计。编码器、reader、解码器和 Flow 的内容输入只能来自共同 \(Z\) 及其派生状态；Z 前 hidden、词/ patch 嵌入、冻结视觉特征和编码器 K/V cache 不得作为 decoder/reader 的内容旁路。位置、valid、时间、噪声尺度与当前生成状态只作非内容控制。
 4. 小 batch 是正式运行条件。必须支持并验证 microbatch \(B=1\)，但不要求机器人在线时严格 \(B=1\)：显存、更新延迟和样本独立性允许时，可显式使用 \(B>1\)。二阶统计使用跨 microbatch 的窗口矩或固定解析锚；不得把增大 batch 当作正确性的唯一前提。改变 \(B\)、`grad_accum` 或有效 batch 时，必须核对损失尺度、学习率及窗口梯度口径。
 5. 最终结构必须有小 batch 与 GPU 友好路径，优先 SDPA、关联扫描、`torch.compile`、bf16/AMP 和梯度检查点。GPU-only 依赖应保持可选，CPU tiny/small 仍可运行。
 6. 修改结构、损失、表征或采样前，必须先在 `active.md` 完成对应推导并通过所需 Lean 核心命题；否定结论不得绕过。流程见 [AGENTS.md](../AGENTS.md)。
@@ -19,18 +21,26 @@
 
 ### 2.1 编码与 JEPA
 
-- 图像/文本各有在线编码器 \(E_\theta\) 与 EMA 目标编码器 \(E_\xi\)；目标侧 `no_grad` 且不参与反向。
-- 上下文 \(x_c\) 经在线编码器和预测器得到 \(\hat z=P_\phi(E_\theta(x_c))\)，目标为干净输入的 \(z_y=E_\xi(x)\)，基础损失为
+- 图像/文本各有在线模态前端 \(E_{\theta,m}^{F}\) 与 EMA 目标前端 \(E_{\xi,m}^{F}\)，并有共享的 \(d\) 维关系核心 \(G_\theta\) / \(G_\xi\)；目标侧 `no_grad` 且不参与反向。图像前端在 `hidden_dim` 计算后投影到 \(d\)，文本同理；`share_trunk=True` 时图文调用同一个 `shared_online` / `shared_target`，不再是 Z 投影前的 hidden 共享主干。`share_trunk=False` 时各编码器保留自己的 \(d\) 维 `core`。这满足“Z 投影后的共享核心”的连接形状；各任务与统计的迁移仍以本节和源码为准，训练正迁移尚未由实验证明。
+- 文本长度由 `text_max_len` 独立配置，不再由图像 patch 数推导；\(L_T\) 与 \(L_I\) 可以不同。每个模态返回 \(Z_m\in[B,L_m,d]\) 与 `valid_m`。
+- 上下文 \(x_c\) 经在线前端、共享核心和**同一个**逐位置 `predictor` 得到 \(\hat z=P_\phi(Z_c)\)，目标为干净输入的 \(z_y=E_\xi(x)\)。基础位置损失为
   \[
-  \mathcal L_{\mathrm{JEPA}}=1-\cos(\hat z,z_y).
+  \ell_{b\ell}=1-\cos(\hat z_{b\ell},z_{y,b\ell}),\qquad
+  \bar\ell_m=\frac{\sum_{b\ell}a^m_{b\ell}\ell_{b\ell}}
+  {\sum_{b\ell}a^m_{b\ell}},\quad a^m=\mathrm{valid}_m\land\mathrm{target}_m,
   \]
-  图像全部位置、文本全部非 pad 位置均参与目标损失，并非只计算输入 mask 位。逐模态按有效目标位置数归一化，空集合为零；梯度累积是 microbatch 等权，DDP rank-local 均值是 rank 等权，均不等于全局有效 token 均值。截至本次核查，源码仍使用独立的 `image_predictor` 与 `text_predictor`；“图文共享一个 \(P_\theta\)”是 [Architecture.md](../Architecture.md) 第一阶段的待实施变更，`MaskedJepaLoss.lean` 只证明共享损失的抽象分解，不代表模块已合并或训练收敛。
-- 图像默认使用块掩码，文本使用位置/span 掩码；另有本模态重建、跨模态双向重建和交叉掩码预测。
+  \(N_m=0\) 时 \(\bar\ell_m=0\)。当前约定图像全部位置、文本全部非 pad 位置参与 JEPA 目标损失，并非只计算输入 mask 位。不同模态的位置集合独立，共享 \(P_\phi\) 不要求等长。`training/losses.py` 已对图文调用同一个 `model.predictor`；本次 CPU `unittest` 套件全部通过，覆盖其包含的贡献对账和新格式恢复测试；未覆盖的场景仍以源码和专门验证为准。共享参数不证明正迁移或训练收敛。
+- 梯度累积默认是各 microbatch 的 \(\bar\ell_m\) 等权平均，DDP rank-local 均值默认各 rank 等权。只有各块有效目标数相等时，它才等于全窗口/全局有效 token 均值；一般情况下全窗口 token 均值是
+  \[
+  \ell_{\mathrm{window}}=\frac{\sum_kN_k\bar\ell_k}{\sum_kN_k},
+  \]
+  与 \(g^{-1}\sum_k\bar\ell_k\) 不同。`MaskedJepaLoss.lean` 已用不同位置类型证明共享分解、空集合与计数加权恒等式，并保留 \(N=1,100\) 的不等价反例；不证明真实 DDP 通信、余弦零向量语义或训练收益。
+- 图像默认使用块掩码，文本使用位置/span 掩码。旧“等长图文拼接 + 交叉掩码预测器”已由共同 Z 的 target-query/source-token reader 替代；跨模态重建与交叉掩码 JEPA 均支持 \(L_I\ne L_T\)。图像→文本条件 CE 只在原文本 token 确实被替换且仍有效的位置计算；文本自重建 CE 单独核算。真实数据质量、条件一致性和更完整的答案泄漏审计仍需后续实验。
 - `image_frontend="siglip2"` 时，图像掩码在 patchify 后、进入双向视觉塔前遮蔽原始 patch，而不是在完整图像特征上替换 mask token。固定分辨率 SigLIP-2 checkpoint（如 base-patch16-224）按 `model_type="siglip"` 使用 `SiglipVisionModel`，其 224→256 输入通过标准位置编码插值保持 256 个图像 token；NaFlex/变长 `siglip2` checkpoint 使用 patchified 输入。冻结视觉塔由在线、目标和锚点共享同一常量实例，不参与 EMA；各分支的可训练投影层独立并正常 EMA。固定视觉权重不写入 checkpoint，恢复时由同一 `siglip2_model` 重新加载。
-- 当前 `share_trunk=true` 的共享关系主干位于模态编码器内、Z 头之前，并在 `hidden_dim` 宽度上运行。“厚模态编码器 + 统一 \(d\) 维 Z + Z 后、样本级 readout 前共享核心”仍是 [DEV §2.12.7](dev.md#sec-2.12.7) 的未实现候选，不是当前结构；池化后的 `[B,d]` 不保留逐 token 长度与位置，不能替代 token 级主干。目标架构已决定默认移除 Z 轨迹后的 pooled 主路径，但当前 `readout_pool`、`cls_readout`、pooled 统计与池化 Flow 条件尚未迁移，不能把该目标写成现状。
-- 默认读出为可学习 query 的 attention pooling（`readout_pool="attn"`），不是均值池化；文本 padding 不参与池化注意力。文本编码器在传入 `pad_id` 或 `valid` 时，使用内容序号 \(q\) 索引学习式 `pos_embed`，注意力屏蔽 pad key，SSM 在 pad 位采用 \(a=1,b=0\)（选择性扫描 \(\Delta=0\)）的状态保持 skip；全 pad 行的 pool/readout 为零。CPU 上 transformer/mamba/hybrid 的左右 pad 有效 \(Z\) 一致性已有回归。**该保证尚未覆盖图像→文本等跨模态源 Z、图像解码器、PSCO 内部及所有外部调用入口**；跨模态 source-valid cross-attention 属于 [Architecture.md](../Architecture.md) 的 W4，不能宣称整个模型或所有下游 logits 已 pad 不变。条件性定理见 [DEV §2.2.14.22](dev.md#sec-2.2.14.22)。
-- 默认软对齐为 DINOv3 路径，可选 InfoNCE/BYOL/DINO；`align_normalize=True` 时对齐损失使用归一化表征，使软对齐主要约束方向。当前软对齐主要作用于池化后的全局表示，DINOv3 另有 dense Gram 约束；这不等于逐 token 的 \(Z\) 已全部完成跨模态对齐。[Architecture.md](../Architecture.md) 将共同 Z 空间作为共享任务的表示基础，而不是独立前置对齐阶段或 \(Z^1\) 与任务之间的额外 \(Z^a\) 前向节点；\(Z^a\) 至多是受对齐约束后的同一 \(Z^1\) 的逻辑称呼。具体 token 级对齐粒度、投影与各任务取数点仍需单独推导和实现，不能当作现有统一顺序。具体公式以 [alignment.py](../model/alignment.py) 与 [§3.4](active.md#sec-3.4) 为准。
-- 冻结初始化锚 \(f_0\) 用于 `cls_readout` 与 Gram-anchoring；它不是 EMA 目标，也不随训练更新。
+- 文本编码器在传入 `pad_id` 或 `valid` 时，使用内容序号 \(q\) 索引学习式 `pos_embed`，注意力屏蔽 pad key，SSM 在 pad 位采用 \(a=1,b=0\)（选择性扫描 \(\Delta=0\)）的状态保持 skip。CPU 上 transformer/mamba/hybrid 的左右 pad 有效 \(Z\) 一致性已有回归。该保证只覆盖满足相同 `ContentSafeOp` 前提的编码路径；图像解码器、所有训练分支、packing、CUDA/mamba kernel 和 DDP 尚未全部验证。条件性定理与变长 cross-attention 前提见 [§2.2.14.22](dev.md#sec-2.2.14.22)。
+- `CrossModalReader` 已接入跨模态重建、交叉掩码和条件 Flow：\(Q\) 是目标侧 \(L_q\times d\) 状态，K/V 是源侧 \(L_s\times d\) 共同 Z，\(L_q\) 与 \(L_s\) 独立；`source_valid=False` 的 key 被屏蔽，整行无有效 source 时 attention 与残差/MLP 输出显式置零。`EncoderPaddingInvariance.lean` 的 A1–A6 覆盖归一化与空集合代数；本次 CPU `unittest` 套件通过，包含其中既有的不等长、pad 扰动和空 source 覆盖；具体覆盖范围以测试文件为准。定理不证明真实 CUDA kernel、完整计算图、无干净答案泄漏或生成质量。
+- 旧 pooled/CLS readout、对齐投影头、`cls_readout`、readout 均匀性和 pooled 统计已从模型与训练主路径移除。当前 token 谱势、escape 和高阶损失统一观察有效 token Z，`spectral_weight` 仅为旧 cfg 兼容字段，实际谱势权重由 `token_spectral_weight` 控制。dense Gram 继续作为同模态 student/冻结锚正则。检索中的 masked-mean 仅是独立评测接口，不是训练 pooled 头。注意力池化及其方差命题转为 [DEV §2.2.8.1.2](dev.md#sec-2.2.8.1.2) 的可选 readout 对照，不再是现行默认。
+- 冻结初始化锚 \(f_0\) 仍可作为 dense Gram-anchoring 的不漂移参考；旧 `cls_readout` 用途随该头移除而退出主路径。它不是 EMA 目标，也不随训练更新。无 pooled 后，原 CLS/样本级锚不能直接复用为逐 token 语义对齐证明。
 
 详见 [§2.2.1](active.md#sec-2.2.1)–[§2.2.4](active.md#sec-2.2.4)、[§2.2.7](active.md#sec-2.2.7)、[§2.2.8.2](active.md#sec-2.2.8.2) 和 [§3.2](active.md#sec-3.2)。
 
@@ -53,7 +63,7 @@ n=n_a+n_b,\quad
 C=C_a+C_b+\frac{n_an_b}{n}(\mu_a-\mu_b)(\mu_a-\mu_b)^\top.
 \]
 
-- `window` 在每个 optimizer step 内累积 microbatch，提供该窗口的合并样本数 \(B_{\mathrm{eff}}\)；它不是跨 step 无限增长的样本池。默认谱势、escape 与高阶损失读取 `observe` 返回的 `calib ⊕ window` 合并矩，而不是 EMA。align/readout 空间的 \(n\) 是图像/样本行数，token 空间的 \(n\) 是有效 token 行数，不等于独立图像样本数。历史侧 detach，只有当前 microbatch 的 \(C\) 等统计量带梯度（M2）；第 \(t\) 个 microbatch 看到的是当时的部分窗口，因此逐次局部梯度平均一般不等于对最终完整窗口损失整体求导。
+- `window` 在每个 optimizer step 内累积 microbatch，提供该窗口的合并计数；它不是跨 step 无限增长的样本池。谱势、escape 与高阶损失读取 `observe` 返回的 `calib ⊕ window` 合并矩，而不是 EMA。token / psi / h 空间通过 `observe_valid_rows` 只收集 `valid=True` 行；空集合返回 \(n=0\) 的有限占位矩且不伪造单样本零向量，调用方必须按 \(n>0\) 和 `higher_valid` 门控。每行是 token 位置，不是独立图像样本。旧 align/readout/pooled 空间已退出当前主路径，checkpoint 也拒绝这些旧空间；不能继续把其样本级 \(n\) 与 token 行数混写。历史侧 detach，只有当前 microbatch 的 \(C\) 等统计量带梯度（M2）；第 \(t\) 个 microbatch 看到的是当时的部分窗口，因此逐次局部梯度平均一般不等于对最终完整窗口损失整体求导。
 - `ema_fast` / `ema_slow` 默认 \(\alpha_f=0.1,\alpha_s=0.01\)，供 Adapt-M5、可选 Δ 课程门控及离线诊断。默认 `adapt_gate_enabled=False`、`curriculum_use_mbar_delta=False`，所以它们不自动改变损失或课程推进，也不逐空间写 TensorBoard 曲线；需要时用 [diag_mbar.py](../dev/diag_mbar.py) 检查 checkpoint。EMA 槽中的 \(n\) 是加权合并的归一化计数，不是时间维度的独立有效样本量；矩阵 EMA 还含均值差交叉项，不能直接套用普通标量 EMA 的 M3/DS 结论。
 - `eval`/推理只返回当前 batch 统计，不读不写历史（M4）。
 - `calib` 与 `set_calibration` 接口仍保留，但训练入口没有周期性刷新校准时，不应当作默认已启用机制。Calib-R 的“合并 = 全量重算”以同一表示映射为前提；旧编码器历史矩与当前编码器新块合并，只是两个异构摘要的混合，不等于当前编码器对全集重编码。
@@ -77,10 +87,10 @@ C=C_a+C_b+\frac{n_an_b}{n}(\mu_a-\mu_b)(\mu_a-\mu_b)^\top.
 | 边际高阶 | \(\mathbf1_{n\ge2}\mathbf1_{\mathrm{higher\_valid}}\mathbf1_{n\ge5}\frac1d\sum_j(M_{4,j}/n-\kappa_4(n))^2\)，默认权重 0.1、`joint_gate=True`、`target_mode="plug_in"` | 默认 \(\kappa_4=3\)；`gaussian_plug_in` 用 \(3((n-1)/n)^2\)。\(n=2,3,4\) 与 \(m_2=1\) 联合不可达，故默认门控为 0；显式 `joint_gate=False` 只用于复现旧实验。只覆盖边际，不覆盖 copula |
 | 秩自适应谱（可选） | \(L_r=(\|\Sigma\|_F^2-2\operatorname{tr}\Sigma+r)/r\)，\(r=\min(n-1,d)\)，`spectral_smallbatch_mode="rank_adaptive"` | 默认 `"full"`。只约束至多 \(r\) 个非零方向，不用 `epsI` 伪造零空间；r=0 返回 loss=0/valid=False，零迹 r>0 返回 loss=1/valid=False，由诊断层决定是否生成 INVALID。矩阵完整零集尚未全部 Lean 连接 |
 | token within/between | \(C_w=\sum_gC_g\)，\(C_b=\sum_gn_g(\mu_g-\mu)(\mu_g-\mu)^\top\)，\(C=C_w+C_b\) | 当前前向按完整序列计算；`token_between_weight=0`。启用时以 \(G\) 归一化 \(C_b\)、目标为 \(I\)（等长等价于 \(\operatorname{Cov}(\mu)=I/L\)）；变长非严格等权，DDP 仅 rank-local，尚未持久化跨 step 分解 |
-| 均匀性 / readout 均匀性 | 对非零有限样本向量归一化后的两两距离作排斥 | 零向量/非有限输入不产生负奖励，训练贡献为 0 且诊断 INVALID；该 0 不是健康。默认 align uniformity 权重 0.1，readout/pair 为 0 |
-| score 锚 | \(\|z+(1+\sigma^2)s_\psi(z,\sigma)\|^2\)，在干净 \(z\) 上评估，\(s_\psi\) stop-gradient，无额外 \(\sigma^2\) 外层权重；另有 DSM 在 \(z+\sigma\epsilon\) 上训练 score 头 | 理想平滑高斯 score 下方差零点为 \(c=1\)，不再是 \(c+\sigma^2=1\)；对 \(\delta_\mu\) 的 stop-gradient 梯度正比于 \((1+\sigma^2)\mu-z\)，\(\mu=z=0\) 时为零，非零 \(\mu\) 也只给共同平移、不给实例区分。不证明近似 score 收敛或排除 delta/共同均值塌缩；见 [§2.2.14.24](dev.md#sec-2.2.14.24)。速度与 score 共享主干/输出头，但 \(t\) 走 `time_embed`、\(\sigma\) 走独立 `sigma_embed`，二者不共用条件 MLP；旧 checkpoint 的 sigma 从 time 复制迁移，旧优化器动量在迁移时重置，见 [§2.2.14.23](dev.md#sec-2.2.14.23) |
+| 均匀性 / readout 均匀性 | 旧 align/readout 向量两两距离排斥 | 已退出当前训练主路径，配置/日志零值不表示仍在计算。若未来恢复，零向量/非有限输入的训练贡献为 0 且诊断 INVALID，该 0 不是健康 |
+| score 锚 | \(\operatorname{mean}_{B,L,d}\|z+(1+\sigma^2)s_\psi(z,\sigma)\|^2\)，在干净 \(z\) 上评估，\(s_\psi\) stop-gradient，无额外 \(\sigma^2\) 外层权重或 valid mask；另有 DSM 在 \(z+\sigma\epsilon\) 上训练 score 头 | 理想平滑高斯 score 下方差零点为 \(c=1\)，不再是 \(c+\sigma^2=1\)；对共同 \(\delta_\mu\) 的理想单坐标导数正比于 \((1+\sigma^2)\mu-z\)，实际 mean 的逐元素表示导数另除以 \(N=BLd\)，共享参数梯度还需 \(J_{z,\theta}^\top\)。\(\mu=z=0\) 时表示导数为零，非零 \(\mu\) 也只给共同平移、不给实例区分；\(z=(1+\sigma^2)\mu\) 不是稳定点。不证明近似 score 收敛或排除 delta/共同均值塌缩；见 [§2.2.14.24](dev.md#sec-2.2.14.24)。速度与 score 共享主干/输出头，但 \(t\) 走 `time_embed`、\(\sigma\) 走独立 `sigma_embed`，二者不共用条件 MLP；旧 checkpoint 的 sigma 从 time 复制迁移，旧优化器动量在迁移时重置，见 [§2.2.14.23](dev.md#sec-2.2.14.23) |
 
-默认 `spectral_reg="gauss"`，`spectral_weight=token_spectral_weight=0.3`，分别作用于 align 投影空间和 backbone token 空间。总损失中若干反塌缩项还乘 `ddp_world_size()`，修改分布式损失尺度时必须同步核对 [losses.py](../training/losses.py)。
+默认 `spectral_reg="gauss"`，`token_spectral_weight=0.3`；`spectral_weight=0.3` 仅保留旧配置兼容语义，二者为正时合并成一个有效权重，只在有效 token Z 上计算一次谱势，不再有 align 投影空间分支。escape 与高阶项也作用于该 token 空间；`align_*` 日志零值不代表另有 align 损失。总损失中若干反塌缩项还乘 `ddp_world_size()`，修改分布式损失尺度时必须同步核对 [losses.py](../training/losses.py)。
 
 **不能推出的结论：**
 
@@ -93,15 +103,15 @@ C=C_a+C_b+\frac{n_an_b}{n}(\mu_a-\mu_b)(\mu_a-\mu_b)^\top.
 - 图像与文本各自的 \(C_{UU},C_{VV}\) 不能恢复配对互协方差 \(C_{UV}\)。\(C_{UV}\approx0\) 只表示线性不相关，不证明没有共享语义；最大化其 Frobenius 范数或直接令其趋于单位阵都不是已验证的对齐目标。
 - bures/logdet 在简并/重复特征值处的特征向量选择不唯一，其次梯度和编码器梯度需单独分析；gauss 的 Frobenius 实现不经过特征向量分解。
 - 零集等价、Lean 代数命题和训练动力学等价是三件不同的事；谱势是否加速逃逸必须由真实编码器实验验证。
-- 严格 \(B=1,g=1\) 的 pooled singleton 协方差恒为零。输入特定目标回归只有在目标不匹配且读出/编码器雅可比非零时才有指定方向的梯度；常数编码器即使误差很大也没有参数梯度。纯距离/时间 hinge 在完全重合点的一阶导数为零；时间差分目标需要真实的外部目标差分。noisy score 的单次噪声非零不推出对称平均非零。上述均不是训练收敛或语义恢复保证，详见 [§2.2.14.24](dev.md#sec-2.2.14.24)。
+- 严格 \(B=1,g=1\) 仅使**本 rank 当前 microbatch 的样本级 singleton 协方差**恒为零；该结论适用于旧 align/pooled 向量或任何每序列仅一行的空间，不适用于通常仍有多个有效位置的 token/psi/h。window/calib、梯度累积、DDP 合并后的矩不必为零，无偏样本协方差在 \(n=1\) 时无定义。输入特定目标回归只有在目标同空间且不匹配、读出/编码器雅可比非零时才有指定方向的梯度；常数编码器即使误差很大也没有参数梯度。纯距离/时间 hinge 在完全重合点的一阶导数为零；时间差分目标需要真实的外部目标差分，且共享编码器的两帧梯度可能因 \(J_0=J_1\) 或相同输入而抵消。noisy score 的单次噪声非零不推出对称平均非零，也不推出真实参数梯度非零。上述均不是训练收敛或语义恢复保证，详见 [§2.2.14.24](dev.md#sec-2.2.14.24)。
 
 详见 [§2.2.8](active.md#sec-2.2.8)、[§2.2.10](active.md#sec-2.2.10) 和 [§2.2.14.8](active.md#sec-2.2.14.8)。核谱势、GSP、MMD 等仍有开放问题的候选理论在 [dev.md](dev.md)；共享 M̄ 掩盖塌缩等明确否定结论在 [archive.md](archive.md#sec-2.2.14.15)。
 
 ### 2.4 PAC 与课程门控
 
-- PAC 默认开启，按归一化训练步调整锚模态概率 \(p(t)\)，并用 \(p\) 与 \(1-p\) 缩放锚/新模态损失；这不是逐样本严格跳前向，损失加权与真正单模态前向的梯度等价性未形式化。
+- PAC 默认开启，按归一化训练步调整锚模态概率 \(p(t)\)，并用 \(p\) 与 \(1-p\) 缩放锚/新模态损失；这不是逐样本严格跳前向，损失加权与真正单模态前向的梯度等价性未形式化。旧“只记录 p、不参与损失缩放”的审计只对应当时实现，已归档，不能用于当前判断。
 - 主课程标签为 S1 → S2 → S3；S2 在 \(\rho\) 移除后**没有独立训练内容**，只是兼容标签。S4/Flow 通常是冻结编码器后的独立训练阶段。
-- 默认动态门控用目标表征质心的跨步漂移 `drift` 判断平稳：`drift < curriculum_eps` 可提前进入 S3；`drift=None` 只表示不满足提前条件，到 `curriculum_max_s1_frac` 仍强制推进。
+- 默认动态门控用目标表征的质心漂移 `drift` 判断平稳：当前实现先对每条序列的有效 token 求 masked mean，再对 batch 求均值，得到 \(d\) 维质心；全 pad 序列贡献零向量，因此仍需结合 valid/空序列比例解释，不能把零质心直接当真实平稳。`drift < curriculum_eps` 可提前进入 S3；`drift=None` 只表示不满足提前条件，到 `curriculum_max_s1_frac` 仍强制推进。该门控是调度启发式，不是平稳证书。
 - `curriculum_use_mbar_delta=False` 时，快慢记忆差不参与推进；开启后它与质心漂移条件合取，只可能更保守地延迟提前推进。这只证明调度逻辑更严，不证明 \(\Delta\) 能可靠识别真实平稳。
 - `psi_change`（consist/nontriv/gen）在进入 S3 前为 0；`psi_read` 与 `psi_reg` 使用各自的 early scale。`flow_in_pretrain=False` 时主预训不计 Flow。
 - 已证的是门控规则的不误提前、有界回退等安全性质，以及固定系数/漂移下界下的部分课程结论；完整四阶段必要性、\(\varepsilon\)-平稳充分性、随机梯度收敛和最优解非 Cauchy 并未全部证明。
@@ -111,26 +121,27 @@ C=C_a+C_b+\frac{n_an_b}{n}(\mu_a-\mu_b)(\mu_a-\mu_b)^\top.
 
 ## 3. 算子、SSM 与推理
 
-### 3.1 \(\Psi_h\) 的当前实现
+### 3.1 \(\Psi_{h_{b\ell}}\) 的当前结构与损失迁移
 
-[PsiLayer](../model/operator.py) 从输入池化并推断 \(h\)，再产生逐维系数：
+[PsiLayer](../model/operator.py) 已改为**逐 token** 推断 \(h_{b\ell}=H(z_{b\ell})\)，不再沿 \(L\) 池化；\(a_{b\ell},b_{b\ell},g_{b\ell}\) 也各自为 \([B,L,d]\)。有效位由 `valid` 给出，pad 的 \(h\) 置零，算子输出在无效位置恢复为调用前 \(z_0\)。未传 valid 时全部位置视为有效；当前 `psi_losses` 的训练调用把图像/文本 valid 贯穿到算子、observe、stop/readout、consist 和 nontriv。
 
 \[
-a_h=\delta+(1-\gamma-\delta)\operatorname{sigmoid}(a_{\mathrm{raw}}),
-\qquad g=\operatorname{sigmoid}(g_{\mathrm{raw}}),
+a_{b\ell}=\delta+(1-\gamma-\delta)\operatorname{sigmoid}(a_{\mathrm{raw},b\ell}),
+\qquad g_{b\ell}=\operatorname{sigmoid}(g_{\mathrm{raw},b\ell}),
 \]
 
-默认 \(\delta=0.05,\gamma=0.10\)，故 \(a_h\in(\delta,1-\gamma)\)。
+默认 \(\delta=0.05,\gamma=0.10\)，故 \(a_{b\ell}\in(\delta,1-\gamma)\)。
 
-1. **瞬态段**：默认 \(m=2\)，执行含门控的非线性更新；`psi_residual="none"` 时增量为 \((a_h-1)\odot z+b_h\)，`"mlp"` 时增加连续残差网络。
-2. **渐近段**：默认 \(N=16\)，在一次调用内固定 \(a_h,b_h\)，执行
+1. **瞬态段**：默认 \(m=2\)，执行含门控的非线性更新；`psi_residual="none"` 时增量为 \((a-1)\odot z+b\)，`"mlp"` 时增加连续残差网络。
+2. **渐近段**：默认 \(N=16\)，每个 token 的 \(a_{b\ell},b_{b\ell}\) 在一次调用内固定，但不同 token 可以不同：
    \[
-   z_{k+1}=a_h\odot z_k+b_h,\qquad
-   z_N=a_h^N\odot z_0+\sum_{j=0}^{N-1}a_h^j\odot b_h,
+   z_{b\ell}^{(k+1)}=a_{b\ell}\odot z_{b\ell}^{(k)}+b_{b\ell},\qquad
+   z_{b\ell}^{(N)}=a_{b\ell}^N\odot z_{b\ell}^{(0)}
+   +\sum_{j=0}^{N-1}a_{b\ell}^j\odot b_{b\ell}.
    \]
-   并用关联扫描并行计算前缀。这里的 \(N\) 是扫描步数，不是输入序列长度。
-3. 默认损失包括：干净输入的 stop/恒等锚、上下文到目标的 consist、readout 重建、\(h\) 的方差与协方差、首步位移 nontriv，以及把上下文算子输出送入解码器的 `psi_gen`。`psi_gen` 已接入默认课程，不能再用旧文“\(\Psi(Z)\) 从不送解码器”描述当前代码。
-4. 谱夹层保证固定系数线性骨架的逐维收缩与扫描稳定；不能直接据此宣称任意状态依赖、带 MLP 残差或跨调用反馈的完整系统自动全局收缩。
+   实现把 \(B,L\) 展平为扫描行，每行有自己的固定系数，再用关联扫描/融合后端并行计算。\(N\) 是扫描步数，不是输入序列长度；\(B\cdot L\) 个扫描行不是独立样本数。`SharedZBoundary.lean` 的 `tokenwise_affine_coeff_fixed` 只证明“每位置系数跨扫描步固定”，不允许在第 \(k\) 步重新计算 \(h(z^{(k)})\)。
+3. 当前 `psi_losses` 已把 readout/stop/consist 改为有效 token 的逐元素 MSE，psi 输出与 \(h\) 的 M̄ 只观察有效行，nontriv 使用同一 valid；空集合返回有限零并由 \(n>0\) 门控矩项。这里的 \(n\) 是有效 token 行数，所以 \(h\) 的“方差/协方差”是 token 级边际统计，不是旧 \(h\in[B,d]\) 的样本级统计。`psi_gen` 也向图像/文本解码器传递相应 valid。上述只说明公式与接线口径，不证明训练稳定或语义健康。
+4. 谱夹层保证每个固定系数线性骨架的逐维收缩与扫描稳定；不能直接据此宣称任意状态依赖、带 MLP 残差或跨调用反馈的完整系统自动全局收缩。逐 token 化改变了 \(h\) 的统计单位与条件信息，但不改变固定 \(a,b\) 的仿射递推代数。
 
 详见 [§3.7.3](active.md#sec-3.7.3)、[§3.8](active.md#sec-3.8) 和 [§3.9](active.md#sec-3.9)。
 
@@ -157,7 +168,9 @@ z_t=(1-t)z_0+t z_1,\qquad u_t=z_1-z_0,
 =\mathbb E\|v_\psi(z_t,t,c)-(z_1-z_0)\|^2.
 \]
 
-这是独立耦合的直线概率路径，**不是**已经完成 minibatch OT 配对的 OT 耦合。条件流的 \(c\) 来自源模态编码；无条件生成时不需要 \(c\)。
+给定 `target_valid` 时，实际实现采用有效 token 的全部 \(d\) 个元素之和除以 \(N_{\mathrm{valid}}d\)；空有效集合返回与预测相连的精确零。它与 JEPA 的“先逐位置余弦、再除以 \(N_{\mathrm{valid}}\)”不是同一归一化。若跨 microbatch 汇总，仍需区分有效元素加权与 microbatch 等权。`MaskedJepaLoss.lean` 的 `maskedElementMean` 只证明该有限集合归一化与空集合代数。
+
+这是独立耦合的直线概率路径，**不是**已经完成 minibatch OT 配对的 OT 耦合。条件流的 \(c=Z_s\) 是源模态 token，`source_valid` 标记有效 K/V；速度场以当前目标查询 token 读取源 token，不再先把源序列压成全局向量，\(L_q\) 与 \(L_s\) 独立。无条件生成时不需要 \(c\)。训练 Flow 阶段使用 EMA 目标 \(z_1\)、online 条件 \(c\)，而推理条件也走 online 编码器；旧文档所述“训练 online / 推理 target 不一致”已不符合当前 `_forward_flow` 与 `conditional_generate`，pretrain 内的无条件/条件 Flow 也已分别传入 target/source valid。score/DSM 路径目前仍未接收 valid，不能把 Flow 的有效元素归一化套用到 score。
 
 推理求解 \(dz/dt=v_\psi(z,t,c)\)，默认 Euler：
 
@@ -185,10 +198,10 @@ P_z=V_rV_r^\top,\qquad v\leftarrow P_zv.
 
 ### 4.3 解码与离散读出
 
-- 解码器先做位置混合，再由线性读出头产生 logits；文本用交叉熵训练，推理 argmax 或温度采样，图像由连续解码器输出。
+- 图像/文本解码器先做位置混合，再由线性读出头产生输出；文本用交叉熵，推理 argmax 或温度采样，图像由连续解码器输出。解码器只能消费共同 Z 及由 reader/轨迹派生的同维状态；当前文本解码器的 `valid` 只应用于与目标查询等长的 Z，不能误传给长度不同的图像源。跨模态变长读取应由 `CrossModalReader` 完成，而不是直接把 \(L_I\) 的图像 Z 当 \(L_T\) 文本 Z 解码。
 - 线性超平面读出一般**不是**欧氏最近邻码本，不能用 \(\|Z-E(T)\|^2\) 代替真实重编码失真。
-- 没有 VAE/KL 项；确定性编码器下不能把 ELBO 当作当前目标。离散 token 率由词表和长度形成架构约束，不是显式码率损失。
-- Flow 的端点采样重建分支对速度预测 stop-gradient，只训练解码器对采样误差的鲁棒性；具体实现以 [losses.py](../training/losses.py) 为准。
+- 没有 VAE/KL 项；确定性编码器下不能把 ELBO 当作当前目标。离散 token 率由词表和各模态长度形成架构约束，不是显式码率损失；\(L_I\ne L_T\) 后也不能再共用同一个 \(L\) 或 \(\mathcal V^L\) 描述全部模态。
+- 当前 `training/losses.py` 中已没有可核对的 Flow 端点采样重建分支，不能继续声称“端点采样重建已训练解码器”。端点鲁棒性与联合解码训练仍是 [§2.2.16](dev.md#sec-2.2.16) 的开放问题。
 
 详见 [§4.2](active.md#sec-4.2)。
 
@@ -204,17 +217,18 @@ P_z=V_rV_r^\top,\qquad v\leftarrow P_zv.
 
 | 机制 | 字段默认或实际状态 |
 |---|---|
-| JEPA / 重建 / 交叉掩码 / PAC | 开启 |
-| 在线—目标 EMA、冻结锚、align normalization | 开启 |
-| DINOv3 软对齐、attention readout | 开启 |
-| gauss 谱势（align + token）、escape、边际四阶 | 开启 |
+| 单一共享 JEPA predictor、\(d\) 维共享 core、target-query reader | 已接入训练前向；tiny/CPU 单样本前反向本次实测通过，完整变长/DDP/恢复仍需验证 |
+| JEPA / 自重建 / 条件 reader / PAC / 课程 | 配置开启；条件文本 CE 只监督实际替换且有效的位置，图像 MSE 仍按全图像素归约 |
+| 旧等长交叉掩码、DINOv3 全局 align、CLS/readout 锚 | 模型与训练主路径已移除或置零；配置/日志兼容键不代表仍执行 |
+| gauss 谱势、escape、边际四阶 | 配置开启；统一观察有效 token Z，旧 `spectral_weight` 与 `token_spectral_weight` 合并为一次计算 |
 | \(\bar M\) window、fast/slow 矩 | 开启；快慢差按需供门控或离线诊断，默认不写逐空间 TB 曲线 |
 | adapt gate、M̄ Δ 阈值参与课程 | 关闭；Δ 仅为启发式尺度差，非平稳证书 |
-| \(\Psi\)、线性瞬态骨架、关联扫描、readout/stop/consist/gen | 开启；MLP 残差关闭 |
+| 逐 token \(\Psi\)、固定逐位置系数扫描 | 已接入有效 token 损失与统计；MLP 残差关闭，token 行数不是独立样本数 |
 | 手写对角 SSM | 默认；`ssm_selective=False` |
-| Flow / 条件 Flow / score 头与 score 锚 | 开启；主预训 Flow 默认门控为 0 |
+| 逐 token 条件 Flow reader / score 头 | Flow 已传 source/target valid；主预训 Flow 默认门控为 0；score/DSM 尚无 valid mask |
 | 课程动态推进与最大步强制回退 | 开启 |
-| 核谱势、GSP、CARO、Looped、STH、液态、ZHierarchy、跨模态 ρ 联合选材 | 未启用但仍有开放问题或候选价值，见 DEV |
+| 核谱势、GSP、CARO、Looped、STH、液态、ZHierarchy、可选 pooled readout | 未启用但仍有开放问题或候选价值，见 DEV |
+| \(\rho\) 压缩、私有 M、统计调制、旧跨模态 codec、跨模态 \(\rho\) 联合选材 | 实现删除且历史推导/注记已归档；重新研究需新提案 |
 | RFM、reflow、外部 verify 自举、完整自反馈观测器 | 未作为当前默认训练路径，见 DEV |
 | 共享 M̄ 作为健康判据、状态依赖液态渐近扫描、硬量化 | 明确否定 / 禁止，见 archive |
 

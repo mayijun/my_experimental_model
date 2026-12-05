@@ -85,6 +85,33 @@ class ScoreAnchorScaleTests(unittest.TestCase):
         self.assertTrue(all(p.grad is None for p in velocity.time_embed.parameters()))
         self.assertTrue(any(p.grad is not None for p in velocity.blocks.parameters()))
 
+    def test_b1_element_mean_normalizes_loss_and_gradient_by_ld(self):
+        """B=1 时 mean 的 N=L*d；改成 token sum 会额外放大 L。"""
+        torch.manual_seed(7)
+        z = torch.randn(1, 3, 2, dtype=torch.float64, requires_grad=True)
+        sigma = 0.1
+        s = torch.randn_like(z)
+
+        def fixed_score(_x, _sigma):
+            return s
+
+        loss = score_anchor_loss(z, fixed_score, sigma)
+        anchor = z.detach() + (1.0 + sigma**2) * s
+        expected_loss = anchor.square().sum() / z.numel()
+        torch.testing.assert_close(loss, expected_loss)
+
+        loss.backward()
+        expected_grad = 2.0 * anchor / z.numel()
+        torch.testing.assert_close(z.grad, expected_grad)
+        self.assertEqual(z.numel(), 6)
+
+        # 同形状显式求和/numel 与现有 mean 路径逐字同口径；这里只验证数学比例，
+        # 不要求两个独立浮点归约的最后一位完全相同。
+        z_sum = z.detach().clone().requires_grad_(True)
+        sum_loss = (z_sum + (1.0 + sigma**2) * s).square().sum()
+        sum_loss.backward()
+        torch.testing.assert_close(z_sum.grad, z.grad * z.numel())
+
     def test_sigma_zero_matches_unscaled_and_detaches_score(self):
         z = torch.randn(4, 3, requires_grad=True)
         calls = []

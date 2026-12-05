@@ -155,4 +155,78 @@ theorem unequal_counts_microbatchAverage_ne_globalTokenMean :
       globalTokenMean (![1, 100]) (![0, 100]) := by
   norm_num [microbatchAverage, globalTokenMean, Fin.sum_univ_two]
 
+/-- 任意逐块有效计数下，全窗口 token 均值都是以计数为权重的块均值加权平均。
+`sum k = count k * mean k` 是块均值的定义关系；本定理不要求各块等计数，
+也不要求不同模态使用相同的位置类型或序列长度。 -/
+theorem globalTokenMean_eq_count_weighted_average {g : ℕ}
+    (count mean : Fin g → ℝ) (hcount : ∑ k, count k ≠ 0) :
+    globalTokenMean count (fun k => count k * mean k)
+      = (∑ k, count k * mean k) / (∑ k, count k) := by
+  simp only [globalTokenMean]
+  rw [if_neg hcount]
+
+/-! ## 6. 不同模态的独立位置类型与逐元素归一化 -/
+
+/-- 两个模态使用不同的有限位置类型；`ιI` 与 `ιT` 的基数可以不同。
+共享预测器只表示同一个参数/函数分别作用于两组位置，不要求数组等长。 -/
+noncomputable def sharedJepaLossMulti
+    {ιI ιT : Type*} [Fintype ιI] [DecidableEq ιI]
+    [Fintype ιT] [DecidableEq ιT]
+    (alphaI alphaT : ℝ)
+    (validI targetI : ιI → Bool) (validT targetT : ιT → Bool)
+    (lossI : ιI → ℝ) (lossT : ιT → ℝ) : ℝ :=
+  alphaI * maskedMean validI targetI lossI
+    + alphaT * maskedMean validT targetT lossT
+
+theorem sharedJepaLossMulti_weighted_sum
+    {ιI ιT : Type*} [Fintype ιI] [DecidableEq ιI]
+    [Fintype ιT] [DecidableEq ιT]
+    (alphaI alphaT : ℝ)
+    (validI targetI : ιI → Bool) (validT targetT : ιT → Bool)
+    (lossI : ιI → ℝ) (lossT : ιT → ℝ) :
+    sharedJepaLossMulti alphaI alphaT validI targetI validT targetT lossI lossT
+      = alphaI * maskedMean validI targetI lossI
+        + alphaT * maskedMean validT targetT lossT := by
+  rfl
+
+/-- 速度/重建元素损失的有效集合：token 有效位在坐标维广播。
+分母是 `N_active * d`，不是 `N_active`，也不是 `B * L * d` 全量。 -/
+noncomputable def maskedElementMean
+    {ι κ : Type*} [Fintype ι] [DecidableEq ι] [Fintype κ]
+    (valid : ι → Bool) (loss : ι → κ → ℝ) : ℝ :=
+  let n := (Finset.univ.filter (fun i => valid i)).card
+  if n = 0 then 0
+  else (∑ i ∈ Finset.univ.filter (fun i => valid i), ∑ j : κ, loss i j)
+    / ((n : ℝ) * Fintype.card κ)
+
+/-- 无效 token 的坐标损失不进入分子。 -/
+theorem maskedElementMean_congr_on_valid
+    {ι κ : Type*} [Fintype ι] [DecidableEq ι] [Fintype κ]
+    (valid : ι → Bool) (lossX lossY : ι → κ → ℝ)
+    (h : ∀ i, valid i → ∀ j, lossX i j = lossY i j) :
+    maskedElementMean valid lossX = maskedElementMean valid lossY := by
+  unfold maskedElementMean
+  dsimp only
+  split_ifs with hn
+  · rfl
+  · congr 1
+    apply Finset.sum_congr rfl
+    intro i hi
+    have hvi : valid i := (Finset.mem_filter.mp hi).2
+    apply Finset.sum_congr rfl
+    intro j _
+    exact h i hvi j
+
+/-- 没有有效 token 时逐元素均值显式为零，不执行 `0/0`。 -/
+theorem maskedElementMean_empty_zero
+    {ι κ : Type*} [Fintype ι] [DecidableEq ι] [Fintype κ]
+    (valid : ι → Bool) (loss : ι → κ → ℝ)
+    (h : ∀ i, ¬ valid i) :
+    maskedElementMean valid loss = 0 := by
+  have hempty : Finset.univ.filter (fun i => valid i) = ∅ := by
+    apply Finset.eq_empty_of_forall_notMem
+    intro i hi
+    exact h i (Finset.mem_filter.mp hi).2
+  simp [maskedElementMean, hempty]
+
 end MaskedJepaLoss

@@ -213,8 +213,15 @@ def spectral_from_moments(n, C, kind="gauss", eps=1e-6):
         pen = (eigs.clamp_min(eps).sqrt() - 1.0) ** 2
     elif kind == "logdet":
         pen = -eigs.clamp_min(eps).log()
+    elif kind == "logsq":
+        # DEV §2.2.11.2-L：ρ=(log max(λ,eps))²。λ≤eps 时为常数，
+        # 拼接点不可微、clamp 内部梯度为零；不声称排除精确零空间。
+        log_eps = float(eps)
+        if not log_eps > 0.0:
+            raise ValueError("logsq requires eps > 0")
+        pen = eigs.clamp_min(log_eps).log().square()
     else:
-        raise ValueError(f"unknown spectral kind: {kind} (expected gauss|bures|logdet)")
+        raise ValueError(f"unknown spectral kind: {kind} (expected gauss|bures|logdet|logsq)")
     return pen.mean()
 
 
@@ -244,6 +251,20 @@ def rank_adaptive_spectral_from_moments(n, C, r=None, eps=1e-12):
     loss = (frob_sq - 2.0 * trace + float(r_value)) / float(r_value)
     valid = bool(torch.isfinite(loss.detach()) and trace.detach() > eps)
     return loss, torch.tensor(r_value, device=C.device), valid
+
+
+def excess_trace_energy_from_moments(n, C):
+    """平均每维能量超过 1 的 hinge 平方；低于 1 时为零。
+
+    输入 C 为未缩放居中 Gram，总体协方差为 C/n。只约束总能量膨胀，
+    不要求各向同性，也不证明样本独立或编码器参数梯度非零。
+    """
+    d = C.size(0)
+    if d < 1:
+        return C.sum() * 0.0
+    denom = n.clamp_min(torch.tensor(1.0, device=n.device, dtype=n.dtype))
+    mean_energy = C.diagonal().sum() / denom / float(d)
+    return (mean_energy - 1.0).clamp_min(0.0).square()
 
 
 def higher_order_target(n, mode="plug_in"):
@@ -681,6 +702,12 @@ class CumulativeMemoryBank:
             mod, sp, field = full.split("::", 2)
             self._entries.setdefault((mod, sp), {})[field] = val
         scales = ("window", "ema_fast", "ema_slow", "calib")
+        allowed_spaces = {"token", "h", "psi"}
+        unknown_spaces = sorted({sp for _, sp in self._entries if sp not in allowed_spaces})
+        if unknown_spaces:
+            raise IncompleteHigherMomentsError(
+                f"memory_bank 含已移除的 align/pooled 或其他旧空间 {unknown_spaces}；"
+                "W4 去池化后不能补零恢复，请作为新运行重建 token/h/psi 统计。")
         for key, ent in self._entries.items():
             mod, sp = key
             version = ent.get("format_version")

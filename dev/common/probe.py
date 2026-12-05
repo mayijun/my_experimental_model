@@ -73,10 +73,12 @@ def reset_ac_buffers(model):
 def _embed_eval(model, eval_img, eval_txt, pad_id):
     model.eval()
     with torch.no_grad():
-        ic, _ = model.image_online(eval_img)
-        tc, _ = model.text_online(eval_txt, pad_id=pad_id)
-        ri = model.embed(ic)
-        rt = model.embed(tc)
+        ic, vi = model.image_online(eval_img)
+        tc, vt = model.text_online(eval_txt, pad_id=pad_id)
+        # 探针只使用独立的 masked mean 评测表示，不恢复训练 pooled 头。
+        from model.encoder import masked_token_mean
+        ri = masked_token_mean(ic, vi)
+        rt = masked_token_mean(tc, vt)
     model.train()
     return ri, rt
 

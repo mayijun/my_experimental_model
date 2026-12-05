@@ -177,8 +177,8 @@ if ARGS.per_layer:
         if not m:
             continue
         pref, idx, suffix = m.group(1), int(m.group(2)), m.group(3)
-        # share_trunk 时 image/text_online.encoder 是 shared_online 的重复 state_dict 入口。
-        if cfg.get("share_trunk") and pref in ("image_online.encoder", "text_online.encoder"):
+        # share_trunk 时 image/text_online.core 是 shared_online 的重复 state_dict 入口。
+        if cfg.get("share_trunk") and pref in ("image_online.core", "text_online.core"):
             continue
         by_group[pref].setdefault(idx, _new_rec())
         _update_rec(by_group[pref][idx], k, suffix, v)
@@ -330,7 +330,7 @@ def svd_report(label, keys, topk=12):
 
 svd_report("对齐投影 embed", find_keys("embed.") + [
     k for k in sd if "embed" in k and k.endswith("weight") and sd[k].ndim == 2])
-svd_report("CLS 读出头 cls_readout", find_keys("cls_readout"))
+svd_report("共享 Z-JEPA predictor", find_keys("predictor."))
 last_blk = max([int(m.group(2)) for k in sd
                 if (m := _BLOCK_RE.match(canon_key(k)))
                 and m.group(1) == "shared_online"], default=-1)

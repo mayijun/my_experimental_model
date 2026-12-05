@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 
 from .encoder import SelfAttention, TransformerBlock, _ckpt
+from .representation import CrossModalReader
 
 
 class SinusoidalTimeEmbedding(nn.Module):
@@ -86,10 +87,13 @@ class VelocityField(nn.Module):
     欧氏 OT 直线基线回归恒定速度 z_1-z_0（§4.1.2）。主干可选两种时间条件：
       - use_adaln=False：加法注入（最小实现，冒烟档）；
       - use_adaln=True：DiT 的 AdaLN-Zero 条件（规模化档，逐 block 调制）。
+
+    可选源模态 c [B,Ls,d] 不再全局池化，而由 ``cond_reader`` 以当前 z token
+    为 query 做 cross-attention，输出与 z_t 等长的逐 token 条件。
     """
 
     def __init__(self, dim, depth, heads, mlp_ratio=4.0, use_adaln=False, grad_checkpoint=False,
-                 score_enabled=False):
+                 score_enabled=False, cond_heads=None):
         super().__init__()
         self.dim = dim
         self.use_adaln = use_adaln
@@ -110,7 +114,12 @@ class VelocityField(nn.Module):
                 nn.GELU(),
                 nn.Linear(dim, dim),
             )
-        self.cond_embed = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, dim))  # 条件注入（§4.1.8）
+        # 共同 Z token cross-attention：query=当前 z_t/score 主干 token，source=c。
+        # cond_heads 可独立于主干 heads；未指定时沿用 heads。
+        self.cond_reader = CrossModalReader(
+            dim, heads if cond_heads is None else cond_heads,
+            mlp_ratio=mlp_ratio, grad_checkpoint=grad_checkpoint,
+        )
         block = DiTBlock if use_adaln else TransformerBlock
         self.blocks = nn.ModuleList([block(dim, heads, mlp_ratio) for _ in range(depth)])
         self.norm = nn.LayerNorm(dim)
@@ -126,26 +135,37 @@ class VelocityField(nn.Module):
             nn.init.normal_(self.score_head.weight, std=0.02)
             nn.init.zeros_(self.score_head.bias)
 
-    def _trunk(self, z_t, condition_embedding, c=None):
-        """共享主干；``condition_embedding`` 由调用方按 t 或 σ 独立编码。"""
-        cond_emb = condition_embedding
+    def _trunk(self, z_t, condition_embedding, c=None, source_valid=None):
+        """共享主干；``condition_embedding`` 由调用方按 t 或 σ 独立编码。
+
+        ``c`` 为 [B,Ls,d] 的源 token，``source_valid`` 为其可选 bool mask
+        （True=有效）。cross-attention 以 z_t 的 Lq 个 token 为 query，因此
+        Lq 与 Ls 可以不同；不使用 c 的全局池化。
+        """
+        cond = None
         if c is not None:
-            # 条件 c [B,L,d] → 全局池化 → [B,d]，注入标量条件嵌入（最小条件注入，§4.1.8）
-            cond_emb = cond_emb + self.cond_embed(c.mean(dim=1))
+            cond = self.cond_reader(z_t, c, source_valid=source_valid)
         if self.use_adaln:
-            h = z_t
+            # AdaLN 的时间向量仍逐 block 调制；源模态逐 token 条件加到初始 h。
+            h = z_t if cond is None else z_t + cond
             for blk in self.blocks:
-                h = _ckpt(blk, h, cond_emb, enabled=self.grad_checkpoint, training=self.training)
+                h = _ckpt(blk, h, condition_embedding, enabled=self.grad_checkpoint,
+                          training=self.training)
             return self.norm(h)
-        h = z_t + cond_emb.unsqueeze(1)  # 加法注入 [B, 1, d]
+        h = z_t + condition_embedding.unsqueeze(1)  # 时间加法注入 [B, 1, d]
+        if cond is not None:
+            h = h + cond
         for blk in self.blocks:
             h = _ckpt(blk, h, enabled=self.grad_checkpoint, training=self.training)
         return self.norm(h)
 
-    def forward(self, z_t, t, c=None):
-        return self.head(self._trunk(z_t, self.time_embed(t), c))
+    def forward(self, z_t, t, c=None, source_valid=None):
+        time_emb = self.time_embed(t)
+        if source_valid is None:
+            return self.head(self._trunk(z_t, time_emb, c))
+        return self.head(self._trunk(z_t, time_emb, c, source_valid=source_valid))
 
-    def score(self, z_tilde, sigma, c=None):
+    def score(self, z_tilde, sigma, c=None, source_valid=None):
         """EBReg 反塌缩 score 场（§2.2.9）：s_ψ(z̃, σ)，与速度头共享主干。
 
         数学根基（Lean `velocity_score_duality`）：OT 直线路径下速度 u 与 score s 满足
@@ -155,14 +175,41 @@ class VelocityField(nn.Module):
         """
         if not self.score_enabled:
             raise RuntimeError("score 头未启用（构造 VelocityField 时需 score_enabled=True）")
-        return self.score_head(self._trunk(z_tilde, self.sigma_embed(sigma), c))
+        sigma_emb = self.sigma_embed(sigma)
+        if source_valid is None:
+            h = self._trunk(z_tilde, sigma_emb, c)
+        else:
+            h = self._trunk(z_tilde, sigma_emb, c, source_valid=source_valid)
+        return self.score_head(h)
 
 
-def flow_loss(velocity, z_1):
+def _flow_mse(v_pred, target, target_valid=None):
+    """速度 MSE；给定 target_valid 时只归一化有效目标 token/元素。
+
+    ``target_valid`` 可为 [B,L]（True=有效目标 token）或可广播到 [B,L,d]
+    的元素 mask。None 时严格保持原跨 B,L,d 的全元素 mean；有效集合为空时
+    返回与 ``v_pred`` 相连的精确零，避免除零并保留零梯度路径。
+    """
+    error2 = (v_pred - target).pow(2)
+    if target_valid is None:
+        return error2.mean()
+    valid = target_valid.to(device=v_pred.device)
+    if valid.ndim == error2.ndim - 1:
+        valid = valid.unsqueeze(-1)
+    valid = valid.to(dtype=error2.dtype).expand_as(error2)
+    denom = valid.sum()
+    # denom>0 时是「有效元素平方误差和 / 有效元素数」；空集合不做 0/0。
+    masked_mean = (error2 * valid).sum() / denom.clamp_min(1.0)
+    empty_zero = v_pred.sum() * 0.0
+    return torch.where(denom > 0, masked_mean, empty_zero)
+
+
+def flow_loss(velocity, z_1, target_valid=None):
     """无条件 Flow Matching 损失（§4.1.2，欧氏 OT 直线基线）。
 
     z_0~N(0,I)，t~U[0,1]，z_t=(1-t)z_0+t z_1，回归 v_ψ(z_t,t)→z_1-z_0。
     z_1 应为冻结目标潜变量（§4.2(e)：Flow 阶段 E_ξ 冻结，只训 v_ψ）。
+    ``target_valid`` 可选地排除 padding 目标 token；默认仍为全元素 mean。
     """
     b, _, _ = z_1.shape
     device = z_1.device
@@ -172,14 +219,16 @@ def flow_loss(velocity, z_1):
     z_t = (1.0 - t_exp) * z_0 + t_exp * z_1
     v_pred = velocity(z_t, t)
     target = z_1 - z_0
-    return (v_pred - target).pow(2).mean()
+    return _flow_mse(v_pred, target, target_valid)
 
 
-def conditional_flow_loss(velocity, c, z_1):
+def conditional_flow_loss(velocity, c, z_1, source_valid=None, target_valid=None):
     """条件 Flow Matching 损失（§4.1.2 条件变体，§4.1.8）。
 
     c = 条件潜变量（源模态，冻结），z_1 = 目标潜变量（冻结），z_0~N(0,I)（§4.4 熵源）。
-    z_t=(1-t)z_0+t z_1，回归 v_ψ(z_t,t,c)→z_1-z_0。c 经全局池化注入速度场。
+    z_t=(1-t)z_0+t z_1，回归 v_ψ(z_t,t,c)→z_1-z_0。c 由逐 query token 的
+    cross-attention 读取；``source_valid`` 标记 c 的有效源 token，
+    ``target_valid`` 可选地排除 padding 目标 token 并按有效元素归一化。
     """
     b, _, _ = z_1.shape
     device = z_1.device
@@ -187,9 +236,13 @@ def conditional_flow_loss(velocity, c, z_1):
     t = torch.rand(b, device=device)
     t_exp = t.view(b, 1, 1)
     z_t = (1.0 - t_exp) * z_0 + t_exp * z_1
-    v_pred = velocity(z_t, t, c=c)
+    if source_valid is None:
+        # 兼容只接受 (z,t,c) 的旧 velocity / 测试替身；真实字段默认行为不变。
+        v_pred = velocity(z_t, t, c=c)
+    else:
+        v_pred = velocity(z_t, t, c=c, source_valid=source_valid)
     target = z_1 - z_0
-    return (v_pred - target).pow(2).mean()
+    return _flow_mse(v_pred, target, target_valid)
 
 
 def denoising_score_loss(velocity, z, sigma_min=0.01, sigma_max=1.0):
@@ -211,7 +264,12 @@ def denoising_score_loss(velocity, z, sigma_min=0.01, sigma_max=1.0):
 
 
 def score_anchor_loss(z, score_fn, sigma=0.1):
-    """EBReg 尺度修正锚：‖z + (1+σ²) s_ψ(z,σ)‖²，score 网络 stop-gradient。
+    """EBReg 尺度修正锚：mean(z + (1+σ²) s_ψ(z,σ))²，score 网络 stop-gradient。
+
+    归一化口径是对当前模态的全部 ``B*L*d`` 个元素取 mean，而不是逐序列均值、
+    逐 token 求和或只除以 d；当前也不接收 valid mask。因此 B=1 时 N=L*d，
+    每个元素的梯度带 1/(L*d) 因子（共享编码器的总参数梯度仍由各元素累加）。
+    改变该口径会改变损失权重，不属于单纯的数值修复。
 
     对 Z~N(0,cI) 加独立高斯噪声 σ，平滑分布为 N(0,(c+σ²)I)，最优 score 为
     s*=-z/(c+σ²)。原公式 z+s* 的高斯零点是 c+σ²=1；乘 (1+σ²) 后，理想锚为
@@ -229,7 +287,9 @@ def score_anchor_loss(z, score_fn, sigma=0.1):
         sigma_scale = sigma_t
     with torch.no_grad():
         s = score_fn(z, sigma_time)
-    return (z + (1.0 + sigma_scale.square()) * s).pow(2).mean()
+    anchor = z + (1.0 + sigma_scale.square()) * s
+    # 显式保持跨 B,L,d 的逐元素 mean；不要把它误改成逐 token 和或有效位均值。
+    return anchor.pow(2).mean()
 
 
 def projection_components(readout_weight, eps=1e-6):
@@ -291,7 +351,8 @@ def cached_projection(cache, key, readout_weight, eps=1e-6):
 
 
 @torch.no_grad()
-def euler_sample(velocity, z_0, n_steps, projection=None, solver="euler", c=None):
+def euler_sample(velocity, z_0, n_steps, projection=None, solver="euler", c=None,
+                 source_valid=None):
     """潜空间采样（§4.1.4）：欧氏 OT 直线基线的 ODE 积分，可选软投影 retraction（§4.1.7）。
 
     solver 控制数值积分器：
@@ -301,33 +362,41 @@ def euler_sample(velocity, z_0, n_steps, projection=None, solver="euler", c=None
     高阶求解器同一步数下截断误差更小，等价于间接减少所需步数；但每步要评估速度场两次，
     单步成本约 ×2，仅在步数敏感（低步数）时更划算。
 
-    ``c`` 为可选条件 latent ``[B,L,d]``；Euler/midpoint/Heun 的每一次速度求值
-    都使用同一条件，不能只在第一步或无条件分支传入。
+    ``c`` 为可选条件 latent ``[B,Ls,d]``，``source_valid`` 为其可选源 token
+    mask；Euler/midpoint/Heun 的每一次速度求值（含中间阶段）都使用同一条件，
+    不能只在第一步或无条件分支传入。``c`` 的位置参数顺序保持不变。
     """
     device = z_0.device
     b = z_0.size(0)
     z = z_0
     dt = 1.0 / max(1, n_steps)
+
+    def _eval(z_t, t):
+        # source_valid=None 时不新增关键字，兼容旧的三参数 velocity / 测试替身。
+        if source_valid is None:
+            return velocity(z_t, t, c=c)
+        return velocity(z_t, t, c=c, source_valid=source_valid)
+
     for i in range(n_steps):
         t = torch.full((b,), i * dt, device=device)
         if solver == "euler":
-            v = velocity(z, t, c=c)
+            v = _eval(z, t)
             if projection is not None:
                 v = projection(v)
             z = z + v * dt
         elif solver == "midpoint":
-            k1 = velocity(z, t, c=c)
+            k1 = _eval(z, t)
             if projection is not None:
                 k1 = projection(k1)
-            k2 = velocity(z + 0.5 * k1 * dt, t + 0.5 * dt, c=c)
+            k2 = _eval(z + 0.5 * k1 * dt, t + 0.5 * dt)
             if projection is not None:
                 k2 = projection(k2)
             z = z + k2 * dt
         elif solver == "heun":
-            k1 = velocity(z, t, c=c)
+            k1 = _eval(z, t)
             if projection is not None:
                 k1 = projection(k1)
-            k2 = velocity(z + k1 * dt, t + dt, c=c)
+            k2 = _eval(z + k1 * dt, t + dt)
             if projection is not None:
                 k2 = projection(k2)
             z = z + 0.5 * (k1 + k2) * dt

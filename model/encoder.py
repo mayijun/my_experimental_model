@@ -531,11 +531,12 @@ class ImageEncoder(nn.Module):
                  mlp_ratio=4.0, hidden_dim=0, backbone="hybrid", attn_layers=2,
                  image_frontend="patch", siglip2_model="google/siglip2-base-patch16-224",
                  freeze_vision=True, grad_checkpoint=False, shared_encoder=None,
-                 readout_pool="mean", ssm_selective=False, ssm_delta_min=0.001,
-                 ssm_delta_max=1.0, ssm_spec_gamma=0.05, shared_vision=None):
+                 readout_pool=None, ssm_selective=False, ssm_delta_min=0.001,
+                 ssm_delta_max=1.0, ssm_spec_gamma=0.05, shared_vision=None,
+                 frontend_depth=None, core_depth=0, core_attn_layers=1):
         super().__init__()
         hidden_dim = hidden_dim or dim
-        self.frontend = image_frontend
+        self.frontend_name = image_frontend
         if image_frontend == "siglip2":
             # LLaDA-V 前端：冻结 SigLIP-2 + MLP 投影 → [B, n_patches, d_hidden]。
             # shared_vision 只复用固定视觉塔；各编码器的 proj 仍独立创建。
@@ -556,21 +557,25 @@ class ImageEncoder(nn.Module):
         # 全局读出改用 token 均值池化（见 forward），消除根因③并使残差增益缩放安全。
         self.pos_embed = nn.Parameter(torch.zeros(1, self.n_patches, hidden_dim))
         self.mask_token = nn.Parameter(torch.zeros(1, 1, hidden_dim))
-        self.encoder = (
-            shared_encoder if shared_encoder is not None
-            else build_backbone(backbone, hidden_dim, heads, depth, mlp_ratio, attn_layers, grad_checkpoint,
-                                ssm_selective=ssm_selective, ssm_delta_min=ssm_delta_min,
-                                ssm_delta_max=ssm_delta_max, ssm_spec_gamma=ssm_spec_gamma)
+        ssm_kw = dict(
+            ssm_selective=ssm_selective, ssm_delta_min=ssm_delta_min,
+            ssm_delta_max=ssm_delta_max, ssm_spec_gamma=ssm_spec_gamma,
+        )
+        self.frontend = build_backbone(
+            backbone, hidden_dim, heads, frontend_depth or depth, mlp_ratio,
+            attn_layers, grad_checkpoint, **ssm_kw,
         )
         self.head = nn.Linear(hidden_dim, dim) if hidden_dim != dim else nn.Identity()
-        # 读出池化（§2.2.8.1.2 命题 A）：attn 用可学习 query + SDPA 替代均值池化，恢复读出方差。
-        self.attn_pool = AttnPool(dim) if readout_pool == "attn" else None
-        self.last_pooled = None  # 命题 D（§2.2.8.1.4）：最近一次归一化前 pooled [B,d]，供逃逸损失前移
+        self.core = (
+            shared_encoder if shared_encoder is not None
+            else build_backbone(backbone, dim, heads, core_depth, mlp_ratio,
+                                core_attn_layers, grad_checkpoint, **ssm_kw)
+        )
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
         nn.init.trunc_normal_(self.mask_token, std=0.02)
 
     def forward(self, x, mask=None):
-        if self.frontend == "siglip2":
+        if self.frontend_name == "siglip2":
             # 原始 patch 掩码必须在双向视觉塔注意力之前生效；不能先编码完整图像再覆盖特征。
             tokens = self.patch_embed(x, patch_mask=mask)  # [B,N,d_hidden]
         else:
@@ -580,13 +585,10 @@ class ImageEncoder(nn.Module):
         # B″-2：无 CLS，主干输入即纯 token + 位置编码；readout = L2 归一化的池化读出。
         # 命题 A（§2.2.8.1.2）：默认 mean-pool；readout_pool="attn" 时换可学习 query 注意力池化，
         # 恢复被 1/L 稀释的读出方差（softmax 光滑保 Z 连续，[B,d] 契约不变）。
-        h = self.head(self.encoder(tokens + self.pos_embed))  # [B, N, d]
-        pooled = self.attn_pool(h) if self.attn_pool is not None else h.mean(dim=1)
-        # 命题 D（§2.2.8.1.4 修复 1）：暴露归一化前 pooled（保留计算图，不 detach），
-        # 供 losses 把逃逸方差/协方差损失前移到此处——readout 上 Var=0 使逃逸梯度死亡。
-        self.last_pooled = pooled
-        readout = F.normalize(pooled, dim=-1)           # [B, d]，范数有界化（控制 M 项）
-        return readout, h  # (readout [B,d], tokens [B,N,d])
+        h = self.frontend(tokens + self.pos_embed)
+        z = self.core(self.head(h))
+        valid = torch.ones(z.shape[:2], dtype=torch.bool, device=z.device)
+        return z, valid
 
 
 class TextEncoder(nn.Module):
@@ -601,8 +603,9 @@ class TextEncoder(nn.Module):
     def __init__(self, vocab_size, max_len, dim, heads, depth,
                  mlp_ratio=4.0, hidden_dim=0, backbone="hybrid", attn_layers=2,
                  embed_factor=0, grad_checkpoint=False, shared_encoder=None,
-                 readout_pool="mean", ssm_selective=False, ssm_delta_min=0.001,
-                 ssm_delta_max=1.0, ssm_spec_gamma=0.05):
+                 readout_pool=None, ssm_selective=False, ssm_delta_min=0.001,
+                 ssm_delta_max=1.0, ssm_spec_gamma=0.05,
+                 frontend_depth=None, core_depth=0, core_attn_layers=1):
         super().__init__()
         hidden_dim = hidden_dim or dim
         # 词嵌入低秩分解（§2.2.7，ALBERT factorized embedding）：V×H → V×F + F×H。
@@ -616,16 +619,20 @@ class TextEncoder(nn.Module):
             self.embed_proj = None
         # B″-2（math.md §2.2.8.1）：移除 CLS，位置编码覆盖纯 token 序列（max_len）。
         self.pos_embed = nn.Parameter(torch.zeros(1, max_len, hidden_dim))
-        self.encoder = (
-            shared_encoder if shared_encoder is not None
-            else build_backbone(backbone, hidden_dim, heads, depth, mlp_ratio, attn_layers, grad_checkpoint,
-                                ssm_selective=ssm_selective, ssm_delta_min=ssm_delta_min,
-                                ssm_delta_max=ssm_delta_max, ssm_spec_gamma=ssm_spec_gamma)
+        ssm_kw = dict(
+            ssm_selective=ssm_selective, ssm_delta_min=ssm_delta_min,
+            ssm_delta_max=ssm_delta_max, ssm_spec_gamma=ssm_spec_gamma,
+        )
+        self.frontend = build_backbone(
+            backbone, hidden_dim, heads, frontend_depth or depth, mlp_ratio,
+            attn_layers, grad_checkpoint, **ssm_kw,
         )
         self.head = nn.Linear(hidden_dim, dim) if hidden_dim != dim else nn.Identity()
-        # 读出池化（§2.2.8.1.2 命题 A）：attn 用可学习 query + SDPA 替代均值池化；pad 感知。
-        self.attn_pool = AttnPool(dim) if readout_pool == "attn" else None
-        self.last_pooled = None  # 命题 D（§2.2.8.1.4）：最近一次归一化前 pooled [B,d]，供逃逸损失前移
+        self.core = (
+            shared_encoder if shared_encoder is not None
+            else build_backbone(backbone, dim, heads, core_depth, mlp_ratio,
+                                core_attn_layers, grad_checkpoint, **ssm_kw)
+        )
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
     def forward(self, ids, pad_id=None, valid=None, position_ids=None):
@@ -657,16 +664,8 @@ class TextEncoder(nn.Module):
                     f"position_ids 形状 {tuple(position_ids.shape)} 必须与 ids {tuple(ids.shape)} 相同"
                 )
         pos = F.embedding(position_ids, self.pos_embed[0])
-        h = self.head(self.encoder(x + pos, valid=valid))  # [B, L, d]
-        if valid is not None:
-            if self.attn_pool is not None:
-                pooled = self.attn_pool(h, pad_mask=valid)
-            else:
-                pooled = masked_token_mean(h, valid)
-        else:
-            pooled = self.attn_pool(h) if self.attn_pool is not None else h.mean(dim=1)
-        # 命题 D（§2.2.8.1.4 修复 1）：暴露归一化前 pooled（保留计算图，不 detach），
-        # 供 losses 把逃逸方差/协方差损失前移到此处——readout 上 Var=0 使逃逸梯度死亡。
-        self.last_pooled = pooled
-        readout = F.normalize(pooled, dim=-1)  # [B, d]，范数有界化
-        return readout, h
+        if valid is None:
+            valid = torch.ones(ids.shape, dtype=torch.bool, device=ids.device)
+        h = self.frontend(x + pos, valid=valid)
+        z = self.core(self.head(h), valid=valid)
+        return z, valid

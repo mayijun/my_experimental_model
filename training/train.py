@@ -121,24 +121,8 @@ def build_param_groups(model, lr):
     shared_ids = set()
     if model.shared_online is not None:
         shared_ids = {id(p) for p in model.shared_online.parameters()}
-    # 方案 B（§3.4）：读出头 attn_pool.query 独立成组、给高 lr，加速其学到非平凡 token 加权。
-    # query 只做读出加权、不产生 Z，剥离它不改变损失景观与锚定不动点（见 math.md 项目 12）。
-    # 默认 scale=1.0 不剥离（query 留在原组），严格向后兼容。
-    readout_scale = getattr(cfg, "pac_readout_lr_scale", 1.0)
-    readout_params = []
-    readout_ids = set()
-    if readout_scale != 1.0:
-        for n, p in model.named_parameters():
-            # 只剥离可训练的在线 query；target/anchor 的 query 冻结（requires_grad=False），留在原组不动。
-            if p.requires_grad and "attn_pool.query" in n:
-                readout_params.append(p)
-                readout_ids.add(id(p))
-    anchor_params = [p for p in anchor_enc.parameters()
-                     if id(p) not in shared_ids
-                     and id(p) not in readout_ids]
-    new_params = [p for p in new_enc.parameters()
-                  if id(p) not in shared_ids
-                  and id(p) not in readout_ids]
+    anchor_params = [p for p in anchor_enc.parameters() if id(p) not in shared_ids]
+    new_params = [p for p in new_enc.parameters() if id(p) not in shared_ids]
     new_dec_params = list(new_dec.parameters())
     anchor_ids = {id(p) for p in anchor_params}
     new_ids = {id(p) for p in new_params}
@@ -147,7 +131,6 @@ def build_param_groups(model, lr):
         p for p in model.parameters()
         if id(p) not in anchor_ids and id(p) not in new_ids
         and id(p) not in new_dec_ids
-        and id(p) not in readout_ids
     ]
     groups = [
         {"name": "anchor", "params": anchor_params, "lr": lr, "base_lr": lr},
@@ -157,9 +140,6 @@ def build_param_groups(model, lr):
          "base_lr": lr * cfg.pac_new_lr_scale},
         {"name": "shared", "params": rest, "lr": lr, "base_lr": lr},
     ]
-    if readout_params:
-        groups.append({"name": "readout", "params": readout_params,
-                       "lr": lr * readout_scale, "base_lr": lr * readout_scale})
     return groups
 
 
@@ -433,7 +413,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         if getattr(cfg, "curriculum_use_mbar_delta", False) and hasattr(raw, "memory_bank"):
             _deltas = []
             for _m in ("image", "text"):
-                _diag = raw.memory_bank.health_diagnostics(_m, "align")
+                _diag = raw.memory_bank.health_diagnostics(_m, "token")
                 if _diag is not None:
                     _deltas.append(abs(_diag[1]))
             if _deltas:
@@ -520,7 +500,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         # 池化均值做一次 EMA 更新（仅 dino/dinov3 有此头；byol/infonce 无，hasattr 判空）。
         _align = getattr(raw, "align", None)
         if _align is not None and hasattr(_align, "flush_center"):
-            _align.flush_center()
+            _align.flush_center()  # 兼容仍提供该钩子的旧诊断头；当前主路径无 align。
         step_time = time.time() - t0
         t_log = time.time()
 
@@ -832,9 +812,8 @@ def compile_for_training(model, enabled, device):
     # default 仍走 inductor 算子融合（保留主要加速），但不捕获 graph、输出不复用存储，autograd 安全。
     mode = "default"
     compiled = []
-    for name in ("image_online", "text_online", "shared_online",
-                 "image_predictor", "text_predictor",
-                 "image_decoder", "text_decoder"):
+    for name in ("image_online", "text_online", "shared_online", "predictor",
+                 "img_from_txt", "txt_from_img", "image_decoder", "text_decoder"):
         mod = getattr(raw, name, None)
         if mod is not None:
             setattr(raw, name, torch.compile(mod, mode=mode))
@@ -851,7 +830,11 @@ def main():
     parser.add_argument("--patch-size", type=int, default=None)
     parser.add_argument("--dim", type=int, default=None)
     parser.add_argument("--hidden-dim", type=int, default=None)
-    parser.add_argument("--depth", type=int, default=None)
+    parser.add_argument("--depth", type=int, default=None, help="解码器层数")
+    parser.add_argument("--frontend-depth", type=int, default=None)
+    parser.add_argument("--core-depth", type=int, default=None)
+    parser.add_argument("--core-attn-layers", type=int, default=None)
+    parser.add_argument("--text-max-len", type=int, default=None)
     parser.add_argument("--heads", type=int, default=None)
     # 主干选型（§2.2.5）
     parser.add_argument("--backbone", choices=["transformer", "mamba", "hybrid"], default=None)
@@ -902,9 +885,11 @@ def main():
     parser.add_argument("--block-mask", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="图像 block masking（I-JEPA 多块连续掩码；默认开启，传 0 退回逐位置 Bernoulli）")
     parser.add_argument("--block-mask-num", type=int, default=None)          # I-JEPA 式多块掩码的块数
-    parser.add_argument("--spectral-reg", type=str, default=None)            # 谱势反塌缩（math.md §2.2.10）：none|gauss|bures|logdet（默认 gauss）
+    parser.add_argument("--spectral-reg", type=str, default=None)            # 谱势反塌缩（math.md §2.2.10）：none|gauss|bures|logdet|logsq（默认 gauss；logsq eps=1e-4 为候选实验）
     parser.add_argument("--spectral-weight", type=float, default=None)       # 谱势损失权重（align 投影空间，默认 0.3；经 M̄ C 特征值，唯一二阶反塌缩项）
     parser.add_argument("--token-spectral-weight", type=float, default=None) # 谱势→backbone token Z（§2.2.10.6/§2.2.10.7）；默认 0.3 开启，替代 token var/cov
+    parser.add_argument("--token-trace-weight", type=float, default=None) # 平均谱能量 >1 的 hinge²；0=关闭
+    parser.add_argument("--token-within-weight", type=float, default=None) # 序列内 rank-adaptive 谱势；0=关闭
     parser.add_argument("--token-between-weight", type=float, default=None,
                         help="token 序列均值 between 项权重（默认 0；独立实验，不替代 within/total）")
     parser.add_argument("--spectral-smallbatch-mode", choices=["full", "rank_adaptive"],
@@ -1008,7 +993,7 @@ def main():
     parser.add_argument("--adapt-gate-lambda-max", type=float, default=None, help="门控上界 λ_max（默认 2.0）")
     parser.add_argument("--adapt-gate-beta", type=float, default=None, help="def_m 系数 β（默认 1.0）")
     parser.add_argument("--adapt-gate-gamma", type=float, default=None, help="Δ_m 系数 γ（默认 1.0）")
-    parser.add_argument("--adapt-gate-space", choices=["token", "align", "pooled"], default=None,
+    parser.add_argument("--adapt-gate-space", choices=["token", "h", "psi"], default=None,
                         help="def/Δ 取自哪个空间的 M̄（默认 token，估计最干净）")
     # 以下编排默认值均集中在 model/config.py（default=None → parse 后回填；training/train_config.py 为兼容 re-export）
     parser.add_argument("--flow-stage-steps", type=int, default=None)  # >0 时主训练后进入 Flow 阶段（§4.2(e)）
@@ -1019,6 +1004,8 @@ def main():
     parser.add_argument("--save-dtype", choices=["fp32", "bf16"], default=None)  # 落盘精度（默认 fp32；大规模用 bf16）
     parser.add_argument("--save-every", type=int, default=None)  # 每 N 步原子落盘（默认 0=仅结束时）
     parser.add_argument("--resume", type=str, default=None)  # 从 checkpoint 续训：恢复 cfg/权重/优化器/步数/rng
+    parser.add_argument("--init-from", type=str, default=None,
+                        help="只加载模型权重作为新运行初始化；不恢复 optimizer/step/memory/RNG")
     parser.add_argument("--ledger", type=str, default=None)  # 数据台账 SQLite 路径（空=关闭）
     # TensorBoard：事件写入 --logdir（空字符串关闭）；默认见 model/config.py；AutoDL 用 /root/tf-logs
     parser.add_argument("--logdir", type=str, default=None)
@@ -1064,7 +1051,10 @@ def main():
 
     # —— resume：加载 checkpoint（cfg/词表/步数/优化器/rng 都从这里恢复）——
     resume_blob = None
+    init_blob = None
     start_step = 0
+    if args.init_from:
+        init_blob = torch.load(args.init_from, map_location="cpu", weights_only=False)
     if args.resume:
         resume_blob = torch.load(args.resume, map_location="cpu", weights_only=False)
         start_step = int(resume_blob.get("step", 0))
@@ -1086,8 +1076,11 @@ def main():
         dim=args.dim,
         hidden_dim=args.hidden_dim,
         depth=args.depth,
+        frontend_depth=args.frontend_depth,
+        core_depth=args.core_depth,
+        core_attn_layers=args.core_attn_layers,
+        text_max_len=args.text_max_len,
         heads=args.heads,
-        readout_pool=args.readout_pool,
         backbone=args.backbone,
         attn_layers=args.attn_layers,
         image_frontend=args.image_frontend,
@@ -1101,6 +1094,8 @@ def main():
         spectral_reg=args.spectral_reg,
         spectral_weight=args.spectral_weight,
         token_spectral_weight=args.token_spectral_weight,
+        token_trace_weight=args.token_trace_weight,
+        token_within_weight=args.token_within_weight,
         token_between_weight=args.token_between_weight,
         spectral_smallbatch_mode=args.spectral_smallbatch_mode,
         uniformity_weight=args.uniformity_weight,
@@ -1110,7 +1105,6 @@ def main():
         cross_mask=args.cross_mask,
         pac_enabled=args.pac,
         anchor_modality=args.anchor_modality,
-        pac_readout_lr_scale=args.pac_readout_lr_scale,
         psi_enabled=args.psi,
         psi_transient_steps=args.psi_transient_steps,
         psi_scan_steps=args.psi_scan_steps,
@@ -1123,11 +1117,6 @@ def main():
         psi_consist_weight=args.psi_consist_weight,
         psi_h_var_weight=args.psi_h_var_weight,
         psi_h_cov_weight=args.psi_h_cov_weight,
-        psi_pooled_var_weight=args.psi_pooled_var_weight,
-        psi_pooled_cov_weight=args.psi_pooled_cov_weight,
-        readout_unif_weight=args.readout_unif_weight,
-        readout_unif_ac_buffer=args.readout_unif_ac_buffer,
-        pair_readout_align_weight=args.pair_readout_align_weight,
         psi_h_ac_buffer=args.psi_h_ac_buffer,
         psi_var_ac_buffer=args.psi_var_ac_buffer,
         psi_nontriv_weight=args.psi_nontriv_weight,
@@ -1181,14 +1170,6 @@ def main():
         # 统一由 config_from_checkpoint 完成，推理/诊断共用同一入口。
         cfg = config_from_checkpoint(resume_blob["cfg"])
         # 命题 D 修复：纯损失标量不影响权重形状，resume 时显式重覆盖（旧 ckpt 的 cfg 里这些字段=0）。
-        if args.psi_pooled_var_weight is not None:
-            cfg.psi_pooled_var_weight = args.psi_pooled_var_weight
-        if args.psi_pooled_cov_weight is not None:
-            cfg.psi_pooled_cov_weight = args.psi_pooled_cov_weight
-        if args.readout_unif_weight is not None:
-            cfg.readout_unif_weight = args.readout_unif_weight
-        if args.pair_readout_align_weight is not None:
-            cfg.pair_readout_align_weight = args.pair_readout_align_weight
         # —— 对照实验 allowlist：以下均为纯损失标量 / 布尔开关，不影响权重形状，resume 时允许 CLI 覆盖 ——
         # align_normalize（L2 归一化解耦，math.md §2.2.8.2 路径 b）：旧 ckpt 里为 True，对照需可关
         if args.align_normalize is not None:
@@ -1243,7 +1224,8 @@ def main():
         cfg.ssm_selective = bool(device.type == "cuda" and cfg.backbone in ("mamba", "hybrid"))
     if args.ssm_spec_weight is not None:
         cfg.ssm_spec_weight = float(args.ssm_spec_weight)
-    assert cfg.width % cfg.heads == 0, f"主干宽度 ({cfg.width}) 必须能被 heads ({cfg.heads}) 整除"
+    assert cfg.width % cfg.heads == 0, f"前端宽度 ({cfg.width}) 必须能被 heads ({cfg.heads}) 整除"
+    assert cfg.dim % cfg.heads == 0, f"Z/核心宽度 ({cfg.dim}) 必须能被 heads ({cfg.heads}) 整除"
     assert cfg.image_size % cfg.vision_patch == 0, "image_size 必须能被前端 patch 边长整除"
 
     if rank == 0:
@@ -1333,6 +1315,11 @@ def main():
     if resume_blob is not None:
         vocab_size = resume_blob["vocab_size"]  # 词表大小以 checkpoint 为准
     model = MultimodalJEPA(cfg, vocab_size).to(device)
+    if init_blob is not None:
+        _unwrap(model).load_state_dict_for_restore(init_blob["model"])
+        _unwrap(model).restore_missing_targets_from_online(init_blob["model"])
+        if rank == 0:
+            print(f"init-from: 仅加载模型权重 {args.init_from}；optimizer/step/memory 重新开始")
     if resume_blob is not None:
         raw = _unwrap(model)
         raw.load_state_dict_for_restore(resume_blob["model"])

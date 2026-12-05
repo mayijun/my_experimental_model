@@ -8,8 +8,7 @@ import torch.nn as nn
 from .config import MJEPAConfig
 from .decoder import ImageDecoder, TextDecoder
 from .encoder import ImageEncoder, TextEncoder, build_backbone
-from .alignment import build_alignment_head
-from .representation import CrossMaskPredictor, LatentPredictor
+from .representation import CrossModalReader, LatentPredictor
 from .operator import PsiLayer
 from .flow import VelocityField, conditional_flow_loss, flow_loss
 from .cumulative_memory import CumulativeMemoryBank
@@ -52,7 +51,7 @@ class MultimodalJEPA(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.dim = cfg.dim
-        length = cfg.text_len
+        length = cfg.text_max_len
 
         # 主干 SSM 选择性扫描后端参数（math.md §3.7.4）：在线/目标/共享主干共用同一份。
         ssm_kw = dict(
@@ -62,9 +61,10 @@ class MultimodalJEPA(nn.Module):
         # —— 共享主干（§2.8 共享 E）：图文复用同一条 trunk，薄接口每模态一份 ——
         if cfg.share_trunk:
             trunk_kwargs = dict(
-                backbone=cfg.backbone, dim=(cfg.hidden_dim or cfg.dim), heads=cfg.heads,
-                depth=cfg.depth, mlp_ratio=cfg.mlp_ratio, attn_layers=cfg.attn_layers,
-                grad_checkpoint=cfg.grad_checkpoint, **ssm_kw,
+                backbone=cfg.backbone, dim=cfg.dim, heads=cfg.heads,
+                depth=cfg.core_depth, mlp_ratio=cfg.mlp_ratio,
+                attn_layers=cfg.core_attn_layers,
+                grad_checkpoint=cfg.grad_checkpoint,             **ssm_kw,
             )
             self.shared_online = build_backbone(**trunk_kwargs)
             self.shared_target = build_backbone(**trunk_kwargs)
@@ -77,17 +77,21 @@ class MultimodalJEPA(nn.Module):
             cfg.image_size, cfg.patch_size, cfg.image_channels, cfg.dim,
             cfg.heads, cfg.depth, cfg.mlp_ratio,
             hidden_dim=cfg.hidden_dim, backbone=cfg.backbone, attn_layers=cfg.attn_layers,
+            frontend_depth=cfg.frontend_depth, core_depth=cfg.core_depth,
+            core_attn_layers=cfg.core_attn_layers,
             image_frontend=cfg.image_frontend, siglip2_model=cfg.siglip2_model,
             freeze_vision=cfg.freeze_vision,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_online,
-            readout_pool=cfg.readout_pool, **ssm_kw,
+            **ssm_kw,
         )
         self.text_online = TextEncoder(
             vocab_size, length, cfg.dim, cfg.heads, cfg.depth, cfg.mlp_ratio,
             hidden_dim=cfg.hidden_dim, backbone=cfg.backbone, attn_layers=cfg.attn_layers,
+            frontend_depth=cfg.frontend_depth, core_depth=cfg.core_depth,
+            core_attn_layers=cfg.core_attn_layers,
             embed_factor=cfg.embed_factor,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_online,
-            readout_pool=cfg.readout_pool, **ssm_kw,
+            **ssm_kw,
         )
         # —— 编码（目标，EMA、stop-gradient）——
         shared_vision = (
@@ -98,17 +102,21 @@ class MultimodalJEPA(nn.Module):
             cfg.image_size, cfg.patch_size, cfg.image_channels, cfg.dim,
             cfg.heads, cfg.depth, cfg.mlp_ratio,
             hidden_dim=cfg.hidden_dim, backbone=cfg.backbone, attn_layers=cfg.attn_layers,
+            frontend_depth=cfg.frontend_depth, core_depth=cfg.core_depth,
+            core_attn_layers=cfg.core_attn_layers,
             image_frontend=cfg.image_frontend, siglip2_model=cfg.siglip2_model,
             freeze_vision=cfg.freeze_vision,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_target,
-            readout_pool=cfg.readout_pool, shared_vision=shared_vision, **ssm_kw,
+            shared_vision=shared_vision, **ssm_kw,
         )
         self.text_target = TextEncoder(
             vocab_size, length, cfg.dim, cfg.heads, cfg.depth, cfg.mlp_ratio,
             hidden_dim=cfg.hidden_dim, backbone=cfg.backbone, attn_layers=cfg.attn_layers,
+            frontend_depth=cfg.frontend_depth, core_depth=cfg.core_depth,
+            core_attn_layers=cfg.core_attn_layers,
             embed_factor=cfg.embed_factor,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_target,
-            readout_pool=cfg.readout_pool, **ssm_kw,
+            **ssm_kw,
         )
         self.image_target.load_state_dict(normalize_state_dict_keys(self.image_online.state_dict()))
         self.text_target.load_state_dict(normalize_state_dict_keys(self.text_online.state_dict()))
@@ -137,7 +145,7 @@ class MultimodalJEPA(nn.Module):
             self.anchor_text = copy.deepcopy(self.text_online)
             if cfg.share_trunk:
                 # deepcopy 会各自复制一份 trunk；文本锚点复用图像锚点的主干，避免重复两份。
-                self.anchor_text.encoder = self.anchor_image.encoder
+                self.anchor_text.core = self.anchor_image.core
             for m in (self.anchor_image, self.anchor_text):
                 for p in m.parameters():
                     p.requires_grad_(False)
@@ -145,9 +153,14 @@ class MultimodalJEPA(nn.Module):
             self.anchor_image = None
             self.anchor_text = None
 
-        # —— 推理：JEPA 潜预测器（模态各一）——
-        self.image_predictor = LatentPredictor(cfg.dim, cfg.mlp_ratio)
-        self.text_predictor = LatentPredictor(cfg.dim, cfg.mlp_ratio)
+        # —— W3：图文共享的逐位置 Z-JEPA 预测器 ——
+        self.predictor = LatentPredictor(cfg.dim, cfg.mlp_ratio)
+        # 目标 query 读取源共同 Z；图像/文本各有一个模态专用 reader。
+        dec_heads = _decoder_heads(cfg.dim)
+        self.img_from_txt = CrossModalReader(
+            cfg.dim, dec_heads, cfg.mlp_ratio, cfg.grad_checkpoint)
+        self.txt_from_img = CrossModalReader(
+            cfg.dim, dec_heads, cfg.mlp_ratio, cfg.grad_checkpoint)
 
         # —— 解码（共享，双向可还原）——
         dec_heads = _decoder_heads(cfg.dim)
@@ -161,28 +174,14 @@ class MultimodalJEPA(nn.Module):
             backbone=cfg.backbone, attn_layers=cfg.attn_layers, grad_checkpoint=cfg.grad_checkpoint,
         )
 
-        # —— 软对齐投影头（§3.4）：InfoNCE 用 proj；BYOL/DINO 用 align ——
-        self.proj = nn.Sequential(nn.LayerNorm(cfg.dim), nn.Linear(cfg.dim, cfg.dim))
-        self.align = build_alignment_head(cfg)
-
-        # —— CLS 读出头锚定（§3.7.3 防线 2）：CLS 预测池化目标 token，给 CLS 非退化锚点 ——
-        self.cls_readout = nn.Sequential(
-            nn.LayerNorm(cfg.dim),
-            nn.Linear(cfg.dim, 4 * cfg.dim),
-            nn.GELU(),
-            nn.Linear(4 * cfg.dim, cfg.dim),
-        )
-
-        # —— 交叉掩码预测器（§3.2 式 18）——
-        self.cross_mask_predictor = (
-            CrossMaskPredictor(cfg.dim, _decoder_heads(cfg.dim)) if cfg.cross_mask else None
-        )
+        # W4 去池化：不再创建 proj/align/cls_readout；跨模态信号由条件预测与 Gram 提供。
+        self.cross_mask_predictor = None
 
         # —— PSCO 状态依赖收缩算子（§3.7.3）：共享 Z 上的自映射，防塌缩 ——
         self.psi_layer = (
             PsiLayer(cfg.dim, cfg.psi_transient_steps, cfg.psi_scan_steps,
                      cfg.psi_delta, cfg.psi_gamma, cfg.psi_residual,
-                     readout_pool=cfg.readout_pool, scan_backend=cfg.scan_backend)
+         scan_backend=cfg.scan_backend)
             if cfg.psi_enabled else None
         )
 
@@ -246,26 +245,24 @@ class MultimodalJEPA(nn.Module):
                               total_steps=total_steps, drift=drift, mbar_delta=mbar_delta,
                               diagnostics=diagnostics, return_contrib=return_contrib)
 
-    def embed(self, cls):
-        """检索 / 评测用的对齐嵌入：byol/dino 用在线投影器输出 g_θ(CLS)（训练过的头），
-        infonce 用 proj。与训练侧反塌缩正则（losses.py）共用同一表征，统一训练与评测口径。"""
-        if self.align is not None:
-            return self.align.representation(cls)
-        return self.proj(cls)
-
     def _forward_flow(self, img, txt, pad_id=None):
-        """Flow 阶段前向（§4.1.2/§4.2(e)）：冻结目标编码器采样 z_1，回归 v_ψ。"""
+        """Flow 阶段：冻结 online 条件与目标分布，只训练速度场。"""
         if self.velocity is None:
             raise ValueError("Flow 阶段需要 flow_enabled=True（模型未启用速度场 v_ψ）。")
         with torch.no_grad():
-            _, img_tgt = self.image_target(img)
-            _, txt_tgt = self.text_target(txt, pad_id=pad_id)
-        flow = flow_loss(self.velocity, img_tgt) + flow_loss(self.velocity, txt_tgt)
+            img_tgt, valid_i = self.image_target(img)
+            txt_tgt, valid_t = self.text_target(txt, pad_id=pad_id)
+            img_cond, _ = self.image_online(img)
+            txt_cond, _ = self.text_online(txt, pad_id=pad_id)
+        flow = (flow_loss(self.velocity, img_tgt, target_valid=valid_i)
+                + flow_loss(self.velocity, txt_tgt, target_valid=valid_t))
         flow_cond = torch.zeros((), device=img_tgt.device)
         if self.cfg.flow_cond_enabled:
             flow_cond = (
-                conditional_flow_loss(self.velocity, txt_tgt, img_tgt)
-                + conditional_flow_loss(self.velocity, img_tgt, txt_tgt)
+                conditional_flow_loss(self.velocity, txt_cond, img_tgt,
+                                      source_valid=valid_t, target_valid=valid_i)
+                + conditional_flow_loss(self.velocity, img_cond, txt_tgt,
+                                        source_valid=valid_i, target_valid=valid_t)
             )
         loss = self.cfg.flow_weight * flow + self.cfg.flow_cond_weight * flow_cond
         # 与 pretrain 分支一致返回三元组 (loss, parts, stats)；flow 阶段暂无额外诊断统计。
@@ -280,12 +277,22 @@ class MultimodalJEPA(nn.Module):
         各模态的 ``encoder.*`` 是共享主干别名，也允许缺失。其余键必须匹配。
         """
         normalized = normalize_state_dict_keys(state_dict)
-        # 旧的 compiled checkpoint 可能同时含 shared_online.* 与两个模态的
-        # image_online._orig_mod.encoder.* 重复项。丢弃别名，避免同一参数多值冲突。
+        legacy_markers = (
+            ".encoder.blocks.", ".encoder.norm.", "image_predictor.", "text_predictor.",
+            "cls_readout.", "align.projector.", "attn_pool.query",
+        )
+        legacy = [k for k in normalized if any(marker in k for marker in legacy_markers)]
+        if legacy:
+            raise RuntimeError(
+                "检测到 W3b 之前的旧编码器/预测器/pooled checkpoint；新结构不承诺权重迁移。"
+                f"请使用旧代码评估或作为新运行初始化。示例: {legacy[:5]}"
+            )
         if self.cfg.share_trunk:
             normalized = {
                 k: v for k, v in normalized.items()
-                if not k.startswith(("image_online.encoder.", "text_online.encoder."))
+                if not k.startswith(("image_online.core.", "text_online.core.",
+                                     "image_target.core.", "text_target.core.",
+                                     "anchor_text.core."))
             }
         self._sigma_embed_migrated_from_time = False
         velocity = getattr(self, "velocity", None)
@@ -308,7 +315,7 @@ class MultimodalJEPA(nn.Module):
                                 "image_target.patch_embed.vision.",
                                 "anchor_image.patch_embed.vision.")
         if self.cfg.share_trunk:
-            allowed_missing += ("image_online.encoder.", "text_online.encoder.")
+            allowed_missing += ("image_online.core.", "text_online.core.")
         missing = [k for k in result.missing_keys if not k.startswith(allowed_missing)]
         unexpected = list(result.unexpected_keys)
         if missing or unexpected:
@@ -337,9 +344,9 @@ class MultimodalJEPA(nn.Module):
         full = self.state_dict()
         skip = ()
         if self.cfg.share_trunk:
-            skip += ("image_online.encoder.", "text_online.encoder.",
-                     "image_target.encoder.", "text_target.encoder.",
-                     "anchor_text.encoder.")
+            skip += ("image_online.core.", "text_online.core.",
+                     "image_target.core.", "text_target.core.",
+                     "anchor_text.core.")
         if self.cfg.image_frontend == "siglip2" and self.cfg.freeze_vision:
             # 冻结视觉塔由 siglip2_model 重新加载；只保存各分支可训练的 proj。
             skip += ("image_online.patch_embed.vision.",

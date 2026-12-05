@@ -35,10 +35,13 @@ import LeanMath.AntiCollapse.SecondOrder.FiniteSampleGeometry
 import LeanMath.AntiCollapse.SecondOrder.CalibrationRefresh
 import LeanMath.AntiCollapse.SecondOrder.MbarSpaceUnification
 import LeanMath.AntiCollapse.SecondOrder.SingleSampleAnchors
+import LeanMath.AntiCollapse.SecondOrder.TraceEnergy
+import LeanMath.AntiCollapse.SecondOrder.GroupedDispersion
 
 -- 反塌缩：谱势族推广
 import LeanMath.AntiCollapse.Spectral.SpectralAntiCollapse
 import LeanMath.AntiCollapse.Spectral.GeneralizedSpectralAntiCollapse
+import LeanMath.AntiCollapse.Spectral.SpectralLogBarrier
 
 -- 反塌缩：核 / 全分布推广
 import LeanMath.AntiCollapse.Kernel.KernelFullDistribution
@@ -62,6 +65,7 @@ import LeanMath.Encoder.InferenceCompress
 import LeanMath.Encoder.SharedPrivateSplit
 import LeanMath.Encoder.BackboneArchitecture
 import LeanMath.Encoder.EncoderPaddingInvariance
+import LeanMath.Encoder.SharedZBoundary
 import LeanMath.Encoder.MaskedJepaLoss
 
 -- 阶段二·对齐与推理 / 算子谱系

@@ -49,7 +49,8 @@
 | `FiniteSampleGeometry.lean` | §2.2.14.21：中心化秩 ≤n−1 与 `C=I_d` 的必要条件；n=2 时 `m4=m2²`、`m2=1⇒m4=1`；score 噪声尺度代数；变长 token 离差分解；显式特征值支撑上的秩自适应下界/零集必要条件。**未覆盖** n=3,4 一般峰度上界、高斯期望、PSD 矩阵到特征值支撑的完整转换 |
 | `CalibrationRefresh.lean` | §2.2.14 Calib-R：**同一表示映射下** Chan 合并等于全量直接 Gram；旧样本仅经聚合量中介；“当前常数块降低合并方差、健康缓存块掩盖”的限定标量 witness。跨编码器历史不满足同映射前提，部分刷新不等于当前全集精确重编码 |
 | `MbarSpaceUnification.lean` | §2.2.14.17–.18（DEV 候选）：gauss 谱 = 对角 gauss + 总体口径非对角 cov 的逐点恒等式；var/escape 不可与 gauss 逐项等价替代；M̄ 历史均值组间项的聚合路径反例；全局 token Gram = 位置内 Gram + 位置均值项；`B=1` 位置内 Gram 恒零；变 `n_l`/空块的逐位置 Chan、token 加权与位置等权合并；总 `W` 不足以恢复位置等权的反例；DDP 多 rank 组间项；`q` 与保序枚举、左右 pad canonical 收集及 packing 身份边界。不证明训练动力学、编码器 pad 不变性、真实 pad/DDP 代码或层级收益 |
-| `SingleSampleAnchors.lean` | §2.2.14.24（DEV / 否定边界）：singleton 居中向量与协方差恒零；输入目标平方误差的一维导数、有限维朝目标路径的严格下降方向；编码器链式法则非零条件与常数编码器零参数梯度反例；纯距离/时间 hinge 在重合点零导数；时间差分目标在 Δ=0、外部目标差分非零时的导数；理想 delta score 的 stop-gradient 干净锚/加噪锚公式、非零共同均值下的缩放零点，以及 \(e=\pm1\) 有限对称噪声“单次非零、平均抵消”反例。**不证明**真实读出/编码器 Jacobian 非零、学习式 score 收敛、高斯测度期望、PyTorch 梯度、训练稳定性或语义收益；noisy score 不作为原点确定逃逸主通道 |
+| `SingleSampleAnchors.lean` | §2.2.14.24（DEV / 否定边界）：singleton 居中向量与协方差恒零；输入目标平方误差的一维导数、有限维朝目标路径的严格下降方向；编码器链式法则非零条件与常数编码器零参数梯度反例；纯距离/时间 hinge 在重合点零导数；时间差分目标在 Δ=0、外部目标差分非零时的偏导，以及相同输入/相同参数导数下共享编码器总梯度抵消；理想 delta score 的 stop-gradient 干净锚/加噪锚公式、非零共同均值下的缩放零点，以及 \(e=\pm1\) 有限对称噪声“单次非零、平均抵消”反例。**不证明**真实读出/编码器 Jacobian 非零、学习式 score 收敛、高斯测度期望、PyTorch 梯度、训练稳定性或语义收益；noisy score 不作为原点确定逃逸主通道 |
+| `GroupedDispersion.lean` | §2.2.14.25（DEV / 部分已证）：变长序列的 `C=W+B` 双线性分解；不相交完整序列的 `W/B/C` Chan 合并；自由度求和与无偏口径加权恒等式；`W/B` 对线性 token 路径的一阶方向导数、固定矩阵组合损失链式法则、组内—组均值方向交叉和为零及常数点零导数；单序列 Gram 秩 ≤n−1 与非零 `qI` 的 `d≤n−1` 必要条件；两个 `C/N=1` 而 `W=0` / `B=0` 的有限 witness。**未覆盖**跨序列总矩阵秩求和、between 的 `G−1` 秩界、概率期望与相关 token 公式、完整参数梯度、更新响应控制器、训练收敛或收益 |
 
 ### `LeanMath/AntiCollapse/Spectral/` — 谱势族推广（§2.2.10 / §2.2.11）
 
@@ -90,8 +91,11 @@
 | `LeanMath/Encoder/ModalityAlignment.lean` | §2.11（实现已移除，证明归档）：方向 A 可逆仿射标定、B 健康调制、C per-modality λ 的有限代数核心；“共享 λ 一般不可行”只有具体 witness，不证明 genericity；A3 的 Lean 界不含 math.md 中额外的 $\sqrt H$ 因子 |
 | `LeanMath/Encoder/InferenceCompress.lean` | §2.6.1（实现已移除，证明归档）：训练–推理开关在决策空间投影下的 KKT 不变性，以及有损推理 keep 对批内统计依赖的 witness；恒等推理的 batch 不变性 |
 | `LeanMath/Encoder/SharedPrivateSplit.lean` | §2.12：理想精确恢复 S、等权联合 MSE 下，分解的联合误差为 0，严格小于全共享 $v_S$ 与全混合 LMMSE 残差；另证私有混入增加跨模态残差。不是一般最优编码器定理 |
-| `LeanMath/Encoder/EncoderPaddingInvariance.lean` | §2.2.14.22（文本编码路径已实施，跨模态仍 DEV）：N1 反例；`ContentSafeOp` 层链、SSM skip、masked mean、canonical 内容位置及左右 pad 条件性不变；A1–A5 覆盖 mask key 零权重、权重和为 1、空有效归一化、变长 cross-attention 内容安全与全 pad mean；S1–S2 证明 pad 位 `a=1,b=0` 时状态保持，而仅将零输入送入 `a=1/2` 递推会改变状态；Q2R-q/Q2L-q 证明左右 pad 的第 j 个有效内容均有 `contentQ=j`。**不证明 CUDA kernel、packing、DDP 或跨模态实现已满足契约** |
-| `LeanMath/Encoder/MaskedJepaLoss.lean` | 原 Architecture M2；现行口径见 [current-contract.md §2.1](../math/current-contract.md#21-编码与-jepa)：区分 `valid`、`target` 与输入 mask；有效位置损失的分子/均值只依赖有效目标位，空集合显式为零，正计数分母为正；共享 Z-JEPA 的模态加权分解；等有效数时 microbatch/rank 等权平均等于全窗口 token 均值，并用 `N=1,100` 的有限反例说明不等有效数时二者一般不同。仅为有限求和代数，不证明零向量余弦语义、梯度非零、DDP 通信实现或训练收益 |
+| `LeanMath/Encoder/EncoderPaddingInvariance.lean` | §2.2.14.22（文本编码路径已实施，跨模态结构已出现、完整下游仍 DEV）：N1 反例；`ContentSafeOp` 层链、SSM skip、masked mean、canonical 内容位置及左右 pad 条件性不变；A1–A6 覆盖 mask key 零权重、权重和为 1、空有效归一化、不同 `nq/ns` 的 cross-attention 内容安全、空 source 零输出与全 pad mean；S1–S2 证明 pad 位 `a=1,b=0` 时状态保持，而仅将零输入送入 `a=1/2` 递推会改变状态；Q2R-q/Q2L-q 证明左右 pad 的第 j 个有效内容均有 `contentQ=j`。**不证明 CUDA kernel、packing、DDP、训练损失或完整 reader 已满足契约** |
+| `LeanMath/Encoder/MaskedJepaLoss.lean` | 原 Architecture M2；现行口径见 [current-contract.md §2.1](../math/current-contract.md#21-编码与-jepa)：区分 `valid`、`target` 与输入 mask；有效位置损失的分子/均值只依赖有效目标位，空集合显式为零，正计数分母为正；`sharedJepaLossMulti` 允许两个模态使用不同位置类型/长度；共享 Z-JEPA 的模态加权分解；任意计数的全窗口 token 加权恒等式，等有效数时 microbatch/rank 等权平均等于全窗口 token 均值，并用 `N=1,100` 的有限反例说明不等有效数时二者一般不同；`maskedElementMean` 覆盖 Flow 等逐元素损失的 `N_valid*d` 分母和空集合零。2026-12-05 新增定理已分别通过 `lake env lean`。仅为有限求和代数，不证明零向量余弦语义、梯度非零、DDP 通信实现、真实 kernel 或训练收益 |
+| `LeanMath/AntiCollapse/SecondOrder/TraceEnergy.lean` | 候选平均能量 hinge \(\max(0,t-1)^2\)：非负、\(t\le1\) 零集、高低区导数；不证明协方差估计、编码器梯度或训练收益。默认关闭 |
+| `LeanMath/AntiCollapse/Spectral/SpectralLogBarrier.lean` | 候选 log-square 谱势：正谱非负/单位谱零点/导数符号与近零导数比较；clamp 内部零导数。不覆盖 eigh 反向、重根、编码器梯度、训练逃逸或语义对齐；GPU 短训未显示稳定收益 |
+| `LeanMath/Encoder/SharedZBoundary.lean` | [active §2.2.17](../math/active.md#sec-2.2.17)：相同共同 Z 与控制输入下解码不依赖 Z 前前端 hidden；逐位置 predictor 长度无关；逐 token PSCO 系数在 N 步扫描中固定；有限碰撞 witness 说明 Z 投影不要求单射。不证明信息无损、语义对齐、共享正迁移、PyTorch 计算图或训练收敛 |
 | `LeanMath/Encoder/BackboneArchitecture.lean` | §2.13：$L^2d$ 与 $Ld^2$ 的交叉/preset 代数、固定线性映射不能实现指定内容交换、局部层 reach 复合与深度下界；完整主干成本、attention 唯一性和深度经验最优未证 |
 
 ### `LeanMath/Reasoning/` — 阶段二·对齐与推理 / 算子谱系（§3.4 / §3.7 / §3.9–§3.16）

@@ -48,27 +48,29 @@ def prepare_image(model, image):
 def encode_image(model, image):
     """图像 [B,C,H,W] → 潜 token Z [B,L,d]。"""
     image = prepare_image(model, image)
-    _, tokens = model.image_online(image)
-    return tokens
+    tokens, valid = model.image_online(image)
+    return tokens, valid
 
 
 @torch.no_grad()
 def encode_text(model, ids, pad_id=None):
     """文本 id [B,L] → 潜 token Z [B,L,d]；pad-aware 池化与训练一致。"""
-    _, tokens = model.text_online(ids, pad_id=pad_id)
-    return tokens
+    tokens, valid = model.text_online(ids, pad_id=pad_id)
+    return tokens, valid
 
 
 @torch.no_grad()
 def text_to_image(model, ids, pad_id=None):
     """文本 id → 共享 Z → 图像 [B,C,H,W]。"""
-    return model.image_decoder(encode_text(model, ids, pad_id=pad_id))
+    z, valid = encode_text(model, ids, pad_id=pad_id)
+    return model.image_decoder(z, valid=valid)
 
 
 @torch.no_grad()
 def image_to_text(model, image):
     """图像 → 共享 Z → 文本 id [B,L]。"""
-    return model.text_decoder(encode_image(model, image)).argmax(-1)
+    z, valid = encode_image(model, image)
+    return model.text_decoder(z, valid=valid).argmax(-1)
 
 
 def sample_logits(logits, temperature=1.0):
@@ -86,7 +88,7 @@ def generate_text(model, n_samples, n_steps, temperature=1.0, solver="euler"):
     if model.velocity is None:
         raise ValueError("该模型未启用 Flow（flow_enabled=False），无法生成。")
     device, dtype = _model_device_dtype(model)
-    z_0 = torch.randn(n_samples, model.cfg.text_len, model.dim, device=device, dtype=dtype)
+    z_0 = torch.randn(n_samples, model.cfg.text_max_len, model.dim, device=device, dtype=dtype)
     cache = getattr(model, "_flow_projection_cache", None)
     if cache is None:
         cache = {}
@@ -102,7 +104,7 @@ def generate_image(model, n_samples, n_steps, solver="euler"):
     if model.velocity is None:
         raise ValueError("该模型未启用 Flow（flow_enabled=False），无法生成。")
     device, dtype = _model_device_dtype(model)
-    z_0 = torch.randn(n_samples, model.cfg.text_len, model.dim, device=device, dtype=dtype)
+    z_0 = torch.randn(n_samples, model.cfg.n_patches, model.dim, device=device, dtype=dtype)
     cache = getattr(model, "_flow_projection_cache", None)
     if cache is None:
         cache = {}
@@ -124,15 +126,17 @@ def conditional_generate(model, source, n_steps, *, modality, pad_id=None,
         raise ValueError("该模型未启用 Flow，无法条件生成。")
     if modality == "text":
         ids = source.long()
-        c = encode_text(model, ids, pad_id=pad_id)
+        c, source_valid = encode_text(model, ids, pad_id=pad_id)
         target = "image"
+        target_len = model.cfg.n_patches
     elif modality == "image":
-        c = encode_image(model, source)
+        c, source_valid = encode_image(model, source)
         target = "text"
+        target_len = model.cfg.text_max_len
     else:
         raise ValueError("modality 必须为 text 或 image")
     device, dtype = _model_device_dtype(model)
-    z_0 = torch.randn(c.size(0), model.cfg.text_len, model.dim, device=device, dtype=dtype)
+    z_0 = torch.randn(c.size(0), target_len, model.dim, device=device, dtype=dtype)
     decoder = model.image_decoder if target == "image" else model.text_decoder
     cache = getattr(model, "_flow_projection_cache", None)
     if cache is None:
@@ -140,7 +144,7 @@ def conditional_generate(model, source, n_steps, *, modality, pad_id=None,
         model._flow_projection_cache = cache
     proj = cached_projection(cache, decoder, decoder.head.weight)
     z_1 = euler_sample(model.velocity, z_0, n_steps,
-                       projection=proj, solver=solver, c=c)
+                       projection=proj, solver=solver, c=c, source_valid=source_valid)
     if target == "image":
         return model.image_decoder(z_1)
     return sample_logits(model.text_decoder(z_1), temperature)
@@ -163,14 +167,14 @@ def predict_masked_image(model, image, mask_ratio, block_mask=False):
     device = image.device
     B = image.size(0)
     n_patches = cfg.n_patches
-    _, img_tokens = model.image_online(image)                       # [B,L,d] 干净（可见位真实表征）
+    img_tokens, valid_i = model.image_online(image)
     mask = (block_mask_patches(B, n_patches, mask_ratio, device) if block_mask
             else mask_patches(B, n_patches, mask_ratio, device))   # [B,N] bool
-    _, img_ctx = model.image_online(image, mask=mask)             # [B,L,d] 掩码上下文
-    img_pred = model.image_predictor(img_ctx)                      # [B,L,d] 预测全部位
+    img_ctx, _ = model.image_online(image, mask=mask)
+    img_pred = model.predictor(img_ctx)
     # 被掩位置→预测；可见位置→保留干净编码（预测器在掩码上下文上对可见位的输出不可靠）
     z_complete = torch.where(mask.unsqueeze(-1), img_pred, img_tokens)
-    return model.image_decoder(z_complete), mask
+    return model.image_decoder(z_complete, valid=valid_i), mask
 
 
 @torch.no_grad()
@@ -182,16 +186,15 @@ def predict_masked_text(model, ids, pad_id, mask_id, mask_ratio):
     """
     device = ids.device
     B, L = ids.shape
-    _, txt_tokens = model.text_online(ids, pad_id=pad_id)          # [B,L,d] 干净
+    txt_tokens, valid_t = model.text_online(ids, pad_id=pad_id)
     rand = torch.rand(B, L, device=device)
     mask = (rand < mask_ratio) & (ids != pad_id)                   # pad 位不掩
     txt_masked = ids.clone()
     txt_masked[mask] = mask_id
-    _, txt_ctx = model.text_online(txt_masked, pad_id=pad_id)      # [B,L,d]
-    txt_pred = model.text_predictor(txt_ctx)                       # [B,L,d]
+    txt_ctx, _ = model.text_online(txt_masked, pad_id=pad_id)
+    txt_pred = model.predictor(txt_ctx)
     z_complete = torch.where(mask.unsqueeze(-1), txt_pred, txt_tokens)
-    valid = ids != pad_id
-    logits = model.text_decoder(z_complete, valid=valid)
+    logits = model.text_decoder(z_complete, valid=valid_t)
     return logits.argmax(-1), mask
 
 

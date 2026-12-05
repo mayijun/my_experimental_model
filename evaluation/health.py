@@ -16,23 +16,15 @@ from evaluation.evidence import Evidence, PASS, FAIL, INVALID, SKIP
 # (metric_key, op, bound, description, required_when_present)
 # required_when_present=False 的键只在模型实际提供该诊断时检查；缺失记 SKIP。
 HEALTH_CHECKS = [
-    ("readout_cos_img", "<", 0.992, "图像 readout 两两余弦（→1 全塌缩）"),
-    ("readout_cos_txt", "<", 0.992, "文本 readout 两两余弦（→1 全塌缩）"),
-    ("align_std_img", ">", 0.05, "图像 align 投影 std（→0 CLS 塌缩）"),
-    ("align_std_txt", ">", 0.05, "文本 align 投影 std（→0 CLS 塌缩）"),
     ("token_ipr_img", "<", 0.90, "图像 token IPR（→1 共模秩-1）"),
     ("token_ipr_txt", "<", 0.90, "文本 token IPR（→1 共模秩-1）"),
-    ("pooled_std_img", ">", 0.02, "图像 pooled 读出 std"),
-    ("pooled_std_txt", ">", 0.02, "文本 pooled 读出 std"),
     ("z_std_img", ">", 0.01, "图像 token 内部/边缘 std"),
     ("z_std_txt", ">", 0.01, "文本有效 token std"),
 ]
 
 # 这些是当前 assert-health 配置下的关键跨样本证据。完全未启用对应模块时，
 # 调用方可通过 required_keys=... 显式排除；默认缺失不能被当成可选 SKIP。
-DEFAULT_REQUIRED_KEYS = frozenset({
-    "align_std_img", "align_std_txt", "z_std_img", "z_std_txt",
-})
+DEFAULT_REQUIRED_KEYS = frozenset({"z_std_img", "z_std_txt"})
 
 
 def _is_reason_key(key):
@@ -192,10 +184,7 @@ def collect_health_stats(model, batch_fn, pad_id, mask_id, total_steps, n_batche
 
 def required_keys_for_config(cfg):
     """根据已启用模块生成必需健康键；未启用的可选检查仍可 SKIP。"""
-    required = {"z_std_img", "z_std_txt"}
-    if cfg is not None and getattr(cfg, "alignment_method", "infonce") != "none":
-        required.update({"align_std_img", "align_std_txt"})
-    return required
+    return {"z_std_img", "z_std_txt"}
 
 
 def collect_health_reports(model, batch_fn, pad_id, mask_id, total_steps, n_batches=4):

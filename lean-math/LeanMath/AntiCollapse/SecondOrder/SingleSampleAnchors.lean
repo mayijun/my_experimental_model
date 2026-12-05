@@ -221,6 +221,42 @@ theorem temporalError1_gradient_nonzero_of_target_change
   rw [hd]
   exact mul_ne_zero (by norm_num) (sub_ne_zero.mpr h)
 
+/-- 两帧共享同一局部标量编码器、在考察点输出均为 c 且导数同为 e' 时，
+两个输出偏导对同一参数的贡献抵消。A≠0 也不能保证共享参数梯度非零。 -/
+theorem sharedEncoder_temporal_param_gradient_cancel
+    (e : ℝ → ℝ) (θ a₀ a₁ : ℝ) :
+    HasDerivAt
+      (fun t => temporalError1 (e t) (e t) a₀ a₁) 0 θ := by
+  have heq : (fun t => temporalError1 (e t) (e t) a₀ a₁) =
+      fun _t => (a₁ - a₀) ^ 2 := by
+    funext t
+    simp [temporalError1]
+    ring
+  rw [heq]
+  exact hasDerivAt_const θ _
+
+/-- 一般线性化抵消：两帧在该点对共享参数的导数都为 e' 时，差分的导数为 0，
+所以无论当前输出误差和 A 是否非零，平方损失的总参数导数都为 0。 -/
+theorem sharedEncoder_temporal_deriv_eq_zero
+    (e₀ e₁ : ℝ → ℝ) (θ a₀ a₁ e' : ℝ)
+    (he₀ : HasDerivAt e₀ e' θ) (he₁ : HasDerivAt e₁ e' θ) :
+    deriv (fun t => temporalError1 (e₀ t) (e₁ t) a₀ a₁) θ = 0 := by
+  have hfun : (fun t => temporalError1 (e₀ t) (e₁ t) a₀ a₁) =
+      fun t => ((e₁ t - e₀ t) - (a₁ - a₀)) ^ 2 := rfl
+  rw [hfun]
+  have hdiff : HasDerivAt (fun t => e₁ t - e₀ t) (e' - e') θ := he₁.sub he₀
+  have hinner : HasDerivAt (fun t => (e₁ t - e₀ t) - (a₁ - a₀))
+      (e' - e' - 0) θ := hdiff.sub (hasDerivAt_const θ (a₁ - a₀))
+  have hp := hinner.pow 2
+  have hderiv : (2 : ℝ) * ((e₁ θ - e₀ θ) - (a₁ - a₀)) * (e' - e' - 0) = 0 := by
+    have hz : e' - e' - 0 = 0 := by ring
+    rw [hz]
+    ring
+  have hp0 : HasDerivAt (fun t => ((e₁ t - e₀ t) - (a₁ - a₀)) ^ 2) 0 θ := by
+    convert hp using 1
+    norm_num
+  exact hp0.deriv
+
 /-! ## 5. 理想 delta score：逐噪声非零，但对称均值抵消
 
 对数据分布 δ₀，平滑 score 为 `s(y)=-y/σ²`。anchor 评估时 `s` 必须 stop-gradient：

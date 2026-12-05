@@ -1,7 +1,28 @@
-"""评测：跨模态检索与双向重建（math.md §3.2 硬对齐、§3.4 软对齐）。"""
+"""评测：共同 Z 的 token 集合检索与双向解码。
+
+集合相似度只是独立评测接口，不在训练主干中恢复 pooled readout，也不是
+新的集合匹配训练目标。
+"""
 
 import torch
 import torch.nn.functional as F
+
+from model.encoder import masked_token_mean
+
+
+@torch.no_grad()
+def _encode_pair(model, img, txt, pad_id):
+    img_z, valid_i = model.image_online(img)
+    txt_z, valid_t = model.text_online(txt, pad_id=pad_id)
+    return img_z, valid_i, txt_z, valid_t
+
+
+@torch.no_grad()
+def _retrieval_similarity(img_z, valid_i, txt_z, valid_t):
+    # 按序列等权的 masked mean 仅用于检索评分；pad 不参与，空集合返回零向量。
+    zi = F.normalize(masked_token_mean(img_z, valid_i), dim=-1)
+    zt = F.normalize(masked_token_mean(txt_z, valid_t), dim=-1)
+    return zi @ zt.t()
 
 
 @torch.no_grad()
@@ -16,23 +37,20 @@ def evaluate(model, images, caption_ids, captions, tokenizer, device, num=16, pa
     txt = caption_ids[idx].to(device)
     if pad_id is None:
         pad_id = getattr(tokenizer, "pad_id", None)
-    # —— 检索：图像 [CLS] ↔ 文本 [CLS] 余弦最近邻 ——
-    img_cls, img_tokens = model.image_online(img)
-    txt_cls, txt_tokens = model.text_online(txt, pad_id=pad_id)
-    zi = F.normalize(model.embed(img_cls), dim=-1)
-    zt = F.normalize(model.embed(txt_cls), dim=-1)
-    sim = zi @ zt.t()  # [k,k]
+    img_z, valid_i, txt_z, valid_t = _encode_pair(model, img, txt, pad_id)
+    sim = _retrieval_similarity(img_z, valid_i, txt_z, valid_t)
     labels = torch.arange(k, device=device)
     i2t = (sim.argmax(dim=1) == labels).float().mean().item()
     t2i = (sim.argmax(dim=0) == labels).float().mean().item()
 
-    # —— 双向重建 ——
-    img_self = model.image_decoder(img_tokens)
-    txt_self = model.text_decoder(txt_tokens).argmax(-1)
-    img_cross = model.image_decoder(txt_tokens)
-    txt_cross = model.text_decoder(img_tokens).argmax(-1)
+    img_self = model.image_decoder(img_z, valid=valid_i)
+    txt_self = model.text_decoder(txt_z, valid=valid_t).argmax(-1)
+    img_cross_z = model.img_from_txt(img_z, txt_z, q_valid=valid_i, source_valid=valid_t)
+    img_cross = model.image_decoder(img_cross_z, valid=valid_i)
+    txt_cross_z = model.txt_from_img(txt_z, img_z, q_valid=valid_t, source_valid=valid_i)
+    txt_cross = model.text_decoder(txt_cross_z, valid=valid_t).argmax(-1)
 
-    print(f"\n=== 跨模态检索（{k} 对）===")
+    print(f"\n=== 跨模态 token 集合检索（{k} 对；未经集合匹配训练）===")
     print(f"  图像→文本 top-1 = {i2t*100:.1f}% | 文本→图像 top-1 = {t2i*100:.1f}%")
     print("\n=== 重建误差（越低越好）===")
     print(f"  图像自重建 MSE = {F.mse_loss(img_self, img).item():.4f} | "
@@ -62,22 +80,19 @@ def evaluate_real(model, gen, tokenizer, pad_id, device, num=16):
         ids.append(tids)
     if not imgs:
         return 0.0, 0.0
-    # load_checkpoint 在 CUDA 下会把权重转 bf16，输入需对齐到同一 dtype
     dtype = next(model.parameters()).dtype
     img = torch.stack(imgs).to(device=device, dtype=dtype)
     txt = torch.tensor(ids, dtype=torch.long).to(device)
 
-    img_cls, img_tokens = model.image_online(img)
-    txt_cls, _ = model.text_online(txt, pad_id=pad_id)
-    zi = F.normalize(model.embed(img_cls), dim=-1)
-    zt = F.normalize(model.embed(txt_cls), dim=-1)
-    sim = zi @ zt.t()
+    img_z, valid_i, txt_z, valid_t = _encode_pair(model, img, txt, pad_id)
+    sim = _retrieval_similarity(img_z, valid_i, txt_z, valid_t)
     labels = torch.arange(len(imgs), device=device)
     i2t = (sim.argmax(dim=1) == labels).float().mean().item()
     t2i = (sim.argmax(dim=0) == labels).float().mean().item()
 
-    txt_cross = model.text_decoder(img_tokens).argmax(-1)
-    print(f"\n=== 真实数据跨模态检索（{len(imgs)} 对）===")
+    txt_cross_z = model.txt_from_img(txt_z, img_z, q_valid=valid_t, source_valid=valid_i)
+    txt_cross = model.text_decoder(txt_cross_z, valid=valid_t).argmax(-1)
+    print(f"\n=== 真实数据跨模态 token 集合检索（{len(imgs)} 对）===")
     print(f"  图像→文本 top-1 = {i2t*100:.1f}% | 文本→图像 top-1 = {t2i*100:.1f}%")
     print("=== 图像→文本解码样例（真值 / 预测）===")
     for i in range(min(3, len(imgs))):

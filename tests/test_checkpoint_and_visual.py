@@ -79,13 +79,13 @@ class CheckpointTests(unittest.TestCase):
         cfg = tiny_cfg(share_trunk=True)
         model = MultimodalJEPA(cfg, 11)
         saved = model.state_dict_for_save()
-        # 模拟旧产物：shared_online 与 image_online._orig_mod.encoder 重复且同值。
+        # 模拟 compiled 产物中 image_online.core 与 shared_online 的重复别名。
         for key, value in model.state_dict().items():
-            if key.startswith("image_online.encoder."):
+            if key.startswith("image_online.core."):
                 alias = key.replace("image_online.", "image_online._orig_mod.", 1)
                 saved[alias] = value
         normalized = normalize_state_dict_keys(saved)
-        self.assertIn("image_online.encoder.blocks.0.norm1.weight", normalized)
+        self.assertIn("image_online.core.blocks.0.norm1.weight", normalized)
         restored = MultimodalJEPA(cfg, 11)
         restored.load_state_dict_for_restore(saved)
 

@@ -93,22 +93,23 @@ source .env.autodl
 
 同一套模型定义与训练入口通过配置伸缩。`build_config` 的训练默认 preset 为 `1b`，CPU 冒烟通常显式选择 `tiny` 或 `small`。
 
-| 预设 | image/patch | \(d_{\text{hidden}}\) | \(d\) | depth | heads | 当前图像 token 数 | share_trunk | Flow |
-|---|---|---:|---:|---:|---:|---:|---|---|
-| `tiny` | 32/8 | 64 | 64 | 2 | 4 | 16 | ✗ | 加法注入 |
-| `small` | 32/8 | 128 | 128 | 4 | 8 | 16 | ✗ | 加法注入 |
-| `base` | 64/8 | 256 | 256 | 6 | 8 | 64 | ✗ | 加法注入 |
-| `0.3b` | 256/8 | 1024 | 256 | 24 | 16 | 1024 | ✓ | AdaLN-Zero, 20 步 |
-| `1b` | 256/8 | 2048 | 512 | 24 | 16 | 1024 | ✓ | AdaLN-Zero, 20 步 |
-| `3b` | 512/8 | 3072 | 768 | 32 | 32 | 4096 | ✓ | AdaLN-Zero, 20 步 |
-| `7b` | 512/8 | 4096 | 1024 | 32 | 32 | 4096 | ✓ | AdaLN-Zero, 20 步 |
+| 预设 | image/patch | 前端 \(d_h\) | Z/核心 \(d\) | frontend_depth | core_depth | decoder depth | text_max_len | 在线可训练参数（约） |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `tiny` | 32/8 | 64 | 64 | 1 | 1 | 2 | 16 | 0.8M |
+| `small` | 32/8 | 128 | 128 | 2 | 2 | 4 | 16 | 4.5M |
+| `base` | 64/8 | 256 | 256 | 4 | 2 | 6 | 64 | 88.7M |
+| `0.3b` | 256/8 | 1024 | 256 | 8 | 6 | 24 | 1024 | 301.6M |
+| `1b` | 256/8 | 2048 | 512 | 8 | 6 | 24 | 1024 | 1.086B |
+| `3b` | 512/8 | 3072 | 768 | 10 | 8 | 32 | 4096 | 2.957B |
+| `7b` | 512/8 | 4096 | 1024 | 14 | 8 | 32 | 4096 | 6.672B |
 
 注意：
 
 - 表中的 token 数对应所列 patch 前端；使用 SigLIP-2、固定分辨率插值或其他图像尺寸时，token 数可能不同。
-- 当前文本长度仍由图像 patch 数推导，因此上表的 \(L\) 也是现有等长基线的文本长度；这不是目标架构的长期约束。
-- 规模化 preset 采用 \(d_{\text{hidden}}/d=4\)，0.3b–7b 当前为 18 个 attention 层；精确值以 [`model/config.py`](../model/config.py) 为准。
-- 图像前端可用 `--image-frontend patch | siglip2`；读出可用 `--readout-pool mean | attn`。
+- `text_max_len` 已独立于图像 patch 数；上表初始值沿用各 preset 原来的文本截断预算。图文 token 长度可以不同。
+- 规模化 preset 采用前端宽度 \(d_h/d=4\)；共享关系核心在 d 维运行。精确层数与 attention/SSM 分配以 [`model/config.py`](../model/config.py) 为准。
+- 图像前端可用 `--image-frontend patch | siglip2`。W4 去池化后 `--readout-pool` 仅为旧配置兼容，不再创建 pooled 读出。
+- 参数统计包含在线前端、共享核心、解码器、预测器、reader、Flow/score 和 PSCO 等可训练参数，不含 EMA target/冻结视觉塔；GPU 显存与吞吐仍需实测。
 - 规模手段包括 `--grad-checkpoint`、bf16/AMP、`--optim adamw8bit` 和多卡 DDP。
 
 ## 5. 扫描后端
@@ -124,13 +125,14 @@ source .env.autodl
 
 ## 6. Checkpoint 约定
 
-- `state_dict_for_save()` 落盘去重：`share_trunk` 下只存一份共享主干和各模态薄接口；冻结视觉塔不写入实验 checkpoint，由同一模型配置重新加载。
+- `state_dict_for_save()` 落盘去重：`share_trunk` 下只存一份 d 维共享 `core` 和各模态前端 / Z 投影；冻结视觉塔不写入实验 checkpoint，由同一模型配置重新加载。
 - 当前 checkpoint 保留 target / anchor 的唯一副本，使 resume 不随意重置 EMA 目标和冻结锚；只有旧 checkpoint 缺少这些键时才从在线权重重建。
 - `--save-dtype fp32|bf16`：`training.train` 默认 `fp32`；AutoDL 脚本等大规模入口可显式使用 `bf16`。bf16 时 optimizer 的整数 `step` 保持 fp32；\(\bar M\) 的矩始终以 fp32 单独保存。
 - `--save-every N` 每 N 步原子落盘，最终步由调用方保存；`--resume` 恢复模型、优化器、RNG、\(\bar M\) 和 tokenizer 元数据。
-- `memory_bank` 使用严格 v2 格式。旧格式、非空槽缺少高阶矩完整度，或 resume checkpoint 完全缺少 `memory_bank` 时，不能作为完整训练状态直接恢复；只加载模型权重的评估 / 诊断入口不受此限制。
+- `--init-from <ckpt>` 只加载模型权重作为新运行初始化，不恢复 optimizer、step、RNG 或 M̄；适合从既有权重出发做短程对照。
+- `memory_bank` 使用严格 v2 格式。旧格式、非空槽缺少高阶矩完整度、含已移除的 `align/pooled` 空间，或 resume checkpoint 完全缺少 `memory_bank` 时，不能作为完整训练状态直接恢复；只加载模型权重的评估 / 诊断入口不受此限制。
 - 流式数据集的 shuffle buffer 和精确数据游标不能由 RNG checkpoint 完整恢复；数据台账用于消费记录与去重溯源，不等于精确续训游标。
-- 第一阶段的新位置表、预测器合并和长度解耦不承诺任意旧 checkpoint、optimizer moments、课程进度或旧输出逐字兼容。
+- W3b/W4 新结构会明确拒绝旧 `encoder.*`、独立 `image_predictor/text_predictor` 和 pooled 模块键；不承诺旧 checkpoint、optimizer moments、课程进度或旧输出逐字兼容。需要旧 run 时请使用对应旧代码。
 
 ## 7. 文档与验证入口
 

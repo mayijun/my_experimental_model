@@ -23,10 +23,10 @@
 | <a id="math-L667"></a><a id="sec-2.2.8"></a>[§2.2.8](active.md#sec-2.2.8) | 　　防塌缩机制整合（三层总表 + 缺口与改进方向） | 混合 |
 | <a id="math-L815"></a><a id="sec-2.2.8.3"></a>[§2.2.8.3](active.md#sec-2.2.8.3) | 　　　反塌缩逃逸损失：onset-gated hinge | 现行 |
 | <a id="math-L850"></a><a id="sec-2.2.8.1"></a>[§2.2.8.1](active.md#sec-2.2.8.1) | 　　　编码器初始化退化的数学诊断（B″，Lean 验证） | 混合 |
-| <a id="math-L909"></a><a id="sec-2.2.8.1.1"></a>[§2.2.8.1.1](active.md#sec-2.2.8.1.1) | 　　　　B″-2 落地：fix9 单因子证据 + 去 CLS + readout 范数有界化 | 现行 |
-| <a id="math-L953"></a><a id="sec-2.2.8.1.2"></a>[§2.2.8.1.2](active.md#sec-2.2.8.1.2) | 　　　　从 mean-pool 到注意力池化：读出方差保持（命题 A，Lean 验证） | 现行 |
+| <a id="math-L909"></a><a id="sec-2.2.8.1.1"></a>[§2.2.8.1.1](dev.md#sec-2.2.8.1.1) | 　　　　B″-2 落地：fix9 单因子证据 + 去 CLS + readout 范数有界化 | DEV |
+| <a id="math-L953"></a><a id="sec-2.2.8.1.2"></a>[§2.2.8.1.2](dev.md#sec-2.2.8.1.2) | 　　　　从 mean-pool 到注意力池化：读出方差保持（命题 A，Lean 验证） | DEV |
 | <a id="math-L986"></a><a id="sec-2.2.8.1.3"></a>[§2.2.8.1.3](dev.md#sec-2.2.8.1.3) | 　　　　attn_pool 失效的对偶条件：共模低秩读出（命题 C，Lean 验证） | DEV |
-| <a id="math-L1015"></a><a id="sec-2.2.8.1.4"></a>[§2.2.8.1.4](active.md#sec-2.2.8.1.4) | 　　　　修复可行性：逃逸损失前移 + token 有效秩正则（命题 D，Lean 验证） | 现行 |
+| <a id="math-L1015"></a><a id="sec-2.2.8.1.4"></a>[§2.2.8.1.4](dev.md#sec-2.2.8.1.4) | 　　　　修复可行性：逃逸损失前移 + token 有效秩正则（命题 D，Lean 验证） | DEV |
 | <a id="math-L1066"></a><a id="sec-2.2.8.2"></a>[§2.2.8.2](active.md#sec-2.2.8.2) | 　　　`align_gauss` 钉死在 0.9x 的代数根因：梯度量级失衡与低位均衡锁死（Lean 验证） | 现行 |
 | <a id="math-L1105"></a><a id="sec-2.2.9"></a>[§2.2.9](active.md#sec-2.2.9) | 　　文献对比：JEPA 家族防塌缩机制与可吸收改进（2026-11 调研） | 现行 |
 | <a id="math-L1202"></a><a id="sec-2.2.10"></a>[§2.2.10](active.md#sec-2.2.10) | 　　一般化：谱势反塌缩族（Spectral Potential Family）—— 把现行反塌缩机制统一为特例 | 现行 |
@@ -109,11 +109,12 @@
 | <a id="sec-2.2.14.19"></a>[§2.2.14.19](dev.md#sec-2.2.14.19) | 　　序列内 Gram、序列间组间项、跨模态配对互协方差、ESS 与旧状态不可反推性 | DEV |
 | <a id="sec-2.2.14.20"></a>[§2.2.14.20](dev.md#sec-2.2.14.20) | 　　持续训练指南针：多目标更新响应、同探针前后差分、局部梯度内积、支持量/版本与有界反馈 | DEV |
 | <a id="sec-2.2.14.21"></a>[§2.2.14.21](active.md#sec-2.2.14.21) | 　　有限样本可达子空间、四阶联合门控、高阶完整度、健康证据与 token within/between | 混合（P0/分解已实施；秩自适应实验项默认关） |
-| <a id="sec-2.2.14.22"></a>[§2.2.14.22](dev.md#sec-2.2.14.22) | 　　Encoder Z 的 pad 不变：反例、mask attention/SSM skip/池化证明及文本编码路径实施；跨模态仍 DEV | 混合（文本编码已实施） |
+| <a id="sec-2.2.14.22"></a>[§2.2.14.22](dev.md#sec-2.2.14.22) | 　　Encoder pad 不变、变长 cross-attention 与空 source：反例、条件性证明及文本/reader 接口；完整下游仍 DEV | 混合（文本编码与 reader 接口已实施） |
 | <a id="sec-2.2.14.23"></a>[§2.2.14.23](dev.md#sec-2.2.14.23) | 　　OT 时间 t 与 DSM 噪声 σ：对偶边界、条件解耦、sigma_embed 与 checkpoint 迁移 | 混合（最小实现已落地；收益待实验） |
-| <a id="sec-2.2.14.24"></a>[§2.2.14.24](dev.md#sec-2.2.14.24) | 　　严格 B=1：输入特定目标、参数雅可比、时间差分与现行/noisy score 的对称噪声边界（核心导数已 Lean 验证；未实现） | DEV / 混合（含否定用途） |
+| <a id="sec-2.2.14.24"></a>[§2.2.14.24](dev.md#sec-2.2.14.24) | 　　严格 B=1：输入目标/参数雅可比、共享编码器时间梯度抵消、score mean 因子与对称噪声边界、变长归一化候选及验证实验方案（核心代数已 Lean 验证；新损失未实现） | DEV / 混合（含否定用途） |
 | <a id="sec-2.2.14.24-n"></a>[§2.2.14.24-N](archive.md#sec-2.2.14.24-n) | 　　否定：noisy score 的对称噪声平均不能保证原点确定逃逸；不作为主通道实施 | 归档 |
-| <a id="sec-2.2.14.25"></a>[§2.2.14.25](dev.md#sec-2.2.14.25) | 　　分组离差与更新响应进入小 batch 训练：跨块合并、自由度/相关 token 边界、目标相容性、当前块梯度与有界响应控制（候选解析推导，未 Lean/未实现） | DEV |
+| <a id="sec-2.2.14.25"></a>[§2.2.14.25](dev.md#sec-2.2.14.25) | 　　分组离差与更新响应：跨块合并、自由度、当前块方向导数/正交性/常数点零梯度、单序列秩界与有限 witness（核心代数已 Lean；跨组秩求和、概率期望、响应控制及收益未证；未实现） | DEV / 部分已证 |
+| <a id="sec-2.2.17"></a>[§2.2.17](active.md#sec-2.2.17) | 　　W3/W3b/W4 共同 Z 接口：解码器非干涉、共享逐位置预测、target-query valid、逐 token PSCO、有效统计与成本边界（主要路径已实施；训练收益/GPU 未证） | 现行 / 混合 |
 | <a id="math-L2579"></a><a id="sec-2.2.15"></a>[§2.2.15](dev.md#sec-2.2.15) | 　　盲区审计：slow-feature collapse 与时间维条件信息塌缩（借鉴 H-JEPA 附录 L / Sobal 2022） | DEV |
 | <a id="math-L2583"></a><a id="sec-2.2.15.1"></a>[§2.2.15.1](dev.md#sec-2.2.15.1) | 　　　问题来源：H-JEPA 揭示的 JEPA 固有归纳偏置 | DEV |
 | <a id="math-L2592"></a><a id="sec-2.2.15.2"></a>[§2.2.15.2](dev.md#sec-2.2.15.2) | 　　　盲区精确定位：现有体系全部作用在边缘统计 | DEV |
@@ -129,8 +130,8 @@
 | <a id="math-L2703"></a><a id="sec-2.3"></a>[§2.3](dev.md#sec-2.3) | 　纤维几何与数据处理不等式（验证有损性） | DEV |
 | <a id="math-L2750"></a><a id="sec-2.4"></a>[§2.4](dev.md#sec-2.4) | 　率失真地板与模态不对称 | DEV |
 | <a id="math-L2785"></a><a id="sec-2.5"></a>[§2.5](dev.md#sec-2.5) | 　确定性信息瓶颈——为什么是"摘要"而非随机丢弃 | DEV |
-| <a id="math-L2810"></a><a id="sec-2.6"></a>[§2.6](dev.md#sec-2.6) | 　不可压缩内容的生成元化压缩 | DEV |
-| <a id="math-L2954"></a><a id="sec-2.6.1"></a>[§2.6.1](dev.md#sec-2.6.1) | 　　推理路径关闭 $\rho$ 压缩：训练—推理解耦与 batch 无关性 | DEV |
+| <a id="math-L2810"></a><a id="sec-2.6"></a>[§2.6](archive.md#sec-2.6) | 　不可压缩内容的生成元化压缩 | 归档 |
+| <a id="math-L2954"></a><a id="sec-2.6.1"></a>[§2.6.1](archive.md#sec-2.6.1) | 　　推理路径关闭 $\rho$ 压缩：训练—推理解耦与 batch 无关性 | 归档 |
 | <a id="math-L3006"></a><a id="sec-2.7"></a>[§2.7](dev.md#sec-2.7) | 　视觉通道 $R_I$ 与马赛克同构（plan P2） | DEV |
 | <a id="math-L3035"></a><a id="sec-2.8"></a>[§2.8](dev.md#sec-2.8) | 　规模不变性：信息论结论跨规模的统一性验证与数值取舍 | DEV |
 | <a id="math-L3082"></a><a id="sec-2.9"></a>[§2.9](dev.md#sec-2.9) | 　替代结构：CARO——把「按 ρ 丢/留 → 落入 Z → 在 Z 中对齐并推理」折叠为单一门控结合扫描态 | DEV |
@@ -148,14 +149,14 @@
 | <a id="math-L3267"></a><a id="sec-2.10.5"></a>[§2.10.5](dev.md#sec-2.10.5) | 　　表达力包含：回环 = 同深度前馈的权重绑定对角 | DEV |
 | <a id="math-L3285"></a><a id="sec-2.10.6"></a>[§2.10.6](dev.md#sec-2.10.6) | 　　契约核对（对照 AGENTS 规则与 math.md 既有前提） | DEV |
 | <a id="math-L3298"></a><a id="sec-2.10.7"></a>[§2.10.7](dev.md#sec-2.10.7) | 　　Lean 形式化（见 §1.0 对照表，全部无 sorry / 无新增公理） | DEV |
-| <a id="math-L3320"></a><a id="sec-2.11"></a>[§2.11](dev.md#sec-2.11) | 　跨模态训练速率对齐：编码器侧的统计同空间改造（方向 A / B / C 与统一方案 D） | 混合 |
-| <a id="math-L3330"></a><a id="sec-2.11.0"></a>[§2.11.0](dev.md#sec-2.11.0) | 　　统一诊断：沿流水线的"统计空间错配" | DEV |
-| <a id="math-L3355"></a><a id="sec-2.11.1"></a>[§2.11.1](dev.md#sec-2.11.1) | 　　方向 A：模态前端可逆仿射标定 + 序列级方差谱匹配 | DEV |
-| <a id="math-L3401"></a><a id="sec-2.11.2"></a>[§2.11.2](dev.md#sec-2.11.2) | 　　方向 B：$Z$ 序列级健康信号调制 ρ 阈值（澄清：ρ 只在 token 层有损，$Z$ 从不丢弃） | DEV |
-| <a id="math-L3431"></a><a id="sec-2.11.3"></a>[§2.11.3](dev.md#sec-2.11.3) | 　　方向 C：per-modality 自适应 $\lambda$（共享 $\lambda$ 的代数障碍） | DEV |
-| <a id="math-L3467"></a><a id="sec-2.11.4"></a>[§2.11.4](dev.md#sec-2.11.4) | 　　统一方案 D：以共享摘要 $\hat W$ 为中心的"统计同空间"编码器 | DEV |
-| <a id="math-L3501"></a><a id="sec-2.11.5"></a>[§2.11.5](dev.md#sec-2.11.5) | 　　三档伸缩、GPU 友善与契约核对 | DEV |
-| <a id="math-L3514"></a><a id="sec-2.11.6"></a>[§2.11.6](dev.md#sec-2.11.6) | 　　Lean 形式化（见 §1.0 对照表，全部无 sorry / 无新增公理） | DEV |
+| <a id="math-L3320"></a><a id="sec-2.11"></a>[§2.11](archive.md#sec-2.11) | 　跨模态训练速率对齐：编码器侧的统计同空间改造（方向 A / B / C 与统一方案 D） | 归档 |
+| <a id="math-L3330"></a><a id="sec-2.11.0"></a>[§2.11.0](archive.md#sec-2.11.0) | 　　统一诊断：沿流水线的"统计空间错配" | 归档 |
+| <a id="math-L3355"></a><a id="sec-2.11.1"></a>[§2.11.1](archive.md#sec-2.11.1) | 　　方向 A：模态前端可逆仿射标定 + 序列级方差谱匹配 | 归档 |
+| <a id="math-L3401"></a><a id="sec-2.11.2"></a>[§2.11.2](archive.md#sec-2.11.2) | 　　方向 B：$Z$ 序列级健康信号调制 ρ 阈值（澄清：ρ 只在 token 层有损，$Z$ 从不丢弃） | 归档 |
+| <a id="math-L3431"></a><a id="sec-2.11.3"></a>[§2.11.3](archive.md#sec-2.11.3) | 　　方向 C：per-modality 自适应 $\lambda$（共享 $\lambda$ 的代数障碍） | 归档 |
+| <a id="math-L3467"></a><a id="sec-2.11.4"></a>[§2.11.4](archive.md#sec-2.11.4) | 　　统一方案 D：以共享摘要 $\hat W$ 为中心的"统计同空间"编码器 | 归档 |
+| <a id="math-L3501"></a><a id="sec-2.11.5"></a>[§2.11.5](archive.md#sec-2.11.5) | 　　三档伸缩、GPU 友善与契约核对 | 归档 |
+| <a id="math-L3514"></a><a id="sec-2.11.6"></a>[§2.11.6](archive.md#sec-2.11.6) | 　　Lean 形式化（见 §1.0 对照表，全部无 sorry / 无新增公理） | 归档 |
 | <a id="math-L3534"></a><a id="sec-2.11.7"></a>[§2.11.7](archive.md#sec-2.11.7) | 　　实现落地注记（历史归档；当前代码已移除） | 归档 |
 | <a id="math-L3556"></a><a id="sec-2.12"></a>[§2.12](dev.md#sec-2.12) | 共享/私有架构分解的最优性审计：薄接口 + 厚共享主干的推导与边界（推导 + Lean 验证） | DEV |
 | <a id="math-L3560"></a><a id="sec-2.12.1"></a>[§2.12.1](dev.md#sec-2.12.1) | 　设定：共享因子 $Y$ 与私有残差 $S_m$ | DEV |
@@ -164,7 +165,7 @@
 | <a id="math-L3583"></a><a id="sec-2.12.4"></a>[§2.12.4](dev.md#sec-2.12.4) | 　核心命题 D：分解严格支配两个极端（Lean 已证） | DEV |
 | <a id="math-L3606"></a><a id="sec-2.12.5"></a>[§2.12.5](dev.md#sec-2.12.5) | 　与当前实现的对照 + 可行性结论 | DEV |
 | <a id="math-L3613"></a><a id="sec-2.12.6"></a>[§2.12.6](dev.md#sec-2.12.6) | 　Lean 门禁表 | DEV |
-| <a id="sec-2.12.7"></a>[§2.12.7](dev.md#sec-2.12.7) | 　候选：厚模态接口与 Z 后共享关系核心；默认去池化、任务 / 统计迁移、接口契约与恢复条件 | DEV |
+| <a id="sec-2.12.7"></a>[§2.12.7](dev.md#sec-2.12.7) | 　候选：厚模态接口与统一 Z 上的共享关系核心；默认去池化、任务 / 统计迁移、接口契约与恢复条件 | DEV |
 | <a id="math-L3623"></a><a id="sec-2.13"></a>[§2.13](dev.md#sec-2.13) | 主干家族与深度的条件最优性审计：transformer / mamba / hybrid + 层数 depth（推导 + Lean 验证） | DEV |
 | <a id="math-L3627"></a><a id="sec-2.13.1"></a>[§2.13.1](dev.md#sec-2.13.1) | 　三类算子的数学刻画 | DEV |
 | <a id="math-L3637"></a><a id="sec-2.13.2"></a>[§2.13.2](dev.md#sec-2.13.2) | 　命题 C：复杂度交叉（Lean 已证） | DEV |
@@ -175,9 +176,9 @@
 | <a id="math-L3708"></a><a id="sec-3"></a>[§3](dev.md#sec-3) | 阶段二 · 对齐与推理：表征空间的统一与计算 | 混合 |
 | <a id="math-L3710"></a><a id="sec-3.1"></a>[§3.1](active.md#sec-3.1) | 　从共享性假设到硬对齐 | 现行 |
 | <a id="math-L3714"></a><a id="sec-3.2"></a>[§3.2](active.md#sec-3.2) | 　编译器/解释器与交叉掩码（plan P6） | 现行 |
-| <a id="math-L3758"></a><a id="sec-3.3"></a>[§3.3](dev.md#sec-3.3) | 　互补压缩与多模态 codec（plan P7） | DEV |
+| <a id="math-L3758"></a><a id="sec-3.3"></a>[§3.3](archive.md#sec-3.3) | 　互补压缩与多模态 codec（plan P7） | 归档 |
 | <a id="math-L3780"></a><a id="sec-3.4"></a>[§3.4](active.md#sec-3.4) | 　多模态硬对齐的训练策略（PAC） | 现行 |
-| <a id="math-L3833"></a><a id="sec-3.4.1"></a>[§3.4.1](active.md#sec-3.4.1) | 　　与当前实现的偏离（文档审计） | 现行 |
+| <a id="math-L3833"></a><a id="sec-3.4.1"></a>[§3.4.1](archive.md#sec-3.4.1) | 　　与当前实现的偏离（文档审计） | 归档 |
 | <a id="math-L3844"></a><a id="sec-3.4.2"></a>[§3.4.2](active.md#sec-3.4.2) | 　　平稳性门控的多阶段课程（Stationarity-Gated Curriculum） | 现行 |
 | <a id="math-L3931"></a><a id="sec-3.5"></a>[§3.5](dev.md#sec-3.5) | 　描述与推理：隐含模式 $h$（plan P5） | DEV |
 | <a id="math-L3955"></a><a id="sec-3.6"></a>[§3.6](dev.md#sec-3.6) | 　预测-校正闭环观测器（plan P8） | DEV |
@@ -258,13 +259,13 @@
 | <a id="math-L5498"></a><a id="sec-5"></a>[§5](dev.md#sec-5) | 阶段四 · 自反馈修正：闭环校正 | DEV |
 | <a id="math-L5526"></a><a id="sec-6"></a>[§6](dev.md#sec-6) | 落到本模型的可检验推论与实验 | DEV |
 | <a id="math-L5539"></a><a id="sec-7"></a>[§7](active.md#sec-7) | 参考文献 | 现行 |
-| <a id="math-L5559"></a><a id="sec-8"></a>[§8](dev.md#sec-8) | 附录 · 跨模态 ρ 融合：从「模态内私有丢/留」到「跨模态联合选材」（可行性分析，规划级） | DEV |
-| <a id="math-L5565"></a><a id="sec-8.1"></a>[§8.1](dev.md#sec-8.1) | 　问题重述与 §2.6 的既有结论 | DEV |
-| <a id="math-L5582"></a><a id="sec-8.2"></a>[§8.2](dev.md#sec-8.2) | 　信息论根基：共同原因 $W$ 与条件独立 | DEV |
-| <a id="math-L5594"></a><a id="sec-8.3"></a>[§8.3](dev.md#sec-8.3) | 　冗余 vs 互补：PID 分解与「机器人先验」 | DEV |
-| <a id="math-L5612"></a><a id="sec-8.4"></a>[§8.4](dev.md#sec-8.4) | 　跨模态 $\rho$ 的单调占优（可行性定理） | DEV |
-| <a id="math-L5637"></a><a id="sec-8.5"></a>[§8.5](dev.md#sec-8.5) | 　关键难点 1：决策可跨模态，存储/前端不可简单合并 | DEV |
-| <a id="math-L5652"></a><a id="sec-8.6"></a>[§8.6](dev.md#sec-8.6) | 　关键难点 2：跨模态 $\rho$ 的「模态饥饿」——新的塌缩模式 | DEV |
-| <a id="math-L5670"></a><a id="sec-8.7"></a>[§8.7](dev.md#sec-8.7) | 　规模缩减到底省在哪 | DEV |
-| <a id="math-L5682"></a><a id="sec-8.8"></a>[§8.8](dev.md#sec-8.8) | 　前提核对（对照 math.md 既有契约） | DEV |
-| <a id="math-L5691"></a><a id="sec-8.9"></a>[§8.9](dev.md#sec-8.9) | 　结论与落地判据 | DEV |
+| <a id="math-L5559"></a><a id="sec-8"></a>[§8](archive.md#sec-8) | 附录 · 跨模态 ρ 融合：从「模态内私有丢/留」到「跨模态联合选材」（可行性分析，规划级） | 归档 |
+| <a id="math-L5565"></a><a id="sec-8.1"></a>[§8.1](archive.md#sec-8.1) | 　问题重述与 §2.6 的既有结论 | 归档 |
+| <a id="math-L5582"></a><a id="sec-8.2"></a>[§8.2](archive.md#sec-8.2) | 　信息论根基：共同原因 $W$ 与条件独立 | 归档 |
+| <a id="math-L5594"></a><a id="sec-8.3"></a>[§8.3](archive.md#sec-8.3) | 　冗余 vs 互补：PID 分解与「机器人先验」 | 归档 |
+| <a id="math-L5612"></a><a id="sec-8.4"></a>[§8.4](archive.md#sec-8.4) | 　跨模态 $\rho$ 的单调占优（可行性定理） | 归档 |
+| <a id="math-L5637"></a><a id="sec-8.5"></a>[§8.5](archive.md#sec-8.5) | 　关键难点 1：决策可跨模态，存储/前端不可简单合并 | 归档 |
+| <a id="math-L5652"></a><a id="sec-8.6"></a>[§8.6](archive.md#sec-8.6) | 　关键难点 2：跨模态 $\rho$ 的「模态饥饿」——新的塌缩模式 | 归档 |
+| <a id="math-L5670"></a><a id="sec-8.7"></a>[§8.7](archive.md#sec-8.7) | 　规模缩减到底省在哪 | 归档 |
+| <a id="math-L5682"></a><a id="sec-8.8"></a>[§8.8](archive.md#sec-8.8) | 　前提核对（对照 math.md 既有契约） | 归档 |
+| <a id="math-L5691"></a><a id="sec-8.9"></a>[§8.9](archive.md#sec-8.9) | 　结论与落地判据 | 归档 |

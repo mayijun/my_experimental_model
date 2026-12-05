@@ -28,8 +28,8 @@ class ImageDecoder(nn.Module):
         self.head = nn.Linear(dim, patch_size * patch_size * channels)
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
-    def forward(self, z):
-        h = self.decoder(z + self.pos_embed[:, : z.size(1)])
+    def forward(self, z, valid=None):
+        h = self.decoder(z + self.pos_embed[:, : z.size(1)], valid=valid)
         patches = self.head(h)  # [B,L,p*p*C]
         batch = z.size(0)
         p = self.patch_size

@@ -21,16 +21,20 @@ class MJEPAConfig:
     image_size: int = 32       # 输入图像边长（H == W）。
     patch_size: int = 8        # 每个 patch 的边长。
     image_channels: int = 3    # RGB。
-    dim: int = 128             # 潜空间维度 d（§2.2.7 的语义瓶颈，编码器输出 Z∈R^{L×d}）。
-    depth: int = 4             # 编码器 & 解码器的层数。
-    heads: int = 8             # 注意力头数（需整除主干宽度 hidden_dim）。
-    mlp_ratio: float = 4.0     # 前馈隐层宽度 = 主干宽度 * mlp_ratio。
-    hidden_dim: int = 0        # 主干宽度 d_hidden；0 表示与 d 绑定（冒烟档，§2.2.7）。
-    backbone: str = "hybrid"   # 主干选型：transformer / mamba / hybrid（§2.2.5）。
-    attn_layers: int = 2       # hybrid 下前 attn_layers 层为注意力，其余为 SSM。
-    share_trunk: bool = False   # 图文编码器共享同一条主干（§2.8 共享 E；省 ~44% 静态显存）
-    embed_factor: int = 0       # 文本词嵌入低秩分解维 F（ALBERT 式 V×H → V×F + F×H；0=关闭，§2.2.7）
-    readout_pool: str = "attn"  # 全局读出池化：attn（默认，§2.2.14.16.4：可学习 query + SDPA 恢复读出方差，破均值池化结构性塌缩；保 Z 连续 §2.6、[B,d] 契约不变）/ mean（attn 均匀权重特例，向后兼容）
+    dim: int = 128             # 共同 Z、关系核心、预测器与解码器宽度 d。
+    depth: int = 4             # 两个模态解码器的层数。
+    heads: int = 8             # 注意力头数（必须同时整除 hidden_dim 与 dim）。
+    mlp_ratio: float = 4.0     # 前馈隐层宽度 = 所在模块宽度 * mlp_ratio。
+    hidden_dim: int = 0        # 模态前端宽度 d_hidden；0 表示与 d 绑定。
+    frontend_depth: int = 2    # 每个模态在 Z 投影前的前端层数。
+    core_depth: int = 2        # d 维共同 Z 关系核心层数；0=仅保留 Z 投影。
+    core_attn_layers: int = 1  # 核心 hybrid 中前若干层 attention。
+    backbone: str = "hybrid"   # 前端 / 核心 / 解码器主干：transformer / mamba / hybrid。
+    attn_layers: int = 2       # 前端 hybrid 下前 attn_layers 层为注意力，其余为 SSM。
+    share_trunk: bool = False   # 图文共享同一个 d 维 Z 关系核心；前端仍按模态独立。
+    embed_factor: int = 0       # 文本词嵌入低秩分解维 F（0=关闭）。
+    text_max_len: int = 16      # 文本独立最大长度，不再由图像 patch 数推导。
+    readout_pool: str = ""      # 已废弃：W4 去池化；仅保留旧 cfg/CLI 字段兼容性。
     # 图像前端：patch（单层卷积，冒烟）/ siglip2（LLaDA-V 前端：SigLIP-2 + MLP 投影 → 连续 Z）
     image_frontend: str = "patch"
     siglip2_model: str = "google/siglip2-base-patch16-224"
@@ -51,7 +55,7 @@ class MJEPAConfig:
     # 删除，由 align_spectral + token_spectral 统一承担二阶反塌缩；escape_loss 保留作 onset 放大器。
     # 已移除字段：var_weight / cov_weight / align_cov_weight / align_gauss_weight / align_ema_weight /
     # align_ema_alpha / token_rank_weight。原 align_var_weight 更早已并入 escape_loss（τ=1.0 逐字等价）。
-    cls_readout_weight: float = 0.3  # CLS 读出头锚定（§3.7.3 防线 2）：CLS 预测池化目标 token，给 CLS 非退化锚点。
+    cls_readout_weight: float = 0.0  # 已废弃：W4 去池化后无 cls_readout 模块；字段仅用于旧 cfg 解析。
     # Wang-Isola 均匀性损失（§2.2.9 EBReg/IConE 退化方案）：作用于 [CLS] 对齐嵌入，
     # log Σ_{i≠j} exp(-t·‖z_i-z_j‖²) 最小化 = 超球面铺开，构造排除塌缩（无参数、O(B²)）。
     # Lean: EBReg.distinct_pair_implies_pos_dist（非塌缩严格 > 塌缩的 0）。
@@ -92,9 +96,11 @@ class MJEPAConfig:
     # align_spectral（spectral_weight）作用投影空间；token_spectral（token_spectral_weight）作用
     # backbone token Z（n=B×N 大→协方差可满秩，零集可达）。经 M̄ observe 复用 C（M2 梯度局部性）。
     # escape_loss 保留作 onset 放大器（用户决策）；spectral_reg="none" 关闭谱势（退回仅 escape+higher+score）。
-    spectral_reg: str = "gauss"      # none | gauss | bures | logdet
-    spectral_weight: float = 0.3     # 谱势损失权重（align 投影空间，经 adapt_avg 跨模态组合）
-    token_spectral_weight: float = 0.3  # 谱势→backbone token Z（math.md §2.2.10.6/§2.2.10.7）；默认 0.3 开启，统一替代已删的 token var/cov（量级标定见 §2.2.10.7）
+    spectral_reg: str = "gauss"      # none | gauss | bures | logdet | logsq（候选实验）
+    spectral_weight: float = 0.0    # 已废弃的 align 空间权重；新实现统一使用 token_spectral_weight。
+    token_spectral_weight: float = 0.3  # 有效 token Z 的谱势权重；不再观察 align/pooled 空间。
+    token_trace_weight: float = 0.0     # 平均谱能量 >1 时的 hinge²；候选防膨胀项，默认关闭。
+    token_within_weight: float = 0.0    # 序列内 Cw 的 rank-adaptive 谱势；0=关闭。
     # 序列均值 between 项的独立实验权重；默认 0。启用时以每序列有效 token 数的
     # 等长近似 L 缩放样本均值协方差，不把 Cov(mean) 直接钉到 I。
     token_between_weight: float = 0.0
@@ -217,8 +223,8 @@ class MJEPAConfig:
     psi_h_ac_buffer: bool = True     # §2.2.8 实现补强第 5 条（命题 B）：h 的反塌缩统计跨 grad_accum microbatch 合并（与对齐投影 AC buffer 同语义），把 h 方差/协方差的有效样本从 B 扩到 grad_accum·B，降低估计噪声、补回组间信号；False 退回 per-microbatch（单因子对照用）
     psi_var_ac_buffer: bool = True   # §2.2.14.16.1：psi 输出 Z* 的方差正则（防线 3）接入 M̄，在 B_eff 上估（与 token/align/h/pooled 同口径）；False 退回 per-microbatch variance_loss（单因子对照，等价旧行为）
     # —— §2.2.8.1.4 命题 D：打破共模读出塌缩 ——
-    psi_pooled_var_weight: float = 0.0   # 修复 1：逃逸方差损失从归一化后 readout 前移到归一化前 pooled（readout 上 Var=0 逃逸已死，pooled 上方差>0 复活）
-    psi_pooled_cov_weight: float = 0.0   # 修复 1：归一化前 pooled 的协方差去相关权重
+    psi_pooled_var_weight: float = 0.0   # 已废弃：pooled PSCO 路径已移除。
+    psi_pooled_cov_weight: float = 0.0   # 已废弃：pooled PSCO 路径已移除。
     # 修复 2 token_rank（IPR）已移除（2026-12-03 精简）：IPR 是协方差谱熵，零集被 token_spectral 蕴含
     # （{C=I}⇒满秩⇒IPR→最大），由谱势统一承担；token_ipr 诊断标量仍保留作监测。
     # —— §3.7.3 防线 5：轨迹非平凡性（瞬态段首步位移下界，防算子首步跳不动点/瞬态段被跳过）——
@@ -298,20 +304,26 @@ class MJEPAConfig:
 
     @property
     def width(self) -> int:
-        """主干宽度 d_hidden；冒烟档（hidden_dim=0）与潜空间 d 绑定。"""
+        """模态前端宽度 d_hidden；0 时与 d 绑定。"""
         return self.hidden_dim or self.dim
 
     @property
     def text_len(self) -> int:
-        # 硬对齐要求两个模态共享同一个 Z 形状 [B, L, d]，故文本长度 == patch 数。
-        return self.n_patches
+        """兼容数据入口的只读别名；文本长度不再等于图像 token 数。"""
+        return self.text_max_len
 
 
 PRESETS = {
-    # 冒烟三档：d 与主干宽度绑定（hidden_dim=0），CPU 可跑（§2.2.7）。
-    "tiny": dict(image_size=32, patch_size=8, dim=64, depth=2, heads=4),
-    "small": dict(image_size=32, patch_size=8, dim=128, depth=4, heads=8),
-    "base": dict(image_size=64, patch_size=8, dim=256, depth=6, heads=8),
+    # 冒烟档：前端与核心均可在 CPU 上快速验证；depth 仍控制解码器。
+    "tiny": dict(image_size=32, patch_size=8, dim=64, depth=2, heads=4,
+                 text_max_len=16, frontend_depth=1, core_depth=1,
+                 core_attn_layers=1, attn_layers=1),
+    "small": dict(image_size=32, patch_size=8, dim=128, depth=4, heads=8,
+                  text_max_len=16, frontend_depth=2, core_depth=2,
+                  core_attn_layers=1, attn_layers=1),
+    "base": dict(image_size=64, patch_size=8, dim=256, depth=6, heads=8,
+                 text_max_len=64, frontend_depth=4, core_depth=2,
+                 core_attn_layers=2, attn_layers=2),
     # 中型：主干宽、潜空间窄，d = d_hidden / 4（冲生成，§2.2.7 允许 r∈[4,16]，d 翻倍给生成中间表示更多容量）。
     # Flow 速度场加深 + DiT AdaLN-Zero 冲生成质量（§4.1：flow_depth=12、flow_adaln=True、flow_steps=20）。
     # embed_factor=128：LLaDA 大词表（~126k）的 ALBERT 式低秩分解（V×F + F×H），单卡显存必需；
@@ -319,13 +331,17 @@ PRESETS = {
     # 生产档统一 18 层注意力前端（18 attn + 其余 SSM）：0.3b/1b depth=24 → 18+6；3b/7b depth=32 → 18+14。
     # 基类 attn_layers 默认 2 留给 tiny/small/base 冒烟档（保留 SSM 路径覆盖）；encoder.py 会钳位到 depth。
     "0.3b": dict(image_size=256, patch_size=8, hidden_dim=1024, dim=256, depth=24, heads=16, share_trunk=True,
-                embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True, attn_layers=18),
+                text_max_len=1024, frontend_depth=8, core_depth=6, core_attn_layers=2, attn_layers=6,
+                embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True),
     "1b": dict(image_size=256, patch_size=8, hidden_dim=2048, dim=512, depth=24, heads=16, share_trunk=True,
-               embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True, attn_layers=18),
+               text_max_len=1024, frontend_depth=8, core_depth=6, core_attn_layers=2, attn_layers=6,
+               embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True),
     "3b": dict(image_size=512, patch_size=8, hidden_dim=3072, dim=768, depth=32, heads=32, share_trunk=True,
-               embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True, attn_layers=18),
+               text_max_len=4096, frontend_depth=10, core_depth=8, core_attn_layers=2, attn_layers=8,
+               embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True),
     "7b": dict(image_size=512, patch_size=8, hidden_dim=4096, dim=1024, depth=32, heads=32, share_trunk=True,
-               embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True, attn_layers=18),
+               text_max_len=4096, frontend_depth=14, core_depth=8, core_attn_layers=2, attn_layers=10,
+               embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True),
 }
 
 

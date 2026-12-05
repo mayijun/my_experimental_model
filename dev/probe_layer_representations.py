@@ -121,7 +121,7 @@ def run_modality(name, enc, batches, device, capture_blocks=True):
         return hook
 
     if capture_blocks:
-        for i, blk in enumerate(enc.encoder.blocks):
+        for i, blk in enumerate(enc.frontend.blocks):
             handles.append(blk.register_forward_hook(make_hook(i)))
 
     # 最终 norm 决定送入 head/pooling 的 token 尺度；block 输出是 pre-norm 残差流，
@@ -132,18 +132,17 @@ def run_modality(name, enc, batches, device, capture_blocks=True):
         norm_out["pre"] = repr_stats(args[0])
         norm_out["post"] = repr_stats(out)
 
-    handles.append(enc.encoder.norm.register_forward_hook(norm_hook))
+    handles.append(enc.frontend.norm.register_forward_hook(norm_hook))
     enc.eval()
     finals = []
     for batch in batches:
         if name == "image":
             img = batch
-            out, tokens = enc(img)
+            tokens, valid = enc(img)
         else:
             ids, pad_id = batch
-            out, tokens = enc(ids, pad_id=pad_id)
-        # enc.last_pooled 是本次 forward 的归一化前 pooled，文本侧已正确屏蔽 pad。
-        finals.append((out, tokens, enc.last_pooled.detach()))
+            tokens, valid = enc(ids, pad_id=pad_id)
+        finals.append((tokens, valid))
     for h in handles:
         h.remove()
 
@@ -169,25 +168,13 @@ def run_modality(name, enc, batches, device, capture_blocks=True):
               f"{avg('out.pooled_std'):9.3e} {avg('out.cross_cos'):+8.4f} "
               f"{avg('out.sample_pr'):6.2f} {avg('out.sample_top1'):7.1%}")
 
-    outs = torch.cat([x[0].float() for x in finals], 0)
     if norm_out:
-        print(f"  encoder.norm PRE : {fmt(norm_out['pre'])}")
-        print(f"  encoder.norm POST: {fmt(norm_out['post'])}")
-    # h = head(norm(tokens))，[B,N,d]；与训练 z_std 同空间。
-    hs = torch.cat([x[1].float() for x in finals], 0)
+        print(f"  frontend.norm PRE : {fmt(norm_out['pre'])}")
+        print(f"  frontend.norm POST: {fmt(norm_out['post'])}")
+    hs = torch.cat([x[0].float() for x in finals], 0)
     h_mean_dim = hs.std(dim=(0, 1)).mean() if hs.size(0) > 1 else float("nan")
-    print(f"  head output [B,N,d]={tuple(hs.shape)}: z_std(dim=(0,1) mean)={float(h_mean_dim):.4e}")
-    # 直接使用 forward 保存的 pooled（文本侧已屏蔽 pad），与训练 pooled_std 同口径。
-    pooled = [x[2].float() for x in finals]
-    if pooled:
-        p = torch.cat(pooled, 0)
-        pstd = p.std(dim=0).mean().item() if p.size(0) > 1 else float("nan")
-        pn = F.normalize(p, dim=-1)
-        cm = pn @ pn.t()
-        cos = ((cm.sum() - cm.diagonal().sum()) / (p.size(0) * (p.size(0) - 1))).item() if p.size(0) > 1 else float("nan")
-        print(f"  pooled PRE-normalization: pooled_std(dim0 mean)={pstd:.4e}  "
-              f"readout_cos={cos:+.4f}  (训练健康阈值: pstd>0.02, cos<0.992)")
-    print(f"  FINAL readout(normalized): {fmt(repr_stats(outs))}")
+    print(f"  core output Z [B,N,d]={tuple(hs.shape)}: z_std(dim=(0,1) mean)={float(h_mean_dim):.4e}")
+    print(f"  FINAL Z: {fmt(repr_stats(hs))}")
     return finals
 
 
@@ -218,12 +205,12 @@ def main():
     # 共享主干只实例化一次；两个 encoder 通过 shared_encoder 引用它。
     from model.encoder import build_backbone
     trunk = build_backbone(
-        cfg.backbone, cfg.hidden_dim or cfg.dim, cfg.heads, cfg.depth, cfg.mlp_ratio,
-        cfg.attn_layers, grad_checkpoint=False, ssm_selective=cfg.ssm_selective,
+        cfg.backbone, cfg.dim, cfg.heads, cfg.core_depth, cfg.mlp_ratio,
+        cfg.core_attn_layers, grad_checkpoint=False, ssm_selective=cfg.ssm_selective,
         ssm_delta_min=cfg.ssm_delta_min, ssm_delta_max=cfg.ssm_delta_max,
         ssm_spec_gamma=cfg.ssm_spec_gamma,
     )
-    trunk_sd = subset_state(sd, "shared_online") if cfg.share_trunk else subset_state(sd, "image_online.encoder")
+    trunk_sd = subset_state(sd, "shared_online") if cfg.share_trunk else subset_state(sd, "image_online.core")
     missing, unexpected = trunk.load_state_dict(trunk_sd, strict=False)
     print(f"trunk load: missing={len(missing)} unexpected={len(unexpected)}")
     if missing:
@@ -235,30 +222,34 @@ def main():
         cfg.image_size, cfg.patch_size, cfg.image_channels, cfg.dim, cfg.heads, cfg.depth,
         cfg.mlp_ratio, hidden_dim=cfg.hidden_dim, backbone=cfg.backbone,
         attn_layers=cfg.attn_layers, image_frontend=cfg.image_frontend,
+        frontend_depth=cfg.frontend_depth, core_depth=cfg.core_depth,
+        core_attn_layers=cfg.core_attn_layers,
         siglip2_model=cfg.siglip2_model, freeze_vision=True, grad_checkpoint=False,
-        shared_encoder=trunk if cfg.share_trunk else None, readout_pool=cfg.readout_pool,
+        shared_encoder=trunk if cfg.share_trunk else None,
         ssm_selective=cfg.ssm_selective, ssm_delta_min=cfg.ssm_delta_min,
         ssm_delta_max=cfg.ssm_delta_max, ssm_spec_gamma=cfg.ssm_spec_gamma,
     )
     text_enc = TextEncoder(
         blob["vocab_size"], cfg.text_len, cfg.dim, cfg.heads, cfg.depth, cfg.mlp_ratio,
         hidden_dim=cfg.hidden_dim, backbone=cfg.backbone, attn_layers=cfg.attn_layers,
+        frontend_depth=cfg.frontend_depth, core_depth=cfg.core_depth,
+        core_attn_layers=cfg.core_attn_layers,
         embed_factor=cfg.embed_factor, grad_checkpoint=False,
-        shared_encoder=trunk if cfg.share_trunk else None, readout_pool=cfg.readout_pool,
+        shared_encoder=trunk if cfg.share_trunk else None,
         ssm_selective=cfg.ssm_selective, ssm_delta_min=cfg.ssm_delta_min,
         ssm_delta_max=cfg.ssm_delta_max, ssm_spec_gamma=cfg.ssm_spec_gamma,
     )
     if not cfg.share_trunk:
-        mi, ui = image_enc.encoder.load_state_dict(subset_state(sd, "image_online.encoder"), strict=False)
-        mt, ut = text_enc.encoder.load_state_dict(subset_state(sd, "text_online.encoder"), strict=False)
+        mi, ui = image_enc.core.load_state_dict(subset_state(sd, "image_online.core"), strict=False)
+        mt, ut = text_enc.core.load_state_dict(subset_state(sd, "text_online.core"), strict=False)
         print(f"separate trunk load: img missing={len(mi)} unexpected={len(ui)}; "
               f"txt missing={len(mt)} unexpected={len(ut)}")
 
     # 只加载模态薄接口；共享 encoder 的键不再重复加载。
     img_own = {k: v for k, v in subset_state(sd, "image_online").items()
-               if not k.startswith("encoder.")}
+               if not k.startswith("core.")}
     txt_own = {k: v for k, v in subset_state(sd, "text_online").items()
-               if not k.startswith("encoder.")}
+               if not k.startswith("core.")}
     mi, ui = image_enc.load_state_dict(img_own, strict=False)
     mt, ut = text_enc.load_state_dict(txt_own, strict=False)
     print(f"image thin-interface load: missing={len(mi)} unexpected={len(ui)}; "

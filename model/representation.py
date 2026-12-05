@@ -8,8 +8,9 @@ PSCO（§3.7.3）的算子迭代层也挂在表征层，见 model/psco.py。
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
-from .encoder import TransformerBlock
+from .encoder import TransformerBlock, _ckpt
 
 
 class LatentPredictor(nn.Module):
@@ -26,6 +27,70 @@ class LatentPredictor(nn.Module):
 
     def forward(self, context):
         return self.net(context)  # [B,L,d] -> [B,L,d]
+
+
+class CrossModalReader(nn.Module):
+    """共同 Z 内的 target-query → source-token cross-attention。
+
+    Q 与 K/V 都必须是 d 维 Z 状态；不接受前端 hidden 或编码器 K/V cache。
+    source_valid=False 的位置不参与 softmax；整行无有效 source 时输出零。
+    """
+
+    def __init__(self, dim, heads, mlp_ratio=4.0, grad_checkpoint=False, depth=1):
+        super().__init__()
+        self.dim = dim
+        self.heads = heads
+        self.head_dim = dim // heads
+        if self.head_dim * heads != dim:
+            raise ValueError(f"dim({dim}) 必须能被 heads({heads}) 整除")
+        self.qkv = nn.Linear(dim, 3 * dim)
+        self.out = nn.Linear(dim, dim)
+        self.norm1 = nn.LayerNorm(dim)
+        self.norm2 = nn.LayerNorm(dim)
+        hidden = int(dim * mlp_ratio)
+        self.mlp = nn.Sequential(nn.Linear(dim, hidden), nn.GELU(), nn.Linear(hidden, dim))
+        self.grad_checkpoint = grad_checkpoint
+
+    def _attend(self, q, source, source_valid):
+        B, Lq, d = q.shape
+        Ls = source.size(1)
+        # Q 来自目标 query，K/V 来自源共同 Z；三者宽度均为 d。
+        q_proj = nn.functional.linear(q, self.qkv.weight[:self.dim], self.qkv.bias[:self.dim])
+        k_proj = nn.functional.linear(source, self.qkv.weight[self.dim:2*self.dim],
+                                      self.qkv.bias[self.dim:2*self.dim])
+        v_proj = nn.functional.linear(source, self.qkv.weight[2*self.dim:],
+                                      self.qkv.bias[2*self.dim:])
+        qv = q_proj.view(B, Lq, self.heads, self.head_dim).transpose(1, 2)
+        kv = k_proj.view(B, Ls, self.heads, self.head_dim).transpose(1, 2)
+        vv = v_proj.view(B, Ls, self.heads, self.head_dim).transpose(1, 2)
+        if source_valid is None:
+            key_mask = None
+            has_source = torch.ones(B, dtype=torch.bool, device=q.device)
+        else:
+            source_valid = source_valid.to(device=q.device, dtype=torch.bool)
+            has_source = source_valid.any(dim=1)
+            # 全空行临时允许全部 key 以避免 NaN；随后用 has_source 将输出显式置零。
+            safe = torch.where(has_source.unsqueeze(1), source_valid,
+                               torch.ones_like(source_valid))
+            key_mask = safe.unsqueeze(1).unsqueeze(1)
+        h = F.scaled_dot_product_attention(qv, kv, vv, attn_mask=key_mask)
+        h = h.transpose(1, 2).contiguous().view(B, Lq, d)
+        h = self.out(h)
+        if source_valid is not None:
+            h = h * has_source.view(B, 1, 1).to(h.dtype)
+        return h
+
+    def forward(self, q, source, q_valid=None, source_valid=None):
+        h = _ckpt(self._attend, q, source, source_valid,
+                  enabled=self.grad_checkpoint, training=self.training)
+        x = q + self.norm1(h)
+        x = x + self.mlp(self.norm2(x))
+        if source_valid is not None:
+            has_source = source_valid.to(device=q.device, dtype=torch.bool).any(dim=1)
+            x = x * has_source.view(-1, 1, 1).to(x.dtype)
+        if q_valid is not None:
+            x = x * q_valid.to(device=q.device, dtype=x.dtype).unsqueeze(-1)
+        return x
 
 
 class CrossMaskPredictor(nn.Module):
@@ -64,14 +129,10 @@ def _clean_param_name(name):
 
 
 def _ema_thin_params(online, target, decay):
-    """EMA 薄接口参数（跳过共享主干 encoder.*，主干单独 EMA 一次）。
-
-    必须按规范化名称匹配：compile 后在线参数名会变成 ``_orig_mod.encoder.*``，
-    直接 ``startswith("encoder.")`` 会让共享主干被 image/text 各多更新一次。
-    """
+    """EMA 模态前端参数；共享 ``core.*`` 由顶层 shared core 单独更新一次。"""
     online_params = {_clean_param_name(n): p for n, p in online.named_parameters()}
     for nt, t in target.named_parameters():
-        if nt.startswith("encoder."):
+        if nt.startswith("core."):
             continue
         o = online_params.get(nt)
         if o is None:

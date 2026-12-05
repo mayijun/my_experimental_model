@@ -26,7 +26,6 @@
 import torch
 import torch.nn as nn
 
-from .encoder import AttnPool
 from .psco import make_contractive_a
 from .scan import diagonal_scan
 
@@ -34,29 +33,33 @@ from .scan import diagonal_scan
 class PsiLayer(nn.Module):
     """状态依赖收缩算子 Ψ_h：Z → Z*（§3.7.3）。
 
-    单层结构：从输入 Z 推断隐含模式 h=H(Z)（池化 + MLP），再参数化出
-    收缩系数 a_h（谱夹层）、偏移 b_h、门控 g_change，以及可选非线性残差 r_h。
+    单层结构：逐 token 从 z 推断隐含模式 h=H(z_{b,l})（共享 MLP，不跨位置池化），
+    再参数化出逐位置收缩系数 a_h（谱夹层）、偏移 b_h、门控 g_change，以及可选非线性残差 r_h。
     前向 = 瞬态段（m 步完整算子，含门控 + 残差）+ 渐近段（N 步线性骨架并行扫描）。
+
+    h、a_h、b_h、g 的首两维均为 [B,L]。token 行是同一 batch/序列内的位置，不是独立样本；
+    统计与损失不能把 B*L 当作独立样本数。pad/invalid 行的 h 被显式置零，最终输出恢复为
+    调用开始时的 z0；未传 valid 时全部位置有效。
     """
 
     def __init__(self, dim, transient_steps=2, scan_steps=16, delta=0.05, gamma=0.10, residual="none",
-                 readout_pool="mean", scan_backend="auto"):
+                 scan_backend="auto", **kwargs):
         super().__init__()
         self.dim = dim
-        # 命题 A（§2.2.8.1.2）：h=H(Z) 的池化默认 mean；readout_pool="attn" 时换可学习 query
-        # 注意力池化，恢复被 1/L 稀释的 h 信号方差（infer_h 继承读出塌缩的根因）。
-        self.attn_pool = AttnPool(dim) if readout_pool == "attn" else None
+        # readout_pool 只属于编码器全局读出；旧关键字若仍传入则忽略，不占用 scan_backend
+        # 的位置参数。PsiLayer 不再依赖 AttnPool，也没有 attn_pool 子模块。
+        kwargs.pop("readout_pool", None)
         self.transient_steps = transient_steps   # 瞬态段串行步数 m
         self.scan_steps = scan_steps             # 渐近段并行扫描步数 N
         self.delta = delta                       # 谱夹层下界 δ
         self.gamma = gamma                       # 谱夹层上界 (1-γ)
         self.scan_backend = scan_backend         # 渐近段扫描内核：auto/fla/mamba/torch（model/scan.py）
 
-        # h = H(Z)：从 Z 推断隐含模式（池化 + 两层 MLP）
+        # h = H(z_{b,l})：每个 token 行独立经过同一两层 MLP，不沿 L 池化。
         self.h_proj = nn.Sequential(
             nn.LayerNorm(dim), nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, dim)
         )
-        # a_h / b_h / g_change 的参数化（h ∈ [B,d] → 各 [B,d]）
+        # a_h / b_h / g_change 的参数化（h 与各输出均为 [...,d]，逐 token 同形）
         self.proj_a = nn.Linear(dim, dim)          # 收缩系数（谱夹层内）
         self.proj_b = nn.Linear(dim, dim)          # 偏移
         self.proj_gate = nn.Linear(dim, dim)       # 门控 g_change ∈ (0,1)
@@ -73,80 +76,94 @@ class PsiLayer(nn.Module):
         self.readout = nn.Linear(dim, dim)
 
     def infer_h(self, z, pad_mask=None):
-        """z: [B, L, d] → h: [B, d]（沿序列池化）。
+        """z: [B,L,d] → h: [B,L,d]，每个 token 行由共享 MLP 独立推断。
 
-        命题 A：默认均值池化；readout_pool="attn" 时用可学习 query 注意力池化，
-        使 h 的跨样本方差不被 1/L（最坏 1/L²）稀释，防线 4 获得非零逃逸信号。
-
-        pad_mask: [B, L] bool，True=有效内容 token；文本侧给定时做 pad 感知均值池化
-        （与 TextEncoder 的 pad 感知 readout 一致，encoder.py L373-379 / math.md §2.2.8.1），
-        避免短文本大量 pad 把 h 的跨样本方差稀释到接近 0、制造 h 空间虚假健康信号。
+        不再沿 L 池化，因此 h 的每一行只以同一位置的 z_{b,l} 为输入。
+        pad_mask/valid: [B,L] bool，True=有效位置；无效位置（包括全 pad 行）的 h 置零。
+        未提供 mask 时所有位置均视为有效。token 行不是独立样本。
         """
-        if self.attn_pool is not None:
-            pooled = self.attn_pool(z, pad_mask=pad_mask)
-        elif pad_mask is not None:
-            v = pad_mask.unsqueeze(-1).to(z.dtype)
-            pooled = (z * v).sum(dim=1) / v.sum(dim=1).clamp_min(1.0)
-        else:
-            pooled = z.mean(dim=1)
-        return self.h_proj(pooled)
+        h = self.h_proj(z)
+        if pad_mask is not None:
+            valid = pad_mask.to(device=z.device, dtype=torch.bool)
+            h = h * valid.unsqueeze(-1).to(h.dtype)
+        return h
 
     def linear_coeffs(self, h):
-        """h: [B, d] → a_h ∈ (δ,1-γ)、b_h、g_change ∈ (0,1)，均 [B, d]。"""
+        """h: [B,L,d] → a_h ∈ (δ,1-γ)、b_h、g_change ∈ (0,1)，均为 [B,L,d]。"""
         a_h = make_contractive_a(self.proj_a(h), self.delta, self.gamma)
         b_h = self.proj_b(h)
         g = torch.sigmoid(self.proj_gate(h))
         return a_h, b_h, g
 
     def transient(self, z, a_h, b_h, g):
-        """瞬态段：串行 m 步完整算子（门控 + 可选残差）。z: [B,L,d]。"""
-        a_minus = a_h.unsqueeze(1) - 1.0        # [B,1,d]（负，收缩增量）
-        b = b_h.unsqueeze(1)                    # [B,1,d]
-        gg = g.unsqueeze(1)                     # [B,1,d]
+        """瞬态段：串行 m 步完整算子（门控 + 可选残差）。
+
+        z、a_h、b_h、g 均为 [B,L,d]，系数在一次调用的扫描步内固定、逐位置作用。
+        """
+        a_minus = a_h - 1.0
         for _ in range(self.transient_steps):
-            inc = a_minus * z + b
+            inc = a_minus * z + b_h
             if self.residual_mlp is not None:
                 inc = inc + self.residual_mlp(z)
-            z = z + gg * inc
+            z = z + g * inc
         return z
 
-    def first_step_disp(self, z):
-        """瞬态段第 1 步位移（§3.7.3 防线 5：轨迹非平凡性）。
+    def first_step_disp(self, z, valid=None):
+        """瞬态段第 1 步位移的有效 token 均值（§3.7.3 防线 5）。
 
-        返回 ‖z_1 − z_0‖ 的 batch×位置均值（z_1 为瞬态段第 1 步输出）。
+        返回有效位置 ‖z_1 − z_0‖ 的均值，z_1 为瞬态段第 1 步输出；valid=True 表示有效。
+        空有效集合的分母按 1 截断，因此返回与 z 计算图相连的零，而不是 NaN 或脱离图的常数。
+        token 数不是独立样本数。
+
         若算子首步就跳到不动点（g_change→0 或 a_h→1, b→0），位移→0，瞬态段被跳过、
         非线性残差 r_h 失去梯度（对应 §2.6「ε 强制采样」防自我强化退化的算子层类比）。
         防线 5 用 relu(ε − disp) 惩罚位移过小，把算子从「不做计算」的最省力解推开。
         """
-        h = self.infer_h(z)
+        h = self.infer_h(z, pad_mask=valid)
         a_h, b_h, g = self.linear_coeffs(h)
-        inc = (a_h.unsqueeze(1) - 1.0) * z + b_h.unsqueeze(1)  # 第 1 步增量（不含门控）
+        inc = (a_h - 1.0) * z + b_h  # 第 1 步增量（不含门控）
         if self.residual_mlp is not None:
             inc = inc + self.residual_mlp(z)
-        return (g.unsqueeze(1) * inc).norm(dim=-1).mean()  # [B,L]→标量（‖z_1−z_0‖ 均值）
+        disp = (g * inc).norm(dim=-1)  # [B,L]（‖z_1−z_0‖）
+        if valid is None:
+            return disp.mean()
+        valid = valid.to(device=z.device, dtype=torch.bool)
+        valid_f = valid.to(dtype=disp.dtype)
+        return (disp * valid_f).sum() / valid_f.sum().clamp_min(1.0)
 
     def asymptotic(self, z, a_h, b_h):
         """渐近段：N 步线性骨架 Z'=a_h⊙Z+b_h 的并行扫描（O(log N)），返回 Z*。
+
+        z、a_h、b_h 均为 [B,L,d]；将 B,L 展平为 K=B*L 个扫描行，每行使用自己的固定系数，
+        扫描输出再恢复 [B,L,d]。这些行是 token 位置，不是独立样本。
 
         内核由 self.scan_backend 选择（model/scan.diagonal_scan）：auto/fla/mamba/torch，
         无 CUDA 或依赖缺失时自动回退 torch，三者数值等价（扫描前已施加谱夹层）。
         """
         B, L, d = z.shape
         zf = z.reshape(B * L, d)
-        af = a_h.unsqueeze(1).expand(B, L, d).reshape(B * L, d)
-        bf = b_h.unsqueeze(1).expand(B, L, d).reshape(B * L, d)
+        af = a_h.reshape(B * L, d)
+        bf = b_h.reshape(B * L, d)
         aN = af.unsqueeze(0).expand(self.scan_steps, -1, -1)   # [N, B*L, d] 常数系数
         bN = bf.unsqueeze(0).expand(self.scan_steps, -1, -1)
         aP, bP = diagonal_scan(aN, bN, backend=self.scan_backend)
         zstar = aP[-1] * zf + bP[-1]                           # a^N Z0 + Σ a^j b
         return zstar.reshape(B, L, d)
 
-    def forward(self, z):
-        """z: [B, L, d] → Z*: [B, L, d]（不动点近似）。"""
-        h = self.infer_h(z)                  # 隐含模式（输入一次性推断）
+    def forward(self, z, valid=None):
+        """z: [B,L,d] → Z*: [B,L,d]（不动点近似）；valid=True 的位置才应用算子。
+
+        无效/pad 位置在计算后用 torch.where 恢复为本次调用保存的 z0，包括整行全 pad；
+        未传 valid 时全部位置有效。恢复保证无效位置输出与输入逐元素相同。
+        """
+        z0 = z
+        h = self.infer_h(z, pad_mask=valid)    # 逐 token 隐含模式（输入一次性推断）
         a_h, b_h, g = self.linear_coeffs(h)
-        z = self.transient(z, a_h, b_h, g)   # 瞬态 m 步
+        z = self.transient(z, a_h, b_h, g)     # 瞬态 m 步
         zstar = self.asymptotic(z, a_h, b_h)
+        if valid is not None:
+            valid = valid.to(device=z.device, dtype=torch.bool)
+            zstar = torch.where(valid.unsqueeze(-1), zstar, z0)
         return zstar
 
 

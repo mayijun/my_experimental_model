@@ -96,13 +96,13 @@ class MemoryTests(unittest.TestCase):
     def test_new_format_and_complete_calibration_roundtrip(self):
         bank = CumulativeMemoryBank(self.cfg)
         a = aggregate(torch.tensor([[-1.0, 0.0], [1.0, 0.0]]))
-        bank.set_calibration("image", "align", *a)
-        ent = bank._entries[("image", "align")]
+        bank.set_calibration("image", "token", *a)
+        ent = bank._entries[("image", "token")]
         self.assertTrue(ent["calib_higher_valid"].item())
         sd = bank.state_dict()
         restored = CumulativeMemoryBank(self.cfg)
         restored.load_state_dict(sd)
-        rent = restored._entries[("image", "align")]
+        rent = restored._entries[("image", "token")]
         self.assertEqual(int(rent["format_version"].item()), 2)
         self.assertTrue(rent["calib_higher_valid"].item())
         for field in ("n", "mu", "C", "M3", "M4"):
@@ -110,13 +110,13 @@ class MemoryTests(unittest.TestCase):
 
         # 非空 calib 缺 M3/M4 必须严格报错，不得保留伪零高阶状态。
         with self.assertRaisesRegex(IncompleteHigherMomentsError, "缺少 M3, M4"):
-            bank.set_calibration("text", "align", a[0], a[1], a[2])
+            bank.set_calibration("text", "token", a[0], a[1], a[2])
 
     def test_nonempty_invalid_saved_slot_is_rejected(self):
         bank = CumulativeMemoryBank(self.cfg)
-        bank.observe("image", "align", torch.randn(2, 3))
+        bank.observe("image", "token", torch.randn(2, 3))
         sd = bank.state_dict()
-        sd["image::align::window_higher_valid"] = torch.tensor(False)
+        sd["image::token::window_higher_valid"] = torch.tensor(False)
         with self.assertRaisesRegex(IncompleteHigherMomentsError,
                                     "higher_valid=False"):
             bank.load_state_dict(sd)
@@ -207,6 +207,35 @@ class MemoryTests(unittest.TestCase):
         loss.backward()
         self.assertTrue(torch.isfinite(C.grad).all())
 
+    def test_logsq_spectral_finite_zero_at_identity_and_clamped_region(self):
+        n = torch.tensor(4.0)
+        eye = n * torch.eye(2, dtype=torch.float64)
+        loss = spectral_from_moments(n, eye, kind="logsq", eps=1e-4)
+        self.assertEqual(loss.item(), 0.0)
+        # 零谱落在 clamp 区：损失有限，但该区域梯度为零，不能宣称推开零空间。
+        C0 = torch.zeros(2, 2, dtype=torch.float64, requires_grad=True)
+        loss0 = spectral_from_moments(n, C0, kind="logsq", eps=1e-4)
+        self.assertTrue(torch.isfinite(loss0))
+        loss0.backward()
+        self.assertTrue(torch.equal(C0.grad, torch.zeros_like(C0)))
+        # 小正特征值区有有限非零梯度。
+        C = torch.diag(torch.tensor([1e-2, 1.0], dtype=torch.float64)).requires_grad_()
+        loss = spectral_from_moments(n, C, kind="logsq", eps=1e-4)
+        loss.backward()
+        self.assertTrue(torch.isfinite(C.grad).all())
+        self.assertGreater(C.grad[0, 0].abs().item(), 0.0)
+
+    def test_excess_trace_energy_only_penalizes_mean_energy_above_one(self):
+        from model.cumulative_memory import excess_trace_energy_from_moments
+        n = torch.tensor(4.0)
+        low = torch.eye(2, dtype=torch.float64)
+        self.assertEqual(excess_trace_energy_from_moments(n, low).item(), 0.0)
+        high = (8.0 * torch.eye(2, dtype=torch.float64)).requires_grad_()
+        loss = excess_trace_energy_from_moments(n, high)
+        self.assertAlmostEqual(loss.item(), 1.0, places=8)
+        loss.backward()
+        self.assertTrue(torch.isfinite(high.grad).all())
+
     def test_ema_commits_once_per_step(self):
         bank = CumulativeMemoryBank(self.cfg)
         x = torch.randn(2, 3)
@@ -237,24 +266,22 @@ class ContentPositionAndPaddingTests(unittest.TestCase):
             with self.subTest(backbone=backbone):
                 enc = TextEncoder(
                     11, 8, 16, 4, depth=1, hidden_dim=16,
-                    backbone=backbone, attn_layers=1, readout_pool="mean",
+                    backbone=backbone, attn_layers=1, frontend_depth=1, core_depth=1,
                 ).eval()
                 with torch.no_grad():
-                    _, zr = enc(right, pad_id=0)
-                    _, zl = enc(left, pad_id=0)
-                    cr = enc.last_pooled.clone()
-                    cl = enc.last_pooled.clone()
+                    zr, vr = enc(right, pad_id=0)
+                    zl, vl = enc(left, pad_id=0)
                 torch.testing.assert_close(zr[0, :3], zl[0, 3:], atol=0, rtol=0)
-                torch.testing.assert_close(cr, cl, atol=1e-6, rtol=1e-6)
+                self.assertTrue(vr.sum() == vl.sum() == 3)
 
-    def test_all_pad_encoder_and_pool_are_finite_zero_readout(self):
+    def test_all_pad_encoder_is_finite_and_valid_false(self):
         enc = TextEncoder(11, 6, 16, 4, depth=1, hidden_dim=16,
-                          backbone="transformer", attn_layers=1)
+                          backbone="transformer", attn_layers=1,
+                          frontend_depth=1, core_depth=1)
         ids = torch.zeros(2, 6, dtype=torch.long)
-        _, z = enc(ids, pad_id=0)
+        z, valid = enc(ids, pad_id=0)
         self.assertTrue(torch.isfinite(z).all())
-        self.assertEqual(enc.last_pooled.abs().max().item(), 0.0)
-        self.assertEqual(enc(ids, pad_id=0)[0].abs().max().item(), 0.0)
+        self.assertFalse(valid.any())
 
     def test_validated_shape_and_position_bounds(self):
         enc = TextEncoder(11, 3, 8, 2, depth=1, hidden_dim=8)
@@ -262,6 +289,25 @@ class ContentPositionAndPaddingTests(unittest.TestCase):
             enc(torch.tensor([[1, 2, 0]]), valid=torch.ones(1, 2, dtype=torch.bool))
         with self.assertRaises(IndexError):
             enc(torch.tensor([[1, 2, 3]]), position_ids=torch.tensor([[0, 1, 3]]))
+
+    def test_cross_modal_reader_supports_unequal_lengths_and_empty_source(self):
+        from model.representation import CrossModalReader
+        reader = CrossModalReader(16, 4)
+        q = torch.randn(2, 3, 16)
+        source = torch.randn(2, 7, 16)
+        source_valid = torch.tensor([
+            [1, 1, 1, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0],
+        ], dtype=torch.bool)
+        out = reader(q, source, source_valid=source_valid)
+        self.assertEqual(tuple(out.shape), (2, 3, 16))
+        self.assertTrue(torch.isfinite(out).all())
+        self.assertEqual(torch.count_nonzero(out[1]).item(), 0)
+        # 改变无效 source 位置不得影响有效 batch 行。
+        source2 = source.clone()
+        source2[0, 3:] += 100.0
+        out2 = reader(q, source2, source_valid=source_valid)
+        torch.testing.assert_close(out[0], out2[0], atol=1e-6, rtol=1e-6)
 
     def test_text_decoder_left_right_padding_and_all_pad_finite(self):
         dec = TextDecoder(11, 6, 16, 4, depth=1, backbone="transformer", attn_layers=1)
@@ -353,16 +399,10 @@ class SmallBatchDiagnosticsTests(unittest.TestCase):
                 stats["txt_nonpad_frac"].item(), 4.0 / 4.0)
             self.assertEqual(stats["txt_len_mean"].item(), 4.0)
             if microbatch == 1:
-                self.assertIsInstance(stats["align_std_img"], Evidence)
-                self.assertEqual(stats["align_std_img"].status, "INVALID")
-                self.assertEqual(stats["readout_cos_img"].status, "INVALID")
-                # IPR 作用于有效 token 行而非 batch 样本；单样本有 4 个 token，
-                # 因此可以有定义，但它不能作为跨样本多样性的证据。
+                # IPR 作用于有效 token 行而非 batch 样本；单样本有 4 个 token。
                 self.assertIn("token_ipr_img", stats)
                 self.assertIn(stats["token_ipr_img"].status, ("PASS", "INVALID"))
             elif microbatch == 2:
-                self.assertEqual(stats["align_std_img"].status, "PASS")
-                self.assertEqual(stats["readout_cos_img"].status, "PASS")
                 self.assertIn("token_ipr_img", stats)
             else:
                 # 随机 tiny 模型的文本可能出现近零 token 迹；状态必须明确，
@@ -436,7 +476,7 @@ class LossContributionTests(unittest.TestCase):
     def test_detached_weighted_contributions_reconcile_with_total(self):
         cfg = build_config(
             "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
-            patch_size=8, flow_heads=2, flow_depth=1, psi_enabled=True,
+            patch_size=8, text_max_len=7, flow_heads=2, flow_depth=1, psi_enabled=True,
             anchor_frozen=False, cross_mask=True, flow_enabled=False,
             score_enabled=False, spectral_weight=0.3, token_spectral_weight=0.3,
             escape_loss_weight=0.5, higher_order_weight=0.1,
@@ -448,7 +488,7 @@ class LossContributionTests(unittest.TestCase):
         model = MultimodalJEPA(cfg, 11)
         model.train()
         img = torch.randn(1, 3, 16, 16)
-        txt = torch.tensor([[1, 4, 5, 2]])
+        txt = torch.tensor([[1, 4, 5, 2, 0, 0, 0]])
         total, _parts, _stats, contrib = model(
             img, txt, pad_id=0, mask_id=10, step=10, total_steps=10,
             return_contrib=True,
@@ -487,7 +527,7 @@ class MaskAndHealthTests(unittest.TestCase):
     def test_nan_health_never_passes_even_expect_collapse(self):
         for expect in (False, True):
             passed, lines = check_health(
-                {"align_std_img": float("nan"), "align_std_txt": 0.5},
+                {"z_std_img": float("nan"), "z_std_txt": 0.5},
                 expect_collapse=expect)
             self.assertFalse(passed)
             self.assertTrue(any("NON_FINITE" in line for line in lines))
@@ -550,8 +590,8 @@ class MaskAndHealthTests(unittest.TestCase):
             assert_health({"batches": []}, required_keys=set(), stream=open("/dev/null", "w"))
         for expect in (False, True):
             passed, lines = check_health(
-                {"align_std_img": Evidence.valid(float("inf")),
-                 "align_std_txt": 0.5, "z_std_img": 0.5, "z_std_txt": 0.5},
+                {"z_std_img": Evidence.valid(float("inf")),
+                 "z_std_txt": 0.5},
                 expect_collapse=expect)
             self.assertFalse(passed)
             self.assertTrue(any("NON_FINITE" in line for line in lines))
@@ -568,9 +608,9 @@ class MaskAndHealthTests(unittest.TestCase):
 
     def test_collect_health_stats_propagates_one_bad_batch(self):
         reports = [
-            {"align_std_img": 0.5, "align_std_txt": 0.5,
+            {"z_std_img": 0.5, "z_std_txt": 0.5,
              "higher_order_reason_img": "JOINT_TARGET_UNREACHABLE_N_LT_5"},
-            {"align_std_img": Evidence.invalid("ZERO_TRACE"), "align_std_txt": 0.5,
+            {"z_std_img": Evidence.invalid("ZERO_TRACE"), "z_std_txt": 0.5,
              "higher_order_reason_img": "JOINT_TARGET_UNREACHABLE_N_LT_5"},
         ]
         import evaluation.health as health_mod
@@ -580,35 +620,32 @@ class MaskAndHealthTests(unittest.TestCase):
             merged = collect_health_stats(object(), lambda: None, 0, 0, 1)
         finally:
             health_mod.collect_health_reports = original
-        self.assertEqual(merged["align_std_img"].status, "INVALID")
+        self.assertEqual(merged["z_std_img"].status, "INVALID")
         self.assertIsInstance(merged["higher_order_reason_img"], str)
         # 原因字符串不产生 NON_NUMERIC；但只有原因、没有数值指标仍属于空证据。
         reason_only = {"higher_order_reason_img": "OK"}
         ok, lines = check_health(reason_only, checks=[], required_keys=set())
         self.assertFalse(ok)
         self.assertFalse(any("NON_NUMERIC" in line for line in lines))
-        with_reason = {"align_std_img": 0.5,
+        with_reason = {"z_std_img": 0.5,
                        "higher_order_reason_img": "JOINT_TARGET_UNREACHABLE_N_LT_5"}
-        ok, lines = check_health(with_reason, required_keys={"align_std_img"})
+        ok, lines = check_health(with_reason, required_keys={"z_std_img"})
         self.assertTrue(ok)
         self.assertTrue(any("INFO" in line for line in lines))
         self.assertEqual(len(merged["batches"]), 2)
         # 显式 required_keys 不得被 assert 内部默认集合覆盖。
         with self.assertRaises(SystemExit):
-            assert_health(merged, required_keys={"align_std_img"},
+            assert_health(merged, required_keys={"z_std_img"},
                           stream=open("/dev/null", "w"))
 
     def test_health_rejects_single_modality_collapse_and_missing_evidence(self):
-        healthy = {
-            "align_std_img": 0.5, "align_std_txt": 0.5,
-            "z_std_img": 0.5, "z_std_txt": 0.5,
-        }
+        healthy = {"z_std_img": 0.5, "z_std_txt": 0.5}
         self.assertTrue(check_health(healthy)[0])
-        collapsed = dict(healthy, align_std_img=0.01)
+        collapsed = dict(healthy, z_std_img=0.001)
         passed, lines = check_health(collapsed)
         self.assertFalse(passed)
-        self.assertTrue(any("FAIL" in line and "align_std_img" in line for line in lines))
-        self.assertFalse(check_health({"z_std_img": 0.5, "z_std_txt": 0.5})[0])
+        self.assertTrue(any("FAIL" in line and "z_std_img" in line for line in lines))
+        self.assertFalse(check_health({"z_std_img": 0.5})[0])
         invalid = dict(healthy, token_ipr_img=Evidence.invalid("ZERO_CENTERED_TRACE", n=4))
         self.assertFalse(check_health(invalid)[0])
         self.assertFalse(check_health(invalid, expect_collapse=True)[0])

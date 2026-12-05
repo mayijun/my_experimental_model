@@ -19,18 +19,21 @@
 | 任务 | 入口 |
 |---|---
 | 符号与源码映射 | [§0](math/active.md#sec-0) |
-| JEPA / 掩码 / EMA / 基础损失 | [§2.2.1](math/active.md#sec-2.2.1)–[§2.2.4](math/active.md#sec-2.2.4) |
+| JEPA / 掩码 / EMA / 独立长度与有效目标归一化 | [§2.2.1](math/active.md#sec-2.2.1)–[§2.2.4](math/active.md#sec-2.2.4)、[§2.2.17](math/active.md#sec-2.2.17) |
 | 潜空间维度与规模选型 | [§2.2.7](math/active.md#sec-2.2.7) |
 | 读出塌缩、逃逸与归一化 | [§2.2.8](math/active.md#sec-2.2.8) |
 | 谱势反塌缩及精简 | [§2.2.10](math/active.md#sec-2.2.10) |
 | M̄ 的 Chan 合并、聚合量梯度局部性与标量 DS 边界 | [§2.2.14.3](math/active.md#sec-2.2.14.3)、[§2.2.14.9](math/dev.md#sec-2.2.14.9) |
 | 高阶矩与小 batch 记忆重构 | [§2.2.14.8](math/active.md#sec-2.2.14.8)、[§2.2.14.16](math/active.md#sec-2.2.14.16) |
 | M̄ 多空间统一 / 位置条件与层级下放（DEV） | [§2.2.14.17](math/dev.md#sec-2.2.14.17)、[§2.2.14.18](math/dev.md#sec-2.2.14.18) |
-| Encoder pad 不变：反例与条件性证明（DEV） | [§2.2.14.22](math/dev.md#sec-2.2.14.22) |
+| Encoder pad 不变、变长 target-query / 空 source：反例与条件性证明 | [§2.2.14.22](math/dev.md#sec-2.2.14.22) |
 | Flow t / score σ 条件解耦与 checkpoint 迁移 | [§2.2.14.23](math/dev.md#sec-2.2.14.23)、[§2.2.9](math/active.md#sec-2.2.9) |
 | 严格 B=1 输入锚 / 时间差分与 noisy score 否定边界 | [§2.2.14.24](math/dev.md#sec-2.2.14.24)、[§2.2.14.24-N](math/archive.md#sec-2.2.14.24-n) |
-| 共享 / 私有分解、“厚模态接口 + Z 后共享核心”与默认去池化候选（DEV） | [§2.12.5–§2.12.7](math/dev.md#sec-2.12.7) |
-| 非对称共享 Z：无泄漏跨模态读取、Flow 条件与解码边界（DEV） | [§2.2.16](math/dev.md#sec-2.2.16) |
+| 共享 / 私有分解、“厚模态接口 + 统一 Z 上的共享核心”与默认去池化候选（DEV） | [§2.12.5–§2.12.7](math/dev.md#sec-2.12.7) |
+| 非对称共享 Z：无泄漏跨模态读取、Flow 条件与解码边界 | [§2.2.16](math/dev.md#sec-2.2.16)、[§2.2.17](math/active.md#sec-2.2.17) |
+| 可选 pooled/CLS readout 与共模修复（已退出默认主路径） | [§2.2.8.1.1–.4](math/dev.md#sec-2.2.8.1.2) |
+| ρ 压缩、私有 M、统计调制、旧 codec 与跨模态 ρ 选材（已归档） | [§2.6](math/archive.md#sec-2.6)、[§2.11](math/archive.md#sec-2.11)、[§3.3](math/archive.md#sec-3.3)、[§8](math/archive.md#sec-8) |
+| W3/W3b/W4 共同 Z 接口：解码非干涉、共享 predictor、target-query、逐 token PSCO（主要路径已接入并通过 CPU 回归） | [§2.2.17](math/active.md#sec-2.2.17) |
 | 序列内 Gram、跨模态配对互协方差与不可反推性（DEV） | [§2.2.14.19](math/dev.md#sec-2.2.14.19) |
 | 持续训练“指南针”与更新响应记忆（DEV） | [§2.2.14.20](math/dev.md#sec-2.2.14.20) |
 | \(W/B\) 分组合并、归一化相容性、当前块梯度与响应控制推导（DEV） | [§2.2.14.25](math/dev.md#sec-2.2.14.25) |
