@@ -59,9 +59,11 @@ def _ddp_empty_rank_worker(rank, init_file, return_path):
         x = torch.empty(0, 2)
     else:
         x = torch.tensor([[1.0, 0.0], [-1.0, 0.0]])
+    x.requires_grad_(True)
     n, mu, C, M3, M4 = bank.observe("text", "token", x)
-    torch.save({"n": n.detach(), "mu": mu.detach(), "C": C.detach()},
-               f"{return_path}.rank{rank}")
+    C.sum().backward()
+    torch.save({"n": n.detach(), "mu": mu.detach(), "C": C.detach(),
+                "grad": x.grad}, f"{return_path}.rank{rank}")
     torch.distributed.destroy_process_group()
 
 
@@ -78,6 +80,12 @@ class DDPEmptyRankTests(unittest.TestCase):
                 self.assertEqual(result["n"].item(), 2.0)
                 torch.testing.assert_close(result["mu"], torch.zeros(2))
                 self.assertAlmostEqual(result["C"][0, 0].item(), 2.0, places=5)
+                self.assertIsNotNone(result["grad"])
+                self.assertTrue(torch.isfinite(result["grad"]).all())
+                if rank == 0:
+                    self.assertEqual(result["grad"].abs().sum().item(), 0.0)
+                else:
+                    self.assertGreater(result["grad"].abs().sum().item(), 0.0)
 
 
 if __name__ == "__main__":

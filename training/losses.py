@@ -152,7 +152,7 @@ def observe_valid_rows(model, modality, space, tokens, valid=None, use_history=T
 
     ``aggregate`` 对 ``[0,D]`` 返回连接输入的精确零矩和 n=0。不能在此提前
     return：DDP 下若一个 rank 全 pad、另一个 rank 非空，跳过 all_gather 会卡死。
-    空块不伪造样本；EMA 提交时由 n=0 分支忽略。
+    空块不伪造样本；旧 EMA 非空时仍按本 step 的 α 衰减，旧 EMA 为空时保持 n=0。
     """
     rows = valid_token_rows(tokens, valid)
     return model.memory_bank.observe(

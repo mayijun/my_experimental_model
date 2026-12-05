@@ -131,6 +131,7 @@ source .env.autodl
 - `--save-every N` 每 N 步原子落盘，最终步由调用方保存；`--resume` 恢复模型、优化器、RNG、\(\bar M\) 和 tokenizer 元数据。
 - `--init-from <ckpt>` 只加载模型权重作为新运行初始化，不恢复 optimizer、step、RNG 或 M̄；适合从既有权重出发做短程对照。
 - `memory_bank` 使用严格 v2 格式。旧格式、非空槽缺少高阶矩完整度、含已移除的 `align/pooled` 空间，或 resume checkpoint 完全缺少 `memory_bank` 时，不能作为完整训练状态直接恢复；只加载模型权重的评估 / 诊断入口不受此限制。
+- DDP 下即使某 rank 的文本全部为 pad，也必须让该空间的 `observe` 与其他 rank 一起完成集合通信；当前实现以 `n=0` 空块参与合并，不能在调用 `memory_bank.observe` 前提前返回。空块不伪造 token；若该空间本 step 进入 `observe` 且旧 EMA 已有统计，\(0<\alpha<1\) 时仍按既定 fast/slow \(\alpha\) 衰减旧矩，\(\alpha=1\) 则直接采用空块；完全未进入 `observe` 的空间不提交 EMA 更新。
 - 流式数据集的 shuffle buffer 和精确数据游标不能由 RNG checkpoint 完整恢复；数据台账用于消费记录与去重溯源，不等于精确续训游标。
 - W3b/W4 新结构会明确拒绝旧 `encoder.*`、独立 `image_predictor/text_predictor` 和 pooled 模块键；不承诺旧 checkpoint、optimizer moments、课程进度或旧输出逐字兼容。需要旧 run 时请使用对应旧代码。
 

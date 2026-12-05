@@ -61,6 +61,26 @@ class MemoryTests(unittest.TestCase):
         self.assertIsNotNone(empty.grad)
         self.assertTrue(torch.isfinite(empty.grad).all())
 
+    def test_empty_current_step_decays_existing_ema_without_fake_samples(self):
+        bank = CumulativeMemoryBank(self.cfg)
+        x = torch.tensor([[1.0, 0.0], [-1.0, 0.0]])
+        bank.observe("text", "token", x)
+        bank.commit_step_ema()
+        ent = bank._entries[("text", "token")]
+        old_mu = ent["ema_fast_mu"].clone()
+        old_C = ent["ema_fast_C"].clone()
+        bank.reset_window()
+
+        empty = torch.empty(0, 2)
+        n, mu, C = bank.observe("text", "token", empty)[:3]
+        self.assertEqual(float(n), 0.0)
+        bank.commit_step_ema()
+        self.assertAlmostEqual(float(ent["window_n"]), 0.0)
+        self.assertAlmostEqual(float(ent["ema_fast_n"]), 2.0 * 0.9, places=5)
+        self.assertAlmostEqual(float(ent["ema_slow_n"]), 2.0 * 0.99, places=5)
+        torch.testing.assert_close(ent["ema_fast_mu"], old_mu)
+        torch.testing.assert_close(ent["ema_fast_C"], old_C * 0.9)
+
     def test_chan_merge_includes_between_group_covariance(self):
         a = aggregate(torch.tensor([[-1.0], [-1.0]]))
         b = aggregate(torch.tensor([[1.0], [1.0]]))

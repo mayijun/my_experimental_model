@@ -28,8 +28,9 @@ import torch
 
 
 # v2：每个 space 保存格式版本，每个非空槽保存 M3/M4 完整度。
-# v1 及更早状态没有这些信息，不能通过补零伪装成精确高阶矩。
-MEMORY_FORMAT_VERSION = 2
+# v3：token 槽额外持久化序列内 Gram W 与非空序列数 G，供只读 W/B 诊断；
+#     旧状态无法从总 C 反推 W/G，不能补零后称为精确序列分解。
+MEMORY_FORMAT_VERSION = 3
 
 
 class IncompleteHigherMomentsError(ValueError):
@@ -327,7 +328,8 @@ class CumulativeMemoryBank:
       - ``calib``：可选校准集新鲜聚合矩（Calib-R；为空时不参与）。
     """
 
-    _FIELDS = ("n", "mu", "C", "M3", "M4", "higher_valid")
+    _FIELDS = ("n", "mu", "C", "M3", "M4", "higher_valid", "W", "G")
+    _SCALES = ("window", "ema_fast", "ema_slow", "calib")
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -354,12 +356,18 @@ class CumulativeMemoryBank:
             ent = {}
             ent["format_version"] = torch.tensor(
                 MEMORY_FORMAT_VERSION, device=device, dtype=torch.int64)
-            for scale in ("window", "ema_fast", "ema_slow", "calib"):
+            for scale in self._SCALES:
                 ent[f"{scale}_n"] = torch.zeros((), device=device, dtype=torch.float32)
                 ent[f"{scale}_mu"] = torch.zeros(D, device=device, dtype=torch.float32)
                 ent[f"{scale}_C"] = torch.zeros(D, D, device=device, dtype=torch.float32)
                 ent[f"{scale}_M3"] = torch.zeros(D, device=device, dtype=torch.float32)
                 ent[f"{scale}_M4"] = torch.zeros(D, device=device, dtype=torch.float32)
+                # W 是按完整序列各自中心化后的组内 Gram 之和；G 是非空序列数。
+                # 非 token 空间没有序列组定义，W/G 保持已知的空状态且不参与合并。
+                ent[f"{scale}_W"] = torch.zeros(D, D, device=device, dtype=torch.float32)
+                ent[f"{scale}_G"] = torch.zeros((), device=device, dtype=torch.float32)
+                ent[f"{scale}_within_valid"] = torch.tensor(
+                    key[1] != "token", device=device, dtype=torch.bool)
                 # 空槽的 M3/M4=0 是已知精确值；只有非空槽需要外部提供完整高阶状态。
                 ent[f"{scale}_higher_valid"] = torch.tensor(
                     True, device=device, dtype=torch.bool)
@@ -389,6 +397,12 @@ class CumulativeMemoryBank:
         """空槽的零高阶矩已知；非空槽只有显式 valid 才能参与合并/损失。"""
         n = ent[f"{scale}_n"]
         valid = bool(ent[f"{scale}_higher_valid"].detach().item())
+        return valid or float(n.detach()) == 0.0
+
+    def _within_known(self, ent, scale):
+        """token 非空槽必须有序列内 W/G 证据；空槽的零 W/G 是已知值。"""
+        n = ent[f"{scale}_n"]
+        valid = bool(ent[f"{scale}_within_valid"].detach().item())
         return valid or float(n.detach()) == 0.0
 
     # ---------- 对外：观测与查询 ----------
