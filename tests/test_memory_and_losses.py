@@ -41,6 +41,26 @@ class MemoryTests(unittest.TestCase):
         self.cfg = build_config("tiny", mbar_ema_fast_alpha=0.1,
                                 mbar_ema_slow_alpha=0.01)
 
+    def test_empty_aggregate_and_observe_are_zero_without_nan_or_fake_sample(self):
+        bank = CumulativeMemoryBank(self.cfg)
+        empty = torch.empty(0, 3, requires_grad=True)
+        moments = aggregate(empty)
+        self.assertEqual(float(moments[0]), 0.0)
+        for value in moments[1:]:
+            self.assertTrue(torch.isfinite(value).all())
+            self.assertEqual(value.abs().sum().item(), 0.0)
+        result = bank.observe("image", "token", empty, return_higher_valid=True)
+        self.assertEqual(float(result[0]), 0.0)
+        self.assertEqual(float(result[5]), 1.0)
+        ent = bank._entries[("image", "token")]
+        self.assertEqual(float(ent["window_n"]), 0.0)
+        bank.commit_step_ema()
+        self.assertEqual(float(ent["ema_fast_n"]), 0.0)
+        # 空和仍连接输入，反向不产生 NaN。
+        result[2].sum().backward()
+        self.assertIsNotNone(empty.grad)
+        self.assertTrue(torch.isfinite(empty.grad).all())
+
     def test_chan_merge_includes_between_group_covariance(self):
         a = aggregate(torch.tensor([[-1.0], [-1.0]]))
         b = aggregate(torch.tensor([[1.0], [1.0]]))

@@ -54,6 +54,13 @@ def aggregate(x):
     x = x.reshape(-1, x.size(-1))
     xf = x.float()
     n = torch.tensor(float(xf.size(0)), device=x.device, dtype=torch.float32)
+    if xf.size(0) == 0:
+        # 空当前块仍需参与 DDP all_gather/Chan 合并；返回连接 x 的精确零矩，
+        # 不计算 mean（NaN），也不伪造 n=1 的零向量。
+        zero = xf.sum() * 0.0
+        d = xf.size(-1)
+        return (n, zero.expand(d), zero.expand(d, d),
+                zero.expand(d), zero.expand(d))
     mu = xf.mean(dim=0)
     xc = xf - mu
     C = xc.t() @ xc

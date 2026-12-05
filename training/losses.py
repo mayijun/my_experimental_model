@@ -148,22 +148,13 @@ def masked_mse(pred, target, valid=None):
 
 
 def observe_valid_rows(model, modality, space, tokens, valid=None, use_history=True):
-    """把有效 token 行交给 M̄；全空时返回有限、仍连接 tokens 的零矩。
+    """把有效 token 行交给 M̄；空集合也走同一 observe/DDP 合并路径。
 
-    返回与 ``memory_bank.observe(..., return_higher_valid=True)`` 相同的六元组。
-    空集合不调用 ``aggregate``（空 mean 会产生 NaN），也不伪造 n=1 的零向量。
+    ``aggregate`` 对 ``[0,D]`` 返回连接输入的精确零矩和 n=0。不能在此提前
+    return：DDP 下若一个 rank 全 pad、另一个 rank 非空，跳过 all_gather 会卡死。
+    空块不伪造样本；EMA 提交时由 n=0 分支忽略。
     """
     rows = valid_token_rows(tokens, valid)
-    if rows.size(0) == 0:
-        d = rows.size(-1)
-        zero = rows.float().sum() * 0.0
-        n = torch.zeros((), device=rows.device, dtype=torch.float32)
-        mu = zero.expand(d)
-        C = zero.expand(d, d)
-        M3 = zero.expand(d)
-        M4 = zero.expand(d)
-        higher_valid = torch.ones((), device=rows.device, dtype=torch.float32)
-        return n, mu, C, M3, M4, higher_valid
     return model.memory_bank.observe(
         modality, space, rows, training=model.training,
         use_history=use_history, return_higher_valid=True)

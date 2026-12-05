@@ -50,5 +50,35 @@ class DDPMemoryTests(unittest.TestCase):
                 self.assertGreater(result["grad"].abs().sum().item(), 0.0)
 
 
+def _ddp_empty_rank_worker(rank, init_file, return_path):
+    torch.distributed.init_process_group(
+        backend="gloo", init_method=f"file://{init_file}", world_size=2, rank=rank)
+    cfg = build_config("tiny")
+    bank = CumulativeMemoryBank(cfg)
+    if rank == 0:
+        x = torch.empty(0, 2)
+    else:
+        x = torch.tensor([[1.0, 0.0], [-1.0, 0.0]])
+    n, mu, C, M3, M4 = bank.observe("text", "token", x)
+    torch.save({"n": n.detach(), "mu": mu.detach(), "C": C.detach()},
+               f"{return_path}.rank{rank}")
+    torch.distributed.destroy_process_group()
+
+
+class DDPEmptyRankTests(unittest.TestCase):
+    def test_empty_rank_does_not_deadlock_and_uses_other_rank_moments(self):
+        with tempfile.TemporaryDirectory(prefix="jepa-ddp-empty-") as d:
+            init_file = os.path.join(d, "init")
+            return_path = os.path.join(d, "result.pt")
+            mp.start_processes(
+                _ddp_empty_rank_worker, args=(init_file, return_path), nprocs=2,
+                start_method="fork", join=True)
+            for rank in (0, 1):
+                result = torch.load(f"{return_path}.rank{rank}", weights_only=False)
+                self.assertEqual(result["n"].item(), 2.0)
+                torch.testing.assert_close(result["mu"], torch.zeros(2))
+                self.assertAlmostEqual(result["C"][0, 0].item(), 2.0, places=5)
+
+
 if __name__ == "__main__":
     unittest.main()
