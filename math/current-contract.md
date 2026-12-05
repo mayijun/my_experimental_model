@@ -27,8 +27,9 @@
   图像全部位置、文本全部非 pad 位置均参与目标损失，并非只计算输入 mask 位。逐模态按有效目标位置数归一化，空集合为零；梯度累积是 microbatch 等权，DDP rank-local 均值是 rank 等权，均不等于全局有效 token 均值。截至本次核查，源码仍使用独立的 `image_predictor` 与 `text_predictor`；“图文共享一个 \(P_\theta\)”是 [Architecture.md](../Architecture.md) 第一阶段的待实施变更，`MaskedJepaLoss.lean` 只证明共享损失的抽象分解，不代表模块已合并或训练收敛。
 - 图像默认使用块掩码，文本使用位置/span 掩码；另有本模态重建、跨模态双向重建和交叉掩码预测。
 - `image_frontend="siglip2"` 时，图像掩码在 patchify 后、进入双向视觉塔前遮蔽原始 patch，而不是在完整图像特征上替换 mask token。固定分辨率 SigLIP-2 checkpoint（如 base-patch16-224）按 `model_type="siglip"` 使用 `SiglipVisionModel`，其 224→256 输入通过标准位置编码插值保持 256 个图像 token；NaFlex/变长 `siglip2` checkpoint 使用 patchified 输入。冻结视觉塔由在线、目标和锚点共享同一常量实例，不参与 EMA；各分支的可训练投影层独立并正常 EMA。固定视觉权重不写入 checkpoint，恢复时由同一 `siglip2_model` 重新加载。
+- 当前 `share_trunk=true` 的共享关系主干位于模态编码器内、Z 头之前，并在 `hidden_dim` 宽度上运行。“厚模态编码器 + 统一 \(d\) 维 Z + Z 后、样本级 readout 前共享核心”仍是 [DEV §2.12.7](dev.md#sec-2.12.7) 的未实现候选，不是当前结构；池化后的 `[B,d]` 不保留逐 token 长度与位置，不能替代 token 级主干。目标架构已决定默认移除 Z 轨迹后的 pooled 主路径，但当前 `readout_pool`、`cls_readout`、pooled 统计与池化 Flow 条件尚未迁移，不能把该目标写成现状。
 - 默认读出为可学习 query 的 attention pooling（`readout_pool="attn"`），不是均值池化；文本 padding 不参与池化注意力。文本编码器在传入 `pad_id` 或 `valid` 时，使用内容序号 \(q\) 索引学习式 `pos_embed`，注意力屏蔽 pad key，SSM 在 pad 位采用 \(a=1,b=0\)（选择性扫描 \(\Delta=0\)）的状态保持 skip；全 pad 行的 pool/readout 为零。CPU 上 transformer/mamba/hybrid 的左右 pad 有效 \(Z\) 一致性已有回归。**该保证尚未覆盖图像→文本等跨模态源 Z、图像解码器、PSCO 内部及所有外部调用入口**；跨模态 source-valid cross-attention 属于 [Architecture.md](../Architecture.md) 的 W4，不能宣称整个模型或所有下游 logits 已 pad 不变。条件性定理见 [DEV §2.2.14.22](dev.md#sec-2.2.14.22)。
-- 默认软对齐为 DINOv3 路径，可选 InfoNCE/BYOL/DINO；`align_normalize=True` 时对齐损失使用归一化表征，使软对齐主要约束方向。具体公式以 [alignment.py](../model/alignment.py) 与 [§3.4](active.md#sec-3.4) 为准。
+- 默认软对齐为 DINOv3 路径，可选 InfoNCE/BYOL/DINO；`align_normalize=True` 时对齐损失使用归一化表征，使软对齐主要约束方向。当前软对齐主要作用于池化后的全局表示，DINOv3 另有 dense Gram 约束；这不等于逐 token 的 \(Z\) 已全部完成跨模态对齐。[Architecture.md](../Architecture.md) 将共同 Z 空间作为共享任务的表示基础，而不是独立前置对齐阶段或 \(Z^1\) 与任务之间的额外 \(Z^a\) 前向节点；\(Z^a\) 至多是受对齐约束后的同一 \(Z^1\) 的逻辑称呼。具体 token 级对齐粒度、投影与各任务取数点仍需单独推导和实现，不能当作现有统一顺序。具体公式以 [alignment.py](../model/alignment.py) 与 [§3.4](active.md#sec-3.4) 为准。
 - 冻结初始化锚 \(f_0\) 用于 `cls_readout` 与 Gram-anchoring；它不是 EMA 目标，也不随训练更新。
 
 详见 [§2.2.1](active.md#sec-2.2.1)–[§2.2.4](active.md#sec-2.2.4)、[§2.2.7](active.md#sec-2.2.7)、[§2.2.8.2](active.md#sec-2.2.8.2) 和 [§3.2](active.md#sec-3.2)。
@@ -57,7 +58,7 @@ C=C_a+C_b+\frac{n_an_b}{n}(\mu_a-\mu_b)(\mu_a-\mu_b)^\top.
 - `eval`/推理只返回当前 batch 统计，不读不写历史（M4）。
 - `calib` 与 `set_calibration` 接口仍保留，但训练入口没有周期性刷新校准时，不应当作默认已启用机制。Calib-R 的“合并 = 全量重算”以同一表示映射为前提；旧编码器历史矩与当前编码器新块合并，只是两个异构摘要的混合，不等于当前编码器对全集重编码。
 - **M3/M4 完整度（memory format v2，严格恢复）**：每个 `window/ema_fast/ema_slow/calib` 槽保存 `higher_valid` 与每 space 的 `format_version=2`。新聚合与显式传入完整 \(M3/M4\) 的非空 calib 标记有效；空槽的零高阶矩已知，允许补零初始化。当前模型仍处早期阶段，**不保留旧 `memory_bank` 的向前兼容**：旧格式缺少版本/valid、非空槽缺少 M3/M4、非空槽 `higher_valid=False`，或 resume checkpoint 完全缺少 `memory_bank` 时，均抛出 `IncompleteHigherMomentsError`，不得把零当作真实高阶矩后继续训练。`mbar_enabled=False` 的合法空 bank 由全局 `format_version=2`、`enabled=False` 标记，可正常保存恢复，不与旧格式混淆。只加载模型权重的评估入口不受此限；丢弃统计后重新训练必须显式作为新运行。这一拒绝只针对记忆统计，不妨碍单独恢复模型权重与 optimizer；若显式移除 `memory_bank`，不得再以 `--resume` 续训；应作为新运行或仅走权重评估/诊断入口。运行时 observe 仍保留 `valid=0` 的防御性旁路：未知高阶量不进入 Pébay 合并，高阶损失及其当前输入梯度为 0，二阶 \(n,\mu,C\) 照常参与谱、escape 和 EMA；但该无效状态不能通过 v2 checkpoint 的非空槽恢复校验。
-- **尚未持久化的分解状态**：序列内 Gram \(C_w\) 与序列均值组间 Gram \(C_b\) 可在当前前向中按样本 mask 计算并用于诊断/可选 between 损失，但尚未作为独立分量存入跨 step 的 M̄；跨模态配对互协方差 \(C_{UV}\) 也未实现。已知全局 \(C,\mu\) 不能反推 \(C_w/C_b\) 或 \(C_{UV}\)，旧 checkpoint 缺少这些分量时不能补零后声称精确恢复。详见 [§2.2.14.21](active.md#sec-2.2.14.21) 与 [§2.2.14.19](dev.md#sec-2.2.14.19)。
+- **尚未持久化的分解状态**：序列内 Gram \(C_w\) 与序列均值组间 Gram \(C_b\) 可在当前前向中按样本 mask 计算并用于诊断/可选 between 损失，但尚未作为独立分量存入跨 step 的 M̄；跨模态配对互协方差 \(C_{UV}\) 也未实现。已知全局 \(C,\mu\) 不能反推 \(C_w/C_b\) 或 \(C_{UV}\)，旧 checkpoint 缺少这些分量时不能补零后声称精确恢复。详见 [§2.2.14.21](active.md#sec-2.2.14.21)、[§2.2.14.19](dev.md#sec-2.2.14.19)；跨块合并、归一化相容性与当前块梯度的候选推导见 [§2.2.14.25](dev.md#sec-2.2.14.25)。
 
 详见 [§2.2.14.3](active.md#sec-2.2.14.3)、[§2.2.14.4](active.md#sec-2.2.14.4) 和 [§2.2.14.16](active.md#sec-2.2.14.16)。
 
@@ -77,7 +78,7 @@ C=C_a+C_b+\frac{n_an_b}{n}(\mu_a-\mu_b)(\mu_a-\mu_b)^\top.
 | 秩自适应谱（可选） | \(L_r=(\|\Sigma\|_F^2-2\operatorname{tr}\Sigma+r)/r\)，\(r=\min(n-1,d)\)，`spectral_smallbatch_mode="rank_adaptive"` | 默认 `"full"`。只约束至多 \(r\) 个非零方向，不用 `epsI` 伪造零空间；r=0 返回 loss=0/valid=False，零迹 r>0 返回 loss=1/valid=False，由诊断层决定是否生成 INVALID。矩阵完整零集尚未全部 Lean 连接 |
 | token within/between | \(C_w=\sum_gC_g\)，\(C_b=\sum_gn_g(\mu_g-\mu)(\mu_g-\mu)^\top\)，\(C=C_w+C_b\) | 当前前向按完整序列计算；`token_between_weight=0`。启用时以 \(G\) 归一化 \(C_b\)、目标为 \(I\)（等长等价于 \(\operatorname{Cov}(\mu)=I/L\)）；变长非严格等权，DDP 仅 rank-local，尚未持久化跨 step 分解 |
 | 均匀性 / readout 均匀性 | 对非零有限样本向量归一化后的两两距离作排斥 | 零向量/非有限输入不产生负奖励，训练贡献为 0 且诊断 INVALID；该 0 不是健康。默认 align uniformity 权重 0.1，readout/pair 为 0 |
-| score 锚 | \(\|z+(1+\sigma^2)s_\psi(z,\sigma)\|^2\)，\(s_\psi\) stop-gradient；另有 DSM 训练 score 头 | 理想平滑高斯 score 下零点为 \(c=1\)，不再是 \(c+\sigma^2=1\)；不证明近似 score 收敛或排除 delta/共同均值塌缩。速度与 score 共享主干/输出头，但 \(t\) 走 `time_embed`、\(\sigma\) 走独立 `sigma_embed`，二者不共用条件 MLP；旧 checkpoint 的 sigma 从 time 复制迁移，旧优化器动量在迁移时重置，见 [§2.2.14.23](dev.md#sec-2.2.14.23) |
+| score 锚 | \(\|z+(1+\sigma^2)s_\psi(z,\sigma)\|^2\)，在干净 \(z\) 上评估，\(s_\psi\) stop-gradient，无额外 \(\sigma^2\) 外层权重；另有 DSM 在 \(z+\sigma\epsilon\) 上训练 score 头 | 理想平滑高斯 score 下方差零点为 \(c=1\)，不再是 \(c+\sigma^2=1\)；对 \(\delta_\mu\) 的 stop-gradient 梯度正比于 \((1+\sigma^2)\mu-z\)，\(\mu=z=0\) 时为零，非零 \(\mu\) 也只给共同平移、不给实例区分。不证明近似 score 收敛或排除 delta/共同均值塌缩；见 [§2.2.14.24](dev.md#sec-2.2.14.24)。速度与 score 共享主干/输出头，但 \(t\) 走 `time_embed`、\(\sigma\) 走独立 `sigma_embed`，二者不共用条件 MLP；旧 checkpoint 的 sigma 从 time 复制迁移，旧优化器动量在迁移时重置，见 [§2.2.14.23](dev.md#sec-2.2.14.23) |
 
 默认 `spectral_reg="gauss"`，`spectral_weight=token_spectral_weight=0.3`，分别作用于 align 投影空间和 backbone token 空间。总损失中若干反塌缩项还乘 `ddp_world_size()`，修改分布式损失尺度时必须同步核对 [losses.py](../training/losses.py)。
 
@@ -92,6 +93,7 @@ C=C_a+C_b+\frac{n_an_b}{n}(\mu_a-\mu_b)(\mu_a-\mu_b)^\top.
 - 图像与文本各自的 \(C_{UU},C_{VV}\) 不能恢复配对互协方差 \(C_{UV}\)。\(C_{UV}\approx0\) 只表示线性不相关，不证明没有共享语义；最大化其 Frobenius 范数或直接令其趋于单位阵都不是已验证的对齐目标。
 - bures/logdet 在简并/重复特征值处的特征向量选择不唯一，其次梯度和编码器梯度需单独分析；gauss 的 Frobenius 实现不经过特征向量分解。
 - 零集等价、Lean 代数命题和训练动力学等价是三件不同的事；谱势是否加速逃逸必须由真实编码器实验验证。
+- 严格 \(B=1,g=1\) 的 pooled singleton 协方差恒为零。输入特定目标回归只有在目标不匹配且读出/编码器雅可比非零时才有指定方向的梯度；常数编码器即使误差很大也没有参数梯度。纯距离/时间 hinge 在完全重合点的一阶导数为零；时间差分目标需要真实的外部目标差分。noisy score 的单次噪声非零不推出对称平均非零。上述均不是训练收敛或语义恢复保证，详见 [§2.2.14.24](dev.md#sec-2.2.14.24)。
 
 详见 [§2.2.8](active.md#sec-2.2.8)、[§2.2.10](active.md#sec-2.2.10) 和 [§2.2.14.8](active.md#sec-2.2.14.8)。核谱势、GSP、MMD 等仍有开放问题的候选理论在 [dev.md](dev.md)；共享 M̄ 掩盖塌缩等明确否定结论在 [archive.md](archive.md#sec-2.2.14.15)。
 

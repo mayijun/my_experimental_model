@@ -111,6 +111,9 @@
 | <a id="sec-2.2.14.21"></a>[§2.2.14.21](active.md#sec-2.2.14.21) | 　　有限样本可达子空间、四阶联合门控、高阶完整度、健康证据与 token within/between | 混合（P0/分解已实施；秩自适应实验项默认关） |
 | <a id="sec-2.2.14.22"></a>[§2.2.14.22](dev.md#sec-2.2.14.22) | 　　Encoder Z 的 pad 不变：反例、mask attention/SSM skip/池化证明及文本编码路径实施；跨模态仍 DEV | 混合（文本编码已实施） |
 | <a id="sec-2.2.14.23"></a>[§2.2.14.23](dev.md#sec-2.2.14.23) | 　　OT 时间 t 与 DSM 噪声 σ：对偶边界、条件解耦、sigma_embed 与 checkpoint 迁移 | 混合（最小实现已落地；收益待实验） |
+| <a id="sec-2.2.14.24"></a>[§2.2.14.24](dev.md#sec-2.2.14.24) | 　　严格 B=1：输入特定目标、参数雅可比、时间差分与现行/noisy score 的对称噪声边界（核心导数已 Lean 验证；未实现） | DEV / 混合（含否定用途） |
+| <a id="sec-2.2.14.24-n"></a>[§2.2.14.24-N](archive.md#sec-2.2.14.24-n) | 　　否定：noisy score 的对称噪声平均不能保证原点确定逃逸；不作为主通道实施 | 归档 |
+| <a id="sec-2.2.14.25"></a>[§2.2.14.25](dev.md#sec-2.2.14.25) | 　　分组离差与更新响应进入小 batch 训练：跨块合并、自由度/相关 token 边界、目标相容性、当前块梯度与有界响应控制（候选解析推导，未 Lean/未实现） | DEV |
 | <a id="math-L2579"></a><a id="sec-2.2.15"></a>[§2.2.15](dev.md#sec-2.2.15) | 　　盲区审计：slow-feature collapse 与时间维条件信息塌缩（借鉴 H-JEPA 附录 L / Sobal 2022） | DEV |
 | <a id="math-L2583"></a><a id="sec-2.2.15.1"></a>[§2.2.15.1](dev.md#sec-2.2.15.1) | 　　　问题来源：H-JEPA 揭示的 JEPA 固有归纳偏置 | DEV |
 | <a id="math-L2592"></a><a id="sec-2.2.15.2"></a>[§2.2.15.2](dev.md#sec-2.2.15.2) | 　　　盲区精确定位：现有体系全部作用在边缘统计 | DEV |
@@ -161,6 +164,7 @@
 | <a id="math-L3583"></a><a id="sec-2.12.4"></a>[§2.12.4](dev.md#sec-2.12.4) | 　核心命题 D：分解严格支配两个极端（Lean 已证） | DEV |
 | <a id="math-L3606"></a><a id="sec-2.12.5"></a>[§2.12.5](dev.md#sec-2.12.5) | 　与当前实现的对照 + 可行性结论 | DEV |
 | <a id="math-L3613"></a><a id="sec-2.12.6"></a>[§2.12.6](dev.md#sec-2.12.6) | 　Lean 门禁表 | DEV |
+| <a id="sec-2.12.7"></a>[§2.12.7](dev.md#sec-2.12.7) | 　候选：厚模态接口与 Z 后共享关系核心；默认去池化、任务 / 统计迁移、接口契约与恢复条件 | DEV |
 | <a id="math-L3623"></a><a id="sec-2.13"></a>[§2.13](dev.md#sec-2.13) | 主干家族与深度的条件最优性审计：transformer / mamba / hybrid + 层数 depth（推导 + Lean 验证） | DEV |
 | <a id="math-L3627"></a><a id="sec-2.13.1"></a>[§2.13.1](dev.md#sec-2.13.1) | 　三类算子的数学刻画 | DEV |
 | <a id="math-L3637"></a><a id="sec-2.13.2"></a>[§2.13.2](dev.md#sec-2.13.2) | 　命题 C：复杂度交叉（Lean 已证） | DEV |

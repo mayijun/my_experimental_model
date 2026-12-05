@@ -5,12 +5,12 @@
 .gitignore[FV4S]: F:排除Python缓存、虚拟环境、私密环境与密钥、模型权重、数据和训练产物、IDE/测试缓存及Lean构建目录 | R:- | A:- | S:.env.autodl不入库而.example保留；.trae与.archify本地产物忽略；Lean只忽略.lake，源码和证明须跟踪；小权重只能显式例外。
 AGENTS.md[SQ7M]: F:规定AOCI认知使用与收尾合同，并确立Architecture现状锚点、数学分层、Lean门禁、小batch/GPU/规模扩展及dev通用化规则 | R:code:Architecture.md,code:math/current-contract.md,code:math/active.md,code:math/dev.md,code:lean-math/README.md | A:- | S:Architecture只记高层现状、目标和工作包，细节归源码及数学/Lean文档；模型改进须先推导并通过Lean；dev禁止写死特定run的一次性脚本；AutoDL私密连接不得回显。
 README.md[SG4T]: F:项目概况入口，简述连续共享Z、图文第一阶段、核心模块、命名区分、最短CPU冒烟及架构/使用/数学/Lean文档导航 | R:code:Architecture.md,code:docs/getting-started.md,code:math.md,code:lean-math/README.md | A:- | S:完整安装、预设、训练、数据与checkpoint操作移至docs/getting-started；实际默认值以config和运行入口为准；架构状态以Architecture为准。
-math.md[SA8T]: F:数学文档轻量导航，连接Architecture、现行契约、active/dev/archive分册、章节索引和Lean说明 | R:code:Architecture.md,code:math/current-contract.md,code:math/section-index.md,code:lean-math/README.md | A:- | S:只维护入口和常用任务路由，不复制推导；新链接使用#sec-x.y稳定锚点，新增或迁移章节须同步section-index。
+math.md[SA8T]: F:数学文档轻量导航，连接Architecture、现行契约、active/dev/archive、章节索引和Lean说明 | R:code:Architecture.md,code:math/current-contract.md,code:math/section-index.md | A:- | S:只维护入口与常用任务路由，不复制推导；新增§2.12.7候选路由；新链接使用#sec-x.y，章节迁移须同步索引。
 .python-version[FV3T]: F:固定本仓库Python解释器版本为3.14，供uv/pyenv与CI一致解析 | R:- | A:- | S:升级Python须同步改pyproject的requires-python，否则uv与CI解释器错位
 pyproject.toml[FV5T]: F:项目依赖声明：numpy基础，torch在cpu/cu126/cu130互斥extra，data/hf/train/train-gpu可选extra，fla/mamba/scan-gpu可选extra供Ψ扫描GPU内核(CUDA-only)，三档环境可比 | R:- | A:- | S:torch锁死2.14.1(CPU+CUDA，2.15.x仅CPU)；三个torch extra互斥，--all-extras不可用；不选extra时torch不安装也不回落PyPI；bitsandbytes在train-gpu extra保CPU冒烟可跑；fla-core/mamba-ssm仅GPU不装不影响CPU冒烟；mamba-ssm源码构建需匹配torch/CUDA的nvcc
 uv.lock[FV2L]: F:uv生成的依赖锁文件，锁定全部传递依赖版本与wheel来源，保证CPU/GPU环境可复现 | R:- | A:- | S:由uv生成勿手改；改依赖走pyproject.toml后uv lock；torch来源由extra定
 .env.autodl.example[FW5T]: F:提供AutoDL实例SSH、远程仓库/数据/运行目录及进程匹配的公开环境变量模板 | R:code:AGENTS.md,code:README.md,code:dev/monitor_remote.py | A:- | S:真实连接只写被忽略的.env.autodl；模板不得填主机或密钥；具体run与checkpoint由任务参数传入，换实例后须实测并核对远程路径。
-Architecture.md[SB8M]: F:架构首要锚点，集中记录共享Z原则、模块职责、累积矩记忆、反塌缩证据、小batch/课程、规模取舍、当前能力与W1–W8路线 | R:code:AGENTS.md,code:README.md,code:docs/getting-started.md,code:math/current-contract.md | A:- | S:区分已实现、部分和待办；M̄是统计矩而非已删除的私有M；Flow训练用target而推理用online是未决不一致；端点联合解码未形成能力；不复制详细公式、测试流水账或定理清单。
+Architecture.md[SB8M]: F:架构首要锚点，定义Z0编码/长度接口、Z1共享关系层、共同Z空间后的任务与轨迹、读出分支及M̄统计面 | R:code:AGENTS.md,code:README.md,code:docs/getting-started.md,code:math/current-contract.md,code:math/dev.md#sec-2.12.7 | A:- | S:目标查询读取源Z是整个共享关系层任务；软对齐塑造共同坐标系后再展开共享任务/轨迹，但非独立训练阶段或必然align(Z)层；当前主要全局对齐，token级顺序未实现；M̄为统计面。
 
 ===/<repository>/data_prepare/===
 __init__.py[LD3T]: F:数据准备包入口：语料下载、格式整理、合成/真实图文对与词表的统一导出 | R:code:data_prepare/synthetic.py | A:- | S:-
@@ -190,6 +190,6 @@ getting-started.md[SA5S]: F:汇总环境安装、CPU/GPU训练与推理、数据
 ===/<repository>/math/===
 active.md[SA9L]: F:保存当前执行路径或直接约束实现的完整数学推导、诊断、源码映射与Lean对照 | R:code:math/current-contract.md,code:math/dev.md,code:math/section-index.md,code:lean-math/README.md | A:- | S:按§局部阅读；默认值以config、preset和训练入口为准；移除或纯规划内容不得当作现行能力；失效README问答编号已改为§1.0、§2.1、§3.4.2等稳定路由。
 archive.md[SA7M]: F:收纳已否定、违反硬约束、明确排除、被替代或仅具历史价值的数学理论与实现记录 | R:code:math/dev.md,code:math/section-index.md | A:- | S:不是候选方案清单或当前收敛依据；重新研究需新证据或新提案；暂时默认关闭但仍有使用可能的内容应留dev而非archive。
-current-contract.md[SA9M]: F:修改模型前的最短数学入口，记录当前主链路、损失口径、默认开关、小batch/DDP边界、证明限制和维护流程 | R:code:math/active.md,code:math/dev.md,code:math/archive.md,code:model/config.py | A:- | S:源码与实际运行配置优先；Lean结论只限其前提；有效目标均值、n−1/n谱口径、M̄严格恢复和Flow条件一致性不得与旧推导混写。
-dev.md[SA8L]: F:收纳尚未启用、待证、待实验或仍有开放前提的候选理论，并保留混合章节中的DEV边界 | R:code:math/current-contract.md,code:math/active.md,code:math/section-index.md | A:- | S:不是当前实现或默认配置依据；采纳前须核对源码并完成推导、Lean及小batch/GPU验证；§2.2.16集中无泄漏读取、Flow条件与解码边界；旧README问答引用已改为具体章节。
-section-index.md[SA7M]: F:按原§编号提供全量章节到active/dev/archive的精确路由、状态和旧行号兼容锚点 | R:code:math/active.md,code:math/dev.md,code:math/archive.md,code:math.md | A:- | S:原§编号保持稳定；新增、迁移或改状态后须同步；math-Lnnn只用于旧链接兼容，新链接使用sec-x.y。
+current-contract.md[SA9M]: F:修改模型前的最短数学入口，记录当前主链路、损失口径、默认开关、小batch/DDP边界和证明限制 | R:code:math/active.md,code:math/dev.md,code:model/config.py | A:- | S:当前软对齐主要作用于pooled全局表示，DINOv3另有dense Gram，不等于逐token Z已对齐；Architecture的共同空间后任务顺序是目标而非现状；Z后共享核心仍为DEV候选。
+dev.md[SA8L]: F:收纳未启用、待证、待实验或有开放前提的候选理论及混合章节的DEV边界 | R:code:math/current-contract.md,code:math/active.md,code:math/section-index.md | A:- | S:§2.12.7新增共同空间对齐粒度与任务顺序契约：全局pooled对齐不能推出token Z对齐，须明确Za是损失塑造、投影还是独立算子及各任务读取Z0/Z1/Za的位置；未完成专项推导和Lean。
+section-index.md[SA7M]: F:按原§编号提供active/dev/archive全量路由、状态和旧行号兼容锚点 | R:code:math/active.md,code:math/dev.md,code:math/archive.md,code:math/math.md | A:code:math.md | S:原§编号稳定；新增§2.12.7指向dev.md；math-Lnnn仅用于旧链接，新链接使用sec-x.y。

@@ -49,6 +49,7 @@
 | `FiniteSampleGeometry.lean` | §2.2.14.21：中心化秩 ≤n−1 与 `C=I_d` 的必要条件；n=2 时 `m4=m2²`、`m2=1⇒m4=1`；score 噪声尺度代数；变长 token 离差分解；显式特征值支撑上的秩自适应下界/零集必要条件。**未覆盖** n=3,4 一般峰度上界、高斯期望、PSD 矩阵到特征值支撑的完整转换 |
 | `CalibrationRefresh.lean` | §2.2.14 Calib-R：**同一表示映射下** Chan 合并等于全量直接 Gram；旧样本仅经聚合量中介；“当前常数块降低合并方差、健康缓存块掩盖”的限定标量 witness。跨编码器历史不满足同映射前提，部分刷新不等于当前全集精确重编码 |
 | `MbarSpaceUnification.lean` | §2.2.14.17–.18（DEV 候选）：gauss 谱 = 对角 gauss + 总体口径非对角 cov 的逐点恒等式；var/escape 不可与 gauss 逐项等价替代；M̄ 历史均值组间项的聚合路径反例；全局 token Gram = 位置内 Gram + 位置均值项；`B=1` 位置内 Gram 恒零；变 `n_l`/空块的逐位置 Chan、token 加权与位置等权合并；总 `W` 不足以恢复位置等权的反例；DDP 多 rank 组间项；`q` 与保序枚举、左右 pad canonical 收集及 packing 身份边界。不证明训练动力学、编码器 pad 不变性、真实 pad/DDP 代码或层级收益 |
+| `SingleSampleAnchors.lean` | §2.2.14.24（DEV / 否定边界）：singleton 居中向量与协方差恒零；输入目标平方误差的一维导数、有限维朝目标路径的严格下降方向；编码器链式法则非零条件与常数编码器零参数梯度反例；纯距离/时间 hinge 在重合点零导数；时间差分目标在 Δ=0、外部目标差分非零时的导数；理想 delta score 的 stop-gradient 干净锚/加噪锚公式、非零共同均值下的缩放零点，以及 \(e=\pm1\) 有限对称噪声“单次非零、平均抵消”反例。**不证明**真实读出/编码器 Jacobian 非零、学习式 score 收敛、高斯测度期望、PyTorch 梯度、训练稳定性或语义收益；noisy score 不作为原点确定逃逸主通道 |
 
 ### `LeanMath/AntiCollapse/Spectral/` — 谱势族推广（§2.2.10 / §2.2.11）
 

@@ -28,9 +28,12 @@
 | M̄ 多空间统一 / 位置条件与层级下放（DEV） | [§2.2.14.17](math/dev.md#sec-2.2.14.17)、[§2.2.14.18](math/dev.md#sec-2.2.14.18) |
 | Encoder pad 不变：反例与条件性证明（DEV） | [§2.2.14.22](math/dev.md#sec-2.2.14.22) |
 | Flow t / score σ 条件解耦与 checkpoint 迁移 | [§2.2.14.23](math/dev.md#sec-2.2.14.23)、[§2.2.9](math/active.md#sec-2.2.9) |
+| 严格 B=1 输入锚 / 时间差分与 noisy score 否定边界 | [§2.2.14.24](math/dev.md#sec-2.2.14.24)、[§2.2.14.24-N](math/archive.md#sec-2.2.14.24-n) |
+| 共享 / 私有分解、“厚模态接口 + Z 后共享核心”与默认去池化候选（DEV） | [§2.12.5–§2.12.7](math/dev.md#sec-2.12.7) |
 | 非对称共享 Z：无泄漏跨模态读取、Flow 条件与解码边界（DEV） | [§2.2.16](math/dev.md#sec-2.2.16) |
 | 序列内 Gram、跨模态配对互协方差与不可反推性（DEV） | [§2.2.14.19](math/dev.md#sec-2.2.14.19) |
 | 持续训练“指南针”与更新响应记忆（DEV） | [§2.2.14.20](math/dev.md#sec-2.2.14.20) |
+| \(W/B\) 分组合并、归一化相容性、当前块梯度与响应控制推导（DEV） | [§2.2.14.25](math/dev.md#sec-2.2.14.25) |
 | 交叉掩码与 PAC / 课程门控 | [§3.2](math/active.md#sec-3.2)、[§3.4.2](math/active.md#sec-3.4.2) |
 | Ψ / PSCO、并行扫描与谱夹层 | [§3.7.3](math/active.md#sec-3.7.3) |
 | 选择性扫描 ZOH 契约（后端可选） | [§3.7.4](math/active.md#sec-3.7.4) |
