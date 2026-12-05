@@ -34,7 +34,7 @@
 | 可选 pooled/CLS readout 与共模修复（已退出默认主路径） | [§2.2.8.1.1–.4](math/dev.md#sec-2.2.8.1.2) |
 | ρ 压缩、私有 M、统计调制、旧 codec 与跨模态 ρ 选材（已归档） | [§2.6](math/archive.md#sec-2.6)、[§2.11](math/archive.md#sec-2.11)、[§3.3](math/archive.md#sec-3.3)、[§8](math/archive.md#sec-8) |
 | W3/W3b/W4 共同 Z 接口：解码非干涉、共享 predictor、target-query、逐 token PSCO（主要路径已接入并通过 CPU 回归） | [§2.2.17](math/active.md#sec-2.2.17) |
-| 序列内 Gram、跨模态配对互协方差与不可反推性（DEV） | [§2.2.14.19](math/dev.md#sec-2.2.14.19) |
+| 序列内/间 Gram、跨模态配对互协方差与不可反推性（W/G/B 只读诊断已接入；互协方差仍 DEV） | [§2.2.14.19](math/dev.md#sec-2.2.14.19) |
 | 持续训练“指南针”与更新响应记忆（DEV） | [§2.2.14.20](math/dev.md#sec-2.2.14.20) |
 | \(W/B\) 分组合并、归一化相容性、当前块梯度与响应控制推导（DEV；window/EMA 只读诊断已接入） | [§2.2.14.25](math/dev.md#sec-2.2.14.25) |
 | 交叉掩码与 PAC / 课程门控 | [§3.2](math/active.md#sec-3.2)、[§3.4.2](math/active.md#sec-3.4.2) |

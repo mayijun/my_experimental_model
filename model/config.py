@@ -93,8 +93,8 @@ class MJEPAConfig:
     # 闭合 M6 缺口——二阶损失=0 但边际四阶残差>0 的退化（witness (±√2,0),(0,±√2)）。作用于有效 token Z，
     # 经 adapt_avg 跨模态组合，与 spectral 同口径。矩始终累积（开销可忽略），仅损失是否计入由 w 门控。
     # 诚实边界：A 只补**边际**高阶，不替代 score_anchor / 核（跨维联合），二者须叠加（math.md §2.2.14.8）。
-    # 默认 0.1 开启（1b/18attn+6ssm 300 步对照：0.5 过大——loss 贡献 ~4.5 且 pooled_std/z_std 反而低于 ctrl，
-    # 故降到 0.1 保留四阶反塌缩信号而不主导优化；0=关闭退回旧行为）。
+    # 默认 0.1 开启（早期 1b/18attn+6ssm 实验：0.5 过大——loss 贡献 ~4.5 且 pooled_std/z_std 反而低于 ctrl，
+    # 故降到 0.1 保留四阶反塌缩信号而不主导优化；该层数是历史配方，0=关闭退回旧行为）。
     higher_order_weight: float = 0.1   # w_higher；默认 0.1（实验 0.5 的 1/5）。0=关闭（逐字等价旧行为）
     # plug_in 保留 m4=3；gaussian_plug_in 使用 3((n-1)/n)^2 校正高斯 plug-in 期望偏差。
     higher_order_target_mode: str = "plug_in"

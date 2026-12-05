@@ -326,6 +326,27 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(float(got["n"]), 8.0)
         self.assertGreater(float(got["B"].abs().sum()), 0.0)
 
+    def test_sequence_ema_uses_step_level_alpha_and_fractional_G(self):
+        bank = CumulativeMemoryBank(self.cfg)
+        ds = []
+        for value in (-1.0, 3.0):
+            tokens = torch.tensor([[[value, 0.0], [value + 1.0, 1.0]]])
+            decomp = token_within_between(tokens)
+            ds.append(decomp)
+            bank.observe("image", "token", tokens[0],
+                         within=(decomp["Cw"], decomp["g"]))
+            bank.commit_step_ema()
+            bank.reset_window()
+        slow = bank.query_sequence_decomposition("image", "token", "ema_slow")
+        fast = bank.query_sequence_decomposition("image", "token", "ema_fast")
+        torch.testing.assert_close(
+            slow["W"], 0.99 * ds[0]["Cw"] + 0.01 * ds[1]["Cw"])
+        torch.testing.assert_close(
+            fast["W"], 0.9 * ds[0]["Cw"] + 0.1 * ds[1]["Cw"])
+        self.assertAlmostEqual(float(slow["g"]), 1.0)
+        self.assertAlmostEqual(float(fast["g"]), 1.0)
+        self.assertTrue(torch.allclose(slow["B"], slow["C"] - slow["W"]))
+
     def test_flat_observe_marks_sequence_decomposition_unknown(self):
         bank = CumulativeMemoryBank(self.cfg)
         bank.observe("image", "token", torch.randn(3, 2))

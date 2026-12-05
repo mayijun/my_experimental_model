@@ -881,8 +881,6 @@ class CumulativeMemoryBank:
             self.enabled = False
             self._device = None
             return
-        self.enabled = (True if bank_enabled is None
-                        else bool(bank_enabled.item()))
         for full, val in sd.items():
             if full.startswith("__bank__::"):
                 continue

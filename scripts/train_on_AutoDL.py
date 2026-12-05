@@ -804,7 +804,8 @@ def parse_args():
     p.add_argument("--preset", type=str, default="1b",
                    help="模型预设（tiny/small/base/0.3b/1b/3b/7b；默认 1b，3b/7b 显式覆盖）")
     p.add_argument("--attn-layers", type=int, default=None,
-                   help="hybrid 主干前 N 层为注意力、其余为 SSM（覆盖 preset 默认；不传走 cfg 默认 2）")
+                   help="仅覆盖各模态 hybrid 前端的前 N 层注意力分配；共享核心用 core_attn_layers，"
+                        "不传则保留 preset")
     p.add_argument("--patch-size", type=int, default=None,
                    help="patch 前端边长（不传=preset）；随机初始化对照可用 16 与 siglip2 对齐 token 数")
     p.add_argument("--image-frontend", type=str, default=None, choices=["patch", "siglip2"],
