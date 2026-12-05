@@ -15,7 +15,7 @@
 | 共享关系主干与模态接口 | 已迁移为 `hidden_dim` 模态前端 → d 维共同 Z → d 维共享/独立关系核心，并有 CPU 回归 | GPU 规模化、冻结新模态接入和共享正迁移尚未验证；独立核心仅作对照 |
 | 全局池化读出 | 训练主路径已移除编码器/对齐/CLS/pooled PSCO 与 pooled Flow 条件 | 检索仍可用独立 masked-mean 评测；是否恢复显式全局 readout 由后续证据决定 |
 | 自重建、跨模态重建、交叉掩码预测 | 已改为共同 Z 内 target-query 读取，支持图文不等长；全 mask 目标 query 为默认关闭的实验分支 | 文本条件 CE 只监督实际替换位置；标签扰动、query/source 分离、reader pad/空集合有 CPU 回归。短训显示 source attention 可承担共同条件，但换图 CE 差异仍近零，样本级配对、源依赖性和真实数据集合级对应未验证 |
-| 累积矩记忆 \(\bar M\)、序列/位置分解诊断与多层反塌缩损失 | 已有；序列 W/G 可进入 window/EMA，内容位置 q 诊断仅当前 step、rank-local | 提供有限样本统计与梯度信号；位置诊断不持久化、不做 DDP 全局合并；均不等于语义对齐或收敛保证 |
+| 累积矩记忆 \(\bar M\)、序列/位置分解诊断与多层反塌缩损失 | 已有；序列 W/G 可进入 window/EMA，内容位置 q 诊断仅当前 step、rank-local；pooled 位置谱为默认关闭实验项 | 提供有限样本统计与梯度信号；位置统计不持久化、不做 DDP 全局合并；100 步位置谱实验未改善秩或换图 CE；均不等于语义对齐或收敛保证 |
 | PSCO 算子、Flow、条件 Flow、score 头 | 已有 | 算子完整系统、Flow 条件一致性和端点可解码性仍有边界 |
 | PAC、动态课程、小 batch 梯度累积、DDP、checkpoint 恢复 | 已有 | 课程不是收敛证明；恢复有严格的记忆格式要求 |
 | 文本内容位置、pad mask、SSM 状态保持、有效位统计 | 编码、reader、解码、PSCO 与 token/h/psi 统计已接入并有 CPU 回归 | packing、CUDA/mamba kernel、完整 DDP 长序列和全 pad 边界仍需 GPU/多卡实测 |

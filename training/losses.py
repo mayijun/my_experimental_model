@@ -507,15 +507,17 @@ def token_within_between(tokens, valid_mask=None, eps=1e-8):
             "means": means, "global_mean": global_mean}
 
 
-def position_centered_diagnostics(tokens, valid, state=None):
-    """按内容序号 q 跨样本累积的位置内离差（只读、rank-local、step window）。
+def position_centered_diagnostics(tokens, valid, state=None, differentiable=False):
+    """按内容序号 q 跨样本累积的位置内离差（rank-local、step window）。
 
     对每个 q 维护 n_q、均值 μ_q 和未缩放 Gram W_q。新块先与历史 detach 状态
     做 Chan 合并，再计算聚合 ``W=Σ_q W_q``。返回总有效 token 数 N、至少两个
-    观测的位置数 L2、W 以及逐位置均值能量等诊断量。
+    观测的位置数 L2、非空位置数 Q、残差自由度 ν=N-Q、W 以及总离差迹。
 
-    这不是 M̄ checkpoint 状态，不参与损失或 DDP 归并；调用方每步重置 state。
-    严格 B=1,g=1 时所有 n_q=1、W=0，必须由调用方标为证据不足而非健康。
+    默认 ``differentiable=False``，仅供只读诊断；实验损失显式传 True 时，
+    历史仍 detach，当前块 W_B 与均值差项保留梯度。状态始终保存 detach 摘要，
+    不是 M̄ checkpoint 状态，不做 DDP 归并；调用方每步重置 state。
+    严格 B=1,g=1 时所有 n_q≤1、W=0、ν=0，必须标为证据不足而非健康。
     """
     if tokens.ndim != 3:
         raise ValueError(f"tokens 必须为 [B,L,d]，得到 {tuple(tokens.shape)}")
@@ -524,7 +526,7 @@ def position_centered_diagnostics(tokens, valid, state=None):
         valid = torch.ones(b, length, dtype=torch.bool, device=tokens.device)
     valid = valid.to(device=tokens.device, dtype=torch.bool)
     q = content_position_ids(valid)
-    xf = tokens.detach().float()
+    xf = tokens.float() if differentiable else tokens.detach().float()
     if state is None:
         state = {}
     n_old = state.get("n")
@@ -536,7 +538,11 @@ def position_centered_diagnostics(tokens, valid, state=None):
         W_old = torch.zeros(d, d, device=tokens.device, dtype=torch.float32)
         sum_sq_old = xf.new_zeros(())
     else:
-        sum_sq_old = state["sum_sq"]
+        # 历史 microbatch 是常量；即使上一次调用来自可微损失也不保留计算图。
+        n_old = n_old.detach()
+        mu_old = mu_old.detach()
+        W_old = W_old.detach()
+        sum_sq_old = state["sum_sq"].detach()
 
     # 先在当前 microbatch 内按 q 精确聚合；q 是内容序号，不是物理下标。
     n_new = torch.zeros(length, device=tokens.device, dtype=torch.float32)
@@ -567,7 +573,9 @@ def position_centered_diagnostics(tokens, valid, state=None):
     cross = torch.einsum("q,qi,qj->ij", n_old * n_new / denom, delta, delta)
     W_total = W_old + W_new + cross
     sum_sq_total = sum_sq_old + (xf * mask_f).square().sum()
-    state.update(n=n_total, mu=mu_total, W=W_total, sum_sq=sum_sq_total)
+    # 状态不持有跨 microbatch 的 autograd 图；当前调用的 W_total 仍可微。
+    state.update(n=n_total.detach(), mu=mu_total.detach(),
+                 W=W_total.detach(), sum_sq=sum_sq_total.detach())
     # 同一 rank-local 样本集的总离差迹：tr(C_total)=Σ‖z‖²−N‖μ_global‖²。
     # 不能直接用可能已跨 rank 合并的 M̄ C 作分母。
     n_value = n_total.sum()
@@ -576,15 +584,23 @@ def position_centered_diagnostics(tokens, valid, state=None):
 
     active = n_total >= 2
     n_positions = int(active.sum().item())
+    q_nonempty = int((n_total > 0).sum().item())
+    nu = int((n_total - 1.0).clamp_min(0.0).sum().item())
     d = int(W_total.size(0))
+    r_pooled = min(d, nu)
     r_q = min(d, int(torch.clamp(
         n_total - 1.0, min=0.0, max=float(d)).sum().item()))
     n = float(n_value.item())
     return {
         "n": n,
+        "q": q_nonempty,
+        "nu": nu,
         "l2": n_positions,
         "r": r_q,
+        "r_pooled": r_pooled,
         "W": W_total,
+        "n_tensor": n_value.detach(),
+        "nu_tensor": n_value.new_tensor(float(nu)),
         "total_trace": total_trace,
         "state": state,
         "active_n": n_total[active],
@@ -637,6 +653,27 @@ def paired_hsic_loss(rows_i, rows_t, explicit_sigma=0.0, min_pairs=3):
     if not valid:
         return zero, info
     return loss.to(rows_i.dtype), info
+
+
+def _position_spectral_term(model, mod, tokens, valid, dim):
+    """当前 optimizer window 的 pooled 位置残差谱（默认关闭的实验项）。
+
+    ν=N-Q、r=min(dim,ν)、Σ=W/ν；历史块 detach。r=0 时返回连接 tokens 的精确零。
+    这里不使用 DDP 全局矩，也不乘 world size；状态每步由 _reset_ac_buffer 清空。
+    """
+    attr = f"_pos_diag_{mod}"
+    pos = position_centered_diagnostics(
+        tokens, valid, getattr(model, attr, None), differentiable=True)
+    setattr(model, attr, pos["state"])
+    r = int(pos["r_pooled"])
+    if r <= 0:
+        loss = tokens.sum() * 0.0
+        valid_rank = False
+    else:
+        loss, _, valid_rank = rank_adaptive_spectral_from_moments(
+            pos["nu_tensor"], pos["W"], r=r)
+    info = {"q": pos["q"], "nu": pos["nu"], "r": r, "valid": bool(valid_rank)}
+    return loss, info, pos
 
 
 def covariance_rank_evidence(n, C):
@@ -825,6 +862,18 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     token_spectral = torch.zeros((), device=device)
     token_trace = torch.zeros((), device=device)
     token_within_spectral = torch.zeros((), device=device)
+    token_pos_spectral = torch.zeros((), device=device)
+    pos_loss_i = pos_loss_t = None
+    pos_stats_i = pos_stats_t = None
+    _pos_w = float(getattr(cfg, "token_pos_spectral_weight", 0.0) or 0.0)
+    if _pos_w > 0.0 and model.training:
+        # 实验项与只读诊断共享窗口，但保留当前块计算图；历史由聚合函数 detach。
+        # eval 不读不写 step 历史，严格 B=1,g=1 时由 r=0 精确旁路。
+        pos_loss_i, pos_stats_i, pos_i = _position_spectral_term(
+            model, "i", img_tokens, valid_i, cfg.dim)
+        pos_loss_t, pos_stats_t, pos_t = _position_spectral_term(
+            model, "t", txt_tokens, valid_t, cfg.dim)
+        token_pos_spectral = 0.5 * (pos_loss_i + pos_loss_t)
     paired_hsic = torch.zeros((), device=device)  # 实际加入 total 的 -HSIC
     hsic_info = {"g": 0, "valid": False}
     escape_loss = torch.zeros((), device=device)
@@ -1079,6 +1128,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_spectral": _token_spec_effective_w * token_spectral,
         "token_trace": _trace_w * token_trace,
         "token_within": _within_w * token_within_spectral,
+        "token_pos_spectral": _pos_w * token_pos_spectral,
         "paired_hsic": _hsic_w * paired_hsic,
         "escape_loss": _esc_w * escape_loss,
         "align_higher": _higher_w * align_higher,
@@ -1110,6 +1160,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             + base["escape_loss"]
             + base["align_higher"]
         )
+        + base["token_pos_spectral"]  # rank-local 位置统计，不乘 DDP world size
         + base["ssm_spec"]
         + base["gram_anchor"]
         + base["cross_pred"]
@@ -1135,6 +1186,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_spectral": token_spectral,
         "token_trace": token_trace,
         "token_within": token_within_spectral,
+        "token_pos_spectral": token_pos_spectral,
         "paired_hsic": paired_hsic,  # -HSIC；paired_hsic_value 是原始正值
         "escape_loss": escape_loss, "align_higher": align_higher,
         "ssm_spec": ssm_spec,
@@ -1197,17 +1249,28 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         with torch.no_grad():
             # 位置条件诊断在同一 optimizer step 的 microbatch 间做 Chan 合并；
             # 它不是 M̄/EMA checkpoint 状态，也不做 DDP 全局化。
-            old_pos_i = getattr(model, "_pos_diag_i", None) if model.training else None
-            old_pos_t = getattr(model, "_pos_diag_t", None) if model.training else None
-            pos_i = position_centered_diagnostics(img_tokens, valid_i, old_pos_i)
-            pos_t = position_centered_diagnostics(txt_tokens, valid_t, old_pos_t)
-            if model.training:
-                model._pos_diag_i, model._pos_diag_t = pos_i["state"], pos_t["state"]
+            if pos_stats_i is None:
+                old_pos_i = getattr(model, "_pos_diag_i", None) if model.training else None
+                pos_i = position_centered_diagnostics(img_tokens, valid_i, old_pos_i)
+                if model.training:
+                    model._pos_diag_i = pos_i["state"]
+            if pos_stats_t is None:
+                old_pos_t = getattr(model, "_pos_diag_t", None) if model.training else None
+                pos_t = position_centered_diagnostics(txt_tokens, valid_t, old_pos_t)
+                if model.training:
+                    model._pos_diag_t = pos_t["state"]
             for mod, pos in (("img", pos_i), ("txt", pos_t)):
                 prefix = f"token_pos_{mod}"
                 stats[f"{prefix}_n"] = pos["n"]
+                stats[f"{prefix}_q"] = pos["q"]
+                stats[f"{prefix}_nu"] = pos["nu"]
                 stats[f"{prefix}_l2"] = pos["l2"]
                 stats[f"{prefix}_rank_r"] = pos["r"]
+                stats[f"{prefix}_rank_pooled"] = pos["r_pooled"]
+                if pos_stats_i is not None and mod == "img":
+                    stats[f"{prefix}_loss_valid"] = int(pos_stats_i["valid"])
+                elif pos_stats_t is not None and mod == "txt":
+                    stats[f"{prefix}_loss_valid"] = int(pos_stats_t["valid"])
                 top1, pr = covariance_rank_diagnostics(
                     pos["W"].new_tensor(pos["n"]), pos["W"])
                 if pos["l2"] > 0 and math.isfinite(float(top1)) and math.isfinite(float(pr)):
@@ -1359,7 +1422,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         gate_factor = {
             "jepa": 1.0, "recon": 1.0, "cross": 1.0,
             "token_spectral": world, "token_trace": world,
-            "token_within": world, "paired_hsic": 1.0,
+            "token_within": world, "token_pos_spectral": 1.0,
+            "paired_hsic": 1.0,
             "escape_loss": world, "align_higher": world,
             "ssm_spec": 1.0, "gram_anchor": 1.0, "cross_pred": 1.0,
             "psi_readout": gates["psi_read"], "psi_stop": gates["psi_read"],

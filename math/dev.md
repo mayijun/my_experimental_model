@@ -1678,6 +1678,49 @@ Lean `ContentSlots` 用 `Option α` 表示槽位，`validPositions` 收集有效
 
 实施前仍需要：把 valid mask 转成每个位置的 \(n_l\) 与紧凑序列；\(B=1,g=1\) 零梯度旁路；\(B=1,g=4\) 的梯度有限性和数值测试；按选定口径实现 DDP all-gather（V6 只给代数恒等式，不验证通信/梯度代码）；三档显存/通信核算；长程 A/B。若位置内指标与现有指标高度重复、不能提前预警，或剔除位置均值后损害位置/语义信息，则应停止该方向并记录为 DEV 否定结果，而不是为“统一”强行增加每层 M̄。
 
+**8. 实验训练目标：合并位置残差 Gram 的 pooled 秩自适应谱（2026-12-05，默认关闭；收益待实验）。** 为避免把 token 加权诊断的 \(W/N\) 直接套入要求“至多 \(r\) 个单位方向”的秩自适应公式，定义非空内容位置集合 \(\mathcal Q=\{q:n_q>0\}\)、\(Q=|\mathcal Q|\)、总观测数 \(N=\sum_q n_q\) 与残差自由度
+
+\[
+\nu:=N-Q=\sum_{q:n_q>0}(n_q-1)=\sum_q\max(n_q-1,0). \tag{P8}
+\]
+
+这里 \(q\) 是每条序列内部的内容序号；不同序列的相同 \(q\) 进入同一组，packing 后也不把 \(q\) 当作全局序列身份。令 \(W_q\) 为该组跨序列观测的未缩放居中 Gram，\(W=\sum_qW_q\)。取
+
+\[
+r=\min(d,\nu),\qquad S_{\mathrm{pos}}=\frac{W}{\max(\nu,1)},\qquad
+\mathcal L_{\mathrm{pos},r}=\frac{\|S_{\mathrm{pos}}\|_F^2-2\operatorname{tr}S_{\mathrm{pos}}+r}{r}
+\quad(r>0). \tag{P9}
+\]
+
+\(r=0\) 时损失与有效性均为 0/false；\(\nu>0\) 但 \(\operatorname{tr}W=0\) 时公式给出 1，并由诊断标为零迹/无效。该归一化与诊断中的 \(W/N\) 不同：若各位置的残差协方差同为 \(\Sigma\)，则在“组内观测可视为来自同一分布”的额外统计假设下，\(\mathbb E[W_q]=(n_q-1)\Sigma\)，从而 \(\mathbb E[W]=\nu\Sigma\)，所以 \(W/\nu\) 是 pooled 矩估计；这不是跨位置同分布、独立 token 或无偏编码器梯度的证明。若各位置协方差不同，它只估计按 \(n_q-1\) 加权的平均，\(S_{\mathrm{pos}}=I\) 不蕴含每个 \(W_q/n_q\) 或每个位置分别各向同性。
+
+每个 \(W_q\) 的秩至多 \(\min(d,n_q-1)\)，故 \(W\) 的秩至多 \(\sum_q\min(d,n_q-1)\le\nu\)，同时不超过 \(d\)，因此至多 \(r=\min(d,\nu)\)。这为 P9 的低秩支撑前提提供矩阵层依据；它只给出上界，不保证实际有 \(r\) 个非零方向。已有 `rankAdaptiveSpectralLoss_nonneg` 等谱量命题可在取得对称 PSD 矩阵的特征值支撑后应用，但“矩阵秩上界 → 特征值支撑基数”的转换仍需单独形式化，不能把计数直接当成全部零集证明。
+
+**当前块梯度必须保留历史均值的组间通道。** 设当前 microbatch 在位置 \(q\) 有 \(n_{B,q}>0\) 个观测，历史计数/均值为 \(n_{A,q},\mu_{A,q}\)（detach），当前块均值为 \(\mu_{B,q}\)，\(c_q=n_{A,q}n_{B,q}/(n_{A,q}+n_{B,q})\)。则
+
+\[
+W=W_A^{\mathrm{detach}}+W_B+
+\sum_q c_q(\mu_{A,q}-\mu_{B,q})(\mu_{A,q}-\mu_{B,q})^\top. \tag{P10}
+\]
+
+令 \(A=\partial\mathcal L_{\mathrm{pos},r}/\partial W\)（对称矩阵）。对当前块中属于 \(q\) 的第 \(i\) 行 \(z_{iq}\)，在 \(n_{B,q}>0\) 处有
+
+\[
+\frac{\partial\mathcal L}{\partial z_{iq}}
+=2(z_{iq}-\mu_{B,q})^\top A
+-\frac{2c_q}{n_{B,q}}(\mu_{A,q}-\mu_{B,q})^\top A. \tag{P11}
+\]
+
+因此：(i) 无历史且当前块在每个 \(q\) 内为常数时，第一项为零、第二项因 \(c_q=0\) 为零；(ii) 有 detach 历史且 \(\mu_{A,q}\ne\mu_{B,q}\) 时，即使当前块 \(B=1\)、\(z_{iq}=\mu_{B,q}\)，第二项仍可能非零，但还要求 \(A(\mu_{A,q}-\mu_{B,q})\ne0\) 且编码器 Jacobian 不抵消；(iii) 全部历史与当前位置均值相同且残差为零时，一阶梯度为零。故它与全局谱一样不能从精确常数表示独立逃逸，必须与全局谱/escape/其他 onset 机制并行，不能替代它们。严格 \(B=1,g=1\) 时 \(N=Q\)、\(\nu=0\)，必须精确旁路；\(B=1,g=4\) 时 \(\nu\) 只统计跨 microbatch 的同内容位置重复观测，不是单条序列内部的 token 多样性。
+
+**实现边界与替代比较。** 若只使用 pooled \(W/\nu\)，状态只需逐位置 \(n_q,\mu_q\) 与一个聚合 \(W\)，为 \(O(Ld+d^2)\)；不需要 V4 的逐位置 \(W_q\)（\(O(Ld^2)\)），也不需要 \(L\) 次特征分解。当前块仍需一次 mask 聚合和 \(O(BLd^2)\) 的 fp32 Gram，跨块组间项为 \(O(Ld^2)\)，GPU 路径是 scatter/index-add、matmul 与一次 \(d\times d\) Frobenius 运算。它比逐位置等权谱便宜，也比直接保存 token 队列更适合持续训练；代价是丢弃位置均值方向、混合不同位置协方差，并对文本长度分布敏感。这里不做 DDP 全局合并：各 rank 的配对/内容位置集合可能不同，直接求平均 \(W\) 不等于全局并集，故实验项应按 rank-local 统计且不乘 `ddp_world_size()`；若未来做 V6 全局归并，必须同时归并 \(n_q,\mu_q,W_q\) 并重新核对当前 rank 可微、其他 rank detach 的梯度口径。window 每 optimizer step 重置，不入 EMA/calib/checkpoint，因此没有跨 step 恢复义务；eval 不读历史。三档均不增加可训练参数，额外显存主要是一份 \(d^2\) 矩阵、\(Ld\) 均值和当前块 autograd 临时量；0.3B/1B/7B 需分别按真实 \(L,d\) 实测，不能把 tiny 的开销外推。
+
+**Lean 门禁与实现状态（2026-12-05）。** `PositionPooledSpectral.lean` 已通过单文件与全量构建，证明 `totalObservations_eq_active_add_residualDF`、`totalObservations_sub_active_eq_residualDF`、`residualDF_eq_zero_iff`、`pooledGram_rank_le_min_dim_residualDF` 与 `pooledGram_eq_zero_of_each_le_one`；P10 直接复用 `MbarSpaceUnification.vnl_total_joint_eq_mergedW`。矩阵秩到特征值支撑的转换与 P11 的完整矩阵导数尚未单独形式化，因此不把 `rankAdaptiveSpectralLoss` 的全部零集结论直接声称为本矩阵已证。Python 侧已接入默认 0 的 `token_pos_spectral_weight`，使用当前 rank-local step window、历史 detach、当前块梯度，不乘 DDP world size、不入 EMA/calib/checkpoint；`B=1,g=1`/空窗口精确零，`B=1,g=4`、部分 pad、贡献对账与重置已有 CPU 回归。短程实验必须同时报告 \(\nu,Q,r\)、位置内 PR/d/top-1、全局与序列间谱、主任务与跨模态配对探针；若只压低位置内谱损失而换图/配对证据不改善，或损害主任务，则停止该方向。P9 不是跨模态对齐目标，也不证明样本级语义对应。
+
+数值上还需注意：当 \(\nu<d\) 时，P9 的目标是 \(r\) 个单位方向而不是 \(d\) 个，故初始化高能量与很小的 \(r\) 会产生较大的 \(L\)；这不是除零或索引重复。实验权重必须结合该尺度与实际梯度裁剪选择，不能把原始 loss 与全局 gauss 的 \(O(1)\) 数值直接比较。
+
+**2026-12-05 短程实验负面结果。** 0.3B/B=1/g=4/100 步、`token_pos_spectral_weight=0.005`：step 100 图像位置内 PR/d≈0.00425、top-1≈0.959，baseline 为≈0.00445/0.936，未改善；cross_txt≈6.904 vs 6.811、JEPA≈0.026 vs 0.023，早期 drift/cross_pred 较高。16 样本换图 ΔCE≈+0.00080，仍接近零。跨模态 CE 的参数梯度可达 image encoder/reader，且 reader 注意力接近均匀（有效 key 约 1000/1024），所以不能把本次失败简单归因于“没有梯度”或“位置方差不足”。该开关保持默认 0，不继续调权；这不构成“所有位置中心化目标永久无效”的一般否定，但当前 pooled \(W/\nu\) 构造没有获得继续放大的依据。详见 [实验报告](../experiments/2026-12-05_position-spectral/README.md)。
+
 
 <a id="sec-2.2.14.19"></a>
 #### 2.2.14.19 序列内 Gram 与跨模态互协方差：分组充分统计、合并规则与不可恢复性（序列分解只读已实施；互协方差与新损失仍 DEV）
@@ -1788,7 +1831,7 @@ S_{\mathrm{seq}}=\frac1G\sum_g\frac{C_g}{n_g}.
 > \]
 > 训练 total 加入 \(-w\widehat{\mathrm{HSIC}}_G\)，即最大化依赖；日志 `paired_hsic` 是该负损失，`paired_hsic_value` 是原始非负统计。历史 microbatch detach，仅当前块带梯度；每 step 清空，不进入 checkpoint/EMA，也不做 DDP 配对拼接或 world-size 缩放。\(G<\text{min\_pairs}\)（默认 3，且至少 2）、空配对或任一侧 \(K_c/L_c\) 近似零时返回精确零并标记 invalid。带宽默认取合并窗口非零平方距离中位数（detach），也可用 `paired_hsic_sigma` 固定。
 >
-> Lean `PairedHSIC.hsic2_eq_trace` 证明 \(G=2\)、对角核均为 1 时的闭式 \(\widehat{\mathrm{HSIC}}_2=(1-k_{12})(1-\ell_{12})\)；`hsic2_nonneg`、`hsic2_zero_if_left/right_eq_one`、`hsic2_pos_of_both_lt_one` 覆盖非负与单侧常数零集；`permuted_can_have_larger_hsic` 只给出反例，**不证明正确配对的 HSIC 必然大于错误配对**。未形式化一般 \(G\) 的矩阵迹恒等式、RBF 正定性、无偏性、特征核完备性、中位数带宽动力学、当前编码器参数梯度或收敛。有限窗口 HSIC 可由共同均值/位置模板或退化表示增大，不是语义对齐、检索准确率或单独反塌缩的证明；必须与现有谱势/escape 等同用。集合 masked mean 是明确的实验性统计瓶颈，不表示恢复 pooled 训练主干。GPU 成本为每 step \(O(G^2d)\) 与两个 \(G\times G\) 矩阵，不是 \(O(L^2d)\) 的 token 注意力；DDP 全局配对、跨 step 队列和无偏估计仍未实现。
+> Lean `PairedHSIC.hsic2_eq_trace` 证明 \(G=2\)、对角核均为 1 时的闭式 \(\widehat{\mathrm{HSIC}}_2=(1-k_{12})(1-\ell_{12})\)；`hsic2_nonneg`、`hsic2_zero_if_left/right_eq_one`、`hsic2_pos_of_both_lt_one` 覆盖非负与单侧常数零集；`permuted_can_have_larger_hsic` 只给出反例，**不证明正确配对的 HSIC 必然大于错误配对**。未形式化一般 \(G\) 的矩阵迹恒等式、RBF 正定性、无偏性、特征核完备性、中位数带宽动力学、当前编码器参数梯度或收敛。有限窗口 HSIC 可由共同均值/位置模板或退化表示增大，不是语义对齐、检索准确率或单独反塌缩的证明；必须与现有谱势/escape 等同用。集合 masked mean 是明确的实验性统计瓶颈，不表示恢复 pooled 训练主干。GPU 成本为每 step \(O(G^2d)\) 与两个 \(G\times G\) 矩阵，不是 \(O(L^2d)\) 的 token 注意力；DDP 全局配对、跨 step 队列和无偏估计仍未实现。**2026-12-05 短程实验负面结果**：0.3B/B=1/g=4/100 步，w=0.05 在 step 75 出现 JEPA/cross_pred 尖峰，w=0.005 未复现；但两者在同一组 G=4 eval、全部 24 种置换中，正确配对 HSIC 分别排名 5/24、6/24，且低于平均置换。高权重还伴随 masked-mean 余弦升高与图像 window 谱进一步集中。因此该开关保持默认关闭，不宣称学会正确配对；小 G/单组样本不构成“HSIC 永远无效”的一般否定，但也不支持继续调权放大。详见 [实验报告](../experiments/2026-12-05_paired-hsic/README.md)。
 
 \[
 \mu_u=\frac1N\sum_i u_i,\quad \mu_v=\frac1N\sum_i v_i,

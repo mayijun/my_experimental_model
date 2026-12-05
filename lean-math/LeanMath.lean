@@ -37,6 +37,7 @@ import LeanMath.AntiCollapse.SecondOrder.MbarSpaceUnification
 import LeanMath.AntiCollapse.SecondOrder.SingleSampleAnchors
 import LeanMath.AntiCollapse.SecondOrder.TraceEnergy
 import LeanMath.AntiCollapse.SecondOrder.GroupedDispersion
+import LeanMath.AntiCollapse.SecondOrder.PositionPooledSpectral
 
 -- 反塌缩：谱势族推广
 import LeanMath.AntiCollapse.Spectral.SpectralAntiCollapse

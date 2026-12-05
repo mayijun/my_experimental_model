@@ -875,6 +875,8 @@ def main():
     parser.add_argument("--token-spectral-weight", type=float, default=None) # 谱势→有效 token Z；默认 0.3 开启
     parser.add_argument("--token-trace-weight", type=float, default=None) # 平均谱能量 >1 的 hinge²；0=关闭
     parser.add_argument("--token-within-weight", type=float, default=None) # 序列内 rank-adaptive 谱势；0=关闭
+    parser.add_argument("--token-pos-spectral-weight", type=float, default=None,
+                        help="按内容位置跨 microbatch 中心化的 pooled 谱；ν=N-Q，默认 0")
     parser.add_argument("--paired-hsic-weight", type=float, default=None,
                         help="当前 step 配对 masked-mean 的 RBF HSIC；G<min-pairs 为 0（默认 0）")
     parser.add_argument("--paired-hsic-sigma", type=float, default=None,
@@ -1072,6 +1074,7 @@ def main():
         token_spectral_weight=args.token_spectral_weight,
         token_trace_weight=args.token_trace_weight,
         token_within_weight=args.token_within_weight,
+        token_pos_spectral_weight=args.token_pos_spectral_weight,
         paired_hsic_weight=args.paired_hsic_weight,
         paired_hsic_sigma=args.paired_hsic_sigma,
         paired_hsic_min_pairs=args.paired_hsic_min_pairs,

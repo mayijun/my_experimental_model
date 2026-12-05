@@ -955,6 +955,7 @@ class LossContributionTests(unittest.TestCase):
             score_enabled=False, token_spectral_weight=0.3,
             escape_loss_weight=0.5, higher_order_weight=0.1,
             paired_hsic_weight=0.05, paired_hsic_min_pairs=1,
+            token_pos_spectral_weight=0.05,
             curriculum_enabled=True, curriculum_s1_end=0.0,
             curriculum_s3_start=0.0,
         )
@@ -1163,6 +1164,9 @@ class MaskAndHealthTests(unittest.TestCase):
             pos = position_centered_diagnostics(tokens, valid, state)
             state = pos["state"]
         self.assertEqual(pos["n"], 8.0)
+        self.assertEqual(pos["q"], 2)
+        self.assertEqual(pos["nu"], 6)
+        self.assertEqual(pos["r_pooled"], 2)
         self.assertEqual(pos["l2"], 2)  # 两个内容槽分别在四个序列中出现
         self.assertEqual(pos["r"], 2)  # 每个 q 有 4 个观测，d=2，总上界先被 d 截断
         # 直接按 canonical 内容 q 分组重算 W。
@@ -1190,8 +1194,110 @@ class MaskAndHealthTests(unittest.TestCase):
         # 严格单样本 window：每个 q 只有一个观测，W=0，L2=0。
         singleton = position_centered_diagnostics(template[:1], None)
         self.assertEqual(singleton["n"], 2.0)
+        self.assertEqual(singleton["q"], 2)
+        self.assertEqual(singleton["nu"], 0)
+        self.assertEqual(singleton["r_pooled"], 0)
         self.assertEqual(singleton["l2"], 0)
         self.assertEqual(float(singleton["W"].abs().sum()), 0.0)
+
+
+class PositionPooledSpectralLossTests(unittest.TestCase):
+    def test_B1_g1_zero_and_g4_current_block_gradient(self):
+        from training.losses import _position_spectral_term
+
+        class _Holder:
+            pass
+
+        cfg_dim = 2
+        holder = _Holder()
+        x1 = torch.tensor([[[1.0, -1.0], [2.0, 0.5]]], requires_grad=True)
+        valid = torch.ones(1, 2, dtype=torch.bool)
+        loss1, info1, _ = _position_spectral_term(holder, "i", x1, valid, cfg_dim)
+        self.assertEqual(info1["nu"], 0)
+        self.assertEqual(info1["r"], 0)
+        self.assertEqual(loss1.item(), 0.0)
+        loss1.backward()
+        self.assertIsNotNone(x1.grad)
+        torch.testing.assert_close(x1.grad, torch.zeros_like(x1))
+
+        # 第二个 B=1 microbatch：n_q=2, ν=2, r=2。历史 detach，仅当前 x2 反传。
+        x2 = torch.tensor([[[-0.5, 0.25], [1.5, -1.0]]], requires_grad=True)
+        loss2, info2, pos2 = _position_spectral_term(
+            holder, "i", x2, valid, cfg_dim)
+        self.assertEqual(info2["nu"], 2)
+        self.assertEqual(info2["r"], 2)
+        self.assertTrue(pos2["W"].requires_grad)
+        self.assertTrue(torch.isfinite(loss2))
+        loss2.backward()
+        self.assertIsNotNone(x2.grad)
+        self.assertTrue(torch.isfinite(x2.grad).all())
+        self.assertGreater(x2.grad.abs().sum().item(), 0.0)
+        # 状态已 detach：不能通过保存的历史矩阵再次 backward。
+        self.assertFalse(holder._pos_diag_i["W"].requires_grad)
+
+    def test_empty_and_partial_padding_do_not_fabricate_degrees(self):
+        from training.losses import _position_spectral_term
+
+        class _Holder:
+            pass
+
+        holder = _Holder()
+        empty = torch.zeros(1, 3, 2, requires_grad=True)
+        no_valid = torch.zeros(1, 3, dtype=torch.bool)
+        loss, info, pos = _position_spectral_term(
+            holder, "i", empty, no_valid, 2)
+        self.assertEqual((pos["n"], pos["q"], pos["nu"]), (0.0, 0, 0))
+        self.assertEqual(loss.item(), 0.0)
+        loss.backward()
+        self.assertTrue(torch.isfinite(empty.grad).all())
+
+        # 第一条只有 q=0；第二条 q=0,q=1。N=3,Q=2,ν=1。
+        valid1 = torch.tensor([[True, False]])
+        x1 = torch.randn(1, 2, 2)
+        _, _, _ = _position_spectral_term(holder, "t", x1, valid1, 2)
+        valid2 = torch.tensor([[True, True]])
+        x2 = torch.randn(1, 2, 2, requires_grad=True)
+        loss, info, _ = _position_spectral_term(
+            holder, "t", x2, valid2, 2)
+        self.assertEqual((info["q"], info["nu"], info["r"]), (2, 1, 1))
+        loss.backward()
+        self.assertTrue(torch.isfinite(x2.grad).all())
+
+
+class PositionSpectralWindowTrainTests(unittest.TestCase):
+    def test_B1_g4_update_reset_and_contribution_reconciliation(self):
+        from training.train import train
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            token_pos_spectral_weight=0.05,
+        )
+        model = MultimodalJEPA(cfg, 32)
+        samples = iter([
+            (torch.randn(1, 3, 8, 8), torch.tensor([[1, 2, 3, 4]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[2, 3, 4, 5]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[3, 4, 5, 6]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[4, 5, 6, 7]])),
+        ])
+        writer = RecordingWriter()
+        train(model, lambda: next(samples), pad_id=0, mask_id=10,
+              device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+              writer=writer, max_grad_norm=1.0, grad_accum=4,
+              diag_every=1, schedule_steps=1)
+        self.assertIn(("train/token_pos_img_nu", 1), writer.scalars)
+        self.assertIn(("train/token_pos_spectral", 1), writer.scalars)
+        self.assertGreater(writer.scalars[("train/token_pos_img_nu", 1)], 0.0)
+        self.assertGreater(writer.scalars[("train/token_pos_txt_nu", 1)], 0.0)
+        self.assertLess(abs(writer.scalars[("train/loss_recon_residual", 1)]), 2e-5)
+        self.assertTrue(torch.isfinite(torch.tensor(writer.scalars[("train/loss", 1)])))
+        # 下一 step 开始必须清空窗口，不能把上一 step 的 n_q 带入。
+        model._reset_ac_buffer()
+        self.assertIsNone(model._pos_diag_i)
+        self.assertIsNone(model._pos_diag_t)
 
 
 if __name__ == "__main__":
