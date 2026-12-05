@@ -370,6 +370,49 @@ class MemoryTests(unittest.TestCase):
         calib = restored.query_sequence_decomposition("image", "token", "calib")
         self.assertIsNone(calib)
 
+    def test_window_reset_clears_stale_W_G_and_preserves_ema(self):
+        bank = CumulativeMemoryBank(self.cfg)
+        tokens = torch.tensor([[[-2.0, 0.0], [2.0, 0.0]]])
+        decomp = token_within_between(tokens)
+        bank.observe("image", "token", tokens[0],
+                     within=(decomp["Cw"], decomp["g"]))
+        bank.commit_step_ema()
+        old_ema = bank.query_sequence_decomposition("image", "token", "ema_slow")
+        bank.reset_window("image", "token")
+        self.assertIsNone(bank.query_sequence_decomposition(
+            "image", "token", "window"))
+        new_tokens = torch.tensor([[[1.0, 1.0], [3.0, 1.0]],
+                                   [[-1.0, 0.0], [1.0, 0.0]]])
+        new_decomp = token_within_between(new_tokens)
+        bank.observe("image", "token", new_tokens.reshape(-1, 2),
+                     within=(new_decomp["Cw"], new_decomp["g"]))
+        window = bank.query_sequence_decomposition("image", "token", "window")
+        self.assertEqual(float(window["g"]), 2.0)
+        torch.testing.assert_close(window["W"], new_decomp["Cw"])
+        torch.testing.assert_close(window["B"], new_decomp["Cb"])
+        ema = bank.query_sequence_decomposition("image", "token", "ema_slow")
+        torch.testing.assert_close(ema["W"], old_ema["W"])
+
+    def test_calibration_accepts_explicit_W_G_and_unknown_default(self):
+        bank = CumulativeMemoryBank(self.cfg)
+        tokens = torch.tensor([[[-1.0, 0.0], [1.0, 0.0]],
+                               [[0.0, -2.0], [0.0, 2.0]]])
+        decomp = token_within_between(tokens)
+        moments = aggregate(tokens.reshape(-1, 2))
+        bank.set_calibration(
+            "image", "token", *moments,
+            within=(decomp["Cw"], decomp["g"]))
+        got = bank.query_sequence_decomposition("image", "token", "calib")
+        self.assertTrue(got["within_valid"])
+        torch.testing.assert_close(got["W"], decomp["Cw"])
+        torch.testing.assert_close(got["B"], decomp["Cb"])
+        # 只提供总矩时必须明确未知，不能把 W 缺省成零。
+        bank.set_calibration("text", "token", *moments)
+        unknown = bank.query_sequence_decomposition("text", "token", "calib")
+        self.assertFalse(unknown["within_valid"])
+        self.assertIsNone(unknown["W"])
+        self.assertIsNone(unknown["B"])
+
 
 class ContentPositionAndPaddingTests(unittest.TestCase):
     def test_content_position_ids_right_left_and_mask_token(self):

@@ -190,7 +190,6 @@ def main():
     ap.add_argument("--synthetic", action="store_true")
     ap.add_argument("--seed", type=int, default=123)
     ap.add_argument("--text-len", type=int, default=0, help="0=用 cfg.text_max_len")
-    ap.add_argument("--no-compile", action="store_true", default=True)
     args = ap.parse_args()
 
     blob, sd = load_sd(args.ckpt)
@@ -203,21 +202,24 @@ def main():
     print(f"ckpt step={blob.get('step')} cfg dim={cfg.dim} hidden={cfg.hidden_dim} "
           f"depth={cfg.depth} attn={cfg.attn_layers} share_trunk={cfg.share_trunk}")
 
-    # 共享主干只实例化一次；两个 encoder 通过 shared_encoder 引用它。
+    # share_trunk=True 时共享核心只实例化一次，两个 encoder 通过 shared_encoder 引用；
+    # 独立核心由下面各 encoder 分别构建并加载，不创建多余的 trunk。
     from model.encoder import build_backbone
-    trunk = build_backbone(
-        cfg.backbone, cfg.dim, cfg.heads, cfg.core_depth, cfg.mlp_ratio,
-        cfg.core_attn_layers, grad_checkpoint=False, ssm_selective=cfg.ssm_selective,
-        ssm_delta_min=cfg.ssm_delta_min, ssm_delta_max=cfg.ssm_delta_max,
-        ssm_spec_gamma=cfg.ssm_spec_gamma,
-    )
-    trunk_sd = subset_state(sd, "shared_online") if cfg.share_trunk else subset_state(sd, "image_online.core")
-    missing, unexpected = trunk.load_state_dict(trunk_sd, strict=False)
-    print(f"trunk load: missing={len(missing)} unexpected={len(unexpected)}")
-    if missing:
-        print("  missing sample:", missing[:8])
-    if unexpected:
-        print("  unexpected sample:", unexpected[:8])
+    trunk = None
+    if cfg.share_trunk:
+        trunk = build_backbone(
+            cfg.backbone, cfg.dim, cfg.heads, cfg.core_depth, cfg.mlp_ratio,
+            cfg.core_attn_layers, grad_checkpoint=False, ssm_selective=cfg.ssm_selective,
+            ssm_delta_min=cfg.ssm_delta_min, ssm_delta_max=cfg.ssm_delta_max,
+            ssm_spec_gamma=cfg.ssm_spec_gamma,
+        )
+        trunk_sd = subset_state(sd, "shared_online")
+        missing, unexpected = trunk.load_state_dict(trunk_sd, strict=False)
+        print(f"shared core load: missing={len(missing)} unexpected={len(unexpected)}")
+        if missing:
+            print("  missing sample:", missing[:8])
+        if unexpected:
+            print("  unexpected sample:", unexpected[:8])
 
     image_enc = ImageEncoder(
         cfg.image_size, cfg.patch_size, cfg.image_channels, cfg.dim, cfg.heads, cfg.depth,
@@ -253,6 +255,10 @@ def main():
                if not k.startswith("core.")}
     mi, ui = image_enc.load_state_dict(img_own, strict=False)
     mt, ut = text_enc.load_state_dict(txt_own, strict=False)
+    # img_own/txt_own 刻意不含 core.*：共享核心已单独加载，独立核心也已在上方
+    # 分别加载。局部 state_dict 的 missing_keys 会列出这些预期排除项，不能当作缺失权重。
+    mi = [k for k in mi if not k.startswith("core.")]
+    mt = [k for k in mt if not k.startswith("core.")]
     print(f"image thin-interface load: missing={len(mi)} unexpected={len(ui)}; "
           f"text: missing={len(mt)} unexpected={len(ut)}")
     if mi:

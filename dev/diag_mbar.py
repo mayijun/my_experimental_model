@@ -3,7 +3,8 @@
 
 通用诊断工具：ckpt 路径作为唯一参数，不绑定任何 run。对每个 (modality, space)
 打印各尺度 (window / ema_fast / ema_slow / calib) 的 n、每维 std 均值、gauss、
-有效秩占比 (eff_rank/d)，并标记 NaN/Inf 与 window↔ema_slow 的均值漂移。
+有效秩占比 (eff_rank/d)，token 槽另打印 G 与 trW/trC、trB/trC，并标记
+NaN/Inf 与 window↔ema_slow 的均值漂移。未知 W/G 明确标记，不用零 W 伪造 B。
 
 远程：scp 到 /tmp 后 /root/JEPA/.venv/bin/python /tmp/diag_mbar.py <ckpt>
 """
@@ -75,6 +76,21 @@ def main(argv=None):
             print(f"  {scale:10s} n={s['n']:10.1f}  std_mean={s['std_mean']:.4f}  "
                   f"gauss={s['gauss']:.4f}  eff_rank/d={s['eff_rank_ratio']:.4f}  "
                   f"rank={s['rank']}" + ("  <-- NaN/Inf!" if nan else ""))
+            if sp == "token":
+                known = bool(ent.get(f"{scale}_within_valid",
+                                     torch.tensor(False)).item())
+                if known and f"{scale}_W" in ent and f"{scale}_G" in ent:
+                    W = ent[f"{scale}_W"].float()
+                    B = C.float() - W
+                    trC = C.float().diagonal().sum().clamp_min(1e-12)
+                    frac_w = (W.diagonal().sum() / trC).item()
+                    frac_b = (B.diagonal().sum() / trC).item()
+                    print(f"  {'':10s} G={float(ent[f'{scale}_G']):10.2f}  "
+                          f"trW/trC={frac_w:.4f}  trB/trC={frac_b:.4f}"
+                          + ("  (EMA 分数计数/混合摘要)" if scale.startswith("ema") else ""))
+                else:
+                    print(f"  {'':10s} sequence W/G=unknown "
+                          "(legacy/v2 或扁平行观测；不能用 B=C-W)")
         wn, en = ent.get("window_n"), ent.get("ema_slow_n")
         if wn is not None and en is not None and float(wn) > 0 and float(en) > 0:
             drift = float((ent["window_mu"] - ent["ema_slow_mu"]).norm())

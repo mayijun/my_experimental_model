@@ -9,9 +9,12 @@
 远程 CPU 加载；默认不构建完整模型。--compare-init-seed 会按 ckpt cfg 重建同 seed
 初始模型（1B 约需十几 GB CPU 内存），用于区分「未训练/冻结」与「训练后小幅更新」。
 """
-import argparse, collections, math, re
+import argparse, collections, math, re, sys
+from pathlib import Path
 import torch
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 _ap = argparse.ArgumentParser(
     description="checkpoint 权重健康度、逐层训练程度与反塌缩协方差谱体检（只读）")

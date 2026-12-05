@@ -316,8 +316,8 @@ class MultimodalJEPA(nn.Module):
     def state_dict_for_save(self):
         """去重后的落盘 state_dict（§2.8 共享 E）。
 
-        share_trunk 下 `image_online.encoder` / `text_online.encoder` 与 `shared_online`
-        是同一主干对象，`state_dict()` 会把主干参数序列化三份；目标编码器
+        share_trunk 下 `image_online.core` / `text_online.core` 与 `shared_online`
+        是同一核心对象，`state_dict()` 会把核心参数序列化多份；目标编码器
         （shared_target/image_target/text_target）是 EMA 副本，落盘也属重复。
         在线共享主干只保留一份；target/anchor 也保留各自的唯一副本，确保 resume
         不改变 EMA 目标、Flow 固定目标分布和冻结 f0。旧 checkpoint 若省略它们，
@@ -359,8 +359,8 @@ class MultimodalJEPA(nn.Module):
     def init_target_from_online(self):
         """目标编码器从在线编码器重新初始化（EMA 冷启动），resume 时恢复被省略的目标副本。
 
-        image_target.load_state_dict(image_online.state_dict()) 会把在线共享主干
-        一并复制进 shared_target（经 image_target.encoder 引用），故无需单独处理 shared_target。
+        image_target.load_state_dict(image_online.state_dict()) 会把在线共享核心
+        一并复制进 shared_target（经 image_target.core 引用），故无需单独处理 shared_target。
         """
         self.image_target.load_state_dict(normalize_state_dict_keys(self.image_online.state_dict()))
         self.text_target.load_state_dict(normalize_state_dict_keys(self.text_online.state_dict()))

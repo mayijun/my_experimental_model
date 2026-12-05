@@ -36,7 +36,7 @@
 | W3/W3b/W4 共同 Z 接口：解码非干涉、共享 predictor、target-query、逐 token PSCO（主要路径已接入并通过 CPU 回归） | [§2.2.17](math/active.md#sec-2.2.17) |
 | 序列内 Gram、跨模态配对互协方差与不可反推性（DEV） | [§2.2.14.19](math/dev.md#sec-2.2.14.19) |
 | 持续训练“指南针”与更新响应记忆（DEV） | [§2.2.14.20](math/dev.md#sec-2.2.14.20) |
-| \(W/B\) 分组合并、归一化相容性、当前块梯度与响应控制推导（DEV） | [§2.2.14.25](math/dev.md#sec-2.2.14.25) |
+| \(W/B\) 分组合并、归一化相容性、当前块梯度与响应控制推导（DEV；window/EMA 只读诊断已接入） | [§2.2.14.25](math/dev.md#sec-2.2.14.25) |
 | 交叉掩码与 PAC / 课程门控 | [§3.2](math/active.md#sec-3.2)、[§3.4.2](math/active.md#sec-3.4.2) |
 | Ψ / PSCO、并行扫描与谱夹层 | [§3.7.3](math/active.md#sec-3.7.3) |
 | 选择性扫描 ZOH 契约（后端可选） | [§3.7.4](math/active.md#sec-3.7.4) |

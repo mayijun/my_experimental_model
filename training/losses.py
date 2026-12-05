@@ -652,8 +652,13 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     )
 
     _within_w = float(getattr(cfg, "token_within_weight", 0.0) or 0.0)
+    _mbar_enabled = bool(getattr(getattr(model, "memory_bank", None), "enabled", False))
+    # EMA W/G 要按 optimizer step 连续提交；若只在诊断步提供分组，其他步
+    # 会把非空 token 槽标记为 unknown，并使 EMA 序列证据失效。关闭 M̄ 时
+    # 仅局部诊断或显式 within 实验需要计算。
     _need_sequence_state = (
-        full_diagnostics or _within_w > 0.0 or model.training)
+        full_diagnostics or _within_w > 0.0
+        or (model.training and _mbar_enabled))
     seq_i = seq_t = None
     if _need_sequence_state:
         # W/G 是只读记忆状态；仅已启用的 within 实验损失需要保留计算图。
