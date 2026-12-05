@@ -362,12 +362,13 @@ class CumulativeMemoryBank:
                 ent[f"{scale}_C"] = torch.zeros(D, D, device=device, dtype=torch.float32)
                 ent[f"{scale}_M3"] = torch.zeros(D, device=device, dtype=torch.float32)
                 ent[f"{scale}_M4"] = torch.zeros(D, device=device, dtype=torch.float32)
-                # W 是按完整序列各自中心化后的组内 Gram 之和；G 是非空序列数。
-                # 非 token 空间没有序列组定义，W/G 保持已知的空状态且不参与合并。
-                ent[f"{scale}_W"] = torch.zeros(D, D, device=device, dtype=torch.float32)
-                ent[f"{scale}_G"] = torch.zeros((), device=device, dtype=torch.float32)
-                ent[f"{scale}_within_valid"] = torch.tensor(
-                    key[1] != "token", device=device, dtype=torch.bool)
+                # 只有 token 空间有“完整序列”组定义。W 是各序列以自身均值
+                # 中心化后的组内 Gram 之和，G 是非空序列数；其他空间不分配它。
+                if key[1] == "token":
+                    ent[f"{scale}_W"] = torch.zeros(D, D, device=device, dtype=torch.float32)
+                    ent[f"{scale}_G"] = torch.zeros((), device=device, dtype=torch.float32)
+                    ent[f"{scale}_within_valid"] = torch.tensor(
+                        True, device=device, dtype=torch.bool)
                 # 空槽的 M3/M4=0 是已知精确值；只有非空槽需要外部提供完整高阶状态。
                 ent[f"{scale}_higher_valid"] = torch.tensor(
                     True, device=device, dtype=torch.bool)
@@ -408,7 +409,7 @@ class CumulativeMemoryBank:
     # ---------- 对外：观测与查询 ----------
 
     def observe(self, modality, space, x, training=True, use_history=True,
-                return_higher_valid=False):
+                return_higher_valid=False, within=None):
         """合并历史矩（window + calib，全部 detach）与当前 microbatch x（带梯度）。
 
         默认返回 (n, μ, C, M3, M4)；``return_higher_valid=True`` 时额外返回标量
@@ -421,9 +422,33 @@ class CumulativeMemoryBank:
         - ``use_history=False``：退回 per-microbatch 矩（单因子对照），但仍提交 ema。
         - 只有内部显式标记无效的高阶槽才会返回 valid=False；正常加载/calib 注入
           会在入口拒绝未知非空状态，不会走到伪零合并。
+        - ``within`` 仅用于 token 只读序列分解，为 ``(W_local, G_local)``。
+          完整序列不得跨 microbatch/rank；W 跨块相加、G 相加。它不影响 C、M3/M4
+          或任何损失返回值。
         """
         nb, mub, Cb, M3b, M4b = aggregate(x)
         key = self._key(modality, space)
+        is_token = space == "token"
+        if within is not None and not is_token:
+            raise ValueError("within=(W,G) 只支持 token 空间")
+        if within is None and is_token:
+            # 直接传入扁平行或旧调用没有序列边界，不能伪造 W=0/G=0。
+            Wb = Cb * 0.0
+            Gb = torch.zeros((), device=x.device, dtype=torch.float32)
+            within_known = nb.new_tensor(0.0 if nb.item() > 0 else 1.0)
+        elif within is not None:
+            Wb, Gb = within
+            Wb = Wb.detach().float()
+            Gb = torch.as_tensor(Gb, device=x.device, dtype=torch.float32).reshape(())
+            if Wb.shape != Cb.shape or not torch.isfinite(Wb).all():
+                raise ValueError("within W 必须是有限且与 C 同形的 [d,d] 矩阵")
+            within_known = nb.new_tensor(1.0)
+        else:
+            Wb = Cb * 0.0
+            Gb = nb.new_zeros(())
+            within_known = nb.new_tensor(1.0)
+        if is_token and float(Gb) < 0:
+            raise ValueError("within G 不能为负")
 
         # resume 载入的矩可能在 CPU 上：首次 observe 时整体迁到 x.device
         if self._device is None or str(self._device) != str(x.device):

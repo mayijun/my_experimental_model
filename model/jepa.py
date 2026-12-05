@@ -130,8 +130,8 @@ class MultimodalJEPA(nn.Module):
                 p.requires_grad_(False)
 
         # —— 冻结初始化锚点 f₀（Human-JEPA / SALT，§2.2.4(d) + DINOv3 Gram teacher）——
-        # 在线编码器的冻结副本：永不 EMA 更新，为 cls_readout（pool 目标）与 Gram-anchoring
-        # （Gram teacher）提供不漂移的锚定目标，切断「在线塌缩 → EMA 目标跟塌缩 → 锚点失守」。
+        # 在线编码器的冻结副本：永不 EMA 更新，为逐 token Gram-anchoring 提供不漂移的
+        # 锚定目标，切断「在线塌缩 → EMA 目标跟塌缩 → 锚点失守」。
         if cfg.anchor_frozen:
             if shared_vision is not None:
                 # deepcopy 前暂时摘下常量视觉塔，避免复制第三份预训练权重。
@@ -198,34 +198,18 @@ class MultimodalJEPA(nn.Module):
         #    拼接对 var/cov/gauss/ema_var 的矩估计；ema 尺度跨 step 持久，替代旧 _ema_var_buf_*。
         #    矩是统计量、不参与梯度，不入模型 state_dict，由 train.py 单独落盘 / 恢复。
         self.memory_bank = CumulativeMemoryBank(cfg)
-        # —— 以下向量缓冲为 M̄ 不可替代的 B 类（需逐样本向量，矩无法还原），予以保留：
-        #    _ac_buf_{i,t}：对齐投影向量，供 align uniformity（两两排斥）在 B_eff 上估计；
-        #    _ac_buf_tok_{i,t}：摊平 token [B, N*d]，仅供完整诊断步的 token IPR 样本 Gram
-        #      估计（IPR 不参与损失；非诊断步不写入，避免额外显存与拷贝）。
-        #    _ac_buf_readout_{i,t}：归一化 readout 向量，供 readout_unif 在 B_eff 上估计（§2.2.14.16.3）。
-        self._ac_buf_i: list = []
-        self._ac_buf_t: list = []
+        # IPR 只读诊断的 detach 有效 token 行；不参与损失，也不跨 optimizer step 保留。
         self._ac_buf_tok_i: list = []
         self._ac_buf_tok_t: list = []
-        self._ac_buf_readout_i: list = []
-        self._ac_buf_readout_t: list = []
 
     def _reset_ac_buffer(self):
-        """清空跨 microbatch 的反塌缩统计窗口（每个 optimizer step 开始时调用）。
+        """清空本 optimizer step 的 M̄ window 与 IPR 诊断 token 缓冲。
 
-        重置 M̄ 的 window 尺度矩（align/token/pooled/h/psi 各空间），以及保留的向量缓冲
-        （_ac_buf_{i,t} 供 align uniformity、_ac_buf_tok_{i,t} 供诊断 IPR、
-        _ac_buf_readout_{i,t} 供 readout_unif）：四者同窗口、同语义，B_eff = 窗口内累计样本数；
-        token 缓冲只在完整诊断步追加，不影响损失。
-        ema / calib 尺度跨 step 持久，不在此重置。
+        token 缓冲只在完整诊断步追加；ema / calib 尺度跨 step 持久，不在此重置。
         """
         self.memory_bank.reset_window()
-        self._ac_buf_i = []
-        self._ac_buf_t = []
         self._ac_buf_tok_i = []
         self._ac_buf_tok_t = []
-        self._ac_buf_readout_i = []
-        self._ac_buf_readout_t = []
 
     def forward(self, img, txt, pad_id=None, mask_id=None, step=None, total_steps=None,
                 mode="pretrain", drift=None, mbar_delta=None, diagnostics=True,

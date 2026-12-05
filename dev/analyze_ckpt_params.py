@@ -44,13 +44,9 @@ sd_c = {canon_key(k): v for k, v in sd.items()}
 # ---------- 1. cfg 关键项 ----------
 print("\n--- cfg 关键项 ---")
 for k in ["preset", "dim", "hidden_dim", "depth", "attn_layers", "heads", "image_size",
-          "patch_size", "alignment_method", "share_trunk", "anchor_modality",
-          "align_normalize", "align_var_weight",
+          "patch_size", "share_trunk", "anchor_modality",
           "escape_loss_weight", "escape_loss_tau",
-          "spectral_reg", "spectral_weight", "higher_order_weight",
-          "align_cov_weight", "align_gauss_weight",
-          "align_unif_weight", "uniformity_temp", "pair_readout_align_weight",
-          "token_rank_weight", "psi_pooled_var_weight", "psi_pooled_cov_weight",
+          "spectral_reg", "token_spectral_weight", "higher_order_weight",
           "batch_size", "grad_accum", "optim"]:
     if k in cfg:
         print(f"  {k} = {cfg[k]}")

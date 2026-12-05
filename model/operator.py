@@ -43,12 +43,9 @@ class PsiLayer(nn.Module):
     """
 
     def __init__(self, dim, transient_steps=2, scan_steps=16, delta=0.05, gamma=0.10, residual="none",
-                 scan_backend="auto", **kwargs):
+                 scan_backend="auto"):
         super().__init__()
         self.dim = dim
-        # readout_pool 只属于编码器全局读出；旧关键字若仍传入则忽略，不占用 scan_backend
-        # 的位置参数。PsiLayer 不再依赖 AttnPool，也没有 attn_pool 子模块。
-        kwargs.pop("readout_pool", None)
         self.transient_steps = transient_steps   # 瞬态段串行步数 m
         self.scan_steps = scan_steps             # 渐近段并行扫描步数 N
         self.delta = delta                       # 谱夹层下界 δ

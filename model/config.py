@@ -34,20 +34,16 @@ class MJEPAConfig:
     share_trunk: bool = False   # 图文共享同一个 d 维 Z 关系核心；前端仍按模态独立。
     embed_factor: int = 0       # 文本词嵌入低秩分解维 F（0=关闭）。
     text_max_len: int = 16      # 文本独立最大长度，不再由图像 patch 数推导。
-    readout_pool: str = ""      # 已废弃：W4 去池化；仅保留旧 cfg/CLI 字段兼容性。
     # 图像前端：patch（单层卷积，冒烟）/ siglip2（LLaDA-V 前端：SigLIP-2 + MLP 投影 → 连续 Z）
     image_frontend: str = "patch"
     siglip2_model: str = "google/siglip2-base-patch16-224"
     freeze_vision: bool = True  # 冻结 SigLIP-2 视觉编码器（LLaDA-V 默认冻结，只训 MLP 投影 + 主干）。
     ema_decay: float = 0.99    # 目标编码器的 EMA 系数 μ。
     mask_ratio: float = 0.5    # JEPA 掩码比例。
-    temperature: float = 0.07  # InfoNCE 温度。
     # 损失权重
     jepa_weight: float = 1.0
     recon_weight: float = 1.0
     cross_weight: float = 0.5   # 硬对齐（双向重建）权重。
-    align_weight: float = 0.1   # InfoNCE 软对齐权重。
-    align_warmup_steps: int = 500  # 软对齐权重 warmup：前 N 步把 align_weight 从 0 线性 ramp 到 0.1。动机见 math.md §2.2.8（实测 align 梯度是反塌缩逃逸项 align_var/align_gauss 的 ~1000×，训练首步即把起步退化的 CLS——不同输入 cos≈0.93——锁死在塌缩盆地；warmup 让反塌缩先把表征铺开，再逐步介入对齐）。=0 关闭（恒为 align_weight，旧行为，向后兼容）。
     # —— 二阶反塌缩统一为谱势（math.md §2.2.10.7，2026-12-03 架构精简）——
     # 原 token 空间 var/cov、align 空间 gauss/cov、align_ema_var、token_rank 均为谱势族可等价替代项
     # （零集 {C=I} 被谱势覆盖，Lean spectralPenalty_zero_iff_gauss_cov_zero /
@@ -55,30 +51,6 @@ class MJEPAConfig:
     # 删除，由 align_spectral + token_spectral 统一承担二阶反塌缩；escape_loss 保留作 onset 放大器。
     # 已移除字段：var_weight / cov_weight / align_cov_weight / align_gauss_weight / align_ema_weight /
     # align_ema_alpha / token_rank_weight。原 align_var_weight 更早已并入 escape_loss（τ=1.0 逐字等价）。
-    cls_readout_weight: float = 0.0  # 已废弃：W4 去池化后无 cls_readout 模块；字段仅用于旧 cfg 解析。
-    # Wang-Isola 均匀性损失（§2.2.9 EBReg/IConE 退化方案）：作用于 [CLS] 对齐嵌入，
-    # log Σ_{i≠j} exp(-t·‖z_i-z_j‖²) 最小化 = 超球面铺开，构造排除塌缩（无参数、O(B²)）。
-    # Lean: EBReg.distinct_pair_implies_pos_dist（非塌缩严格 > 塌缩的 0）。
-    uniformity_weight: float = 0.1    # 均匀性损失权重（0=关闭）
-    uniformity_temp: float = 2.0      # 均匀性温度 t（越大越强调远距离排斥）
-    # —— readout 均匀性（§2.2.8 修复：塌缩精确发生点=归一化 readout 方向）——
-    # 直接把 uniformity_loss 作用在 L2 归一化的 readout img_cls/txt_cls（投影前）上，
-    # 命中可观测坐标 readout_cos_img（fresh-init 已 0.94、训练后 0.98 的结构性均值池化塌缩）。
-    # 与 align_unif（投影后）互补；无门控从 step 1 生效（同 align_var/align_gauss）。
-    # Lean: Uniformity.unifLoss_continuous（保 Z 连续，不引入量化）+
-    # Uniformity.twoPointUnif_strictly_decreasing_in_spread（塌缩点非零逃逸梯度，
-    # 对比 DistributionReg.gaussPenalty_hasDerivAt_collapse 的梯度消失）。
-    # 默认 0 = 关闭，向后兼容；开启推荐 0.2~0.3。
-    readout_unif_weight: float = 0.0
-    readout_unif_ac_buffer: bool = True  # §2.2.14.16.3：readout_unif 跨 grad_accum microbatch 拼接（与 align_unif 同语义），在 B_eff 上估均匀性；False 退回 per-microbatch（单因子对照）
-
-    # —— readout 空间配对跨模态对齐（命题 C，§2.2.8 实现补强第 7 项）——
-    # L_pair_readout = mean_k (1 - cos(img_cls_k, txt_cls_k))，在归一化 readout 空间拉近
-    # 配对跨模态对，治 cross_cos_sim 塌向 0；与 readout_unif 作用在不相交的对上。
-    # 保 Z 连续 + 不破坏塌缩排除（Lean Uniformity.pairAlign_continuous /
-    # combined_excludes_collapse）。默认 0 = 关闭，向后兼容。
-    pair_readout_align_weight: float = 0.0
-
     # —— 冻结初始化锚点（Human-JEPA / SALT，§2.2.4(d) + DINOv3 Gram teacher）——
     # f₀ = 在线编码器的冻结副本，永不 EMA 更新；cls_readout 与 Gram-anchoring 都锚到它，
     # 切断「在线塌缩 → EMA 目标跟塌缩 → 锚点失守」的连锁（Lean: Anchor.frozen_anchor_stationary）。
@@ -97,13 +69,9 @@ class MJEPAConfig:
     # backbone token Z（n=B×N 大→协方差可满秩，零集可达）。经 M̄ observe 复用 C（M2 梯度局部性）。
     # escape_loss 保留作 onset 放大器（用户决策）；spectral_reg="none" 关闭谱势（退回仅 escape+higher+score）。
     spectral_reg: str = "gauss"      # none | gauss | bures | logdet | logsq（候选实验）
-    spectral_weight: float = 0.0    # 已废弃的 align 空间权重；新实现统一使用 token_spectral_weight。
     token_spectral_weight: float = 0.3  # 有效 token Z 的谱势权重；不再观察 align/pooled 空间。
     token_trace_weight: float = 0.0     # 平均谱能量 >1 时的 hinge²；候选防膨胀项，默认关闭。
     token_within_weight: float = 0.0    # 序列内 Cw 的 rank-adaptive 谱势；0=关闭。
-    # 序列均值 between 项的独立实验权重；默认 0。启用时以每序列有效 token 数的
-    # 等长近似 L 缩放样本均值协方差，不把 Cov(mean) 直接钉到 I。
-    token_between_weight: float = 0.0
     # full：保留完整 d×d gauss（n<d+1 时零集不可达，结构性正损失不是纯训练失败）。
     # rank_adaptive：实验性 L_r=(||Σ||_F²-2trΣ+r)/r，r=min(n-1,d)，只约束可估计方向。
     spectral_smallbatch_mode: str = "full"
@@ -167,26 +135,6 @@ class MJEPAConfig:
     # 采样对 N 维无放回随机取 K 个 token，student/teacher 共用同一组索引（完整 Gram 的随机子采样近似，不改 §3.4 的 L_Gram）。
     gram_max_tokens: int = 4096       # 0=不采样（完整 Gram）；N>K 时采样到 K。tiny/small N=16 不受影响
 
-    # —— 对齐方法（§3.4）：跨模态软对齐信号源，默认 BYOL（无负样本、无 batch 依赖）——
-    alignment_method: str = "dinov3" # infonce（软对齐兜底）/ byol / dino / dinov3（DINO centering + Gram-anchoring，默认）
-    byol_proj_dim: int = 0           # BYOL/DINO 投影输出维；0 表示 = dim
-    byol_hidden_dim: int = 0         # 投影/预测头隐层维；0 表示 = 4*dim
-    byol_ema_decay: float = 0.99     # BYOL 目标投影头 EMA
-    dino_teacher_temp: float = 0.04  # DINO 教师温度（锐化，越低越尖）
-    dino_student_temp: float = 0.1   # DINO 学生温度
-    dino_center_momentum: float = 0.9  # DINO centering 动量
-    # —— 对齐归一化解耦（§2.2.8.2 路径 b / Lean 定理 cosineAlignLoss_scale_invariant）——
-    # 对齐损失前对四个张量（online img/txt + target img/txt）做 L2 归一化，使软对齐 A 只依赖
-    # 表征方向、不依赖整体幅度 ⇒ align 无法通过压缩跨样本幅度获利，A'(0) 的幅度分量消失，
-    # 打破低位锁死（定理 local_min_right_of_collapse）。反塌缩 align_gauss/align_var 仍作用在
-    # 未归一化的 model.embed 原始输出上（需测原始 std 才有逃逸梯度），二者彻底解耦。
-    # byol/infonce 的 cosine 内部已归一化（定理 4 已天然满足），此项主要补齐 dino/dinov3
-    # （softmax 对正缩放不不变 + student 无 final LayerNorm ⇒ 幅度自由）的缺口。
-    # 默认 True：.trae 1b 对照证明有益（loss 更低、pooled_std 更高，findings.md §4.2a，置信度中-高）；
-    # math.md §2.2.8.2 推导 + Lean cosineAlignLoss_scale_invariant 已就位，属激活已验证机制。
-    # 开启不破坏 Z 连续（L2 归一化连续，eps 兜底）。
-    align_normalize: bool = True
-
     # —— 交叉掩码（§3.2 式 18）：本模态剩余 + 其他模态联合预测被掩部分，防模态坍缩 ——
     cross_mask: bool = True          # 启用跨模态交叉掩码
     cross_mask_weight: float = 1.0   # 交叉掩码损失权重
@@ -202,7 +150,6 @@ class MJEPAConfig:
     pac_t0: float = 0.2              # 锚概率开始下降的归一化时刻
     pac_new_lr_scale: float = 3.0    # 新模态 lr 倍数（锚低 lr、新高 lr）
     pac_z_lr_scale: float = 0.1      # S2 起 Z/共享层 lr 缩放
-    pac_readout_lr_scale: float = 1.0  # 读出头 attn_pool.query 独立 lr 倍数（方案 B，§3.4；1.0=不剥离=向后兼容）
 
     # —— PSCO 状态依赖收缩算子（§3.7.3）：Z 空间自映射 Ψ_h，谱夹层防塌缩 ——
     psi_enabled: bool = True         # 启用 PsiLayer（§3.7.3 算子层，防塌缩第三层，已接入默认训练）
@@ -221,10 +168,7 @@ class MJEPAConfig:
     psi_h_var_weight: float = 0.8    # h 的方差下界 relu(1−σ_j)：σ=0（常数塌缩）处取严格正值 1（Lean 已证 AntiCollapse.lean）。实测 h 塌缩最严重，0.1→0.5→0.8。
     psi_h_cov_weight: float = 0.3    # h 的协方差去相关：防 h 各维度冗余、退化为低秩子空间
     psi_h_ac_buffer: bool = True     # §2.2.8 实现补强第 5 条（命题 B）：h 的反塌缩统计跨 grad_accum microbatch 合并（与对齐投影 AC buffer 同语义），把 h 方差/协方差的有效样本从 B 扩到 grad_accum·B，降低估计噪声、补回组间信号；False 退回 per-microbatch（单因子对照用）
-    psi_var_ac_buffer: bool = True   # §2.2.14.16.1：psi 输出 Z* 的方差正则（防线 3）接入 M̄，在 B_eff 上估（与 token/align/h/pooled 同口径）；False 退回 per-microbatch variance_loss（单因子对照，等价旧行为）
-    # —— §2.2.8.1.4 命题 D：打破共模读出塌缩 ——
-    psi_pooled_var_weight: float = 0.0   # 已废弃：pooled PSCO 路径已移除。
-    psi_pooled_cov_weight: float = 0.0   # 已废弃：pooled PSCO 路径已移除。
+    psi_var_ac_buffer: bool = True   # §2.2.14.16.1：psi 输出 Z* 的方差正则（防线 3）接入 M̄，在 B_eff 上估；False 退回 per-microbatch 矩（单因子对照）
     # 修复 2 token_rank（IPR）已移除（2026-12-03 精简）：IPR 是协方差谱熵，零集被 token_spectral 蕴含
     # （{C=I}⇒满秩⇒IPR→最大），由谱势统一承担；token_ipr 诊断标量仍保留作监测。
     # —— §3.7.3 防线 5：轨迹非平凡性（瞬态段首步位移下界，防算子首步跳不动点/瞬态段被跳过）——
@@ -378,9 +322,8 @@ class TrainDefaults:
     这些项一律 `default=None`，parse 后由本类回填，保证只有一个权威来源，避免「改了默认却没生效」的漂移。
 
     数值依据：
-    * `preset`/`grad_accum`/`save_dtype`/`readout_pool`/`align_normalize` 等沿用 math.md 与
-      `MJEPAConfig` 已标定的默认（readout=attn 见 §2.2.14.16.4；align_normalize=True 见 §2.2.8.2
-      落地状态，1b 对照证明有益）；`preset` 默认 1b（18 attn + 6 ssm，CUDA 生产默认）。
+    * `preset`/`grad_accum`/`save_dtype` 等沿用 math.md 与 `MJEPAConfig` 已标定的默认；
+      `preset` 默认 1b（18 attn + 6 ssm，CUDA 生产默认）。
     * `lr` 从旧的 2e-3 修正为 2e-4：2e-3 对 0.3b+ 预训偏高（典型 1e-4~3e-4），与 AutoDL 实测生产值一致；
       tiny/CPU 冒烟也安全（loss 正常下降）。CPU 上 `optim=adamw8bit` 会被 `build_optimizer` 自动回退 AdamW。
     * 入口默认都「不传这些项」→ 自动取本文件默认；只有环境 / 规模特异的项才显式覆盖（AutoDL / dev 冒烟）。

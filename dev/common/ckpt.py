@@ -39,11 +39,9 @@ def step_of(blob):
             or blob.get("train_state", {}).get("step"))
 
 
-def build_model(blob, device, *, readout_pool=None, strict=False, eval_mode=True):
-    """从 ckpt blob 构建并加载模型（覆盖 cfg.readout_pool 可选）。返回 (cfg, tok, model)。"""
+def build_model(blob, device, *, strict=False, eval_mode=True):
+    """从 ckpt blob 构建并加载模型。返回 (cfg, tok, model)。"""
     cfg = config_from_checkpoint(blob["cfg"])
-    if readout_pool is not None:
-        cfg.readout_pool = readout_pool
     tok = restore_tok(blob)
     model = MultimodalJEPA(cfg, blob["vocab_size"]).to(device)
     model.load_state_dict_for_restore(blob["model"], strict=strict)

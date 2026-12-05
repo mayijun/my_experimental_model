@@ -710,18 +710,9 @@ def run_train(args, manifest_path, ckpt, logdir):
     if args.seed is not None:
         argv += ["--seed", str(args.seed)]
     # —— 以下均为可选覆盖：未指定（None）时不传 → model.config 集中默认（单一事实源）——
-    for _k, _v in [
-        ("--readout-pool", args.readout_pool),          # config 默认 attn（§2.2.14.16.4）
-        ("--align-normalize", args.align_normalize),     # config 默认 True（§2.2.8.2，1b 验证有益）
-        ("--psi-h-ac-buffer", args.psi_h_ac_buffer),     # config 默认 True
-    ]:
-        if _v is not None:
-            argv += [_k, str(_v)]
-    # —— EBReg 反塌缩（§2.2.9）：均匀性 + score 头，未显式指定时不传 → config 默认接管（单一事实源）——
-    if args.uniformity_weight is not None:
-        argv += ["--uniformity-weight", str(args.uniformity_weight)]
-    if args.uniformity_temp is not None:
-        argv += ["--uniformity-temp", str(args.uniformity_temp)]
+    if args.psi_h_ac_buffer is not None:
+        argv += ["--psi-h-ac-buffer", str(args.psi_h_ac_buffer)]
+    # —— EBReg score 头；未显式指定时由 config 接管 ——
     if args.score is not None:
         argv += ["--score", "1" if args.score else "0"]
     if args.score_dsm_weight is not None:
@@ -746,9 +737,7 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--freeze-vision", getattr(args, "freeze_vision", None)),
         ("--depth", args.depth),
         ("--spectral-reg", args.spectral_reg),
-        ("--spectral-weight", args.spectral_weight),
         ("--higher-order-weight", args.higher_order_weight),
-        ("--token-between-weight", getattr(args, "token_between_weight", None)),
         ("--spectral-smallbatch-mode", getattr(args, "spectral_smallbatch_mode", None)),
         ("--higher-order-target-mode", getattr(args, "higher_order_target_mode", None)),
         ("--higher-order-joint-gate", getattr(args, "higher_order_joint_gate", None)),
@@ -852,15 +841,9 @@ def parse_args():
                    help="每 N 步原子落盘（0=仅结束时）；长跑防中断丢进度")
     p.add_argument("--grad-accum", type=int, default=None,
                    help="梯度累积步数（不传=model.config.DEFAULTS；1 表示关闭累积，>1 增大有效 batch）")
-    # —— 读出池化（math.md §2.2.8.1.2 命题 A）+ h 空间 AC buffer（§2.2.8 实现补强 item 5）——
-    # 不传（None）时 run_train 不转发 → 走 config 默认（readout=attn，psi_h_ac_buffer=True），与其它入口一致
-    p.add_argument("--readout-pool", type=str, default=None, choices=["mean", "attn"],
-                   help="编码器/算子读出池化：不传=config 默认 attn（§2.2.14.16.4）；mean 是 attn 均匀权重特例")
+    # h 空间统计的跨 microbatch M̄ 窗口。
     p.add_argument("--psi-h-ac-buffer", type=int, default=None, choices=[0, 1],
-                   help="h 空间 VICReg 统计跨微批累积：不传=config 默认开；0=退回 per-microbatch 对照")
-    # —— 对齐归一化解耦（math.md §2.2.8.2 路径 b / 定理 4）：对齐损失前 L2 归一化，治 align_gauss 钉 0.9x ——
-    p.add_argument("--align-normalize", type=int, default=None, choices=[0, 1],
-                   help="对齐损失前 L2 归一化：不传=config 默认 True（§2.2.8.2，1b 验证有益）；0=关对照")
+                   help="h 空间统计跨微批累积：不传=config 默认开；0=退回 per-microbatch 对照")
     # —— Flickr30k（真实图文对，跨模态对齐信号）——
     p.add_argument("--flickr-root", type=str, default="",
                    help="显式指定 Flickr30k 目录（含 flickr30k_train.parquet）；默认按 公开数据→数据盘 自动发现")
@@ -874,11 +857,7 @@ def parse_args():
                    help="显式指定 COCO Captions 目录（含 train-*.parquet）；默认自动发现 /root/datasets/COCO_captions 等")
     p.add_argument("--no-coco", action="store_true", help="manifest 不加入 COCO")
     p.add_argument("--coco-weight", type=float, default=1.0, help="COCO 在混合 manifest 中的采样权重")
-    # —— EBReg 反塌缩（§2.2.9）：均匀性损失 + score 头，默认 config 已启用，此处可选覆盖 ——
-    p.add_argument("--uniformity-weight", type=float, default=None,
-                   help="Wang-Isola 均匀性损失权重（不指定则用 config 默认 0.1）")
-    p.add_argument("--uniformity-temp", type=float, default=None,
-                   help="均匀性温度 t（不指定则用 config 默认 2.0）")
+    # —— EBReg score 头可选覆盖 ——
     p.add_argument("--score", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                    help="EBReg 反塌缩 score 头（默认开启；传 0 关闭）")
     p.add_argument("--score-dsm-weight", type=float, default=None,
@@ -904,13 +883,9 @@ def parse_args():
                    help="覆盖主干层数（默认 None→preset；1b=24 配 --attn-layers 18 即 18attn+6ssm）")
     p.add_argument("--spectral-reg", type=str, default=None, choices=["none", "gauss", "bures", "logdet"],
                    help="谱势反塌缩（默认 None→cfg 默认 gauss 开启；gauss 零集 = gauss+cov 联合零集）")
-    p.add_argument("--spectral-weight", type=float, default=None,
-                   help="谱势损失权重（默认 None→cfg 默认 0.3 开启；align 投影空间唯一二阶反塌缩项）")
     # —— 方向 A 边际高阶矩（math.md §2.2.14.8，Lean a1–a4 无 sorry）：闭合二阶矩 M6 缺口 ——
     p.add_argument("--higher-order-weight", type=float, default=None,
                    help="M4 峰度残差反塌缩权重 w_higher（不传=config 默认 0.1；0=关）")
-    p.add_argument("--token-between-weight", type=float, default=None,
-                   help="token 序列均值 between 项权重（默认 0）")
     p.add_argument("--spectral-smallbatch-mode", choices=["full", "rank_adaptive"], default=None,
                    help="full=完整谱目标；rank_adaptive=仅可估计子空间")
     p.add_argument("--higher-order-target-mode", choices=["plug_in", "gaussian_plug_in"], default=None)

@@ -262,19 +262,6 @@ def main():
     image_enc.to(device=device, dtype=dtype).eval()
     text_enc.to(device=device, dtype=dtype).eval()
 
-    # align 投影头（若存在），用于判断 pooled→align 是否进一步压缩。
-    align_rep = None
-    if any(k.startswith("align.") for k in sd):
-        try:
-            from model.alignment import build_alignment_head
-            align = build_alignment_head(cfg)
-            ma, ua = align.load_state_dict(subset_state(sd, "align"), strict=False)
-            print(f"align load: missing={len(ma)} unexpected={len(ua)}")
-            align.to(device=device, dtype=dtype).eval()
-            align_rep = align
-        except Exception as e:
-            print(f"[warn] align head load failed: {type(e).__name__}: {e}")
-
     # 数据
     if args.synthetic or not args.manifest:
         g = torch.Generator().manual_seed(args.seed)
@@ -303,15 +290,6 @@ def main():
     image_finals = run_modality("image", image_enc, img_batches, device)
     text_finals = run_modality("text", text_enc, txt_batches, device)
 
-    if align_rep is not None:
-        print("\n=== align 投影空间（pooled readout 输入到 representation）===")
-        for name, finals in [("image", image_finals), ("text", text_finals)]:
-            reps = []
-            for out, tok, pooled in finals:
-                # out 是归一化 readout；训练时 align 的输入是 img_cls（归一化 readout）。
-                reps.append(align_rep.representation(out.to(dtype)))
-            z = torch.cat(reps, 0)
-            print(f"  {name}: {fmt(repr_stats(z))}")
     print("\n[done]")
 
 

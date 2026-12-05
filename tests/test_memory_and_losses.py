@@ -25,9 +25,6 @@ from training.losses import (
     token_ipr_evidence,
     valid_token_rows,
     token_within_between,
-    sequence_between_spectral,
-    uniformity_evidence,
-    uniformity_loss,
 )
 from evaluation.health import (
     check_health, collect_health_stats, assert_health,
@@ -421,9 +418,9 @@ class SmallBatchDiagnosticsTests(unittest.TestCase):
             "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
             patch_size=8, flow_heads=2, flow_depth=1, psi_enabled=False,
             anchor_frozen=False, cross_mask=False, flow_enabled=False,
-            score_enabled=False, spectral_weight=0.0, token_spectral_weight=0.0,
-            escape_loss_weight=0.0, higher_order_weight=0.0, uniformity_weight=0.0,
-            gram_anchor_weight=0.0, cls_readout_weight=0.0,
+            score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0,
         )
         model = MultimodalJEPA(cfg, 11)
         model.train()
@@ -453,6 +450,28 @@ class SmallBatchDiagnosticsTests(unittest.TestCase):
                     self.assertTrue(torch.isfinite(torch.tensor(stats["token_ipr_img"].value)))
 
 
+    def test_single_valid_token_std_is_insufficient_evidence(self):
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
+            patch_size=8, text_max_len=1, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0,
+        )
+        model = MultimodalJEPA(cfg, 11)
+        model.eval()
+        img = torch.randn(1, 3, 8, 8)
+        txt = torch.tensor([[1]])
+        with torch.no_grad():
+            _loss, _parts, stats = model(img, txt, pad_id=0, mask_id=10)
+        for key in ("z_std_img", "z_std_txt"):
+            evidence = stats[key]
+            self.assertIsNone(evidence.value)
+            self.assertEqual(evidence.n, 1)
+            self.assertEqual(evidence.reason, "INSUFFICIENT_N_LT_2")
+
+
 class RecordingWriter:
     def __init__(self):
         self.scalars = {}
@@ -469,9 +488,8 @@ class TrainLoopDiagnosticsTests(unittest.TestCase):
             "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
             patch_size=8, flow_heads=2, flow_depth=1, psi_enabled=False,
             anchor_frozen=False, cross_mask=False, flow_enabled=False,
-            score_enabled=False, spectral_weight=0.0, token_spectral_weight=0.0,
+            score_enabled=False, token_spectral_weight=0.0,
             escape_loss_weight=0.0, higher_order_weight=0.0,
-            uniformity_weight=0.0, cls_readout_weight=0.0,
             curriculum_enabled=True, pac_enabled=True,
         )
         model = MultimodalJEPA(cfg, 11)
@@ -518,10 +536,8 @@ class LossContributionTests(unittest.TestCase):
             "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
             patch_size=8, text_max_len=7, flow_heads=2, flow_depth=1, psi_enabled=True,
             anchor_frozen=False, cross_mask=True, flow_enabled=False,
-            score_enabled=False, spectral_weight=0.3, token_spectral_weight=0.3,
+            score_enabled=False, token_spectral_weight=0.3,
             escape_loss_weight=0.5, higher_order_weight=0.1,
-            uniformity_weight=0.1, readout_unif_weight=0.2,
-            pair_readout_align_weight=0.1, cls_readout_weight=0.3,
             curriculum_enabled=True, curriculum_s1_end=0.0,
             curriculum_s3_start=0.0,
         )
@@ -588,42 +604,6 @@ class MaskAndHealthTests(unittest.TestCase):
         evidence = token_ipr_evidence(scaled)
         self.assertEqual(evidence.status, "PASS")
         self.assertAlmostEqual(evidence.value, 1.0, places=5)
-
-    def test_uniformity_zero_vectors_not_rewarded(self):
-        zero = torch.zeros(4, 8, requires_grad=True)
-        loss = uniformity_loss(zero)
-        self.assertEqual(loss.item(), 0.0)
-        loss.backward()
-        self.assertTrue(torch.equal(zero.grad, torch.zeros_like(zero)))
-        self.assertEqual(uniformity_evidence(zero).status, "INVALID")
-        mixed = torch.cat([torch.zeros(2, 8), torch.randn(2, 8)], dim=0)
-        self.assertEqual(uniformity_evidence(mixed).status, "INVALID")
-        identical = torch.ones(4, 8)
-        self.assertAlmostEqual(uniformity_loss(identical).item(), 0.0, places=6)
-        self.assertAlmostEqual(uniformity_evidence(identical).value, 0.0, places=6)
-
-    def test_uniformity_nonfinite_and_tiny_vectors_have_finite_safe_path(self):
-        for name, raw in (
-            ("nan", torch.full((4, 8), float("nan"))),
-            ("inf", torch.full((4, 8), float("inf"))),
-            ("mixed", torch.cat([torch.full((2, 8), float("nan")),
-                                 torch.randn(2, 8)], dim=0)),
-            ("tiny_identical", torch.full((4, 8), 1e-20)),
-            ("tiny_distinct", torch.randn(4, 8) * 1e-20),
-            ("huge", torch.full((4, 8), 1.215e38)),
-        ):
-            x = raw.clone().requires_grad_(True)
-            loss = uniformity_loss(x)
-            self.assertTrue(torch.isfinite(loss), msg=name)
-            if name.startswith(("nan", "inf", "mixed", "tiny")):
-                self.assertLess(abs(loss.item()), 1e-6, msg=name)
-            loss.backward()
-            self.assertTrue(torch.isfinite(x.grad).all(), msg=name)
-            if name == "huge":
-                # 有限大值经按行缩放后可安全归一化，不应因平方溢出被误判。
-                self.assertEqual(uniformity_evidence(raw).status, "PASS")
-            elif name != "tiny_distinct":
-                self.assertEqual(uniformity_evidence(raw).status, "INVALID", msg=name)
 
     def test_health_collection_empty_and_nonfinite_cannot_pass(self):
         with self.assertRaises(SystemExit):
@@ -748,22 +728,6 @@ class MaskAndHealthTests(unittest.TestCase):
         same = token_within_between(repeated)
         self.assertLess(same["Cb"].abs().max().item(), 1e-6)
         self.assertGreater(same["Cw"].abs().sum().item(), 0.0)
-
-        # 等长、每序列内部各维方差 1，且序列均值协方差为 I/L 时，
-        # L·Cov(mean)=I，between 谱损失应为 0。
-        g, length, dim = 9, 4, 3
-        base = torch.randn(g, length, dim)
-        initial = token_within_between(base)
-        means = initial["means"].detach().clone()
-        means -= means.mean(dim=0, keepdim=True)
-        cov = means.t() @ means / g
-        eigvals, eigvecs = torch.linalg.eigh(cov)
-        means = means @ (eigvecs @ torch.diag(eigvals.clamp_min(1e-6).rsqrt()) @ eigvecs.t())
-        means = means / length ** 0.5  # L·Cov(actual sequence mean)=I
-        # 只替换序列均值，组内残差保持为 initial 的中心化 token。
-        tokens = base - initial["means"].unsqueeze(1) + means.unsqueeze(1)
-        between = sequence_between_spectral(token_within_between(tokens), "gauss")
-        self.assertLess(between.item(), 1e-5)
 
 
 if __name__ == "__main__":

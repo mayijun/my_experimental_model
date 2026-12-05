@@ -400,14 +400,13 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         text_positions = 0
         text_samples = 0
         parts_sum = {}
-        # 有效 batch 反塌缩统计：清空跨 microbatch 的对齐投影缓冲（见 losses.forward_losses
-        # 与 math.md §2.2.8）；grad_accum 个 microbatch 的投影在此窗口内累积、共享二阶统计。
+        # 每个 optimizer step 重建 M̄ window，并清空仅用于只读诊断的 token 缓冲。
         raw._reset_ac_buffer()
         # §3.4.2 指标门控用 one-step-lag drift（本步门控看 <t 的历史，避免自指）。
         drift_val = tracker.drift() if tracker is not None else None
         # 合成门控（math.md §3.4.2）：M̄ 尺度差 Δ 的启发式阈值，同理 one-step-lag（读 <t 的 EMA 历史）。
-        # use_mbar_delta=False 时始终 None，门控路径逐字等价旧行为。取两模态 align 空间 |Δ|
-        # 的最大值，使合取在调度逻辑上更严格；Lean 只证明“更严⇒只会延迟”，不证明 Δ 能可靠
+        # use_mbar_delta=False 时始终 None。取两模态 token 空间 |Δ| 的最大值；
+        # Lean 只证明“更严⇒只会延迟”，不证明 Δ 能可靠
         # 检测真实漂移或平稳。矩阵 Chan-EMA 的均值差项、C/n 与 sqrt 不在标量 DS 定理范围内。
         mbar_delta_val = None
         if getattr(cfg, "curriculum_use_mbar_delta", False) and hasattr(raw, "memory_bank"):
@@ -496,11 +495,6 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         raw.memory_bank.commit_step_ema()
         apply_pac_schedule(optimizer, step, schedule_total, cfg)
         update_target(raw, cfg.ema_decay)
-        # §2.2.14.16.2 (B)：DINO centering 用本窗口（grad_accum 个 microbatch）教师投影的
-        # 池化均值做一次 EMA 更新（仅 dino/dinov3 有此头；byol/infonce 无，hasattr 判空）。
-        _align = getattr(raw, "align", None)
-        if _align is not None and hasattr(_align, "flush_center"):
-            _align.flush_center()  # 兼容仍提供该钩子的旧诊断头；当前主路径无 align。
         step_time = time.time() - t0
         t_log = time.time()
 
@@ -839,9 +833,7 @@ def main():
     # 主干选型（§2.2.5）
     parser.add_argument("--backbone", choices=["transformer", "mamba", "hybrid"], default=None)
     parser.add_argument("--attn-layers", type=int, default=None)
-    # 读出池化（§2.2.8.1.2 命题 A）+ h 反塌缩有效 batch 统计（§2.2.8 实现补强第 5 条 命题 B）
-    parser.add_argument("--readout-pool", choices=["mean", "attn"], default=None,
-                        help="全局读出池化：attn（默认，§2.2.14.16.4）/ mean（attn 均匀权重特例）")
+    # h/psi 反塌缩统计的跨 microbatch M̄ 窗口开关。
     parser.add_argument("--psi-h-ac-buffer", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="h 反塌缩统计跨 grad_accum microbatch 合并（默认开启；传 0 退回 per-microbatch 单因子对照）")
     parser.add_argument("--psi-var-ac-buffer", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
@@ -863,40 +855,27 @@ def main():
                         help="梯度裁剪阈值（0=不裁剪，仍记录 grad_norm 供诊断爆炸/消失；>0 时裁剪到该范数；默认见 model/config.py）")
     parser.add_argument("--grad-accum", type=int, default=None,
                         help="梯度累积步数（>1 等效增大有效 batch；默认见 model/config.py=4，§2.2.14.16.4：让 M̄ B_eff 生效）")
-    # 对齐方法（§3.4）：infonce / byol / dino / dinov3（默认：DINO centering + Gram-anchoring）
-    parser.add_argument("--alignment-method", choices=["infonce", "byol", "dino", "dinov3"], default=None)
-    # 对齐归一化解耦（§2.2.8.2 路径 b / 定理 4）：对齐损失前 L2 归一化，使 align 只看方向不看幅度，
-    # 打破低位锁死（align_gauss 钉 0.9x）。默认 False=旧行为（不传）；传 1 开启。
-    parser.add_argument("--align-normalize", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     # 交叉掩码（§3.2 式 18）与 PAC（§3.4 式 21）
     parser.add_argument("--cross-mask", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     parser.add_argument("--pac", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="覆盖 PAC 开关（默认开启；传 0 关闭）")
     parser.add_argument("--anchor-modality", choices=["image", "text"], default=None)
-    parser.add_argument("--pac-readout-lr-scale", type=float, default=None,
-                        help="方案 B：读出头 attn_pool.query 独立 lr 倍数（1.0=不剥离，向后兼容；>1 加速 query 学习）")
     # 二阶反塌缩统一为谱势（math.md §2.2.10.7，2026-12-03 精简）：--var-weight/--cov-weight/
     # --align-cov-weight/--align-gauss-weight/--align-ema-weight/--align-ema-alpha/--token-rank-weight
-    # 均为谱势可等价替代项，已移除；由 --spectral-weight（align）+ --token-spectral-weight（token）承担。
+    # 均为谱势可等价替代项，已移除；当前由 --token-spectral-weight 承担 token 空间谱势。
     # 注：--align-var-weight 更早已并入 --escape-loss-weight（τ=1.0 逐字等价；escape 保留作 onset 放大器）。
-    # 本次防塌缩实装（§2.2.4/§3.4）：冻结锚点 / block mask / 高斯分布正则 / DINOv3 Gram-anchoring
     parser.add_argument("--anchor-frozen", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
-                        help="冻结初始化锚点 f₀（cls_readout + Gram teacher 共用；默认开启，传 0 关闭）")
+                        help="冻结初始化锚点 f₀（逐 token Gram teacher；默认开启，传 0 关闭）")
     parser.add_argument("--block-mask", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="图像 block masking（I-JEPA 多块连续掩码；默认开启，传 0 退回逐位置 Bernoulli）")
     parser.add_argument("--block-mask-num", type=int, default=None)          # I-JEPA 式多块掩码的块数
     parser.add_argument("--spectral-reg", type=str, default=None)            # 谱势反塌缩（math.md §2.2.10）：none|gauss|bures|logdet|logsq（默认 gauss；logsq eps=1e-4 为候选实验）
-    parser.add_argument("--spectral-weight", type=float, default=None)       # 谱势损失权重（align 投影空间，默认 0.3；经 M̄ C 特征值，唯一二阶反塌缩项）
-    parser.add_argument("--token-spectral-weight", type=float, default=None) # 谱势→backbone token Z（§2.2.10.6/§2.2.10.7）；默认 0.3 开启，替代 token var/cov
+    parser.add_argument("--token-spectral-weight", type=float, default=None) # 谱势→有效 token Z；默认 0.3 开启
     parser.add_argument("--token-trace-weight", type=float, default=None) # 平均谱能量 >1 的 hinge²；0=关闭
     parser.add_argument("--token-within-weight", type=float, default=None) # 序列内 rank-adaptive 谱势；0=关闭
-    parser.add_argument("--token-between-weight", type=float, default=None,
-                        help="token 序列均值 between 项权重（默认 0；独立实验，不替代 within/total）")
     parser.add_argument("--spectral-smallbatch-mode", choices=["full", "rank_adaptive"],
                         default=None, help="full=完整 C/n-I；rank_adaptive=只约束 r=min(n-1,d) 个可估计方向")
-    parser.add_argument("--uniformity-weight", type=float, default=None)    # Wang-Isola 均匀性损失（§2.2.9 无参数超球面排斥，防 CLS 投影塌缩）
-    parser.add_argument("--uniformity-temp", type=float, default=None)      # 均匀性温度 t（越大越强调远距离排斥）
-    parser.add_argument("--gram-anchor-weight", type=float, default=None)    # DINOv3 Gram-anchoring 权重
+    parser.add_argument("--gram-anchor-weight", type=float, default=None)    # 冻结锚点的逐 token Gram 权重
     parser.add_argument("--gram-max-tokens", type=int, default=None)         # Gram 采样上限（0=不采样；默认 4096 覆盖最大 N）
     # PSCO 状态依赖收缩算子（§3.7.3）
     parser.add_argument("--psi", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
@@ -911,13 +890,7 @@ def main():
     parser.add_argument("--psi-consist-weight", type=float, default=None)
     parser.add_argument("--psi-h-var-weight", type=float, default=None)   # 防线 4：h 方差下界（防 h 塌缩为常数）
     parser.add_argument("--psi-h-cov-weight", type=float, default=None)   # 防线 4：h 协方差去相关（防 h 低秩）
-    parser.add_argument("--psi-pooled-var-weight", type=float, default=None)  # 命题 D 修复 1：归一化前 pooled 方差（逃逸前移）
-    parser.add_argument("--psi-pooled-cov-weight", type=float, default=None)  # 命题 D 修复 1：归一化前 pooled 协方差
-    # 命题 D 修复 2 token-rank（IPR）已移除（§2.2.10.7 精简）：零集被 token_spectral 蕴含，由谱势统一承担
-    parser.add_argument("--readout-unif-weight", type=float, default=None)     # §2.2.8 修复：归一化 readout 均匀性（命中 readout_cos_img，默认 0 关闭）
-    parser.add_argument("--readout-unif-ac-buffer", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
-                        help="readout_unif 跨 grad_accum microbatch 拼接（默认开启；传 0 退回 per-microbatch 单因子对照）")
-    parser.add_argument("--pair-readout-align-weight", type=float, default=None)  # 命题 C：readout 空间配对跨模态对齐（治 cross_cos_sim→0，默认 0 关闭）
+    # token IPR 仅保留只读健康诊断，不参与损失。
     parser.add_argument("--psi-nontriv-weight", type=float, default=None) # 防线 5：轨迹非平凡性惩罚
     parser.add_argument("--psi-nontriv-eps", type=float, default=None)    # 防线 5：首步位移下界阈值
     parser.add_argument("--flow", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
@@ -1086,20 +1059,14 @@ def main():
         image_frontend=args.image_frontend,
         siglip2_model=args.siglip2_model,
         freeze_vision=args.freeze_vision,
-        alignment_method=args.alignment_method,
-        align_normalize=args.align_normalize,
         anchor_frozen=args.anchor_frozen,
         block_mask=args.block_mask,
         block_mask_num=args.block_mask_num,
         spectral_reg=args.spectral_reg,
-        spectral_weight=args.spectral_weight,
         token_spectral_weight=args.token_spectral_weight,
         token_trace_weight=args.token_trace_weight,
         token_within_weight=args.token_within_weight,
-        token_between_weight=args.token_between_weight,
         spectral_smallbatch_mode=args.spectral_smallbatch_mode,
-        uniformity_weight=args.uniformity_weight,
-        uniformity_temp=args.uniformity_temp,
         gram_anchor_weight=args.gram_anchor_weight,
         gram_max_tokens=args.gram_max_tokens,
         cross_mask=args.cross_mask,
@@ -1169,11 +1136,7 @@ def main():
         # 旧 ckpt 的未知字段过滤与 align_var_weight → escape_loss_weight 迁移
         # 统一由 config_from_checkpoint 完成，推理/诊断共用同一入口。
         cfg = config_from_checkpoint(resume_blob["cfg"])
-        # 命题 D 修复：纯损失标量不影响权重形状，resume 时显式重覆盖（旧 ckpt 的 cfg 里这些字段=0）。
-        # —— 对照实验 allowlist：以下均为纯损失标量 / 布尔开关，不影响权重形状，resume 时允许 CLI 覆盖 ——
-        # align_normalize（L2 归一化解耦，math.md §2.2.8.2 路径 b）：旧 ckpt 里为 True，对照需可关
-        if args.align_normalize is not None:
-            cfg.align_normalize = bool(args.align_normalize)
+        # 纯损失标量 / 布尔开关不影响权重形状，resume 时允许 CLI 覆盖对照。
         # 反塌缩逃逸损失（math.md §2.2.8.3）：旧 ckpt 里 weight=0，对照需可开
         if args.escape_loss_weight is not None:
             cfg.escape_loss_weight = args.escape_loss_weight
@@ -1182,12 +1145,8 @@ def main():
         # 谱势反塌缩（math.md §2.2.10）：纯损失标量 + 字符串开关，不影响权重形状，resume 对照需可开
         if args.spectral_reg is not None:
             cfg.spectral_reg = args.spectral_reg
-        if args.spectral_weight is not None:
-            cfg.spectral_weight = args.spectral_weight
         if args.token_spectral_weight is not None:
             cfg.token_spectral_weight = args.token_spectral_weight
-        if args.token_between_weight is not None:
-            cfg.token_between_weight = args.token_between_weight
         if args.spectral_smallbatch_mode is not None:
             cfg.spectral_smallbatch_mode = args.spectral_smallbatch_mode
         # 方向 A 边际高阶矩反塌缩（math.md §2.2.14.8）：纯损失标量，不影响权重形状，resume 对照需可开
@@ -1234,7 +1193,7 @@ def main():
           f"depth={cfg.depth} heads={cfg.heads} backbone={cfg.backbone} "
           f"frontend={cfg.image_frontend} image={cfg.image_size} patch={cfg.patch_size} "
           f"latent_len={cfg.text_len} "
-          f"align={cfg.alignment_method} cross_mask={cfg.cross_mask} pac={cfg.pac_enabled} "
+          f"cross_mask={cfg.cross_mask} pac={cfg.pac_enabled} "
           f"psi={cfg.psi_enabled}")
 
     # —— 词表（tokenizer）选择 ——
@@ -1478,7 +1437,7 @@ def main():
         else:
             i2t, t2i = evaluate(_unwrap(model), images, caption_ids, captions, tokenizer, device,
                                 args.eval_samples, pad_id=pad_id)
-        if writer is not None:
+        if writer is not None and i2t is not None and t2i is not None:
             writer.add_scalar("eval/i2t_top1", i2t, args.steps)
             writer.add_scalar("eval/t2i_top1", t2i, args.steps)
 

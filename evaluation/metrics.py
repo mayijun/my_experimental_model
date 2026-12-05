@@ -37,6 +37,9 @@ def evaluate(model, images, caption_ids, captions, tokenizer, device, num=16, pa
     txt = caption_ids[idx].to(device)
     if pad_id is None:
         pad_id = getattr(tokenizer, "pad_id", None)
+    if k < 2:
+        print(f"\n=== 跨模态 token 集合检索：SKIP（候选数 k={k}，至少需要 2 个候选）===")
+        return None, None
     img_z, valid_i, txt_z, valid_t = _encode_pair(model, img, txt, pad_id)
     sim = _retrieval_similarity(img_z, valid_i, txt_z, valid_t)
     labels = torch.arange(k, device=device)
@@ -78,8 +81,9 @@ def evaluate_real(model, gen, tokenizer, pad_id, device, num=16):
             break
         imgs.append(im)
         ids.append(tids)
-    if not imgs:
-        return 0.0, 0.0
+    if len(imgs) < 2:
+        print(f"\n=== 真实数据跨模态检索：SKIP（候选数 k={len(imgs)}，至少需要 2 个候选）===")
+        return None, None
     dtype = next(model.parameters()).dtype
     img = torch.stack(imgs).to(device=device, dtype=dtype)
     txt = torch.tensor(ids, dtype=torch.long).to(device)

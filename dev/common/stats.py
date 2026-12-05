@@ -4,7 +4,6 @@
 行为不变。纯 torch 依赖，不 import model/training，便于在任何 dev 脚本中引用。
 """
 import torch
-import torch.nn.functional as F
 
 
 def std0(x):
@@ -56,25 +55,3 @@ def rank1_r2(z):
     eff = (lambda p: (-(p * p.clamp_min(1e-12).log()).sum()).exp().item())(
         (s ** 2).clamp_min(0) / (s ** 2).sum().clamp_min(1e-12))
     return (1.0 - ss_res / ss_tot).item(), eff, s[:5].tolist()
-
-
-def attn_weights(pool, x, pad_mask=None):
-    """手动算 α = softmax(qᵀk/√d)，[B, L]，避开 SDPA 不暴露权重。"""
-    q = pool.query  # [d]
-    scale = pool.scale
-    scores = (x @ q) * scale  # [B, L]
-    if pad_mask is not None:
-        scores = scores.masked_fill(~pad_mask, float("-inf"))
-    return F.softmax(scores, dim=-1)
-
-
-def fit_query(pool, z, steps, lr=0.2, pad_mask=None):
-    """冻结 token，拟合 query 最大化读出跨样本方差（命题 A4 上界可达）。"""
-    opt = torch.optim.Adam([pool.query], lr=lr)
-    for _ in range(steps):
-        opt.zero_grad()
-        p = pool(z, pad_mask=pad_mask) if pad_mask is not None else pool(z)
-        loss = -p.var(dim=0, unbiased=False).mean()
-        loss.backward()
-        opt.step()
-    return pool

@@ -90,7 +90,7 @@ class CheckpointTests(unittest.TestCase):
         restored.load_state_dict_for_restore(saved)
 
     def test_shared_trunk_ema_updates_once_after_compile(self):
-        cfg = tiny_cfg(share_trunk=True, alignment_method="infonce")
+        cfg = tiny_cfg(share_trunk=True)
         model = MultimodalJEPA(cfg, 11)
         compile_for_training(model, True, torch.device("cpu"))
         with torch.no_grad():

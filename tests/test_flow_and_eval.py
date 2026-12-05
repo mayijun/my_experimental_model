@@ -140,6 +140,23 @@ class EvaluationTests(unittest.TestCase):
         self.assertGreaterEqual(i2t, 0.0)
         self.assertGreaterEqual(t2i, 0.0)
 
+    def test_single_retrieval_candidate_does_not_report_fake_top1(self):
+        cfg = build_config("tiny", dim=16, hidden_dim=16, depth=1, heads=4,
+                           image_size=16, patch_size=8, flow_heads=2,
+                           psi_enabled=False, cross_mask=False, anchor_frozen=False)
+        model = MultimodalJEPA(cfg, 11)
+        images = torch.rand(1, 3, 16, 16)
+        ids = torch.tensor([[1, 2, 0, 0]])
+
+        class Tok:
+            pad_id = 0
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            i2t, t2i = evaluate(model, images, ids, ["a"], Tok(),
+                                torch.device("cpu"), num=1, pad_id=0)
+        self.assertIsNone(i2t)
+        self.assertIsNone(t2i)
+
 
 if __name__ == "__main__":
     unittest.main()

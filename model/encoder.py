@@ -519,19 +519,18 @@ class SigLIP2Frontend(nn.Module):
 
 
 class ImageEncoder(nn.Module):
-    """E^I：把图像 [B,C,H,W] 编译成 patch token 序列，全局读出为 token 均值池化（B″-2）。
+    """E^I：把图像 [B,C,H,W] 编译为逐 token 共同 Z 与全有效位 mask。
 
     掩码时把被掩 patch 替换为可学习 mask_token，供 JEPA 推理使用。
     主干在 hidden_dim（d_hidden）内混合，再经 head 投影到潜空间 d（§2.2.7 解耦）。
-    B″-2（math.md §2.2.8.1）：移除输入无关的 CLS，readout = L2 归一化的 token 均值池化，
-    与下游 [B,d] 契约兼容（§2.2.4(d) 锚点本就定义为池化 token，公式不变）。
+    当前训练主路径不做 CLS 或 pooled readout。
     """
 
     def __init__(self, image_size, patch_size, channels, dim, heads, depth,
                  mlp_ratio=4.0, hidden_dim=0, backbone="hybrid", attn_layers=2,
                  image_frontend="patch", siglip2_model="google/siglip2-base-patch16-224",
                  freeze_vision=True, grad_checkpoint=False, shared_encoder=None,
-                 readout_pool=None, ssm_selective=False, ssm_delta_min=0.001,
+                 ssm_selective=False, ssm_delta_min=0.001,
                  ssm_delta_max=1.0, ssm_spec_gamma=0.05, shared_vision=None,
                  frontend_depth=None, core_depth=0, core_attn_layers=1):
         super().__init__()
@@ -582,9 +581,7 @@ class ImageEncoder(nn.Module):
             tokens = self.patch_embed(x).flatten(2).transpose(1, 2)  # [B,N,d_hidden]
             if mask is not None:  # mask: [B,N] bool，True 处替换为 mask_token。
                 tokens = torch.where(mask.unsqueeze(-1), self.mask_token, tokens)
-        # B″-2：无 CLS，主干输入即纯 token + 位置编码；readout = L2 归一化的池化读出。
-        # 命题 A（§2.2.8.1.2）：默认 mean-pool；readout_pool="attn" 时换可学习 query 注意力池化，
-        # 恢复被 1/L 稀释的读出方差（softmax 光滑保 Z 连续，[B,d] 契约不变）。
+        # 无 CLS / pooled readout：保留完整 patch token 序列供关系核心与后续任务读取。
         h = self.frontend(tokens + self.pos_embed)
         z = self.core(self.head(h))
         valid = torch.ones(z.shape[:2], dtype=torch.bool, device=z.device)
@@ -592,18 +589,17 @@ class ImageEncoder(nn.Module):
 
 
 class TextEncoder(nn.Module):
-    """E^T：把 token id 序列 [B,L] 编译成 token 序列，全局读出为 pad 感知的均值池化（B″-2）。
+    """E^T：把 token id 序列 [B,L] 编译为逐 token 共同 Z 与有效位 mask。
 
     掩码由「把部分 token 替换为 mask_id」实现，与 BERT 一致。
-    主干在 hidden_dim 内混合，再投影到潜空间 d。
-    B″-2（math.md §2.2.8.1）：移除输入无关的 CLS，readout = L2 归一化的均值池化；
-    pad_id 给定时排除 pad token（pad 感知池化），未给时退化为全序列均值。
+    主干在 hidden_dim 内混合，再投影到潜空间 d；pad 只通过 valid mask 隔离，
+    不在编码器末端做 pooled readout。
     """
 
     def __init__(self, vocab_size, max_len, dim, heads, depth,
                  mlp_ratio=4.0, hidden_dim=0, backbone="hybrid", attn_layers=2,
                  embed_factor=0, grad_checkpoint=False, shared_encoder=None,
-                 readout_pool=None, ssm_selective=False, ssm_delta_min=0.001,
+                 ssm_selective=False, ssm_delta_min=0.001,
                  ssm_delta_max=1.0, ssm_spec_gamma=0.05,
                  frontend_depth=None, core_depth=0, core_attn_layers=1):
         super().__init__()

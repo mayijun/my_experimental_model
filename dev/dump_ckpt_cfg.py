@@ -11,19 +11,11 @@ import sys
 import torch
 
 KEYS = [
-    "readout_pool", "align_normalize", "align_warmup_steps",
-    "align_var_weight",  # 旧 ckpt 字段（已删除，新 ckpt 无；保留以便对照旧 run）
-    "escape_loss_weight", "escape_loss_tau",  # 取代 align_var 的方差 hinge（τ=1.0 等价）
-    "align_gauss_weight", "align_cov_weight",
-    "spectral_reg", "spectral_weight",  # 谱势反塌缩（默认 gauss/0.3）
-    "higher_order_weight",  # 边际高阶矩反塌缩（默认 0.1）
-    "align_ema_weight", "align_ema_alpha",
-    "uniformity_weight", "uniformity_temp",
-    "readout_unif_weight", "pair_readout_align_weight",
-    "psi_pooled_var_weight", "psi_pooled_cov_weight", "token_rank_weight",
+    "escape_loss_weight", "escape_loss_tau",
+    "spectral_reg", "token_spectral_weight",
+    "higher_order_weight",
     "psi_h_var_weight", "psi_h_cov_weight", "psi_h_ac_buffer",
     "grad_accum", "batch_size", "optim", "seed",
-    "patch_embed_bias",  # may not exist
 ]
 
 
