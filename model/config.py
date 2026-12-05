@@ -49,6 +49,9 @@ class MJEPAConfig:
     # 当前作用于文本→图像 CE；cross_mask=True 时也作用于双向 cross_pred。
     # 这不是源依赖性或对齐收敛保证；额外目标编码前向，默认关闭作对照。
     cross_text_all_mask_query: bool = False
+    # True=跨模态文本 CE 监督全部有效位置，而非仅随机替换位置。
+    # 必须与 cross_text_all_mask_query=True 同时使用，否则未替换标签会经 query 回灌。
+    cross_text_dense_ce: bool = False
     # 配对集合 HSIC：在当前 optimizer window 的 paired masked-mean 上估计
     # 跨模态统计依赖；总损失为 -w*HSIC（最大化依赖）。G<min_pairs 或任一侧
     # 无变异时为 0；不是单独反塌缩或语义证明。
@@ -303,12 +306,20 @@ PRESETS = {
 }
 
 
+def validate_cross_modal_config(cfg):
+    """阻止 dense CE 与可见文本 query 组合造成直接标签回灌。"""
+    if (getattr(cfg, "cross_text_dense_ce", False)
+            and not getattr(cfg, "cross_text_all_mask_query", False)):
+        raise ValueError("cross_text_dense_ce=True 要求 cross_text_all_mask_query=True")
+    return cfg
+
+
 def build_config(preset="1b", **overrides):
     cfg = MJEPAConfig(**PRESETS.get(preset, {}))
     for key, value in overrides.items():
         if value is not None and hasattr(cfg, key):
             setattr(cfg, key, value)
-    return cfg
+    return validate_cross_modal_config(cfg)
 
 
 def config_from_checkpoint(raw_cfg):
@@ -324,7 +335,8 @@ def config_from_checkpoint(raw_cfg):
         old_var = values.get("align_var_weight")
         if old_var not in (None, 0.0, 0):
             values["escape_loss_weight"] = old_var
-    return MJEPAConfig(**{k: v for k, v in values.items() if k in known})
+    return validate_cross_modal_config(
+        MJEPAConfig(**{k: v for k, v in values.items() if k in known}))
 
 
 @dataclass(frozen=True)

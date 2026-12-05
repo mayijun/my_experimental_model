@@ -51,7 +51,7 @@
 | `MbarSpaceUnification.lean` | §2.2.14.17–.18（DEV 候选）：gauss 谱 = 对角 gauss + 总体口径非对角 cov 的逐点恒等式；var/escape 不可与 gauss 逐项等价替代；M̄ 历史均值组间项的聚合路径反例；全局 token Gram = 位置内 Gram + 位置均值项；`B=1` 位置内 Gram 恒零；变 `n_l`/空块的逐位置 Chan、token 加权与位置等权合并；总 `W` 不足以恢复位置等权的反例；DDP 多 rank 组间项；`q` 与保序枚举、左右 pad canonical 收集及 packing 身份边界。不证明训练动力学、编码器 pad 不变性、真实 pad/DDP 代码或层级收益 |
 | `SingleSampleAnchors.lean` | §2.2.14.24（DEV / 否定边界）：singleton 居中向量与协方差恒零；输入目标平方误差的一维导数、有限维朝目标路径的严格下降方向；编码器链式法则非零条件与常数编码器零参数梯度反例；纯距离/时间 hinge 在重合点零导数；时间差分目标在 Δ=0、外部目标差分非零时的偏导，以及相同输入/相同参数导数下共享编码器总梯度抵消；理想 delta score 的 stop-gradient 干净锚/加噪锚公式、非零共同均值下的缩放零点，以及 \(e=\pm1\) 有限对称噪声“单次非零、平均抵消”反例。**不证明**真实读出/编码器 Jacobian 非零、学习式 score 收敛、高斯测度期望、PyTorch 梯度、训练稳定性或语义收益；noisy score 不作为原点确定逃逸主通道 |
 | `GroupedDispersion.lean` | §2.2.14.25（DEV / 部分已证）：变长序列的 `C=W+B` 双线性分解；不相交完整序列的 `W/B/C` Chan 合并；自由度求和与无偏口径加权恒等式；`W/B` 对线性 token 路径的一阶方向导数、固定矩阵组合损失链式法则、组内—组均值方向交叉和为零及常数点零导数；单序列 Gram 秩 ≤n−1 与非零 `qI` 的 `d≤n−1` 必要条件；两个 `C/N=1` 而 `W=0` / `B=0` 的有限 witness。**未覆盖**跨序列总矩阵秩求和、between 的 `G−1` 秩界、概率期望与相关 token 公式、完整参数梯度、更新响应控制器、训练收敛或收益 |
-| `PositionPooledSpectral.lean` | [DEV §2.2.14.18 P8–P11](../math/dev.md#sec-2.2.14.18)：\(N=Q+\nu\)、\(\nu=0\iff n_q\le1\)、逐位置及聚合 Gram 的 \(\operatorname{rank}W\le\min(d,\nu)\)、单观测/空位置 Gram 为零；Chan 合并直接复用 `MbarSpaceUnification` 的 V1/V2。未证明 pooled 期望无偏、逐位置各向同性、矩阵秩到特征值支撑的完整转换、P11 全部导数、参数梯度非零或训练收益 |
+| `PositionPooledSpectral.lean` | [DEV §2.2.14.18 P8–P11](../math/dev.md#sec-2.2.14.18)：\(N=Q+\nu\)、\(\nu=0\iff n_q\le1\)、逐位置及聚合 Gram 的 \(\operatorname{rank}W\le\sum_q\min(d,n_q-1)\le\min(d,\nu)\)、单观测/空位置 Gram 为零；P10 仅是 V1/V2 的待连接实例。未证明 pooled 期望无偏、逐位置各向同性、矩阵秩到特征值支撑的完整转换、P10 新接口连接、P11 全部导数、参数梯度非零或训练收益 |
 
 ### `LeanMath/AntiCollapse/Spectral/` — 谱势族推广（§2.2.10 / §2.2.11）
 

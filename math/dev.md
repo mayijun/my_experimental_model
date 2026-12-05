@@ -1715,7 +1715,7 @@ W=W_A^{\mathrm{detach}}+W_B+
 
 **实现边界与替代比较。** 若只使用 pooled \(W/\nu\)，状态只需逐位置 \(n_q,\mu_q\) 与一个聚合 \(W\)，为 \(O(Ld+d^2)\)；不需要 V4 的逐位置 \(W_q\)（\(O(Ld^2)\)），也不需要 \(L\) 次特征分解。当前块仍需一次 mask 聚合和 \(O(BLd^2)\) 的 fp32 Gram，跨块组间项为 \(O(Ld^2)\)，GPU 路径是 scatter/index-add、matmul 与一次 \(d\times d\) Frobenius 运算。它比逐位置等权谱便宜，也比直接保存 token 队列更适合持续训练；代价是丢弃位置均值方向、混合不同位置协方差，并对文本长度分布敏感。这里不做 DDP 全局合并：各 rank 的配对/内容位置集合可能不同，直接求平均 \(W\) 不等于全局并集，故实验项应按 rank-local 统计且不乘 `ddp_world_size()`；若未来做 V6 全局归并，必须同时归并 \(n_q,\mu_q,W_q\) 并重新核对当前 rank 可微、其他 rank detach 的梯度口径。window 每 optimizer step 重置，不入 EMA/calib/checkpoint，因此没有跨 step 恢复义务；eval 不读历史。三档均不增加可训练参数，额外显存主要是一份 \(d^2\) 矩阵、\(Ld\) 均值和当前块 autograd 临时量；0.3B/1B/7B 需分别按真实 \(L,d\) 实测，不能把 tiny 的开销外推。
 
-**Lean 门禁与实现状态（2026-12-05）。** `PositionPooledSpectral.lean` 已通过单文件与全量构建，证明 `totalObservations_eq_active_add_residualDF`、`totalObservations_sub_active_eq_residualDF`、`residualDF_eq_zero_iff`、`pooledGram_rank_le_min_dim_residualDF` 与 `pooledGram_eq_zero_of_each_le_one`；P10 直接复用 `MbarSpaceUnification.vnl_total_joint_eq_mergedW`。矩阵秩到特征值支撑的转换与 P11 的完整矩阵导数尚未单独形式化，因此不把 `rankAdaptiveSpectralLoss` 的全部零集结论直接声称为本矩阵已证。Python 侧已接入默认 0 的 `token_pos_spectral_weight`，使用当前 rank-local step window、历史 detach、当前块梯度，不乘 DDP world size、不入 EMA/calib/checkpoint；`B=1,g=1`/空窗口精确零，`B=1,g=4`、部分 pad、贡献对账与重置已有 CPU 回归。短程实验必须同时报告 \(\nu,Q,r\)、位置内 PR/d/top-1、全局与序列间谱、主任务与跨模态配对探针；若只压低位置内谱损失而换图/配对证据不改善，或损害主任务，则停止该方向。P9 不是跨模态对齐目标，也不证明样本级语义对应。
+**Lean 门禁与实现状态（2026-12-05）。** `PositionPooledSpectral.lean` 已通过单文件与全量构建，证明 `totalObservations_eq_active_add_residualDF`、`totalObservations_sub_active_eq_residualDF`、`residualDF_eq_zero_iff`、`pooledGram_rank_le_min_dim_residualDF` 与 `pooledGram_eq_zero_of_each_le_one`；P10 的逐位置/总 Chan 合并在代数上是 `MbarSpaceUnification.vnl_total_joint_eq_mergedW` 的实例，但尚未把新 `pooledGram` 定义与该定理的矩阵接口逐项连接，因此不声称新文件已重新证明 P10。矩阵秩到特征值支撑的转换与 P11 的完整矩阵导数尚未单独形式化，因此不把 `rankAdaptiveSpectralLoss` 的全部零集结论直接声称为本矩阵已证。Python 侧已接入默认 0 的 `token_pos_spectral_weight`，使用当前 rank-local step window、历史 detach、当前块梯度，不乘 DDP world size、不入 EMA/calib/checkpoint；`B=1,g=1`/空窗口精确零，`B=1,g=4`、部分 pad、贡献对账与重置已有 CPU 回归。短程实验必须同时报告 \(\nu,Q,r\)、位置内 PR/d/top-1、全局与序列间谱、主任务与跨模态配对探针；若只压低位置内谱损失而换图/配对证据不改善，或损害主任务，则停止该方向。P9 不是跨模态对齐目标，也不证明样本级语义对应。
 
 数值上还需注意：当 \(\nu<d\) 时，P9 的目标是 \(r\) 个单位方向而不是 \(d\) 个，故初始化高能量与很小的 \(r\) 会产生较大的 \(L\)；这不是除零或索引重复。实验权重必须结合该尺度与实际梯度裁剪选择，不能把原始 loss 与全局 gauss 的 \(O(1)\) 数值直接比较。
 
@@ -2713,6 +2713,30 @@ t_j\notin\operatorname{Dep}(q_j),\qquad j\in Y,
 **全 mask 的有限结论与非结论。** 令 \(Y=\mathcal L\) 为全部有效位置，`applyMask` 与确定性编码器满足 `applyMask_all_true_eq_const`、`allMask_encoder_independent_of_raw_labels`（`SharedZAlgebra.lean`）：任意原始文本在全位置 mask 后给出相同输入，故 query 不回灌原始标签。此结论**不**蕴含 \(\partial\mathcal L/\partial Z_I\ne0\)、源注意力权重非零、不同图像产生不同 reader 输出、跨模态配对可辨识或 CE 下降；这些需要单独的梯度、扰动与实验证据。特别地，当 attention/`out`/MLP/编码器 Jacobian 或相关参数路径近零时，即使源 \(Z_I\) 不同，条件输出仍可能几乎不变。全 mask 也不会把短文本的语言先验或解码器先验自动变成图像证据。小 batch 方面，该分支不引入跨样本统计，\(B=1,g=1\) 仍可前向/反向；其代价是一次额外文本编码与激活，不能宣称 GPU 开销可忽略。
 
 一个更强的运行时不变量是：若两个 batch 只改变标签 \(t_j\)，而 mask 后的模型输入、图像和其他上下文完全相同，则条件分支在 \(j\) 处的 logits 不变。随机损坏方案只应在原 token 确实被替换的位置计算这种条件 CE；未替换位置不能冒充无泄漏目标。当前实现已按 `valid_t & (txt != txt_masked)` 选择条件 CE 位置，并有文本稀疏 CE、reader source pad/空集合回归，以及固定 mask 下被替换标签扰动不改变跨模态解码器输入 \(Z\) 的 CPU 测试。另有临时 checkpoint 的 16 对源扰动：换图与仅移除 source attention 对 fp32 条件 CE 的平均影响约为 \(-3.6\times10^{-4}\) 与 \(-1.2\times10^{-3}\) nats/token，reader 输出差异很小；这只是该短训点的负面经验证据，不是普遍定理。后续全 mask 对照结果见上段与实验报告，仍不足以证明样本级对齐。标签扰动测试不覆盖所有可能的干净答案旁路，不能把损失掩码审查称为完整无泄漏证明。该性质主要通过计算图审计与扰动测试验证，不需要把完整 PyTorch 图形式化为 Lean 定理。
+
+**2B. 候选：全 mask query 上的 dense 条件 CE（2026-12-05，默认关闭，尚未实验）。** 既有条件 CE 的目标集合是随机损坏中实际被替换的位置 \(Y_{\rm rep}=\{j\in V:t_j\ne\tilde t_j\}\)。在通常 mask ratio 下，这只是有效文本位置的一部分；短文本每个 microbatch 可能只有 1–4 个目标。新增候选把目标集合改为全部有效位置 \(Y_{\rm all}=V\)，但**必须同时**启用 `cross_text_all_mask_query`，即 query 编码器只接收统一 mask token、pad 与位置协议；否则未替换位置的原始标签会经 query 回灌，直接成为答案捷径。图像源 \(Z_I\)、reader、目标 token ids 与 decoder 权重不变，CE 仍只在非 pad 位置计算。
+
+对每个有效位置的逐 token 交叉熵 \(\ell_j\ge0\)，定义
+
+\[
+N=|V|,\qquad
+\mathcal L_{\rm rep}=\frac1{|Y_{\rm rep}|}\sum_{j\in Y_{\rm rep}}\ell_j
+\quad(Y_{\rm rep}\ne\varnothing),\qquad
+\mathcal L_{\rm dense}=\frac1N\sum_{j\in V}\ell_j
+\quad(N>0). \tag{D1}
+\]
+
+空集合时二者均为连接解码器/query 的精确零；实现沿用 `text_reconstruction_loss` 的 `target_valid & loss_valid`，所以 \(Y_{\rm rep}\subseteq V\)，dense 目标只是把额外位置加入分子，并不改变 logits 或注意力。若各 \(\ell_j\) 有界为 \(B_\ell\)，则
+
+\[
+0\le\sum_{j\in Y_{\rm rep}}\ell_j\le\sum_{j\in V}\ell_j\le NB_\ell,
+\]
+
+但两个**均值**之间没有固定的大小或单调性：未替换位置可能更容易或更难，且分母不同。不能把 `cross_txt` 从稀疏均值切到 dense 均值后的数值下降解释为同一指标改善，也不能声称监督 token 数增加 \(1/\rho\) 就等价于梯度范数增加同样倍数；梯度还取决于各位置雅可比、相关性、PAC 缩放、梯度累积等权平均与裁剪。
+
+**小 batch 与成本。** 该目标不引入跨样本统计，\(B=1,g=1\) 仍有定义；没有配对数、负样本或秩估计要求。梯度累积仍对各 microbatch 的平均 CE 等权平均，而不是按有效 token 数合并；长短文本的 microbatch 权重不同。dense 只增加 LM head/CE 的位置数，不增加图像/文本编码次数；全 mask query 本身已有一次额外文本编码。对 \(L_T\) 个文本位置和词表 \(V_{\rm vocab}\)，logits/CE 成本约为 \(O(L_TdV_{\rm vocab})\)，与文本自重建同一量级；在 0.3B 的大词表下这不是可忽略项，需记录 step time 和显存。它不改变 \(Z\) 的连续性，也不引入离散潜变量瓶颈。
+
+**证明边界。** `SharedZAlgebra.applyMask_all_true_eq_const` 与 `allMask_encoder_independent_of_raw_labels` 已覆盖全 mask 输入与原始标签无关；`MaskedJepaLoss` 的 active/count/empty 代数可直接实例化到 \(V,Y\)。新增 Lean 只验证 \(Y_{\rm rep}\subseteq V\)、dense 在全部有效位置上求和、非负逐项损失的部分和不超过总和以及空集合零分支。**不证明** dense CE 必然降低、图像源梯度非零、注意力不再均匀、样本配对可辨识、检索改善或训练收敛。它与既有稀疏 CE 是不同目标；实验应同时记录 dense/sparse 两种固定探针 CE、有效目标数、源扰动与注意力，不能只比较训练日志中的 `cross_txt`。
 
 **3. 条件 Flow 的目标与条件映射。** 沿用直线概率路径：
 

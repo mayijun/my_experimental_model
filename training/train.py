@@ -859,6 +859,8 @@ def main():
     parser.add_argument("--cross-mask", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     parser.add_argument("--cross-text-all-mask-query", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="文本→图像跨模态 CE 使用全 mask 文本 query（默认关闭）")
+    parser.add_argument("--cross-text-dense-ce", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="跨模态文本 CE 监督全部有效位置；必须同时开启全 mask query（默认关闭）")
     parser.add_argument("--pac", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="覆盖 PAC 开关（默认开启；传 0 关闭）")
     parser.add_argument("--anchor-modality", choices=["image", "text"], default=None)
@@ -1083,6 +1085,7 @@ def main():
         gram_max_tokens=args.gram_max_tokens,
         cross_mask=args.cross_mask,
         cross_text_all_mask_query=args.cross_text_all_mask_query,
+        cross_text_dense_ce=args.cross_text_dense_ce,
         pac_enabled=args.pac,
         anchor_modality=args.anchor_modality,
         psi_enabled=args.psi,

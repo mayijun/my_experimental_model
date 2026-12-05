@@ -157,18 +157,25 @@ theorem pooledGram_rank_le_sum {L d : ℕ} (n : Fin L → ℕ)
     exact h
   exact_mod_cast h'
 
-/-- 保守但便于实现的秩上界：`rank W ≤ Σ_q min d (n_q-1) ≤ ν`。
-注意 `Σ_q min d (n_q-1)` 可能小于 `ν`，所以这里不是最紧的逐位置截断。 -/
+/-- 逐位置截断之和：`rank W ≤ Σ_q min d (n_q-1)`。 -/
+theorem pooledGram_rank_le_sum_min {L d : ℕ} (n : Fin L → ℕ)
+    (z : (q : Fin L) → Fin (n q) → Fin d → ℝ) :
+    Matrix.rank (pooledGram n z) ≤ ∑ q : Fin L, min d (n q - 1) := by
+  apply (pooledGram_rank_le_sum n z).trans
+  apply Finset.sum_le_sum
+  intro q _
+  exact positionGram_rank_le_residual (z q)
+
+/-- 保守但便于实现的秩上界：`rank W ≤ Σ_q min d (n_q-1) ≤ ν`。 -/
 theorem pooledGram_rank_le_residualDF {L d : ℕ} (n : Fin L → ℕ)
     (z : (q : Fin L) → Fin (n q) → Fin d → ℝ) :
     Matrix.rank (pooledGram n z) ≤ residualDF n := by
-  apply (pooledGram_rank_le_sum n z).trans
+  apply (pooledGram_rank_le_sum_min n z).trans
   calc
-    ∑ q : Fin L, Matrix.rank (positionGram (z q))
-        ≤ ∑ q : Fin L, (n q - 1) := by
+    ∑ q : Fin L, min d (n q - 1) ≤ ∑ q : Fin L, (n q - 1) := by
       apply Finset.sum_le_sum
       intro q _
-      exact (positionGram_rank_le_residual (z q)).trans (min_le_right _ _)
+      exact min_le_right _ _
     _ = residualDF n := rfl
 
 /-- `rank W ≤ min d ν`，正是 P9 的 `r`。 -/

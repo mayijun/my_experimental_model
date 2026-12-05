@@ -866,6 +866,113 @@ class CrossModalLeakageTests(unittest.TestCase):
         self.assertGreater(sum(g.abs().sum().item() for g in reader_grad), 0.0)
 
 
+class DenseCrossModalCETests(unittest.TestCase):
+    def _cfg(self, **overrides):
+        values = dict(
+            dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            cross_text_all_mask_query=True, cross_text_dense_ce=True,
+        )
+        values.update(overrides)
+        return build_config("tiny", **values)
+
+    def test_dense_requires_all_mask_query(self):
+        with self.assertRaises(ValueError):
+            self._cfg(cross_text_all_mask_query=False)
+        cfg = self._cfg()
+        model = MultimodalJEPA(cfg, 32)
+        model.cfg.cross_text_all_mask_query = False
+        with self.assertRaises(ValueError):
+            model(torch.randn(1, 3, 8, 8), torch.tensor([[1, 2, 3, 4]]),
+                  pad_id=0, mask_id=10, diagnostics=False)
+
+    def test_dense_loss_targets_all_valid_positions_and_query_has_no_labels(self):
+        cfg = self._cfg()
+        model = MultimodalJEPA(cfg, 32)
+        model.eval()
+        img = torch.randn(1, 3, 8, 8)
+        ids = torch.tensor([[1, 2, 0, 0]])
+        changed = ids.clone()
+        changed[0, 0] = 5  # 未被随机 mask 替换的位置也进入 dense CE。
+        from training import losses as losses_mod
+        real_text_loss = losses_mod.text_reconstruction_loss
+        captured = []
+
+        def capture(decoder, z, target_ids, pad_id, **kwargs):
+            result = real_text_loss(decoder, z, target_ids, pad_id, **kwargs)
+            if kwargs.get("source_is_text") is False:
+                captured.append({
+                    "z": z.detach().clone(),
+                    "loss_valid": kwargs.get("loss_valid").detach().clone(),
+                    "targets": target_ids.detach().clone(),
+                })
+            return result
+
+        masked = torch.tensor([[1, 10, 0, 0]])
+        with mock.patch.object(losses_mod, "mask_text", return_value=masked), \
+                mock.patch.object(losses_mod, "text_reconstruction_loss", side_effect=capture):
+            with torch.no_grad():
+                losses_mod.forward_losses(
+                    model, img, ids, pad_id=0, mask_id=10,
+                    step=1, total_steps=10, diagnostics=False)
+                losses_mod.forward_losses(
+                    model, img, changed, pad_id=0, mask_id=10,
+                    step=1, total_steps=10, diagnostics=False)
+        self.assertEqual(len(captured), 2)
+        for item, expected_ids in zip(captured, (ids, changed)):
+            self.assertEqual(item["loss_valid"].tolist(), [[True, True, False, False]])
+            self.assertEqual(item["targets"].tolist(), expected_ids.tolist())
+        # target ids 只用于 CE；改变位置 0 的标签不能改变跨模态解码器输入 Z。
+        torch.testing.assert_close(captured[0]["z"], captured[1]["z"])
+
+    def test_empty_text_has_zero_cross_ce_and_no_nan(self):
+        cfg = self._cfg()
+        model = MultimodalJEPA(cfg, 32)
+        model.eval()
+        img = torch.randn(1, 3, 8, 8)
+        ids = torch.zeros(1, 4, dtype=torch.long)
+        with torch.no_grad():
+            loss, parts, _ = model(
+                img, ids, pad_id=0, mask_id=10,
+                step=1, total_steps=10, diagnostics=False)
+        self.assertTrue(torch.isfinite(loss))
+        self.assertEqual(float(parts["cross_txt"]), 0.0)
+
+
+class DenseCEWindowTrainTests(unittest.TestCase):
+    def test_B1_g4_update_finite_and_dense_target_count(self):
+        from training.train import train
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            cross_text_all_mask_query=True, cross_text_dense_ce=True,
+        )
+        model = MultimodalJEPA(cfg, 32)
+        samples = iter([
+            (torch.randn(1, 3, 8, 8), torch.tensor([[1, 2, 3, 4]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[2, 3, 4, 5]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[3, 4, 5, 6]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[4, 5, 6, 7]])),
+        ])
+        writer = RecordingWriter()
+        train(model, lambda: next(samples), pad_id=0, mask_id=10,
+              device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+              writer=writer, max_grad_norm=1.0, grad_accum=4,
+              diag_every=1, schedule_steps=1)
+        self.assertEqual(writer.scalars[("train/cross_txt_dense_ce", 1)], 1.0)
+        self.assertEqual(writer.scalars[("train/cross_txt_ce_tokens", 1)], 4.0)
+        self.assertLess(abs(writer.scalars[("train/loss_recon_residual", 1)]), 2e-5)
+        self.assertTrue(torch.isfinite(torch.tensor(writer.scalars[("train/loss", 1)])))
+
+
 class PairedHSICTests(unittest.TestCase):
     def test_G1_and_constant_sides_are_zero(self):
         x = torch.randn(1, 4, requires_grad=True)

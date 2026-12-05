@@ -711,6 +711,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     step/total_steps 供交叉掩码递进 ρ_mask(t) 与 PAC 锚概率调度使用；None 时取中值。
     """
     cfg = model.cfg
+    if (getattr(cfg, "cross_text_dense_ce", False)
+            and not getattr(cfg, "cross_text_all_mask_query", False)):
+        raise ValueError("cross_text_dense_ce=True 要求 cross_text_all_mask_query=True")
     batch = img.size(0)
     device = img.device
     # 训练只需在日志/健康检查步计算昂贵的纯观测项；损失、M̄ 状态和课程门控
@@ -821,9 +824,11 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         txt_cross_ctx, _ = model.text_online(all_txt_mask, pad_id=pad_id)
     txt_cross_z = model.txt_from_img(
         txt_cross_ctx, img_tokens, q_valid=valid_t, source_valid=valid_i)
-    recon_txt_cross, _, _ = text_reconstruction_loss(
+    _dense_cross_ce = bool(getattr(cfg, "cross_text_dense_ce", False))
+    cross_ce_targets = valid_t if _dense_cross_ce else replaced_txt
+    recon_txt_cross, _, cross_ce_valid = text_reconstruction_loss(
         model.text_decoder, txt_cross_z, txt, pad_id,
-        source_is_text=False, loss_valid=replaced_txt,
+        source_is_text=False, loss_valid=cross_ce_targets,
     )
 
     _within_w = float(getattr(cfg, "token_within_weight", 0.0) or 0.0)
@@ -879,6 +884,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     escape_loss = torch.zeros((), device=device)
     align_higher = torch.zeros((), device=device)
     stats = {}
+    if full_diagnostics:
+        stats["cross_txt_ce_tokens"] = int(cross_ce_valid.sum().detach().cpu())
+        stats["cross_txt_dense_ce"] = int(_dense_cross_ce)
     _esc_w = float(getattr(cfg, "escape_loss_weight", 0.0) or 0.0)
     _higher_w = float(getattr(cfg, "higher_order_weight", 0.0) or 0.0)
     _spec_kind = str(getattr(cfg, "spectral_reg", "none") or "none")

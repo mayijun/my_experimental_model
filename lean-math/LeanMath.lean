@@ -69,6 +69,7 @@ import LeanMath.Encoder.EncoderPaddingInvariance
 import LeanMath.Encoder.SharedZBoundary
 import LeanMath.Encoder.MaskedJepaLoss
 import LeanMath.Encoder.PairedHSIC
+import LeanMath.Encoder.DenseCrossModalCE
 
 -- 阶段二·对齐与推理 / 算子谱系
 import LeanMath.Reasoning.Affine
