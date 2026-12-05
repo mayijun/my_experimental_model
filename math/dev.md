@@ -1680,7 +1680,7 @@ Lean `ContentSlots` 用 `Option α` 表示槽位，`validPositions` 收集有效
 <a id="sec-2.2.14.19"></a>
 #### 2.2.14.19 序列内 Gram 与跨模态互协方差：分组充分统计、合并规则与不可恢复性（候选推导，未实施）
 
-> **状态（2026-12-04）**：本节保留序列内/组间分解的候选记忆与跨模态互协方差推导。**当前前向的 `C_w/C_b` 诊断与可选 `token_between_weight` 已按 [§2.2.14.21](active.md#sec-2.2.14.21) 实施，但尚未持久化进跨 step M̄，也没有训练收益证据**；本节关于“新增持久分量、任意组合并、DDP 和完整矩阵接口”的内容仍是 DEV，不授权直接扩大损失。跨模态双线性合并同样未实现。
+> **状态（2026-12-05 更新）**：本节保留序列内/组间分解的候选记忆与跨模态互协方差推导。当前前向的 `C_w/C_b` 仅作局部只读诊断，`token_between_weight` 训练组装已删除；M̄ v3 的可选 W/G、DDP 与 EMA 接口已实现，但 `forward_losses` 尚未传入完整序列分组，正常训练观测仍把 W/G 标为未知，也没有把 \(C_b\) 接入损失或取得训练收益证据。本节关于“利用持久分量构造新损失、任意组合并和完整矩阵接口”的内容仍是 DEV，不授权直接扩大损失。跨模态双线性合并同样未实现。
 
 **1. 序列组分解：全局 Gram = 序列内 Gram + 序列均值组间 Gram。** 对某个模态，把当前 window 中互不重叠的有效 token 按所属样本/序列 \(g\in\mathcal G\) 分组。令 \(I_g\) 为第 \(g\) 组有效位置集合（文本排除 pad，全 pad 序列为空并剔除），并记
 
@@ -2207,7 +2207,7 @@ g_0^p=\nabla_pL_0,\quad g_1^p=\nabla_pL_1,\quad g_\Delta^p=g_0^p+g_1^p,
 <a id="sec-2.2.14.25"></a>
 #### 2.2.14.25 分组离差与更新响应如何进入小 batch 训练：合并、估计、梯度与目标相容性
 
-> **状态（2026-12-05）**：DEV 候选；**未修改生产损失、记忆格式或训练控制器**。核心有限样本代数与方向导数已由 [`GroupedDispersion.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/GroupedDispersion.lean) 验证，且 `lake build LeanMath` 通过、无 `sorry`/新增公理：`C=W+B` 的双线性矩阵元版本、不相交完整序列的 `W/B/C` 合并、自由度加权恒等式、`W/B` 一阶方向导数、组合损失链式法则、组内—组均值方向交叉和为零、常数点零方向导数、单序列 Gram 秩界及两个有限 witness。**尚未形式化**：跨序列求和后的总矩阵秩界与 between 的 \(G-1\) 秩界、(M25.7)–(M25.12) 的概率期望/相关 token 公式、完整多维坐标梯度的矩阵形式、真实编码器参数梯度、响应二次目标与控制器收敛。训练收益、语义正确性、最优权重和收敛性均未证明。与 §2.2.14.19 的关系是：那里给出信息分解与不可反推性，本节进一步回答“怎样合并、怎样归一化、梯度如何到达当前 token、何时目标互相冲突”；响应账本的基础定义见 §2.2.14.20，本节只补充更新解释与控制边界。
+> **状态（2026-12-05）**：DEV 候选；核心有限样本代数与方向导数已由 [`GroupedDispersion.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/GroupedDispersion.lean) 验证，且 `lake build LeanMath` 通过、无 `sorry`/新增公理：`C=W+B` 的双线性矩阵元版本、不相交完整序列的 `W/B/C` 合并、自由度加权恒等式、`W/B` 一阶方向导数、组合损失链式法则、组内—组均值方向交叉和为零、常数点零方向导数、单序列 Gram 秩界及两个有限 witness。**只读诊断已实现**：训练前向把完整序列的 \(W,G\) 传入 M̄ v3，window 精确累加，DDP 同次归并，EMA 作指数混合，\(B=C-W\) 仅用于 TensorBoard/checkpoint 查询；未据此新增或修改生产损失、归一化目标或训练控制器。实现回归覆盖直接拼接恒等、\(B=1,g=4\)、空 microbatch、v2 未知迁移与双/三 rank DDP。**尚未形式化**：跨序列求和后的总矩阵秩界与 between 的 \(G-1\) 秩界、(M25.7)–(M25.12) 的概率期望/相关 token 公式、完整多维坐标梯度的矩阵形式、真实编码器参数梯度、响应二次目标与控制器收敛。EMA 的 \(W/G\) 混合是工程摘要，不是有限样本精确并集；训练收益、语义正确性、最优权重和收敛性均未证明。与 §2.2.14.19 的关系是：那里给出信息分解与不可反推性，本节进一步回答“怎样合并、怎样归一化、梯度如何到达当前 token、何时目标互相冲突”；响应账本的基础定义见 §2.2.14.20，本节只补充更新解释与控制边界。
 
 **1. 记号与状态：先区分 \(N,G\) 和 \(n_g\)。** 对某个模态/表示空间，令第 \(g\) 条非空序列的有效 token 为
 \[
@@ -2337,7 +2337,7 @@ V_g=\operatorname{Cov}(\mu_g)=\frac1{n_g^2}\sum_{i,j}K_{g,ij}. \tag{M25.11}
 \mathbb E\breve\Sigma_B=\frac{G-1}{N}\Sigma,\quad
 \mathbb E\breve\Sigma_C=\frac{N-1}{N}\Sigma. \tag{M25.13}
 \]
-所以若同时要求 \(\breve\Sigma_W=I\)、\(\breve\Sigma_B=I\)、\(\breve\Sigma_C=I\)，三者一般不相容：前两者意味着 \(\breve\Sigma_C=2I\)。也不能把 \(B/G\)、\(B/(G-1)\) 与 \(B/N\) 当成同一个目标。现行 `token_between` 使用 \(B/G\) 并在等长 \(n_g=L=N/G\) 时把目标 \(I\) 解释为 \(\operatorname{Cov}(\mu_g)=I/L\)；这与 \(\widehat\Sigma_B=B/(G-1)\) 估计共同 token 协方差不是同一个目标。
+所以若同时要求 \(\breve\Sigma_W=I\)、\(\breve\Sigma_B=I\)、\(\breve\Sigma_C=I\)，三者一般不相容：前两者意味着 \(\breve\Sigma_C=2I\)。也不能把 \(B/G\)、\(B/(G-1)\) 与 \(B/N\) 当成同一个目标。历史 `token_between` 实验曾使用 \(B/G\) 并在等长 \(n_g=L=N/G\) 时把目标 \(I\) 解释为 \(\operatorname{Cov}(\mu_g)=I/L\)；该训练项已于 2026-12-05 删除，此口径仅保留作候选推导。它与 \(\widehat\Sigma_B=B/(G-1)\) 估计共同 token 协方差不是同一个目标。
 
 若采用无偏口径且 \(q_W,q_B>0\)，则 \(q_W\widehat\Sigma_W=W\)、\(q_B\widehat\Sigma_B=B\)，所以 \(\widehat\Sigma_W=\widehat\Sigma_B=I\) 会推出 \(\widehat\Sigma_C=I\)；第三个等式目标在零集上冗余，但三项远离零点时的梯度权重仍可不同。即便如此，\(\widehat\Sigma_W=I_d\) 要求 \(q_W\ge d\)，\(\widehat\Sigma_B=I_d\) 要求 \(q_B\ge d\)。当 \(q_W<d\) 或 \(q_B<d\) 时，完整各向同性目标不可达，应使用显式无效状态、秩自适应目标或单边下界，而不是把结构性正损失全部解释为训练失败。
 

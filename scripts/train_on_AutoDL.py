@@ -878,9 +878,11 @@ def parse_args():
                    help="L_esc 权重 w_esc（默认 None→cfg 默认 0.5 开启，onset 放大器；0=关）")
     p.add_argument("--escape-loss-tau", type=float, default=None,
                    help="L_esc 健康阈值 τ（默认 None→cfg 默认 1.0；σ_j≥τ 判健康、损失恒 0）")
-    # —— 谱势反塌缩（math.md §2.2.10/§2.2.10.7）：单一损失统一 gauss+cov+ema_var，已替代 align_gauss/align_cov/align_ema ——
+    # —— 谱势反塌缩（math.md §2.2.10/§2.2.10.7）：当前作用于有效 token Z，
+    #    与 escape、高阶矩共用 M̄；旧 align 投影空间已移除。 ——
     p.add_argument("--depth", type=int, default=None,
-                   help="覆盖主干层数（默认 None→preset；1b=24 配 --attn-layers 18 即 18attn+6ssm）")
+                   help="覆盖两个模态解码器的层数（默认 None→preset）；"
+                        "前端深度/attention 分配与核心深度请在 model.config 中调整")
     p.add_argument("--spectral-reg", type=str, default=None, choices=["none", "gauss", "bures", "logdet"],
                    help="谱势反塌缩（默认 None→cfg 默认 gauss 开启；gauss 零集 = gauss+cov 联合零集）")
     # —— 方向 A 边际高阶矩（math.md §2.2.14.8，Lean a1–a4 无 sorry）：闭合二阶矩 M6 缺口 ——

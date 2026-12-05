@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .encoder import TransformerBlock, _ckpt
+from .encoder import _ckpt
 
 
 class LatentPredictor(nn.Module):
@@ -93,24 +93,6 @@ class CrossModalReader(nn.Module):
         return x
 
 
-class CrossMaskPredictor(nn.Module):
-    """跨模态掩码预测器（§3.2 式 18）：对 [img_ctx; txt_ctx] 做共享自注意力，
-    使图像 token 能补文本被掩缺失、反之亦然，从而防「单模态坍缩」（命题 6）。"""
-
-    def __init__(self, dim, heads, depth=1, mlp_ratio=4.0):
-        super().__init__()
-        self.blocks = nn.ModuleList(
-            [TransformerBlock(dim, heads, mlp_ratio) for _ in range(depth)]
-        )
-
-    def forward(self, img_ctx, txt_ctx):
-        L = img_ctx.size(1)
-        x = torch.cat([img_ctx, txt_ctx], dim=1)  # [B, 2L, d]
-        for block in self.blocks:
-            x = block(x)
-        return x[:, :L], x[:, L:]
-
-
 def _ema_params(online, target, decay):
     """对两个同构模块逐参数 EMA：target ← μ·target + (1−μ)·online。
 
@@ -158,7 +140,3 @@ def update_target(model, decay):
         for online, target in [(model.image_online, model.image_target),
                                (model.text_online, model.text_target)]:
             _ema_params(online, target, decay)
-    # 对齐头（BYOL/DINO）的目标投影 EMA
-    align = getattr(model, "align", None)
-    if align is not None and hasattr(align, "update_target"):
-        align.update_target(decay)

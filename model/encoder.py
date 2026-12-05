@@ -103,44 +103,6 @@ class SelfAttention(nn.Module):
         return self.out(y)
 
 
-class AttnPool(nn.Module):
-    """可学习 query 的注意力池化（math.md §2.2.8.1.2 命题 A）：替代 token 均值池化读出。
-
-    单头、无额外投影（k=v=输入 token，仅 1 个可学习 query，新增参数 d 个）：
-        α_l = softmax(qᵀ k_l / √d)，  pool = Σ_l α_l v_l
-    数学上是均值池化（α≡1/L）向「数据依赖 softmax 权重」的放松：把权重集中到跨样本
-    差异大的位置，恢复被 1/L（最坏 1/L²）稀释的读出方差（命题 A）。softmax 光滑 ⇒
-    读出映射 C^∞，保持 Z 全程连续（§2.6）、不引入量化瓶颈；输出 [B,d] 契约不变。
-
-    GPU 上走 F.scaled_dot_product_attention ⇒ 自动分派 FlashAttention / Memory-Efficient
-    Attention（与 SelfAttention 同一内核），CPU 有 math 回退，tiny 冒烟可用 ✅。
-    pad_mask: [B, L] bool，True=该位置允许被注意（文本 pad 感知池化用）。
-    """
-
-    def __init__(self, dim):
-        super().__init__()
-        self.dim = dim
-        # 小 std 初始化：起步 softmax 近均匀（≈mean-pool 的平滑推广），训练中锐化。
-        self.query = nn.Parameter(torch.randn(dim) * 0.02)
-        self.scale = dim ** -0.5
-
-    def forward(self, x, pad_mask=None):
-        B, L, _ = x.shape
-        q = self.query.reshape(1, 1, 1, self.dim).expand(B, 1, 1, self.dim)  # [B,1,1,d]
-        k = x.unsqueeze(1)   # [B,1,L,d]
-        v = x.unsqueeze(1)   # [B,1,L,d]
-        attn_mask = None
-        if pad_mask is not None:
-            # 全 pad 行使用有限回退，返回值随后按 has_valid 归零。
-            attn_mask = _sdpa_key_mask(pad_mask)
-        y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, scale=self.scale)
-        pooled = y.squeeze(1).squeeze(1)  # [B, d]
-        if pad_mask is not None:
-            # 全 pad 行走 _sdpa_key_mask 的有限回退，但没有有效内容；读出显式归零。
-            pooled = pooled * pad_mask.any(dim=1, keepdim=True).to(pooled.dtype)
-        return pooled
-
-
 class TransformerBlock(nn.Module):
     """Pre-LN 自注意力块：残差 + 多头注意力 + 残差 + MLP。"""
 
@@ -553,7 +515,7 @@ class ImageEncoder(nn.Module):
                                          stride=patch_size, bias=False)
             self.n_patches = (image_size // patch_size) ** 2
         # B″-2（math.md §2.2.8.1）：移除输入无关的 CLS，主干输入即纯 token 序列；
-        # 全局读出改用 token 均值池化（见 forward），消除根因③并使残差增益缩放安全。
+        # 完整 token 序列进入前端与共享核心，不在编码器末端做均值池化。
         self.pos_embed = nn.Parameter(torch.zeros(1, self.n_patches, hidden_dim))
         self.mask_token = nn.Parameter(torch.zeros(1, 1, hidden_dim))
         ssm_kw = dict(
@@ -634,7 +596,7 @@ class TextEncoder(nn.Module):
     def forward(self, ids, pad_id=None, valid=None, position_ids=None):
         """ids ``[B,L]``；``valid=True`` 表示真实内容（mask token 仍有效）。
 
-        给 ``valid``/``pad_id`` 时启用 key mask、SSM skip 和有效位 pooling，
+        给 ``valid``/``pad_id`` 时启用 key mask、SSM pad 隔离，
         并默认使用内容序号 q 作为位置；全有效时 q 等于 arange(L)。
         ``pad_id=None`` 且未给 valid/position_ids 时保留完全旧路径。
         """

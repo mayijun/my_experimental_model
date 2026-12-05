@@ -342,7 +342,7 @@ class CumulativeMemoryBank:
         self.ema_fast_alpha = fa if fa > 0.0 else base
         self.ema_slow_alpha = sa if sa > 0.0 else base
         self._entries = {}        # (modality, space) -> {scale_field: Tensor}
-        self._pending_ema = {}    # (modality, space) -> 本 step 待提交五元组（不序列化）
+        self._pending_ema = {}    # (modality, space) -> 本 step 待提交矩与可选 W/G（不序列化）
         self._device = None
 
     # ---------- 内部：条目管理 ----------
@@ -422,9 +422,9 @@ class CumulativeMemoryBank:
         - ``use_history=False``：退回 per-microbatch 矩（单因子对照），但仍提交 ema。
         - 只有内部显式标记无效的高阶槽才会返回 valid=False；正常加载/calib 注入
           会在入口拒绝未知非空状态，不会走到伪零合并。
-        - ``within`` 仅用于 token 只读序列分解，为 ``(W_local, G_local)``。
-          完整序列不得跨 microbatch/rank；W 跨块相加、G 相加。它不影响 C、M3/M4
-          或任何损失返回值。
+        - ``within`` 为 ``(W_local, G_local)``，仅用于 token 只读诊断，
+          不影响 C、M3/M4 或损失返回值。跨块 W/G 直接相加，B 由 ``C-W``
+          重建（含块均值差 Chan 项）。完整序列不得跨 microbatch/rank。
         """
         nb, mub, Cb, M3b, M4b = aggregate(x)
         key = self._key(modality, space)
@@ -455,17 +455,26 @@ class CumulativeMemoryBank:
             self.to(x.device)
 
         # DDP 下启用历史的空间使用全局当前 microbatch 矩；显式关闭 history
-        # 的单因子对照保持 rank-local，不改变实验语义。
+        # 的单因子对照保持 rank-local，不改变实验语义。默认路径中 W/G 与总矩
+        # 共用同一次 all_gather；它们是纯观测，不增加当前输入的梯度路径。
         if self.enabled and training and use_history:
-            nb, mub, Cb, M3b, M4b = self.merge_current_for_ddp(
-                nb, mub, Cb, M3b, M4b)
+            if is_token:
+                merged = self.merge_current_for_ddp(
+                    nb, mub, Cb, M3b, M4b,
+                    within=(Wb, Gb, within_known))
+                nb, mub, Cb, M3b, M4b, Wb, Gb, within_known = merged
+            else:
+                nb, mub, Cb, M3b, M4b = self.merge_current_for_ddp(
+                    nb, mub, Cb, M3b, M4b)
 
         if (not self.enabled) or (not training) or (not use_history):
             # 旁路：损失用当前 microbatch 矩；仍把 detach 矩喂给 ema（若训练中），保持估计连续。
             if training and self.enabled:
                 self._ensure(key, Cb.size(0), x.device)
-                self._accumulate_pending_ema(key, nb.detach(), mub.detach(), Cb.detach(),
-                                             M3b.detach(), M4b.detach())
+                self._accumulate_pending_ema(
+                    key, nb.detach(), mub.detach(), Cb.detach(),
+                    M3b.detach(), M4b.detach(),
+                    Wb=Wb.detach(), Gb=Gb.detach(), within_known=within_known)
             result = (nb, mub, Cb, M3b, M4b)
             if return_higher_valid:
                 return result + (nb.new_tensor(1.0),)
@@ -494,10 +503,14 @@ class CumulativeMemoryBank:
 
         # window 供同一 optimizer step 的后续 microbatch 使用；EMA 在 step 末
         # 由 commit_step_ema 统一提交一次，使 α 的时间单位是 optimizer step。
-        self._commit_window(key, nb.detach(), mub.detach(), Cb.detach(),
-                            M3b.detach(), M4b.detach())
-        self._accumulate_pending_ema(key, nb.detach(), mub.detach(), Cb.detach(),
-                                     M3b.detach(), M4b.detach())
+        self._commit_window(
+            key, nb.detach(), mub.detach(), Cb.detach(),
+            M3b.detach(), M4b.detach(),
+            Wb=Wb.detach(), Gb=Gb.detach(), within_known=within_known)
+        self._accumulate_pending_ema(
+            key, nb.detach(), mub.detach(), Cb.detach(),
+            M3b.detach(), M4b.detach(),
+            Wb=Wb.detach(), Gb=Gb.detach(), within_known=within_known)
         if return_higher_valid:
             return n, mu, C, M3, M4, valid
         return n, mu, C, M3, M4
@@ -583,7 +596,25 @@ class CumulativeMemoryBank:
 
     # ---------- 提交 ----------
 
-    def _commit_window(self, key, nb, mub, Cb, M3b, M4b):
+    @staticmethod
+    def _merge_within_sum(ns, Ws, Gs, known_s, nb, Wb, Gb, known_b):
+        """不相交完整序列的 W/G 相加；空块不污染已知状态。
+
+        任一侧非空且证据未知时，结果标记 unknown 并清零 W/G。此时调用方不得
+        用 B=C-W 伪造组间分解，但总 C 与其他损失不受影响。
+        """
+        ns_empty = float(ns.detach()) == 0.0
+        nb_empty = float(nb.detach()) == 0.0
+        if ns_empty:
+            return Wb.clone(), Gb.clone(), known_b
+        if nb_empty:
+            return Ws.clone(), Gs.clone(), known_s
+        if bool(known_s.detach()) and bool(known_b.detach()):
+            return Ws + Wb, Gs + Gb, known_s.new_tensor(1.0)
+        return Ws * 0.0, Gs * 0.0, known_s.new_tensor(0.0)
+
+    def _commit_window(self, key, nb, mub, Cb, M3b, M4b,
+                       Wb=None, Gb=None, within_known=None):
         ent = self._entries[key]
         ns, mus, Cs = self._slot(ent, "window")
         M3s, M4s = self._slot_higher(ent, "window")
@@ -602,15 +633,43 @@ class CumulativeMemoryBank:
             hvalid = False
         self._set_slot(ent, "window", n, mu, C)
         self._set_slot_higher(ent, "window", M3, M4, valid=hvalid)
+        if key[1] == "token":
+            Ws, Gs = ent["window_W"], ent["window_G"]
+            known_s = ent["window_within_valid"]
+            W, G, known = self._merge_within_sum(
+                ns, Ws, Gs, known_s, nb, Wb, Gb, within_known)
+            ent["window_W"] = W.to(torch.float32)
+            ent["window_G"] = G.to(torch.float32)
+            ent["window_within_valid"] = known.to(device=W.device, dtype=torch.bool)
 
-    def _accumulate_pending_ema(self, key, nb, mub, Cb, M3b, M4b):
+    def _accumulate_pending_ema(self, key, nb, mub, Cb, M3b, M4b,
+                                Wb=None, Gb=None, within_known=None):
         """累积同一 optimizer step 内各 microbatch 的当前矩（不更新 EMA）。"""
         pending = self._pending_ema.get(key)
         if pending is None:
-            self._pending_ema[key] = (nb.clone(), mub.clone(), Cb.clone(),
-                                      M3b.clone(), M4b.clone())
+            self._pending_ema[key] = (
+                (nb.clone(), mub.clone(), Cb.clone(), M3b.clone(), M4b.clone()),
+                None if Wb is None else Wb.clone(),
+                None if Gb is None else Gb.clone(),
+                None if within_known is None else within_known.clone(),
+            )
+            return
+        old_moments, old_W, old_G, old_known = pending
+        moments = chan_merge_higher(*old_moments, nb, mub, Cb, M3b, M4b)
+        if key[1] == "token":
+            if Wb is None:
+                Wb, Gb = Cb * 0.0, nb * 0.0
+                within_known = nb.new_tensor(1.0 if float(nb.detach()) == 0.0 else 0.0)
+            if old_W is None:
+                old_W, old_G = old_moments[2] * 0.0, old_moments[0] * 0.0
+                old_known = old_moments[0].new_tensor(
+                    1.0 if float(old_moments[0].detach()) == 0.0 else 0.0)
+            old_n = old_moments[0]
+            W, G, known = self._merge_within_sum(
+                old_n, old_W, old_G, old_known, nb, Wb, Gb, within_known)
         else:
-            self._pending_ema[key] = chan_merge_higher(*pending, nb, mub, Cb, M3b, M4b)
+            W = G = known = None
+        self._pending_ema[key] = (moments, W, G, known)
 
     def commit_step_ema(self):
         """每个 optimizer step 末把本 step 的合并矩提交 fast/slow EMA 一次。"""
@@ -618,7 +677,7 @@ class CumulativeMemoryBank:
             self._pending_ema = {}
             return
         for key, values in list(self._pending_ema.items()):
-            nb, mub, Cb, M3b, M4b = values
+            (nb, mub, Cb, M3b, M4b), Wb, Gb, bknown = values
             ent = self._ensure(key, Cb.size(0), Cb.device)
             for scale, alpha in (("ema_fast", self.ema_fast_alpha),
                                  ("ema_slow", self.ema_slow_alpha)):
@@ -635,21 +694,64 @@ class CumulativeMemoryBank:
                     M4 = torch.zeros_like(M4b)
                 self._set_slot(ent, scale, n, mu, C)
                 self._set_slot_higher(ent, scale, M3, M4, valid=hvalid)
+                if key[1] == "token":
+                    We, Ge = ent[f"{scale}_W"], ent[f"{scale}_G"]
+                    eknown = ent[f"{scale}_within_valid"]
+                    if Wb is None:
+                        Wb, Gb = Cb * 0.0, nb * 0.0
+                        bknown = nb.new_tensor(1.0 if float(nb.detach()) == 0.0 else 0.0)
+                    if float(ne.detach()) == 0.0 or alpha >= 1.0:
+                        W, G, known = Wb.clone(), Gb.clone(), bknown
+                    elif float(nb.detach()) == 0.0:
+                        wa = 1.0 - alpha
+                        W, G = wa * We, wa * Ge
+                        known = eknown
+                    elif bool(eknown.detach()) and bool(bknown.detach()):
+                        wa = 1.0 - alpha
+                        W = wa * We + alpha * Wb
+                        G = wa * Ge + alpha * Gb
+                        known = bknown.new_tensor(1.0)
+                    else:
+                        W, G = We * 0.0, Ge * 0.0
+                        known = bknown.new_tensor(0.0)
+                    ent[f"{scale}_W"] = W.to(torch.float32)
+                    ent[f"{scale}_G"] = G.to(torch.float32)
+                    ent[f"{scale}_within_valid"] = known.to(
+                        device=W.device, dtype=torch.bool)
         self._pending_ema = {}
 
-    def _commit_ema(self, key, nb, mub, Cb, M3b, M4b):
-        """兼容旧调用：立即提交一次 EMA；训练循环应使用 step 级 commit。"""
-        self._pending_ema.pop(key, None)
-        self._accumulate_pending_ema(key, nb, mub, Cb, M3b, M4b)
-        self.commit_step_ema()
+    def query_sequence_decomposition(self, modality, space="token", scale="window"):
+        """只读返回 W/B/N/G；未知序列证据或空槽返回 None，绝不补零冒充 B。
+
+        ``B=C-W``。window 是精确不相交序列并集；EMA 中 N/G 是指数加权的
+        分数计数，W/B 是历史混合摘要，不是某个真实有限样本集的精确分解。
+        """
+        if scale not in self._SCALES:
+            raise ValueError(f"unknown memory scale: {scale}")
+        ent = self._entries.get(self._key(modality, space))
+        if ent is None or space != "token" or f"{scale}_W" not in ent:
+            return None
+        n, mu, C = self._slot(ent, scale)
+        if float(n.detach()) == 0.0:
+            return None
+        if not self._within_known(ent, scale):
+            return {"n": n.detach(), "g": None, "W": None, "B": None,
+                    "C": C.detach(), "within_valid": False}
+        W = ent[f"{scale}_W"].detach()
+        G = ent[f"{scale}_G"].detach()
+        return {"n": n.detach(), "g": G, "W": W, "B": C.detach() - W,
+                "C": C.detach(), "within_valid": True}
 
     # ---------- Calib-R：校准集刷新 ----------
 
-    def set_calibration(self, modality, space, n, mu, C, M3=None, M4=None):
+    def set_calibration(self, modality, space, n, mu, C, M3=None, M4=None,
+                        within=None):
         """注入（或覆盖）校准集聚合矩（Calib-R）。
 
         ``n>0`` 时必须同时提供同一批样本的 M3/M4，否则抛出
         IncompleteHigherMomentsError；空槽省略时写入已知精确零矩。
+        token 非空槽的 ``within=(W,G)`` 可显式提供完整序列证据；省略时
+        W/G 标记未知，不能用 ``B=C-W`` 伪造组间分解。空槽省略则是已知零状态。
         """
         key = self._key(modality, space)
         ent = self._ensure(key, C.size(0), C.device)
@@ -657,6 +759,8 @@ class CumulativeMemoryBank:
         n_value = float(n.detach().cpu())
         if n_value < 0 or not torch.isfinite(n.detach()).all():
             raise ValueError(f"calib[{modality}::{space}] n 必须是非负有限值，得到 {n}")
+        if within is not None and space != "token":
+            raise ValueError("within=(W,G) 只支持 token 空间")
         if n_value > 0 and (M3 is None or M4 is None):
             missing = [name for name, value in (("M3", M3), ("M4", M4)) if value is None]
             raise IncompleteHigherMomentsError(
@@ -676,6 +780,28 @@ class CumulativeMemoryBank:
                 f"得到 {tuple(M3.shape)} / {tuple(M4.shape)}")
         self._set_slot(ent, "calib", n.detach(), mu.detach(), C.detach())
         self._set_slot_higher(ent, "calib", M3.detach(), M4.detach(), valid=higher_known)
+        if space == "token":
+            # 只有总矩的 calib 注入没有序列边界，不能把 W 初始化成 0 后
+            # 用 B=C-W 声称“全部离差都在组间”。空槽的 W/G=0 则已知。
+            if within is None:
+                W = torch.zeros(D, D, device=C.device, dtype=torch.float32)
+                G = torch.zeros((), device=C.device, dtype=torch.float32)
+                within_known = n_value == 0.0
+            else:
+                W, G = within
+                W = W.detach().to(device=C.device, dtype=torch.float32)
+                G = torch.as_tensor(G, device=C.device, dtype=torch.float32).reshape(())
+                if W.shape != (D, D) or not torch.isfinite(W).all():
+                    raise ValueError("calib within W 必须是有限且与 C 同形的 [d,d] 矩阵")
+                if not torch.isfinite(G).all() or float(G) < 0:
+                    raise ValueError("calib within G 必须是非负有限标量")
+                if n_value == 0.0 and (float(W.abs().sum()) != 0.0 or float(G) != 0.0):
+                    raise ValueError("空 calib 的 within W/G 必须为 0")
+                within_known = True
+            ent["calib_W"] = W
+            ent["calib_G"] = G
+            ent["calib_within_valid"] = torch.tensor(
+                within_known, device=C.device, dtype=torch.bool)
 
     def clear_calibration(self, modality=None, space=None):
         for k, ent in self._entries.items():
@@ -688,11 +814,15 @@ class CumulativeMemoryBank:
                 ent["calib_M3"] = torch.zeros(D, device=dev, dtype=torch.float32)
                 ent["calib_M4"] = torch.zeros(D, device=dev, dtype=torch.float32)
                 ent["calib_higher_valid"] = torch.tensor(True, device=dev, dtype=torch.bool)
+                if k[1] == "token":
+                    ent["calib_W"] = torch.zeros(D, D, device=dev, dtype=torch.float32)
+                    ent["calib_G"] = torch.zeros((), device=dev, dtype=torch.float32)
+                    ent["calib_within_valid"] = torch.tensor(True, device=dev, dtype=torch.bool)
 
     # ---------- step / device / checkpoint ----------
 
     def reset_window(self, modality=None, space=None):
-        """清空指定（或全部）window 尺度矩。每个 optimizer step 开始调用。"""
+        """清空指定（或全部）window 尺度矩及序列证据；每步开始调用。"""
         for k, ent in self._entries.items():
             if (modality is None or k[0] == modality) and (space is None or k[1] == space):
                 D = ent["window_mu"].numel()
@@ -703,6 +833,10 @@ class CumulativeMemoryBank:
                 ent["window_M3"] = torch.zeros(D, device=dev, dtype=torch.float32)
                 ent["window_M4"] = torch.zeros(D, device=dev, dtype=torch.float32)
                 ent["window_higher_valid"] = torch.tensor(True, device=dev, dtype=torch.bool)
+                if k[1] == "token":
+                    ent["window_W"] = torch.zeros(D, D, device=dev, dtype=torch.float32)
+                    ent["window_G"] = torch.zeros((), device=dev, dtype=torch.float32)
+                    ent["window_within_valid"] = torch.tensor(True, device=dev, dtype=torch.bool)
 
     def to(self, device):
         for ent in self._entries.values():
@@ -724,24 +858,31 @@ class CumulativeMemoryBank:
         return out
 
     def load_state_dict(self, sd):
-        """严格恢复 v2；旧格式或非空槽高阶证据缺失时直接报错，不做补零迁移。"""
+        """恢复 v3 总矩；v2 总矩可保留，但缺失的 W/G 标记为未知。
+
+        v1 及更早、非空槽缺失 M3/M4、以及显式 higher_valid=False 仍严格拒绝。
+        未知 W/G 不会补零成“序列内无变化”，也不会用于 B=C-W 诊断。
+        """
         self._entries = {}
         self._pending_ema = {}
         if not sd:
             raise IncompleteHigherMomentsError(
-                "memory_bank 为空；v2 resume 必须包含全局 format_version/enabled，"
+                "memory_bank 为空；resume 必须包含全局 format_version/enabled，"
                 "或显式使用 mbar_enabled=False 保存的合法空状态。")
         bank_version = sd.get("__bank__::format_version")
         bank_enabled = sd.get("__bank__::enabled")
-        if bank_version is None or int(bank_version.item()) != MEMORY_FORMAT_VERSION:
+        bank_version_value = None if bank_version is None else int(bank_version.item())
+        if bank_version_value not in (2, MEMORY_FORMAT_VERSION):
             raise IncompleteHigherMomentsError(
-                f"memory_bank 全局 format_version={None if bank_version is None else int(bank_version.item())}，"
-                f"严格要求 v{MEMORY_FORMAT_VERSION}；旧 checkpoint 不做补零迁移。")
+                f"memory_bank 全局 format_version={bank_version_value}，"
+                f"要求 v2 总矩迁移或 v{MEMORY_FORMAT_VERSION}；更早 checkpoint 不做补零迁移。")
         if bank_enabled is not None and not bool(bank_enabled.item()) and not any(
                 "::" in key and not key.startswith("__bank__::") for key in sd):
             self.enabled = False
             self._device = None
             return
+        self.enabled = (True if bank_enabled is None
+                        else bool(bank_enabled.item()))
         for full, val in sd.items():
             if full.startswith("__bank__::"):
                 continue
@@ -757,11 +898,13 @@ class CumulativeMemoryBank:
         for key, ent in self._entries.items():
             mod, sp = key
             version = ent.get("format_version")
-            version_value = None if version is None else int(version.item())
-            if version_value != MEMORY_FORMAT_VERSION:
+            version_value = (bank_version_value if version is None
+                             else int(version.item()))
+            if version_value not in (2, MEMORY_FORMAT_VERSION):
                 raise IncompleteHigherMomentsError(
                     f"memory_bank[{mod}::{sp}] format_version={version_value}，"
-                    f"严格要求 v{MEMORY_FORMAT_VERSION}；旧 checkpoint 不做补零迁移。")
+                    f"要求 v2 总矩迁移或 v{MEMORY_FORMAT_VERSION}；"
+                    "更早 checkpoint 不做补零迁移。")
             dims = [ent[f"{scale}_mu"].numel() for scale in scales
                     if f"{scale}_mu" in ent]
             if not dims:
@@ -799,27 +942,58 @@ class CumulativeMemoryBank:
                     if not torch.isfinite(value).all():
                         raise ValueError(
                             f"memory_bank[{mod}::{sp}::{scale}_{suffix}] 含 NaN/Inf")
+                if sp == "token":
+                    W_key, G_key = f"{scale}_W", f"{scale}_G"
+                    has_W, has_G = W_key in ent, G_key in ent
+                    if has_W != has_G:
+                        raise IncompleteHigherMomentsError(
+                            f"memory_bank[{mod}::{sp}::{scale}] W/G 必须同时存在；"
+                            "不能只恢复其中一个。")
+                    known = bool(ent.get(f"{scale}_within_valid",
+                                         torch.tensor(has_W)).detach().item())
+                    if has_W and known:
+                        if ent[W_key].shape != (D, D) or ent[G_key].numel() != 1:
+                            raise ValueError(f"memory_bank {W_key}/G 形状不匹配")
+                        if not torch.isfinite(ent[W_key]).all():
+                            raise ValueError(f"memory_bank {W_key} 含 NaN/Inf")
+                        if not torch.isfinite(ent[G_key]).all() or float(ent[G_key]) < 0:
+                            raise ValueError(f"memory_bank {G_key} 非有限或为负")
+                    elif not is_empty:
+                        # v2 或显式未知：保留 C 与高阶总矩，只禁用 W/B 分解。
+                        known = False
+                    ent.setdefault(W_key, torch.zeros(D, D, device=dev, dtype=torch.float32))
+                    ent.setdefault(G_key, torch.zeros((), device=dev, dtype=torch.float32))
+                    ent[f"{scale}_within_valid"] = torch.tensor(
+                        bool(known or is_empty), device=dev, dtype=torch.bool)
+            ent["format_version"] = torch.tensor(
+                MEMORY_FORMAT_VERSION, device=dev, dtype=torch.int64)
         if self._entries:
             self._device = next(iter(next(iter(self._entries.values())).values())).device
 
-    def merge_current_for_ddp(self, n, mu, C, M3, M4, process_group=None):
+    def merge_current_for_ddp(self, n, mu, C, M3, M4, process_group=None,
+                              within=None):
         """把各 rank 的当前 microbatch 矩精确合并为全局矩。
 
-        五个张量 flatten 后用一次 all_gather 收集，再用完整
+        张量 flatten 后用一次 all_gather 收集，再用完整
         :func:`chan_merge_higher` 补均值差的组间项。本 rank 使用原始（可微）
         输入，其他 rank 使用 detach 副本，因此梯度只回传当前 rank 的当前样本。
+        ``within=(W,G,known)`` 时额外归并只读序列内状态并返回八项；W/G 均已
+        detach，不增加梯度路径。
         """
         dist = torch.distributed
         if not dist.is_available() or not dist.is_initialized():
-            return n, mu, C, M3, M4
+            if within is None:
+                return n, mu, C, M3, M4
+            return n, mu, C, M3, M4, within[0], within[1], within[2]
         world = dist.get_world_size(group=process_group)
         rank = dist.get_rank(group=process_group)
-        # 各 rank 的有效 token 数可能不同（文本 pad），但 C/M3/M4 维度一致；
-        # 标量 n 在 flatten 后也必须等长，因此统一 reshape 为 [1]。
-        n = n.reshape(1)
-        shapes = [n.shape, mu.shape, C.shape, M3.shape, M4.shape]
-        nums = [t.numel() for t in (n, mu, C, M3, M4)]
-        flat = torch.cat([t.detach().reshape(-1) for t in (n, mu, C, M3, M4)])
+        tensors = [n.reshape(1), mu, C, M3, M4]
+        if within is not None:
+            W, G, known = within
+            tensors.extend([W, G.reshape(1), known.reshape(1).to(torch.float32)])
+        shapes = [t.shape for t in tensors]
+        nums = [t.numel() for t in tensors]
+        flat = torch.cat([t.detach().reshape(-1) for t in tensors])
         chunks = [torch.empty_like(flat) for _ in range(world)]
         dist.all_gather(chunks, flat, group=process_group)
 
@@ -829,38 +1003,30 @@ class CumulativeMemoryBank:
             return value.reshape(shapes[index])
 
         total = None
+        within_total = None
         for r in range(world):
             if r == rank:
-                rn, rmu, rC, rM3, rM4 = n, mu, C, M3, M4
+                rn, rmu, rC, rM3, rM4 = tensors[:5]
             else:
-                rn = unpack(chunks[r], 0)
-                rmu = unpack(chunks[r], 1)
-                rC = unpack(chunks[r], 2)
-                rM3 = unpack(chunks[r], 3)
-                rM4 = unpack(chunks[r], 4)
+                rn, rmu, rC, rM3, rM4 = [unpack(chunks[r], i) for i in range(5)]
+            previous_total_n = None if total is None else total[0]
             if total is None:
                 total = (rn, rmu, rC, rM3, rM4)
             else:
                 total = chan_merge_higher(*total, rn, rmu, rC, rM3, rM4)
-        return total
-
-    def merge_for_ddp(self, process_group=None):
-        """兼容旧调用：合并已有 window 矩。
-
-        注意：训练路径已在每次 observe 时合并当前 microbatch，并把同一全局矩
-        累积进 window，通常**不需要**再调用本方法，否则会重复计入组间项。
-        EMA/calib 不在此合并：各 rank 已提交相同的全局 EMA 更新。
-        """
-        if not torch.distributed.is_available() or not torch.distributed.is_initialized():
-            return
-        for ent in self._entries.values():
-            n, mu, C = self._slot(ent, "window")
-            M3, M4 = self._slot_higher(ent, "window")
-            gn, gmu, gC, gM3, gM4 = self.merge_current_for_ddp(
-                n, mu, C, M3, M4, process_group=process_group)
-            self._set_slot(ent, "window", gn, gmu, gC)
-            # 兼容入口只能合并本 rank 已知的高阶量；未知状态不得因 all-gather
-            # 后写回而被重新标记为精确。当前训练 observe 路径不调用此方法。
-            self._set_slot_higher(
-                ent, "window", gM3, gM4,
-                valid=self._higher_known(ent, "window"))
+            if within is not None:
+                if r == rank:
+                    rW, rG, rknown = within
+                else:
+                    rW, rG, rknown = unpack(chunks[r], 5), unpack(chunks[r], 6), unpack(chunks[r], 7)
+                rknown = rknown.to(torch.bool)
+                if within_total is None:
+                    within_total = (rW, rG, rknown)
+                else:
+                    within_total = self._merge_within_sum(
+                        previous_total_n, within_total[0], within_total[1], within_total[2],
+                        rn, rW, rG, rknown)
+        if within is None:
+            return total
+        W, G, known = within_total
+        return (*total, W, G, known)

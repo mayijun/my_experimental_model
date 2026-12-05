@@ -837,7 +837,7 @@ def main():
     parser.add_argument("--psi-h-ac-buffer", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="h 反塌缩统计跨 grad_accum microbatch 合并（默认开启；传 0 退回 per-microbatch 单因子对照）")
     parser.add_argument("--psi-var-ac-buffer", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
-                        help="psi 输出 Z* 方差正则（防线 3）接入 M̄（默认开启；传 0 退回 per-microbatch variance_loss 单因子对照）")
+                        help="psi 输出 Z* 方差正则接入 M̄（默认开启；传 0 退回 per-microbatch 矩的单因子对照）")
     # 图像前端（§2.2.7）：patch（单层卷积）/ siglip2（LLaDA-V 前端：SigLIP-2 + MLP）
     parser.add_argument("--image-frontend", choices=["patch", "siglip2"], default=None)
     parser.add_argument("--siglip2-model", type=str, default=None)
@@ -939,8 +939,6 @@ def main():
                         help="S1→S3 指标动态门控（默认开启；传 0 退回固定步数比例，等价旧行为）")
     parser.add_argument("--curriculum-max-s1-frac", type=float, default=None,
                         help="动态门控有界回退上界 t_max（默认 0.6）：S3 最迟在该归一化步数强制开启")
-    parser.add_argument("--curriculum-require-anticollapse", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
-                        help="是否叠加抗塌缩就绪条件才推进 S3（默认 False）")
     parser.add_argument("--curriculum-use-mbar-delta", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="合成门控：把 M̄ 尺度差 Δ=σ_fast−σ_slow 的启发式阈值合取进 S3 推进判据（默认 False；True 时需 drift<ε 且 |Δ|<δ 才提前推进。Lean 只证合取使调度更严、只延迟；未证 Δ 是平稳证书）")
     parser.add_argument("--curriculum-mbar-delta-eps", type=float, default=None,
@@ -1113,7 +1111,6 @@ def main():
         curriculum_stationary_window=args.curriculum_stationary_window,
         curriculum_dynamic_gating=args.curriculum_dynamic_gating,
         curriculum_max_s1_frac=args.curriculum_max_s1_frac,
-        curriculum_require_anticollapse=args.curriculum_require_anticollapse,
         curriculum_use_mbar_delta=args.curriculum_use_mbar_delta,
         curriculum_mbar_delta_eps=args.curriculum_mbar_delta_eps,
         escape_loss_weight=args.escape_loss_weight,

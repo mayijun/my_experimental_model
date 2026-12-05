@@ -107,9 +107,10 @@ initial_named = None
 if ARGS.compare_init_seed is not None:
     print(f"\n--- 重建初始模型（seed={ARGS.compare_init_seed}）以计算更新量 ---")
     try:
-        from model import MJEPAConfig, MultimodalJEPA
+        from model import MultimodalJEPA
+        from model.config import config_from_checkpoint
         torch.manual_seed(ARGS.compare_init_seed)
-        mcfg = MJEPAConfig(**cfg)
+        mcfg = config_from_checkpoint(cfg)
         init_model = MultimodalJEPA(mcfg, ck["vocab_size"])
         initial_named = dict(init_model.named_parameters())
         print(f"  初始模型参数张量={len(initial_named)}；将与 ckpt 同名参数比较。")

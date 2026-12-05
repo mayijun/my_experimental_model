@@ -1,5 +1,7 @@
 # Z 空间编码主干技术选型（§2.2.5 成熟化方案）
 
+> **历史选型说明**：本文保留早期主干比较、规模测算和候选建议，不是当前实现清单。当前模态前端 / d 维共同 Z / 共享关系核心的职责、默认宽度比和 attention/SSM 层数，以 [Architecture.md](../Architecture.md) 和 [model/config.py](../model/config.py) 为准；文中 `variance_loss`、`d_hidden:d=8`、独立核心等旧表述不得直接作为现状或默认配置。
+
 > **范围与形态**：本文只做「选型」，不改代码。针对 [math.md](file:///home/simon-ma/JEPA/math.md) §2.2.5 的**编码器序列主干**（`transformer / mamba / hybrid` 三者）给出成熟模块选型、三档（CPU 冒烟 / GPU 中型 / scaling）参数量·显存·算力代价、以及「如何通过配置切换」。
 >
 > 契约基线（选型不可违背）：[math.md](file:///home/simon-ma/JEPA/math.md) §2.6「$Z$ 全程连续、不量化」、§2.2.4 / §3.7.3「反塌缩 + 对角线 SSM 谱夹层」、§2.2.7「$d{:}d_{\text{hidden}}=1{:}8$ 解耦」、§4.5「通路 / 关系分离」。任何候选都只是 $E$ 的内部实现细节，对外接口 $x\mapsto Z\in\mathbb R^{L\times d}$ 不变（§2.2.5 原文结论）。

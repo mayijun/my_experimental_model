@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """只读：加载 checkpoint，打印与反塌缩/读出相关的 cfg 字段 + 训练步数。
 
-默认只打印反塌缩相关的关键字段（KEYS）；加 --all 打印 cfg 全部字段（旧脚本
-dev/diff_cfg_vs_default.py 已删除，其能力由本 --all 完全覆盖）。本脚本为
-standalone（scp 到 /tmp 直接跑，不依赖仓库 PYTHONPATH），故此处内联实现 --all。
+默认只打印反塌缩相关的关键字段（KEYS）；加 --all 打印 cfg 全部字段。
+本脚本为 standalone（scp 到 /tmp 直接跑，不依赖仓库 PYTHONPATH），
+故此处内联实现配置读取与 --all 输出。
 
 远程运行：scp 到 /tmp 后 /root/JEPA/.venv/bin/python /tmp/dump_ckpt_cfg.py <ckpt> [--all]
 """

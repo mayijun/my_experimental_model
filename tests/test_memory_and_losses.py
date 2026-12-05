@@ -18,6 +18,7 @@ from model.cumulative_memory import (
     rank_adaptive_spectral_from_moments,
     spectral_from_moments,
     IncompleteHigherMomentsError,
+    MEMORY_FORMAT_VERSION,
 )
 from training.losses import (
     cosine_loss,
@@ -140,7 +141,7 @@ class MemoryTests(unittest.TestCase):
         restored = CumulativeMemoryBank(self.cfg)
         restored.load_state_dict(sd)
         rent = restored._entries[("image", "token")]
-        self.assertEqual(int(rent["format_version"].item()), 2)
+        self.assertEqual(int(rent["format_version"].item()), MEMORY_FORMAT_VERSION)
         self.assertTrue(rent["calib_higher_valid"].item())
         for field in ("n", "mu", "C", "M3", "M4"):
             torch.testing.assert_close(rent[f"calib_{field}"], ent[f"calib_{field}"])
@@ -284,6 +285,90 @@ class MemoryTests(unittest.TestCase):
         ent = bank._entries[("image", "align")]
         self.assertAlmostEqual(ent["ema_fast_n"].item(), 4.0, places=4)
         self.assertEqual(bank._pending_ema, {})
+
+    def test_sequence_window_merges_W_G_and_B_with_chan_mean_shift(self):
+        bank = CumulativeMemoryBank(self.cfg)
+        torch.manual_seed(19)
+        batches = [
+            torch.tensor([[[-2.0, 0.0], [0.0, 2.0]], [[-1.0, 1.0], [1.0, -1.0]]]),
+            torch.tensor([[[3.0, 0.0], [1.0, 2.0]]]),
+        ]
+        for batch in batches:
+            decomp = token_within_between(batch)
+            rows = batch.reshape(-1, 2)
+            bank.observe("image", "token", rows, within=(decomp["Cw"], decomp["g"]))
+        got = bank.query_sequence_decomposition("image", "token", "window")
+        direct = token_within_between(torch.cat(batches, dim=0))
+        self.assertTrue(got["within_valid"])
+        self.assertEqual(float(got["g"]), 3.0)
+        self.assertEqual(float(got["n"]), 6.0)
+        torch.testing.assert_close(got["W"], direct["Cw"], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(got["B"], direct["Cb"], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(got["B"] + got["W"], got["C"], atol=1e-5, rtol=1e-5)
+        bank.commit_step_ema()
+        ema = bank.query_sequence_decomposition("image", "token", "ema_slow")
+        # alpha_slow=0.01 的首次提交直接采用当前块，因此与 window 相同。
+        torch.testing.assert_close(ema["W"], got["W"])
+        torch.testing.assert_close(ema["B"], got["B"])
+        self.assertEqual(float(ema["g"]), 3.0)
+
+    def test_sequence_window_supports_B1_g4_and_empty_microbatch(self):
+        bank = CumulativeMemoryBank(self.cfg)
+        for value in (-2.0, -0.5, 0.5, 2.0):
+            tokens = torch.tensor([[[value, 0.0], [value + 1.0, 1.0]]])
+            decomp = token_within_between(tokens)
+            bank.observe("text", "token", tokens[0],
+                         within=(decomp["Cw"], decomp["g"]))
+        empty = torch.empty(0, 2)
+        bank.observe("text", "token", empty, within=(torch.zeros(2, 2), 0))
+        got = bank.query_sequence_decomposition("text", "token", "window")
+        self.assertEqual(float(got["g"]), 4.0)
+        self.assertEqual(float(got["n"]), 8.0)
+        self.assertGreater(float(got["B"].abs().sum()), 0.0)
+
+    def test_flat_observe_marks_sequence_decomposition_unknown(self):
+        bank = CumulativeMemoryBank(self.cfg)
+        bank.observe("image", "token", torch.randn(3, 2))
+        got = bank.query_sequence_decomposition("image", "token", "window")
+        self.assertFalse(got["within_valid"])
+        self.assertIsNone(got["W"])
+        self.assertIsNone(got["B"])
+        # 总 C 与高阶损失口径不受影响。
+        self.assertEqual(float(got["n"]), 3.0)
+        self.assertIsNotNone(got["C"])
+
+    def test_v2_checkpoint_keeps_total_moments_but_marks_W_G_unknown(self):
+        bank = CumulativeMemoryBank(self.cfg)
+        bank.observe("image", "token", torch.randn(2, 3))
+        sd = bank.state_dict()
+        for scale in ("window", "ema_fast", "ema_slow", "calib"):
+            for suffix in ("W", "G", "within_valid"):
+                sd.pop(f"image::token::{scale}_{suffix}", None)
+        sd["__bank__::format_version"] = torch.tensor(2)
+        sd["image::token::format_version"] = torch.tensor(2)
+        restored = CumulativeMemoryBank(self.cfg)
+        restored.load_state_dict(sd)
+        got = restored.query_sequence_decomposition("image", "token", "window")
+        self.assertFalse(got["within_valid"])
+        self.assertIsNone(got["B"])
+        self.assertEqual(float(got["n"]), 2.0)
+        ent = restored.state_dict()
+        self.assertEqual(int(ent["__bank__::format_version"]), MEMORY_FORMAT_VERSION)
+
+    def test_sequence_W_G_roundtrip_and_empty_legacy_slot_semantics(self):
+        bank = CumulativeMemoryBank(self.cfg)
+        tokens = torch.tensor([[[-1.0, 0.0], [1.0, 0.0]]])
+        decomp = token_within_between(tokens)
+        bank.observe("image", "token", tokens[0],
+                     within=(decomp["Cw"], decomp["g"]))
+        restored = CumulativeMemoryBank(self.cfg)
+        restored.load_state_dict(bank.state_dict())
+        got = restored.query_sequence_decomposition("image", "token", "window")
+        torch.testing.assert_close(got["W"], decomp["Cw"])
+        self.assertEqual(float(got["g"]), 1.0)
+        # 空 calib 的 W/G=0 是已知空状态；非空 calib 未提供序列证据则未知。
+        calib = restored.query_sequence_decomposition("image", "token", "calib")
+        self.assertIsNone(calib)
 
 
 class ContentPositionAndPaddingTests(unittest.TestCase):
@@ -517,6 +602,12 @@ class TrainLoopDiagnosticsTests(unittest.TestCase):
         self.assertEqual(value("train/grad_clipped"), 1.0)
         self.assertIn(("train/grad_norm_anchor", 1), writer.scalars)
         self.assertIn(("train/grad_norm_shared", 1), writer.scalars)
+        self.assertIn(("train/mbar_seq_window_image_g", 1), writer.scalars)
+        self.assertIn(("train/mbar_seq_window_text_g", 1), writer.scalars)
+        self.assertAlmostEqual(value("train/mbar_seq_window_image_g"), 2.0)
+        self.assertAlmostEqual(value("train/mbar_seq_window_text_g"), 2.0)
+        # 首步诊断发生在 commit_step_ema 之前，因此只能读到 window；
+        # EMA 的持久化值由 MemoryTests 的 commit/query 回归覆盖。
         self.assertGreater(value("train/grad_norm"), 1.0)
         self.assertLess(abs(value("train/loss_recon_residual")), 2e-5)
         self.assertIn(("train/loss_contrib_recon", 1), writer.scalars)

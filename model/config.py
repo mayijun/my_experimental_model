@@ -48,11 +48,11 @@ class MJEPAConfig:
     # 原 token 空间 var/cov、align 空间 gauss/cov、align_ema_var、token_rank 均为谱势族可等价替代项
     # （零集 {C=I} 被谱势覆盖，Lean spectralPenalty_zero_iff_gauss_cov_zero /
     # spectralPenalty_zero_implies_all_second_order_zero；且谱势塌缩点逃逸梯度非消失），已从总损失
-    # 删除，由 align_spectral + token_spectral 统一承担二阶反塌缩；escape_loss 保留作 onset 放大器。
+    # 删除，由 token_spectral 统一承担 token 空间二阶反塌缩；escape_loss 保留作 onset 放大器。
     # 已移除字段：var_weight / cov_weight / align_cov_weight / align_gauss_weight / align_ema_weight /
     # align_ema_alpha / token_rank_weight。原 align_var_weight 更早已并入 escape_loss（τ=1.0 逐字等价）。
     # —— 冻结初始化锚点（Human-JEPA / SALT，§2.2.4(d) + DINOv3 Gram teacher）——
-    # f₀ = 在线编码器的冻结副本，永不 EMA 更新；cls_readout 与 Gram-anchoring 都锚到它，
+    # f₀ = 在线编码器的冻结副本，永不 EMA 更新；逐 token Gram-anchoring 锚到它，
     # 切断「在线塌缩 → EMA 目标跟塌缩 → 锚点失守」的连锁（Lean: Anchor.frozen_anchor_stationary）。
     anchor_frozen: bool = True
     # —— 图像 block masking（I-JEPA，§2.2.1）：连续多块掩码阻断「抄相邻可见 patch」捷径 ——
@@ -61,12 +61,12 @@ class MJEPAConfig:
     # —— 分布正则（LeWorldModel/LeJEPA/UniJEPA，§2.2.4(b) 补强）：对齐空间高斯 χ² 正则 ——
     # —— 谱势反塌缩（math.md §2.2.10/§2.2.11/§2.2.10.7，Lean: SpectralAntiCollapse.* 无 sorry/axiom）——
     # L_ρ = (1/d) Σ_i ρ(λ_i)，λ_i 为 M̄ 未缩放居中 Gram 按总体 n 归一化后的特征值。
-    # 【架构统一 · 2026-12-03；口径修正 2026-12-04】谱势是 align/token 的二阶项。
+    # 【架构统一 · 2026-12-03；口径修正 2026-12-04】谱势当前只作用于 token 空间。
     # 当前统一使用总体协方差 C/n；均值版零集见 meanGaussSpectralPenalty_zero_iff_isotropic。
     # 理想模型下零集可统一 gauss/cov，但这不证明训练动力学等价；标量 ρ'(0) 也不是
     # X/编码器梯度非零的证明，逃逸仍需实测。
-    # align_spectral（spectral_weight）作用投影空间；token_spectral（token_spectral_weight）作用
-    # backbone token Z（n=B×N 大→协方差可满秩，零集可达）。经 M̄ observe 复用 C（M2 梯度局部性）。
+    # token_spectral（token_spectral_weight）作用有效 token Z；经 M̄ observe 复用 C
+    # （M2 梯度局部性）。n 是有效 token 行数，不是独立图像样本数。
     # escape_loss 保留作 onset 放大器（用户决策）；spectral_reg="none" 关闭谱势（退回仅 escape+higher+score）。
     spectral_reg: str = "gauss"      # none | gauss | bures | logdet | logsq（候选实验）
     token_spectral_weight: float = 0.3  # 有效 token Z 的谱势权重；不再观察 align/pooled 空间。
@@ -80,7 +80,7 @@ class MJEPAConfig:
     # （gauss 的零集子集），由谱势统一承担二阶反塌缩。M̄ 双时间常数 ema_fast/slow 仍保留作漂移
     # 诊断（Δ=σ_fast−σ_slow），由 mbar_ema_alpha / mbar_ema_fast_alpha / mbar_ema_slow_alpha 控制。
     # —— 反塌缩逃逸损失 L_esc（math.md §2.2.8.3，Lean: AntiCollapse/SecondOrder/EscapeLoss.*）——
-    # onset-gated hinge：L_esc = w·λ·mean_j relu(τ−σ_j)，σ_j 取自 align 空间 M̄ B_eff 矩（与 gauss 同口径）。
+    # onset-gated hinge：L_esc = w·λ·mean_j relu(τ−σ_j)，σ_j 取自有效 token Z 的 M̄ B_eff 矩（与 gauss 同口径）。
     # G'(0)=−1≠0 绕开 gauss 在塌缩点导数为 0 的 1560× 陷阱；健康点 σ≥τ ⇒ 恒 0 不扰动对齐（P_esc.2）；
     # 放进 adapt_avg 集合复用 Adapt-M5 λ_m onset 门控（adapt 关 ⇒ λ≡1）。
     # 【默认开启】已取代被删除的 align_var：二者在 τ=1.0 时逐字等价（同一 var_from_moments 实现，
@@ -90,7 +90,7 @@ class MJEPAConfig:
     # —— 方向 A：边际高阶矩（峰度）反塌缩（math.md §2.2.14.8，Lean a1–a4 已证无 sorry）——
     # M̄ 扩展存边际 M3/M4（未缩放求和 [D]），Pébay 在线递推 / Chan 合并与二阶同架构，小 batch 友好。
     # L_higher = w·mean_j (M4_j/n − 3)²：目标 m4=3（标准正态 E[z⁴]，与 gauss/cov 的 σ²→1 同目标族），
-    # 闭合 M6 缺口——二阶损失=0 但边际四阶残差>0 的退化（witness (±√2,0),(0,±√2)）。作用于 align 空间，
+    # 闭合 M6 缺口——二阶损失=0 但边际四阶残差>0 的退化（witness (±√2,0),(0,±√2)）。作用于有效 token Z，
     # 经 adapt_avg 跨模态组合，与 spectral 同口径。矩始终累积（开销可忽略），仅损失是否计入由 w 门控。
     # 诚实边界：A 只补**边际**高阶，不替代 score_anchor / 核（跨维联合），二者须叠加（math.md §2.2.14.8）。
     # 默认 0.1 开启（1b/18attn+6ssm 300 步对照：0.5 过大——loss 贡献 ~4.5 且 pooled_std/z_std 反而低于 ctrl，
@@ -126,7 +126,7 @@ class MJEPAConfig:
     adapt_gate_lambda_max: float = 2.0
     adapt_gate_beta: float = 1.0
     adapt_gate_gamma: float = 1.0
-    adapt_gate_space: str = "token"   # 诊断信号取自哪个 space（token 主表征 / align 对齐投影）
+    adapt_gate_space: str = "token"   # 诊断信号取自哪个 M̄ 空间：token / h / psi
     # —— DINOv3 Gram-anchoring（§3.4）：冻结 Gram teacher 锚定 dense 特征 Gram 矩阵 ——
     gram_anchor_weight: float = 0.1  # ‖X_S·X_Sᵀ − X_G·X_Gᵀ‖²_F，X_G 来自冻结锚点
     # Gram 矩阵为 O(N²)（N=token 数）。3B/7B 档 N=4096，峰值显存 = 4·B·N²·2B（gs+gg+diff+grad，bf16）。
@@ -229,13 +229,11 @@ class MJEPAConfig:
     curriculum_dynamic_gating: bool = True   # S1→S3 指标动态门控总开关；True=用 drift_t/回退上界推进（见 math.md §3.4.2 / Lean CurriculumDynamicGating），
                                            # False=退回固定步数比例 curriculum_s3_start（向后兼容，逐字等价旧行为）
     curriculum_max_s1_frac: float = 0.6      # 动态门控有界回退上界 t_max：S3 最迟在归一化步数 t≥此时强制开启（前进性，设计断言）
-    curriculum_require_anticollapse: bool = False  # 是否叠加抗塌缩就绪条件才推进 S3；默认 False（LowVarianceEquilibrium 证明 align_gauss 逃逸困难，
-                                           # 硬门槛可能永不推进），仅记录 pooled_std/align_gauss 供观测
     curriculum_use_mbar_delta: bool = False   # 合成门控：是否把 M̄ 方差尺度漂移 Δ=σ_fast−σ_slow 合取进 S3 推进判据（math.md §3.4.2）；
                                            # 默认 False=仅用质心 drift（逐字等价旧路径）；True 时需 drift<ε 且 |Δ|<δ 才推进
                                            # （Lean combined_stricter_than_base 已证合成更严=只延迟、不误推进；Δ≡0 回退等价旧路径）。
     curriculum_mbar_delta_eps: float = 0.1   # 合成门控 Δ 平稳阈值 δ（设计断言，tiny 冒烟标定）：|mean(σ_fast)−mean(σ_slow)|<δ 判定尺度平稳；
-                                           # align 空间 Δ 从 M̄ EMA 读出（cumulative_memory.health_diagnostics），与 §2.2.14.11 Adapt-M5 同口径。
+                                           # token 空间 Δ 从 M̄ EMA 读出（cumulative_memory.health_diagnostics），与 §2.2.14.11 Adapt-M5 同口径。
 
     @property
     def vision_patch(self) -> int:
@@ -272,8 +270,9 @@ PRESETS = {
     # Flow 速度场加深 + DiT AdaLN-Zero 冲生成质量（§4.1：flow_depth=12、flow_adaln=True、flow_steps=20）。
     # embed_factor=128：LLaDA 大词表（~126k）的 ALBERT 式低秩分解（V×F + F×H），单卡显存必需；
     #   tiny/small 用 char 词表且 hidden_dim 小，保持 0（关闭）。§2.2.7。
-    # 生产档统一 18 层注意力前端（18 attn + 其余 SSM）：0.3b/1b depth=24 → 18+6；3b/7b depth=32 → 18+14。
-    # 基类 attn_layers 默认 2 留给 tiny/small/base 冒烟档（保留 SSM 路径覆盖）；encoder.py 会钳位到 depth。
+    # 生产档的前端与共享核心分别配置深度和 attention/SSM 层数；depth 只控制解码器，
+    # 不能再用旧的 depth=24/32 推断主干层数。--attn-layers 只覆盖前端，核心由 core_attn_layers 控制。
+    # 基类 attn_layers 默认 2 留给 tiny/small/base 冒烟档（保留 SSM 路径覆盖）；build_backbone 会钳位到前端深度。
     "0.3b": dict(image_size=256, patch_size=8, hidden_dim=1024, dim=256, depth=24, heads=16, share_trunk=True,
                 text_max_len=1024, frontend_depth=8, core_depth=6, core_attn_layers=2, attn_layers=6,
                 embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True),
@@ -323,14 +322,14 @@ class TrainDefaults:
 
     数值依据：
     * `preset`/`grad_accum`/`save_dtype` 等沿用 math.md 与 `MJEPAConfig` 已标定的默认；
-      `preset` 默认 1b（18 attn + 6 ssm，CUDA 生产默认）。
+      `preset` 默认 1b（CUDA 生产默认；前端、核心与解码器层数由 PRESETS 分别配置）。
     * `lr` 从旧的 2e-3 修正为 2e-4：2e-3 对 0.3b+ 预训偏高（典型 1e-4~3e-4），与 AutoDL 实测生产值一致；
       tiny/CPU 冒烟也安全（loss 正常下降）。CPU 上 `optim=adamw8bit` 会被 `build_optimizer` 自动回退 AdamW。
     * 入口默认都「不传这些项」→ 自动取本文件默认；只有环境 / 规模特异的项才显式覆盖（AutoDL / dev 冒烟）。
     """
 
     # —— 规模 / 优化（机器人默认 B=1；满足资源、延迟与样本独立性时可放宽，云端冷启动显式放大）——
-    preset: str = "1b"  # 默认训练 1B（18 attn + 6 ssm，CUDA 生产默认）；0.3b 仍可显式指定（N>d 从 0.3b 起）
+    preset: str = "1b"  # 默认训练 1B（CUDA 生产默认）；0.3b 仍可显式指定（N>d 从 0.3b 起）
     steps: int = 200  # 冒烟步数；生产由入口覆盖（AutoDL 10000+）
     batch_size: int = 1  # 默认单样本前向，保证机器人显存/延迟底线；多路样本、短轨迹或 replay 可显式设为 2/4
     grad_accum: int = 4  # 默认累积 4 个 microbatch 后更新，B>1 时可同步调整；设 1 为严格单样本更新实验，不保证所有统计可估计

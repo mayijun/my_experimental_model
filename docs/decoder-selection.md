@@ -1,5 +1,7 @@
 # 解码器技术选型（备选方案）
 
+> **历史 / 备选说明**：本文记录解码器候选与阶段性建议，不代表所有方案均已落地。当前解码器深度、target-query / Z 边界、Flow 条件注入和端点训练状态以 [Architecture.md](../Architecture.md)、[model/config.py](../model/config.py) 与源码为准。
+
 > **范围**：解码器 $D\in\{R_I,g\}$，把共享潜变量 $Z\in\mathbb R^{L\times d}$ 渲回各模态（图像 $R_I$ / 文本 $g$）。与 [backbone-selection.md](backbone-selection.md)（编码主干选型）平行，本文只做「选型 + 备选方案记录」，不改代码。
 >
 > 契约基线（不可违背）：[math.md](../math.md) §2.6「$Z$ 全程连续、不量化」、§4.2(c)「确定性编码器下 ELBO 不成立（不加 VAE KL）」、§4.2(a)「读出头线性打分、不 weight tying」、三档同构可伸缩。

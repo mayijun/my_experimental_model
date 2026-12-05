@@ -108,7 +108,7 @@ source .env.autodl
 - 表中的 token 数对应所列 patch 前端；使用 SigLIP-2、固定分辨率插值或其他图像尺寸时，token 数可能不同。
 - `text_max_len` 已独立于图像 patch 数；上表初始值沿用各 preset 原来的文本截断预算。图文 token 长度可以不同。
 - 规模化 preset 采用前端宽度 \(d_h/d=4\)；共享关系核心在 d 维运行。精确层数与 attention/SSM 分配以 [`model/config.py`](../model/config.py) 为准。
-- 图像前端可用 `--image-frontend patch | siglip2`。W4 去池化后 `--readout-pool` 仅为旧配置兼容，不再创建 pooled 读出。
+- 图像前端可用 `--image-frontend patch | siglip2`。W4 去池化后不再有 `--readout-pool` 或 pooled 读出；旧 checkpoint cfg 中的该字段会在恢复时过滤。
 - 参数统计包含在线前端、共享核心、解码器、预测器、reader、Flow/score 和 PSCO 等可训练参数，不含 EMA target/冻结视觉塔；GPU 显存与吞吐仍需实测。
 - 规模手段包括 `--grad-checkpoint`、bf16/AMP、`--optim adamw8bit` 和多卡 DDP。
 
@@ -130,7 +130,7 @@ source .env.autodl
 - `--save-dtype fp32|bf16`：`training.train` 默认 `fp32`；AutoDL 脚本等大规模入口可显式使用 `bf16`。bf16 时 optimizer 的整数 `step` 保持 fp32；\(\bar M\) 的矩始终以 fp32 单独保存。
 - `--save-every N` 每 N 步原子落盘，最终步由调用方保存；`--resume` 恢复模型、优化器、RNG、\(\bar M\) 和 tokenizer 元数据。
 - `--init-from <ckpt>` 只加载模型权重作为新运行初始化，不恢复 optimizer、step、RNG 或 M̄；适合从既有权重出发做短程对照。
-- `memory_bank` 使用严格 v2 格式。旧格式、非空槽缺少高阶矩完整度、含已移除的 `align/pooled` 空间，或 resume checkpoint 完全缺少 `memory_bank` 时，不能作为完整训练状态直接恢复；只加载模型权重的评估 / 诊断入口不受此限制。
+- `memory_bank` 当前为 v3 格式。v2 总矩可迁移，但缺失的 W/G 序列分解会标为未知；v1 及更早格式、非空槽缺少高阶矩完整度、含已移除的 `align/pooled` 空间，或 resume checkpoint 完全缺少 `memory_bank` 时，不能作为完整训练状态直接恢复。只加载模型权重的评估 / 诊断入口不受此限制。
 - DDP 下即使某 rank 的文本全部为 pad，也必须让该空间的 `observe` 与其他 rank 一起完成集合通信；当前实现以 `n=0` 空块参与合并，不能在调用 `memory_bank.observe` 前提前返回。空块不伪造 token；若该空间本 step 进入 `observe` 且旧 EMA 已有统计，\(0<\alpha<1\) 时仍按既定 fast/slow \(\alpha\) 衰减旧矩，\(\alpha=1\) 则直接采用空块；完全未进入 `observe` 的空间不提交 EMA 更新。
 - 流式数据集的 shuffle buffer 和精确数据游标不能由 RNG checkpoint 完整恢复；数据台账用于消费记录与去重溯源，不等于精确续训游标。
 - W3b/W4 新结构会明确拒绝旧 `encoder.*`、独立 `image_predictor/text_predictor` 和 pooled 模块键；不承诺旧 checkpoint、optimizer moments、课程进度或旧输出逐字兼容。需要旧 run 时请使用对应旧代码。

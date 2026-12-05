@@ -6,6 +6,7 @@ import math
 import torch
 import torch.nn.functional as F
 
+from evaluation.evidence import Evidence
 from model.flow import (
     conditional_flow_loss,
     denoising_score_loss,
@@ -147,17 +148,23 @@ def masked_mse(pred, target, valid=None):
     return torch.where(denom > 0, squared_error.sum() / denom.clamp_min(1.0), zero)
 
 
-def observe_valid_rows(model, modality, space, tokens, valid=None, use_history=True):
+def observe_valid_rows(model, modality, space, tokens, valid=None, use_history=True,
+                       sequence_decomp=None):
     """把有效 token 行交给 M̄；空集合也走同一 observe/DDP 合并路径。
 
     ``aggregate`` 对 ``[0,D]`` 返回连接输入的精确零矩和 n=0。不能在此提前
     return：DDP 下若一个 rank 全 pad、另一个 rank 非空，跳过 all_gather 会卡死。
     空块不伪造样本；旧 EMA 非空时仍按本 step 的 α 衰减，旧 EMA 为空时保持 n=0。
+
+    ``sequence_decomp`` 仅用于 token 的只读 W/G 持久化，不改变返回的损失矩。
     """
     rows = valid_token_rows(tokens, valid)
+    within = None
+    if sequence_decomp is not None:
+        within = (sequence_decomp["Cw"], sequence_decomp["g"])
     return model.memory_bank.observe(
         modality, space, rows, training=model.training,
-        use_history=use_history, return_higher_valid=True)
+        use_history=use_history, return_higher_valid=True, within=within)
 
 
 def cosine_loss(a, b, valid=None):
@@ -340,9 +347,6 @@ def curriculum_gates(step, total_steps, cfg, drift=None, mbar_delta=None):
     # 评估走 t=1.0 分支已 ≥max_s1_frac 故 before_s3=False。
     if getattr(cfg, "curriculum_dynamic_gating", False):
         stationary = (drift is not None) and (drift < cfg.curriculum_eps)
-        if getattr(cfg, "curriculum_require_anticollapse", False):
-            # 抗塌缩就绪叠加（默认关闭）：预留接口，具体阈值待 tiny 冒烟标定（设计断言）。
-            stationary = stationary and getattr(cfg, "_anticollapse_ready", True)
         if getattr(cfg, "curriculum_use_mbar_delta", False):
             # 合成门控（math.md §3.4.2）：|Δ|<δ 合取（Lean combined_stricter_than_base）；
             # mbar_delta=None（M̄ 未就绪）视为未满足，max_s1_frac 回退仍强制前进。
@@ -485,6 +489,8 @@ def token_within_between(tokens, valid_mask=None, eps=1e-8):
         return {"n": 0, "g": 0, "Cw": tokens.new_zeros(d, d),
                 "Cb": tokens.new_zeros(d, d), "counts": counts,
                 "means": tokens.new_zeros(0, d), "global_mean": tokens.new_zeros(d)}
+    # 与 M̄ aggregate 一致：bf16 token 先转 fp32，避免逐序列均值与 Gram
+    # 在低精度下产生不可忽略的 C≠W+B 误差。
     xf = tokens.float()
     mask = valid_mask.unsqueeze(-1).to(xf.dtype)
     counts_f = counts.to(xf.dtype)
@@ -572,8 +578,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     with torch.no_grad():
         img_tgt, img_tgt_valid = model.image_target(img)
         txt_tgt, txt_tgt_valid = model.text_target(txt, pad_id=pad_id)
-        # 课程漂移使用明确的逐样本有效 token 均值，再对 batch 求均值；不再依赖
-        # 编码器的全局 readout/pooled。全 pad 行由 masked_token_mean 返回零向量。
+        # 课程漂移使用明确的逐样本有效 token 均值，再对 batch 求均值；
+        # 该质心只用于调度，不是训练主路径的 pooled 表征瓶颈。全 pad 行由
+        # masked_token_mean 返回零向量。
         pool_img_tgt = masked_token_mean(img_tgt, img_tgt_valid)
         pool_txt_tgt = masked_token_mean(txt_tgt, txt_tgt_valid)
         model._last_z_tgt_centroid = 0.5 * (
@@ -605,7 +612,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         return a * lam_i * img_term + n * lam_t * txt_term
 
     def adapt_avg(a, b):
-        """两模态等权平均的反塌缩项（align 系列，无 PAC 门控）；开启时乘 λ_m，关闭=0.5(a+b)。"""
+        """两模态等权平均的 token 矩型反塌缩项（无 PAC 门控）；开启时乘 λ_m，关闭=0.5(a+b)。"""
         if not getattr(cfg, "adapt_gate_enabled", False):
             return 0.5 * (a + b)
         return 0.5 * (lam_i * a + lam_t * b)
@@ -644,12 +651,26 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         source_is_text=False, loss_valid=replaced_txt,
     )
 
+    _within_w = float(getattr(cfg, "token_within_weight", 0.0) or 0.0)
+    _need_sequence_state = (
+        full_diagnostics or _within_w > 0.0 or model.training)
+    seq_i = seq_t = None
+    if _need_sequence_state:
+        # W/G 是只读记忆状态；仅已启用的 within 实验损失需要保留计算图。
+        # 其余训练步在 no_grad 下计算，避免为诊断保留中间激活。
+        if _within_w > 0.0:
+            seq_i = token_within_between(img_tokens, valid_i)
+            seq_t = token_within_between(txt_tokens, valid_t)
+        else:
+            with torch.no_grad():
+                seq_i = token_within_between(img_tokens, valid_i)
+                seq_t = token_within_between(txt_tokens, valid_t)
     # token 序列 Z 的 M̄ 观测：图像使用全部有效行，文本只选择 valid；返回高阶
     # 有效位，供谱势/escape/higher 共用同一次 observe，避免重复前向与重复矩。
     n_tok_i, _, C_tok_i, _, M4_tok_i, hv_tok_i = observe_valid_rows(
-        model, "image", "token", img_tokens, valid_i)
+        model, "image", "token", img_tokens, valid_i, sequence_decomp=seq_i)
     n_tok_t, _, C_tok_t, _, M4_tok_t, hv_tok_t = observe_valid_rows(
-        model, "text", "token", txt_tokens, valid_t)
+        model, "text", "token", txt_tokens, valid_t, sequence_decomp=seq_t)
     if full_diagnostics:
         with torch.no_grad():
             var_i = var_from_moments(n_tok_i, C_tok_i) * (n_tok_i > 0).to(C_tok_i.dtype)
@@ -669,7 +690,6 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     _spec_kind = str(getattr(cfg, "spectral_reg", "none") or "none")
     _tok_spec_w = float(getattr(cfg, "token_spectral_weight", 0.0) or 0.0)
     _trace_w = float(getattr(cfg, "token_trace_weight", 0.0) or 0.0)
-    _within_w = float(getattr(cfg, "token_within_weight", 0.0) or 0.0)
     # —— 主干 SSM 选择性扫描谱正则 L_spec（math.md §3.7.4）：软推 Ā=exp(ΔA) 上界远离 1 ——
     #    各 SelectiveSSMBlock 在 forward 时把本层 mean(relu(Ā-(1-γ))²) 存入 .spec_loss；这里聚合。
     #    weight==0 时保持 0，逐字等价旧行为；ssm_selective=False 时无该模块 → 0。
@@ -682,14 +702,11 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                   if isinstance(b, SelectiveSSMBlock) and b.spec_loss is not None]
         if _specs:
             ssm_spec = torch.stack(_specs).mean()
-    token_between = None
+    token_between = seq_i if full_diagnostics else None
     if full_diagnostics:
-        # Cw/Cb 仅作只读诊断；between 尚未持久化跨 microbatch/DDP 分解，
-        # 不作为 B=1 下必然为零的训练目标。
-        token_between = {
-            "image": token_within_between(img_tokens),
-            "text": token_within_between(txt_tokens, valid_mask=valid_t),
-        }
+        # 当前 microbatch 的局部分解只作对照；跨 microbatch/DDP 的证据从
+        # memory_bank 的 window/EMA 查询，不能把局部 G 当成窗口序列数。
+        token_between = {"image": seq_i, "text": seq_t}
     # —— token M̄ 反塌缩：谱势、escape、高阶共用同一次 observe ——
     # 只使用 token_spectral_weight；旧 spectral_weight 已随 align 投影空间删除。
     _token_spec_effective_w = _tok_spec_w
@@ -715,10 +732,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         )
 
     if _within_w > 0.0:
-        # Cw 是当前 microbatch 的序列内 Gram；r_w=min(d,Σ(n_g-1))。
-        # 这里不使用跨 step M̄，因为现有 memory 尚未持久化 Cw 分解。
-        wi = token_within_between(img_tokens, valid_i)
-        wt = token_within_between(txt_tokens, valid_t)
+        # 现有实验损失仍只使用当前 microbatch 的 Cw；持久化 W/G 是独立
+        # 只读状态，不改变这里的 n、r_w、梯度或权重口径。
         def _within_term(decomp):
             r_w = min(cfg.dim, sum(max(int(n) - 1, 0) for n in decomp["counts"].tolist()))
             if r_w <= 0:
@@ -726,7 +741,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             n_w = torch.tensor(float(decomp["n"]), device=device)
             loss, _, _ = rank_adaptive_spectral_from_moments(n_w, decomp["Cw"], r=r_w)
             return loss
-        token_within_spectral = escale(_within_term(wi), _within_term(wt))
+        token_within_spectral = escale(_within_term(seq_i), _within_term(seq_t))
 
     if _esc_w > 0.0:
         tau = float(getattr(cfg, "escape_loss_tau", 1.0) or 1.0)
@@ -1048,6 +1063,46 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                     else:
                         stats[f"token_between_pr_over_d_{mod}"] = Evidence.unavailable(
                             "INSUFFICIENT_SEQUENCES_G_LT_2", n=decomp["g"])
+            # 跨 microbatch/DDP 的 window 与跨 step EMA 是不同统计口径：
+            # window 为精确并集；EMA 的 N/G 为分数计数，只作历史混合诊断。
+            if hasattr(model, "memory_bank"):
+                for scale in ("window", "ema_fast", "ema_slow"):
+                    for mod in ("image", "text"):
+                        decomp = model.memory_bank.query_sequence_decomposition(
+                            mod, "token", scale=scale)
+                        if decomp is None:
+                            continue
+                        prefix = f"mbar_seq_{scale}_{mod}"
+                        n_value = float(decomp["n"].detach().cpu())
+                        if not decomp["within_valid"]:
+                            stats[f"{prefix}_within_pr_over_d"] = Evidence.unavailable(
+                                "W_G_NOT_RECOVERED_FROM_PRE_V3_OR_FLAT_OBSERVE",
+                                n=int(n_value))
+                            continue
+                        g_value = float(decomp["g"].detach().cpu())
+                        stats[f"{prefix}_n"] = n_value
+                        stats[f"{prefix}_g"] = g_value
+                        stats[f"{prefix}_mean_len"] = n_value / max(g_value, 1.0)
+                        if n_value >= 2:
+                            rank_w = covariance_rank_evidence(decomp["n"], decomp["W"])
+                            stats[f"{prefix}_within_pr_over_d"] = rank_w["pr_over_d"]
+                            stats[f"{prefix}_within_top1_energy"] = rank_w["top1"]
+                            stats[f"{prefix}_within_trace_frac"] = (
+                                decomp["W"].diagonal().sum()
+                                / decomp["C"].diagonal().sum().clamp_min(1e-12))
+                        else:
+                            stats[f"{prefix}_within_pr_over_d"] = Evidence.unavailable(
+                                "INSUFFICIENT_N_LT_2", n=int(n_value))
+                        if g_value >= 2.0:
+                            rank_b = covariance_rank_evidence(decomp["g"], decomp["B"])
+                            stats[f"{prefix}_between_pr_over_d"] = rank_b["pr_over_d"]
+                            stats[f"{prefix}_between_top1_energy"] = rank_b["top1"]
+                            stats[f"{prefix}_between_trace_frac"] = (
+                                decomp["B"].diagonal().sum()
+                                / decomp["C"].diagonal().sum().clamp_min(1e-12))
+                        else:
+                            stats[f"{prefix}_between_pr_over_d"] = Evidence.unavailable(
+                                "INSUFFICIENT_SEQUENCES_G_LT_2", n=int(g_value))
 
     # M̄ 的 slow 方差赤字与 fast−slow 漂移只在其消费者启用时记录：Adapt-M5 读取
     # adapt_gate_space，M̄ Δ 课程门控读取 token；完整逐空间状态可用 dev/diag_mbar.py

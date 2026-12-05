@@ -54,7 +54,7 @@ def encode_image(model, image):
 
 @torch.no_grad()
 def encode_text(model, ids, pad_id=None):
-    """文本 id [B,L] → 潜 token Z [B,L,d]；pad-aware 池化与训练一致。"""
+    """文本 id [B,L] → 潜 token Z [B,L,d]，并返回有效位；不做训练主路径池化。"""
     tokens, valid = model.text_online(ids, pad_id=pad_id)
     return tokens, valid
 

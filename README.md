@@ -37,7 +37,7 @@ GPU 真实数据训练、推理、数据准备、AutoDL、预设规模与 checkp
 
 ## 代码导航
 
-- `model/`：编码器、解码器、JEPA 预测器、PSCO、Flow、对齐、累积矩与模型组装；
+- `model/`：编码器、共享关系核心、target-query reader、解码器、JEPA 预测器、PSCO、Flow、累积矩与模型组装；
 - `training/`：损失、课程 / PAC、训练循环、DDP、Flow 阶段与 checkpoint；
 - `data_prepare/`：语料、真实图文流、tokenizer、数据下载与台账；
 - `inference/`、`evaluation/`：推理生成、检索 / 重建评测与健康证据；

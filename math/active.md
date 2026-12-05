@@ -1294,7 +1294,9 @@ $M4$ 合并：$M4=M4_1+M4_2+\frac{4\delta}{N}(c_2 M3_1-c_1 M3_2)+\frac{6\delta^2
 
 <a id="math-L2511"></a>
 <a id="sec-2.2.14.16"></a>
-#### 2.2.14.16 小 batch 鲁棒重构：psi_var 接 M̄ / DINO centering EMA / readout_unif 缓冲 / 默认配置（推导 + Lean 验证，已落地）
+#### 2.2.14.16 小 batch 鲁棒重构：psi_var 接 M̄ / DINO centering EMA / readout_unif 缓冲 / 默认配置（推导 + Lean 验证，部分已退出当前路径）
+
+> **2026-12-05 状态勘误**：A（psi/h 等有效 token 统计接入 M̄）、默认 `grad_accum=4` 与 fast/slow EMA 仍在现行路径；B 的 DINO 对齐头、C 的 readout uniformity 缓冲及 D 的默认 attention pooled readout 已随 W4 去池化和旧对齐路径清除。下文保留当时的数学推导与实验依据，不表示 B/C 的代码仍可执行；可选 readout 若恢复需重新审核，不能直接沿用“默认已激活”的结论。
 
 > **动机**：前几轮训练在小 batch（microbatch $B=2$、`grad_accum` 默认 1）下统一表现差。审计发现反塌缩统计量的估计口径不一致：token / align / h / pooled 四个空间已走 M̄（$B_{\text{eff}}=\text{grad\_accum}\cdot B$），但 **psi 输出 $Z^*$ 的方差正则（防线 3）仍在纯 per-microbatch 上算**；DINO centering 的每次更新用瞬时 $t.\text{mean}(0)$（仅 $B$ 样本）；`readout_unif` 无缓冲；且默认 `grad_accum=1` 使 M̄ 的 $B_{\text{eff}}$ 扩展完全未生效。本节给出四处改动的数学推导与 Lean 门禁，均不破坏 $Z$ 连续性、不引入语义量化瓶颈、保持 M5 塌缩排除。Lean 形式化文件：[`BatchRobustRefactor.lean`](file:///home/simon-ma/JEPA/lean-math/LeanMath/AntiCollapse/SecondOrder/BatchRobustRefactor.lean)（namespace `BatchRobustRefactor`），整项目 `lake build` 全绿。
 
@@ -1412,11 +1414,11 @@ L_r\ge\left(\frac Tr-1\right)^2\ge0.
 \]
 若恰有 \(r\) 个非零特征值且都为 1，则 \(L_r=0\)；反之 \(L_r=0\) 的必要条件为 \(T=S=r\)。它不要求未观测的 \(d-r\) 个零方向等于 1，也不证明这些方向包含有用信息或已经安全。实现使用 Frobenius 恒等式，无需 eigvalsh；但“矩阵秩≤r ⇒ 可由至多 r 个特征值位置支撑”以及完整 PSD 等号条件尚未在 Lean 中连接到矩阵接口。`spectral_smallbatch_mode="rank_adaptive"` 默认关闭；零迹或 \(r=0\) 时不把零损失称为健康，而返回 `valid=False`。
 
-**4. 高阶状态完整度。** Pébay 合并的 M4 项含 \(4\delta(n_bM3_h-n_hM3_b)/N\)，所以未知 M3 不能补零，未知 M4 也不能由 \((n,\mu,C)\) 反推。当前记忆格式版本为 2，每个 window/EMA/calib 槽保存 `higher_valid`。非空 calib 必须显式提供同一批样本的 M3/M4；旧 checkpoint 缺版本、标志、非空字段，或 resume 完全缺少非空 `memory_bank` 时，直接抛出 `IncompleteHigherMomentsError`，不做补零迁移。只恢复模型权重的评估/诊断入口不受训练续训限制；若确认要丢弃统计，应显式处理后作为新运行，而不是伪装成 resume。空槽的 \(M3=M4=0\) 是已知精确值。内部无效槽即使被手工构造，也只能返回 `higher_valid=0` 的占位零，高阶损失必须乘该门控；它不是合法的恢复路径。
+**4. 高阶状态完整度。** Pébay 合并的 M4 项含 \(4\delta(n_bM3_h-n_hM3_b)/N\)，所以未知 M3 不能补零，未知 M4 也不能由 \((n,\mu,C)\) 反推。当前记忆格式为 v3，继续保存每槽 `higher_valid`，并为 token 槽增加可选 W/G 序列证据。非空 calib 必须显式提供同一批样本的 M3/M4；v1 及更早格式、缺版本/标志、非空槽缺 M3/M4 或 resume 缺少 `memory_bank` 仍严格拒绝；v2 总矩可迁移，但缺失 W/G 标为未知。完整恢复规则以 [现行契约](current-contract.md) 和源码为准。只恢复模型权重的评估/诊断入口不受训练续训限制；若确认要丢弃统计，应显式处理后作为新运行。空槽的 \(M3=M4=0\) 是已知精确值；内部无效槽只能返回 `higher_valid=0` 的占位零，不是合法的恢复路径。
 
-**5. IPR、uniformity 与健康证据。** 样本 IPR \(=\operatorname{tr}(G^2)/\operatorname{tr}(G)^2\) 只在有效 token 行数 \(n_{\mathrm{tok}}\ge3\)、\(\operatorname{tr}G>0\) 且输入有限时有定义；这里的 \(n_{\mathrm{tok}}\) 不是独立图像/文本样本数，序列内位置变异可能掩盖跨样本均值塌缩。零迹时旧 `clamp_min` 会得到伪 IPR=0；现在这些情况为 INVALID。uniformity/readout 余弦要求每个向量非零且有限；`F.normalize(0)=0` 不得被解释为单位球面上的正交/疏远方向。训练损失对无效向量组返回零贡献、零梯度，同时诊断层给出 INVALID；这个 0 不是健康损失。
+**5. IPR、uniformity 与健康证据。** 样本 IPR \(=\operatorname{tr}(G^2)/\operatorname{tr}(G)^2\) 只在有效 token 行数 \(n_{\mathrm{tok}}\ge3\)、\(\operatorname{tr}G>0\) 且输入有限时有定义；这里的 \(n_{\mathrm{tok}}\) 不是独立图像/文本样本数，序列内位置变异可能掩盖跨样本均值塌缩。零迹时旧 `clamp_min` 会得到伪 IPR=0；现在这些情况为 INVALID。IPR 仅保留只读诊断，不再参与训练损失；uniformity/readout 训练实现已随旧 pooled/align 路径删除，相关非零向量与无效组定理只保留历史/候选意义。当前 `z_std` 在有效 token 行 \(n<2\) 时同样返回证据不足，不能把单样本零方差当成有效 PASS。
 
-健康状态分为 `PASS/FAIL/INVALID/SKIP`。NaN/Inf、必需证据缺失、必需项 SKIP、空报告、样本不足和无效几何均不能通过；`expect_collapse` 只反转真实 PASS/FAIL。align/readout/pooled/IPR 按图像、文本独立判断，不再用跨模态均值掩盖单侧失败。健康采集逐 batch 保留证据，同一键在任一 batch 缺失或无效时聚合结果保持 INVALID；eval 不写训练 window/EMA，多次 batch 不会被虚报成一个更大的 \(B_{\mathrm{eff}}\)。文本 IPR 的当前输入和跨 microbatch buffer 都只保留 valid token 行，pad 不参与 Gram。uniformity 对非有限行先安全清零再计算，极小到当前 fp32 路径无法稳定归一化的向量也判 INVALID；这些无效组的训练贡献为 0、梯度有限。
+健康状态分为 `PASS/FAIL/INVALID/SKIP`。NaN/Inf、必需证据缺失、必需项 SKIP、空报告、样本不足和无效几何均不能通过；`expect_collapse` 只反转真实 PASS/FAIL。token 健康证据按图像、文本独立判断，不用跨模态均值掩盖单侧失败。健康采集逐 batch 保留证据，同一键在任一 batch 缺失或无效时聚合结果保持 INVALID；eval 不写训练 window/EMA，多次 batch 不会被虚报成一个更大的 \(B_{\mathrm{eff}}\)。文本 IPR 的输入只保留 valid token 行，pad 不参与 Gram；旧 uniformity 的安全清零与零梯度规则仅属于已删除的历史实现。
 
 **6. token within/between 分解。** 对样本 \(g\) 的有效位置集 \(I_g\)，\(n_g=|I_g|\)、\(G\) 为非空序列数、\(N=\sum_gn_g\)，定义
 \[
@@ -1430,7 +1432,7 @@ C_b=\sum_gn_g(\mu_g-\mu)(\mu_g-\mu)^\top.
 \]
 交叉项因每组 \(\sum_{i\in I_g}(z_i-\mu_g)=0\) 而消失，故 \(C_{\mathrm{total}}=C_w+C_b\)。图像按完整样本分组，文本排除 pad；全 pad 序列剔除。相同样本序列可使 \(C_w\) 健康而 \(C_b=0\)，所以 total/wholem 不能证明跨样本分离。
 
-当前 `token_between_weight=0`。启用时以 **\(G\)** 为 \(C_b\) 的谱归一化分母、目标为 \(I\)：等长 \(n_g=L=N/G\) 时 \(C_b/G=L\operatorname{Cov}(\mu_g)\)，故 \(C_b/G=I\) 等价于 \(\operatorname{Cov}(\mu_g)=I/L\)。注意不能把同一矩阵再乘 \(L\) 后仍除以 \(G\)，否则会多一个 \(L\) 因子。变长文本下这是 \(n_g\) 加权设计口径，不是严格无偏的序列等权估计；跨 microbatch 的精确 \(C_w/C_b\) 尚未持久化到 M̄，当前分解只针对本次诊断/当前前向，不能与 window 的全窗口 total 矩混称。DDP 下 between 也只统计当前 rank 的序列，尚未做跨 rank 序列均值 all-gather，因此其权重和诊断不能直接解释为全局 \(G\)；align/window 的全局矩不受此限制。\(G<2\) 时 between 为 INVALID；\(B=1\) 时它不提供跨样本梯度。
+**2026-12-05 起 between 不再是训练候选开关**：`token_between_weight` 与对应损失组装已删除，下面的 \(G\) 归一化/目标 \(I\) 仅作为 DEV 候选口径保留，不授权恢复为默认损失。当前前向的 \(C_w/C_b\) 只用于局部只读诊断；M̄ v3 虽提供可选 `within=(W,G)`、DDP 归并、window/EMA 合并和查询接口，但 `forward_losses` 尚未传入完整序列边界，所以正常训练观测的 W/G 仍为 unknown，不能用 \(C-W\) 冒充精确跨 step \(C_b\)。局部 between 在 \(G<2\) 时标记证据不足；\(B=1\) 时它不提供跨序列梯度。token 总矩的 window/DDP 全局合并不受此限制。
 
 **7. score 锚尺度。** 对 \(Z\sim\mathcal N(0,cI)\) 加独立高斯噪声 \(\sigma\)，平滑 score 为 \(s^*=-z/(c+\sigma^2)\)。当前 anchor 保持干净 \(z\)，改为
 \[
@@ -1439,12 +1441,12 @@ L_{\mathrm{score}}=\mathbb E\|z+(1+\sigma^2)s_\psi(z,\sigma)\|^2.
 \]
 理想 score 下非零高斯样本的零点为 \(c=1\)，不再是 \(c+\sigma^2=1\)。它不证明近似 score 网络收敛，也不排除 \(z=0\) 或共同均值 delta 塌缩。
 
-**8. 小 batch/GPU 与后续边界。** 所有新增矩阵量沿用 fp32、matmul 和现有 \(d\times d\) 矩，不做逐样本 Python 循环的默认损失；IPR/零向量检查主要位于诊断路径。`B=1,g=1` 时 align 跨样本项仍不可估计，token within 可有序列内信号，between 不可用。后续若把 \(C_w/C_b\) 纳入跨 step 记忆，需要新的 schema 和完整度，不能从现有 total \(C\) 反推。实际训练收益、最优权重、远程 GPU 效率及是否用秩自适应替代 full，仍需小/中/大档实验，不在本节约束内宣称。
+**8. 小 batch/GPU 与后续边界。** 矩阵量沿用 fp32、matmul 和现有 \(d\times d\) 矩，不做逐样本 Python 循环的默认损失；IPR/零向量检查主要位于诊断路径。`B=1,g=1` 时 pooled/序列均值跨样本项不可估计，token within 可有序列内信号，between 不可用。v3 已有 W/G schema 和完整度标记，但只有显式传入完整序列分组才能得到精确分解；不能从现有 total \(C\) 反推。实际训练收益、最优权重、远程 GPU 效率及是否用秩自适应替代 full，仍需小/中/大档实验，不在本节约束内宣称。
 
 <a id="sec-2.2.17"></a>
 #### 2.2.17 W3/W3b/W4 的共同 Z 接口：结构命题及其解释边界（主要路径已实施）
 
-> **状态（2026-12-05）：结构命题已证，W3/W3b 与主要去池化路径已接通。** 单一 `predictor`、\(d\) 维共享 `core`、`CrossModalReader`、逐 token PSCO 和 Flow 条件 reader 已接入训练、推理与统计。84 项 CPU 测试、B=1/g=1/g=4、新格式模型/memory 保存恢复及两进程 gloo DDP 已通过。GPU kernel、长序列、packing、真实数据、无泄漏的完整计算图审计、共享正迁移与生成质量仍需验证；集合级对齐/检索训练不包含在本次完成范围内。
+> **状态（2026-12-05）：结构命题已证，W3/W3b 与主要去池化路径已接通。** 单一 `predictor`、\(d\) 维共享 `core`、`CrossModalReader`、逐 token PSCO 和 Flow 条件 reader 已接入训练、推理与统计。当前 CPU 回归套件、B=1/g=1/g=4、新格式模型/memory 保存恢复及现有两进程 gloo DDP 测试已通过。GPU kernel、长序列、packing、真实数据、无泄漏的完整计算图审计、共享正迁移与生成质量仍需验证；集合级对齐/检索训练不包含在本次完成范围内。
 
 **1. 共同 Z 是下游唯一内容接口，不是信息无损承诺。** 对模态 \(m\)，令前端及隐藏主干为 \(H_m=F_m(x)\)，Z 投影为 \(P_m\)（统称 \(P\)），共享关系核心为 \(G\)：
 

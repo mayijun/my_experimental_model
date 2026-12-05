@@ -24,7 +24,8 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from model import MJEPAConfig, ImageEncoder, TextEncoder  # noqa: E402
+from model import ImageEncoder, TextEncoder  # noqa: E402
+from model.config import config_from_checkpoint  # noqa: E402
 from data_prepare.hf_datasets import (  # noqa: E402
     LLaDATokenizer, mixture_iterator, real_batch_fn,
 )
@@ -188,15 +189,15 @@ def main():
     ap.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16")
     ap.add_argument("--synthetic", action="store_true")
     ap.add_argument("--seed", type=int, default=123)
-    ap.add_argument("--text-len", type=int, default=0, help="0=用 cfg.text_len")
+    ap.add_argument("--text-len", type=int, default=0, help="0=用 cfg.text_max_len")
     ap.add_argument("--no-compile", action="store_true", default=True)
     args = ap.parse_args()
 
     blob, sd = load_sd(args.ckpt)
     cd = blob["cfg"]
-    cfg = MJEPAConfig(**cd)
+    cfg = config_from_checkpoint(cd)
     if args.text_len:
-        cfg.text_len = args.text_len
+        cfg.text_max_len = args.text_len
     device = torch.device(args.device)
     dtype = torch.bfloat16 if args.dtype == "bf16" and device.type == "cuda" else torch.float32
     print(f"ckpt step={blob.get('step')} cfg dim={cfg.dim} hidden={cfg.hidden_dim} "

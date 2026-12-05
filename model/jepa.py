@@ -174,9 +174,6 @@ class MultimodalJEPA(nn.Module):
             backbone=cfg.backbone, attn_layers=cfg.attn_layers, grad_checkpoint=cfg.grad_checkpoint,
         )
 
-        # W4 去池化：不再创建 proj/align/cls_readout；跨模态信号由条件预测与 Gram 提供。
-        self.cross_mask_predictor = None
-
         # —— PSCO 状态依赖收缩算子（§3.7.3）：共享 Z 上的自映射，防塌缩 ——
         self.psi_layer = (
             PsiLayer(cfg.dim, cfg.psi_transient_steps, cfg.psi_scan_steps,
@@ -258,7 +255,8 @@ class MultimodalJEPA(nn.Module):
         ``torch.compile`` 会给被编译子模块加 ``_orig_mod.``，DDP 会在最外层加
         ``module.``。保存时统一规范化，加载旧产物时也先规范化。旧 checkpoint
         可能省略 target/anchor，这些键允许缺失并由调用方重建；share_trunk 下
-        各模态的 ``encoder.*`` 是共享主干别名，也允许缺失。其余键必须匹配。
+        W3b 前各模态的 ``encoder.*`` 旧主干键会被显式拒绝；当前 share_trunk
+        下各模态的 ``core.*`` 是共享核心别名，加载时过滤并允许缺失。其余键必须匹配。
         """
         normalized = normalize_state_dict_keys(state_dict)
         legacy_markers = (

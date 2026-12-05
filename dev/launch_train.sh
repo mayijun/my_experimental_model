@@ -15,13 +15,11 @@
 #   PRESET       tiny|small|base|0.3b|1b|3b|7b（默认 tiny，CPU 冒烟只用 tiny/small）
 #   STEPS / BATCH / GRAD_ACCUM / LR / OPTIM / SEED
 #   SAVE         非空 → 落盘 checkpoint（冒烟默认不落盘）
-#   RU / PAIR / PP_VAR / PP_COV   非空 → 加对应 loss 权重 flag（A/B 对照用）
 #   EXTRA_ARGS   额外透传给 training.train 的参数字符串
 #
 # 用法：
 #   bash dev/launch_train.sh
 #   PRESET=small STEPS=300 bash dev/launch_train.sh
-#   PP_VAR=0.5 bash dev/launch_train.sh          # 命题 D 逃逸前移 A/B
 set -euo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/_lib.sh"
@@ -50,11 +48,6 @@ args=(
 [[ -n "${OPTIM:-}" ]]      && args+=(--optim "$OPTIM")
 [[ -n "${SEED:-}" ]]       && args+=(--seed "$SEED")
 [[ -n "${SAVE:-}" ]]       && args+=(--save "$SAVE")
-# 可选反塌缩对照（非空才传，不传 = config 默认）
-[[ -n "${RU:-}" ]]         && args+=(--readout-unif-weight "$RU")
-[[ -n "${PAIR:-}" ]]       && args+=(--pair-readout-align-weight "$PAIR")
-[[ -n "${PP_VAR:-}" ]]     && args+=(--psi-pooled-var-weight "$PP_VAR")
-[[ -n "${PP_COV:-}" ]]     && args+=(--psi-pooled-cov-weight "$PP_COV")
 if [[ -n "${EXTRA_ARGS:-}" ]]; then
   # shellcheck disable=SC2206
   extra_arr=($EXTRA_ARGS)

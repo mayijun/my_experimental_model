@@ -88,5 +88,77 @@ class DDPEmptyRankTests(unittest.TestCase):
                     self.assertGreater(result["grad"].abs().sum().item(), 0.0)
 
 
+def _ddp_sequence_worker(rank, init_file, return_path):
+    torch.distributed.init_process_group(
+        backend="gloo", init_method=f"file://{init_file}", world_size=2, rank=rank)
+    from training.losses import token_within_between
+    cfg = build_config("tiny", mbar_ema_fast_alpha=0.1, mbar_ema_slow_alpha=0.01)
+    bank = CumulativeMemoryBank(cfg)
+    value = -2.0 if rank == 0 else 2.0
+    tokens = torch.tensor([[[value, 0.0], [value + 1.0, 1.0]]])
+    decomp = token_within_between(tokens)
+    bank.observe("image", "token", tokens[0],
+                 within=(decomp["Cw"], decomp["g"]))
+    got = bank.query_sequence_decomposition("image", "token", "window")
+    torch.save({k: (v.detach() if torch.is_tensor(v) else v)
+                for k, v in got.items()}, f"{return_path}.rank{rank}")
+    torch.distributed.destroy_process_group()
+
+
+class DDPSequenceTests(unittest.TestCase):
+    def test_W_G_sum_across_ranks_and_B_contains_between_rank_shift(self):
+        with tempfile.TemporaryDirectory(prefix="jepa-ddp-seq-") as d:
+            init_file = os.path.join(d, "init")
+            return_path = os.path.join(d, "result.pt")
+            mp.start_processes(
+                _ddp_sequence_worker, args=(init_file, return_path), nprocs=2,
+                start_method="fork", join=True)
+            for rank in (0, 1):
+                result = torch.load(f"{return_path}.rank{rank}", weights_only=False)
+                self.assertTrue(result["within_valid"])
+                self.assertEqual(result["n"].item(), 4.0)
+                self.assertEqual(result["g"].item(), 2.0)
+                # 两条序列内部平移不改变 W；组间均值差使 B 非零。
+                self.assertAlmostEqual(result["W"][0, 0].item(), 1.0, places=5)
+                self.assertGreater(result["B"][0, 0].item(), 1.0)
+                torch.testing.assert_close(result["W"] + result["B"], result["C"])
+
+
+def _ddp_sequence_empty_middle_worker(rank, init_file, return_path):
+    torch.distributed.init_process_group(
+        backend="gloo", init_method=f"file://{init_file}", world_size=3, rank=rank)
+    from training.losses import token_within_between
+    bank = CumulativeMemoryBank(build_config("tiny"))
+    if rank == 1:
+        tokens = torch.empty(0, 2, 2)
+    else:
+        value = -2.0 if rank == 0 else 2.0
+        tokens = torch.tensor([[[value, 0.0], [value + 1.0, 1.0]]])
+    decomp = token_within_between(tokens)
+    rows = tokens.reshape(-1, 2)
+    bank.observe("image", "token", rows,
+                 within=(decomp["Cw"], decomp["g"]))
+    got = bank.query_sequence_decomposition("image", "token", "window")
+    torch.save({"n": got["n"], "g": got["g"], "W": got["W"], "B": got["B"]},
+               f"{return_path}.rank{rank}")
+    torch.distributed.destroy_process_group()
+
+
+class DDPSequenceEmptyMiddleTests(unittest.TestCase):
+    def test_empty_middle_rank_does_not_erase_accumulated_W_G(self):
+        with tempfile.TemporaryDirectory(prefix="jepa-ddp-seq-empty-") as d:
+            init_file = os.path.join(d, "init")
+            return_path = os.path.join(d, "result.pt")
+            mp.start_processes(
+                _ddp_sequence_empty_middle_worker, args=(init_file, return_path),
+                nprocs=3, start_method="fork", join=True)
+            for rank in range(3):
+                result = torch.load(f"{return_path}.rank{rank}", weights_only=False)
+                self.assertEqual(result["n"].item(), 4.0)
+                self.assertEqual(result["g"].item(), 2.0)
+                self.assertAlmostEqual(result["W"][0, 0].item(), 1.0, places=5)
+                self.assertGreater(result["B"][0, 0].item(), 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()
