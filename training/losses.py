@@ -480,6 +480,375 @@ def sequence_energy_gated_pr_loss(z, valid=None, r_cap=4, energy_low=0.01,
     return loss, info
 
 
+def _topr_eigen_loss_fixed_basis(cov, beta, d, eps=1e-12):
+    """Top-r 特征值平方误差；detach 特征基并注入固定基一阶梯度。
+
+    直接对 ``eigvalsh`` 反传会在重复零/近零特征值处除以特征值差，可能产生
+    NaN。这里前向取真实 top-r 特征值，反向使用
+    ``G=(2/d) U_r diag(lambda_r-beta) U_r^T``。重根时 U_r 的选择任意，因此
+    这是所选特征基下的次梯度，不是唯一或完整的特征向量旋转导数。
+    """
+    r = int(beta.numel())
+    cov_detached = cov.detach().float()
+    all_eigenvalues, eigenvectors = torch.linalg.eigh(cov_detached)
+    finite = bool(torch.isfinite(all_eigenvalues).all().detach().cpu())
+    trace = float(cov_detached.diagonal().sum().cpu())
+    if not finite or not math.isfinite(trace) or trace <= eps:
+        return None, {"trace": trace, "finite": finite}
+    eigenvalues = all_eigenvalues.flip(0)[:r]
+    eigenvectors = eigenvectors.flip(1)[:, :r]
+    topr_trace = float(eigenvalues.sum().cpu())
+    delta = eigenvalues - beta.to(device=cov.device, dtype=eigenvalues.dtype)
+    actual = delta.square().sum() / float(d)
+    # G 是 d(actual)/dΣ 的固定特征基表达式；全部量 detach，不构造 eigh 反向图。
+    gram = eigenvectors @ torch.diag(delta) @ eigenvectors.t()
+    grad_cov = (2.0 / float(d)) * gram
+    linear = (cov * grad_cov.to(cov.dtype)).sum()
+    # 前向值严格为 actual；去掉 linear 自身数值后，反向只保留上面的固定基梯度。
+    loss = linear + (actual.to(cov.dtype) - linear.detach())
+    return loss, {"trace": trace, "topr_trace": topr_trace, "finite": finite,
+                  "lambda_min_topr": float(eigenvalues[-1].cpu())}
+
+
+def anchor_spectral_interpolation_loss(z, anchor, valid=None, *, r_cap=16,
+                                       eta=0.125, r99_fraction=0.99,
+                                       min_anchor_energy=0.01,
+                                       energy_low=0.01, energy_high=0.03,
+                                       eps=1e-12):
+    """C9.1–C9.4：逐序列 top-r 锚谱插值与共同 1/d 归一化。
+
+    仅在 ``N>=2``、锚能量合格且 ``r_g>=2`` 的序列上计算。锚的 r99/β 与在线
+    能量门均 detach；在线前 r 个特征值保留梯度。返回 ``(loss, info)``。
+
+    这是 DEV 实验目标，不是完整矩阵谱接口或收敛证明。r99=1 时不强行提到 2；
+    选中序列若在线零迹/非有限，整批谱项 invalid 并返回连接 z 的零。
+    """
+    if z.shape != anchor.shape:
+        raise ValueError(f"C9 shape mismatch: {tuple(z.shape)} vs {tuple(anchor.shape)}")
+    if int(r_cap) < 2:
+        raise ValueError("C9 r_cap must be >= 2")
+    if not (math.isfinite(eta) and 0.0 <= eta <= 1.0):
+        raise ValueError("C9 eta must be finite in [0,1] for the first implementation")
+    if not (0.0 < r99_fraction <= 1.0):
+        raise ValueError("C9 r99_fraction must be in (0,1]")
+    if not (math.isfinite(min_anchor_energy) and min_anchor_energy >= 0.0):
+        raise ValueError("C9 min_anchor_energy must be finite and non-negative")
+    if not (math.isfinite(energy_low) and math.isfinite(energy_high)
+            and 0.0 < energy_low < energy_high):
+        raise ValueError("C9 energy gate requires finite 0 < energy_low < energy_high")
+    valid = torch.ones(z.shape[:2], dtype=torch.bool, device=z.device) if valid is None else valid
+    valid = valid.to(device=z.device, dtype=torch.bool)
+    rz, counts, _ = _sequence_centered(z, valid)
+    ra, _, _ = _sequence_centered(anchor.detach(), valid)
+    B, L, d = z.shape
+    n_cpu = counts.detach().cpu().tolist()
+    observed_tokens = int(counts.sum().detach().cpu())
+    zero = z.sum() * 0.0
+    reasons = {
+        "empty_valid": 0, "singleton": 0, "rank_cap_lt_2": 0,
+        "anchor_zero_trace": 0, "anchor_low_energy": 0,
+        "anchor_r99_lt_2": 0, "online_zero_trace": 0,
+        "nonfinite": 0,
+    }
+    reason_tokens = {key: 0 for key in reasons}
+
+    def mark(reason, n_tokens):
+        reasons[reason] += 1
+        reason_tokens[reason] += int(n_tokens)
+
+    def top1_fraction_mean():
+        return sum(top_fractions) / len(top_fractions) if top_fractions else None
+
+    def reason_diagnostics(selected_tokens=0):
+        excluded_tokens = max(0, observed_tokens - selected_tokens)
+        return {
+            "observed_tokens": observed_tokens,
+            "excluded_tokens": excluded_tokens,
+            "excluded_fraction": (
+                excluded_tokens / observed_tokens if observed_tokens else 0.0),
+            "eligible_fraction": (
+                selected_tokens / observed_tokens if observed_tokens else 0.0),
+            "reasons": dict(reasons),
+            "reason_tokens": dict(reason_tokens),
+            "anchor_r99_lt_2_top1_fraction_mean": top1_fraction_mean(),
+        }
+
+    selected = []
+    r_values = []
+    r99_values = []
+    top_fractions = []
+    alpha_values = []
+    anchor_energies = []
+    # 先在 no_grad 中确定所有序列的资格、r99 与 β；不能把选择逻辑接到在线图。
+    with torch.no_grad():
+        for g in range(B):
+            n = int(n_cpu[g])
+            if n == 0:
+                mark("empty_valid", n)
+                continue
+            if n == 1:
+                mark("singleton", n)
+                continue
+            rmax = min(d, n - 1)
+            excluded = rmax < 2
+            if rmax < 2:
+                mark("rank_cap_lt_2", n)
+            ag = ra[g]
+            raw_a = ag.square().sum()
+            ea = float((raw_a / (n * d)).cpu())
+            if not math.isfinite(ea):
+                mark("nonfinite", n)
+                continue
+            if float(raw_a.cpu()) <= eps or ea <= 0.0:
+                mark("anchor_zero_trace", n)
+                continue
+            if ea < min_anchor_energy:
+                mark("anchor_low_energy", n)
+                excluded = True
+            cov_a = ag.t().matmul(ag.float()) / float(n)
+            cov_a = (0.5 * (cov_a + cov_a.t())).float()
+            ev_a = torch.linalg.eigvalsh(cov_a).clamp_min(0).flip(0).float()
+            ta = float(ev_a.sum().cpu())
+            if not math.isfinite(ta):
+                mark("nonfinite", n)
+                continue
+            if ta <= eps:
+                mark("anchor_zero_trace", n)
+                continue
+            cumulative = ev_a.cumsum(0)
+            threshold = float(r99_fraction) * ta
+            hits = (cumulative >= threshold).nonzero(as_tuple=False)
+            r99 = int(hits[0, 0].cpu()) + 1 if hits.numel() else min(d, n - 1)
+            if r99 < 2:
+                mark("anchor_r99_lt_2", n)
+                top_fraction = float(ev_a[0].cpu()) / ta
+                top_fractions.append(top_fraction)
+                excluded = True
+            r = min(int(r_cap), r99, rmax)
+            if r < 2:
+                # rmax>=2 而 r<2 已由 r99<2 标记；RANK_CAP_LT_2 只表示
+                # N_g=2/d=1 的可估计秩上限不足，不能把两个原因混成一个。
+                excluded = True
+            if excluded:
+                continue
+            lam_a = ev_a[:r]
+            ta_r = float(lam_a.sum().cpu())
+            if not math.isfinite(ta_r):
+                mark("nonfinite", n)
+                continue
+            # 只有完整 T_a<=eps 才是 ANCHOR_ZERO_TRACE；T_{a,r} 较小或被
+            # r99/低能量排除不能另记成零锚迹，也不在此重复判定。
+            beta = (1.0 - eta) * lam_a + eta * (ta_r / r)
+            selected.append((g, n, r, beta, ea, ta, r99))
+            r_values.append(r)
+            r99_values.append(r99)
+            anchor_energies.append(ea)
+            alpha_values.append(ta_r / r)
+    if not selected:
+        info = {
+            "valid": False, "loss_valid": False, "sequences": 0, "tokens": 0,
+            "r_mean": None, "r99_mean": None,
+            "anchor_energy_mean": None, "online_energy_mean": None,
+            **reason_diagnostics(),
+        }
+        return zero, info
+
+    # 在线总能量门按选中序列 token 加权；E_z 与 γ 完全 detach。
+    nr = sum(n for _, n, _, _, _, _, _ in selected)
+    raw_z = sum(rz[g].detach().square().sum() for g, *_ in selected)
+    ez = float((raw_z / (nr * d)).cpu())
+    if not math.isfinite(ez):
+        mark("nonfinite", nr)
+        info = {"valid": False, "loss_valid": False, "sequences": len(selected),
+                "tokens": nr, "r_mean": sum(r_values) / len(r_values),
+                "r99_mean": sum(r99_values) / len(r99_values), "gate": 0.0,
+                "anchor_energy_mean": sum(anchor_energies) / len(anchor_energies),
+                "online_energy_mean": None, **reason_diagnostics(nr)}
+        return zero, info
+    gamma = min(1.0, max(0.0, (ez - energy_low) / (energy_high - energy_low)))
+    gate_state = "off" if gamma == 0.0 else ("ready" if gamma == 1.0 else "partial")
+    losses = []
+    online_traces = []
+    online_topr_traces = []
+    numerical_valid = True
+    if gamma <= 0.0:
+        # 精确常数/近零能量时不做在线 eigh：谱项是零且没有可靠一阶谱方向。
+        info = {
+            "valid": True, "loss_valid": False, "gate": 0.0,
+            "gate_state": "off", "energy": ez, "sequences": len(selected),
+            "tokens": nr, "r_mean": sum(r_values) / len(r_values),
+            "r_min": min(r_values), "r_max": max(r_values),
+            "r99_mean": sum(r99_values) / len(r99_values),
+            "anchor_energy_mean": sum(anchor_energies) / len(anchor_energies),
+            "online_energy_mean": ez,
+            "alpha_top_mean": sum(alpha_values) / len(alpha_values),
+            "online_trace_min": None, "online_topr_trace_min": None,
+            "raw_loss_d": None,
+            **reason_diagnostics(nr),
+        }
+        return zero, info
+    for g, n, r, beta, ea, ta, r99 in selected:
+        zg = rz[g]
+        cov_z = zg.t().matmul(zg.float()) / float(n)
+        cov_z = (0.5 * (cov_z + cov_z.t())).float()
+        seq_loss, eig_info = _topr_eigen_loss_fixed_basis(cov_z, beta, d, eps)
+        online_traces.append(eig_info["trace"])
+        if "topr_trace" in eig_info:
+            online_topr_traces.append(eig_info["topr_trace"])
+        if seq_loss is None:
+            numerical_valid = False
+            mark("online_zero_trace" if eig_info["finite"] else "nonfinite", n)
+            continue
+        losses.append(seq_loss)
+    if not numerical_valid:
+        info = {"valid": False, "loss_valid": False, "sequences": len(selected),
+                "tokens": nr, "r_mean": sum(r_values) / len(r_values),
+                "r99_mean": sum(r99_values) / len(r99_values), "gate": gamma,
+                "gate_state": gate_state,
+                "anchor_energy_mean": sum(anchor_energies) / len(anchor_energies),
+                "online_energy_mean": ez, "online_trace_min": min(online_traces),
+                "online_topr_trace_min": (
+                    min(online_topr_traces) if online_topr_traces else None),
+                **reason_diagnostics(nr)}
+        return zero, info
+
+    token_weights = [n for _, n, *_ in selected]
+    weighted = sum(w * loss for w, loss in zip(token_weights, losses)) / float(nr)
+    loss = gamma * weighted
+    info = {
+        "valid": True,
+        "loss_valid": bool(gamma > 0.0),
+        "gate": gamma,
+        "gate_state": gate_state,
+        "energy": ez,
+        "sequences": len(selected),
+        "tokens": nr,
+        "r_mean": sum(r_values) / len(r_values),
+        "r_min": min(r_values), "r_max": max(r_values),
+        "r99_mean": sum(r99_values) / len(r99_values),
+        "anchor_energy_mean": sum(anchor_energies) / len(anchor_energies),
+        "online_energy_mean": ez,
+        "alpha_top_mean": sum(alpha_values) / len(alpha_values),
+        "online_trace_min": min(online_traces),
+        "online_topr_trace_min": min(online_topr_traces),
+        "raw_loss_d": float(weighted.detach().cpu()),
+        **reason_diagnostics(nr),
+    }
+    return loss, info
+
+
+def weak_direction_floor_loss(z, valid=None, *, alpha=0.02, r_cap=16,
+                              eps=1e-12):
+    """C10.1–C10.6：逐序列第 2..r 个弱特征方向的单侧地板。
+
+    ``h_alpha(lambda)=relu(alpha-lambda)^2/alpha``，top1 永不进入损失。
+    仅 N>=3、r>=2、完整协方差迹为正且有限的序列激活；无合格序列返回
+    连接 z 的精确零并标记 invalid。反向使用 detach 特征基的固定二次型
+    surrogate，不包含特征向量旋转项，也不是完整 ordered-eigh 次微分。
+    """
+    if not (math.isfinite(alpha) and alpha > 0.0):
+        raise ValueError("C10 alpha must be finite and > 0")
+    if int(r_cap) < 2:
+        raise ValueError("C10 r_cap must be >= 2")
+    valid = torch.ones(z.shape[:2], dtype=torch.bool, device=z.device) if valid is None else valid
+    rz, counts, _ = _sequence_centered(z, valid)
+    B, _, d = z.shape
+    n_cpu = counts.detach().cpu().tolist()
+    zero = z.sum() * 0.0
+    reasons = {"empty_valid": 0, "singleton": 0, "rank_cap_lt_2": 0,
+               "zero_trace": 0, "nonfinite": 0}
+    reason_tokens = {key: 0 for key in reasons}
+
+    def mark(reason, n_tokens):
+        reasons[reason] += 1
+        reason_tokens[reason] += int(n_tokens)
+
+    selected = []
+    with torch.no_grad():
+        for g in range(B):
+            n = int(n_cpu[g])
+            if n == 0:
+                mark("empty_valid", n)
+                continue
+            if n == 1:
+                mark("singleton", n)
+                continue
+            rmax = min(d, n - 1)
+            if rmax < 2:
+                mark("rank_cap_lt_2", n)
+                continue
+            zg = rz[g]
+            cov = zg.t().matmul(zg.float()) / float(n)
+            cov = (0.5 * (cov + cov.t())).float()
+            trace = float(cov.diagonal().sum().cpu())
+            if not math.isfinite(trace):
+                mark("nonfinite", n)
+                continue
+            if trace <= eps:
+                mark("zero_trace", n)
+                continue
+            r = min(int(r_cap), rmax)
+            selected.append((g, n, r))
+
+    base_info = {
+        "reasons": reasons,
+        "reason_tokens": reason_tokens,
+        "observed_tokens": int(counts.sum().detach().cpu()),
+    }
+    if not selected:
+        return zero, {"valid": False, "loss_valid": False, "sequences": 0,
+                      "tokens": 0, "r_mean": 0.0, **base_info}
+
+    losses = []
+    stats = []
+    for g, n, r in selected:
+        zg = rz[g]
+        cov = zg.t().matmul(zg.float()) / float(n)
+        cov = (0.5 * (cov + cov.t())).float()
+        all_evals, evecs = torch.linalg.eigh(cov.detach())
+        evals = all_evals.flip(0)[:r]
+        evecs = evecs.flip(1)[:, :r]
+        if not bool(torch.isfinite(evals).all().cpu()):
+            mark("nonfinite", n)
+            continue
+        weak = evals[1:]
+        delta = (float(alpha) - weak).clamp_min(0.0)
+        actual = delta.square().sum() / (float(alpha) * float(r - 1))
+        # d h/dλ = -2(α-λ)_+/α；仅第 2..r 个方向有梯度。
+        grad_weak = -2.0 * delta / (float(alpha) * float(r - 1))
+        grad_cov = (evecs[:, 1:] * grad_weak.unsqueeze(0)) @ evecs[:, 1:].t()
+        linear = (cov * grad_cov.to(cov.dtype)).sum()
+        seq_loss = linear + (actual.to(cov.dtype) - linear.detach())
+        losses.append((n, seq_loss))
+        stats.append({
+            "r": r, "trace": float(evals.sum().cpu()),
+            "weak_mean": float(weak.mean().cpu()),
+            "weak_min": float(weak.min().cpu()),
+            "active_directions": int((weak < float(alpha)).sum().cpu()),
+        })
+
+    if not losses:
+        info = {"valid": False, "loss_valid": False, "sequences": 0,
+                "tokens": 0, "r_mean": 0.0, **base_info}
+        return zero, info
+
+    nr = sum(n for n, _ in losses)
+    loss = sum(n * seq_loss for n, seq_loss in losses) / float(nr)
+    info = {
+        "valid": True,
+        "loss_valid": True,
+        "sequences": len(losses),
+        "tokens": nr,
+        "r_mean": sum(s["r"] for s in stats) / len(stats),
+        "weak_mean": sum(s["weak_mean"] for s in stats) / len(stats),
+        "weak_min": min(s["weak_min"] for s in stats),
+        "active_directions": sum(s["active_directions"] for s in stats),
+        "raw_loss": float(loss.detach().cpu()),
+        **base_info,
+    }
+    return loss, info
+
+
 def cross_mask_ratio(step, total_steps, start, end):
     """交叉掩码递进（§3.4）：ρ_mask(t)=min(end, start+(end-start)·t/T)。"""
     if step is None or total_steps is None:
@@ -1011,7 +1380,8 @@ def covariance_rank_evidence(n, C):
 
 
 def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None, drift=None,
-                   mbar_delta=None, diagnostics=True, return_contrib=False):
+                   mbar_delta=None, diagnostics=True, return_contrib=False,
+                   return_weighted=False):
     """跑通「编码 → 对齐/推理 → 解码」；默认返回 (总损失, 原始分项, 诊断统计)。
 
     ``return_contrib=True`` 时第四项返回与总损失逐项对应的**实际加权贡献**，包括
@@ -1024,6 +1394,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     step/total_steps 供交叉掩码递进 ρ_mask(t) 与 PAC 锚概率调度使用；None 时取中值。
     """
     cfg = model.cfg
+    if return_weighted and not return_contrib:
+        raise ValueError("return_weighted=True 要求 return_contrib=True")
     if (getattr(cfg, "cross_text_dense_ce", False)
             and not getattr(cfg, "cross_text_all_mask_query", False)):
         raise ValueError("cross_text_dense_ce=True 要求 cross_text_all_mask_query=True")
@@ -1075,11 +1447,12 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         img_anchor = txt_anchor = None
         _token_anchor_w = float(getattr(cfg, "token_anchor_weight", 0.0) or 0.0)
         _center_anchor_w = float(getattr(cfg, "token_center_anchor_weight", 0.0) or 0.0)
+        _c9_w = float(getattr(cfg, "token_c9_weight", 0.0) or 0.0)
         _need_anchor_forward = (
             float(getattr(cfg, "gram_anchor_weight", 0.0) or 0.0) > 0.0
-            or _token_anchor_w > 0.0 or _center_anchor_w > 0.0)
-        if (_token_anchor_w > 0.0 or _center_anchor_w > 0.0) and getattr(model, "anchor_image", None) is None:
-            raise ValueError("token_anchor/token_center_anchor_weight>0 要求 anchor_frozen=True 且存在冻结 anchor")
+            or _token_anchor_w > 0.0 or _center_anchor_w > 0.0 or _c9_w > 0.0)
+        if (_token_anchor_w > 0.0 or _center_anchor_w > 0.0 or _c9_w > 0.0) and getattr(model, "anchor_image", None) is None:
+            raise ValueError("token_anchor/token_center_anchor/token_c9_weight>0 要求 anchor_frozen=True 且存在冻结 anchor")
         if _need_anchor_forward and getattr(model, "anchor_image", None) is not None:
             img_anchor, _ = model.anchor_image(img)
             txt_anchor, _ = model.anchor_text(txt, pad_id=pad_id)
@@ -1488,6 +1861,39 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             txt_tokens, valid_t, r_cap=_pr_r_cap, energy_low=_pr_low,
             energy_high=_pr_high, eps=_pr_eps)
 
+    c9_i = c9_t = torch.zeros((), device=device)
+    c9_info = {"img": {}, "txt": {}}
+    if _c9_w > 0.0:
+        if img_anchor is None or txt_anchor is None:
+            raise ValueError("token_c9_weight>0 需要有效冻结 anchor 前向")
+        c9_kwargs = dict(
+            r_cap=int(getattr(cfg, "token_c9_r_cap", 16)),
+            eta=float(getattr(cfg, "token_c9_eta", 0.125)),
+            r99_fraction=float(getattr(cfg, "token_c9_r99_fraction", 0.99)),
+            min_anchor_energy=float(getattr(cfg, "token_c9_min_anchor_energy", 0.01)),
+            energy_low=float(getattr(cfg, "token_c9_energy_low", 0.01)),
+            energy_high=float(getattr(cfg, "token_c9_energy_high", 0.03)),
+            eps=float(getattr(cfg, "token_c9_eps", 1e-12)),
+        )
+        c9_i, c9_info["img"] = anchor_spectral_interpolation_loss(
+            img_tokens, img_anchor, valid_i, **c9_kwargs)
+        c9_t, c9_info["txt"] = anchor_spectral_interpolation_loss(
+            txt_tokens, txt_anchor, valid_t, **c9_kwargs)
+
+    c10_i = c10_t = torch.zeros((), device=device)
+    c10_info = {"img": {}, "txt": {}}
+    _c10_w = float(getattr(cfg, "token_c10_weight", 0.0) or 0.0)
+    if _c10_w > 0.0:
+        c10_kwargs = dict(
+            alpha=float(getattr(cfg, "token_c10_alpha", 0.02)),
+            r_cap=int(getattr(cfg, "token_c10_r_cap", 16)),
+            eps=float(getattr(cfg, "token_c10_eps", 1e-12)),
+        )
+        c10_i, c10_info["img"] = weak_direction_floor_loss(
+            img_tokens, valid_i, **c10_kwargs)
+        c10_t, c10_info["txt"] = weak_direction_floor_loss(
+            txt_tokens, valid_t, **c10_kwargs)
+
     # 交叉掩码：复用共同 Z reader，不要求图文等长；目标为 stop-gradient target Z。
     cross_pred_i = torch.zeros((), device=device)
     cross_pred_t = torch.zeros((), device=device)
@@ -1654,6 +2060,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_anchor": _token_anchor_w * mscale(token_anchor_i, token_anchor_t),
         "token_center_anchor": _center_anchor_w * mscale(center_anchor_i, center_anchor_t),
         "token_center_pr": _center_pr_w * mscale(center_pr_i, center_pr_t),
+        "token_c9": _c9_w * mscale(c9_i, c9_t),
+        "token_c10": _c10_w * mscale(c10_i, c10_t),
         "cross_pred": cfg.cross_mask_weight * mscale(cross_pred_i, cross_pred_t),
         "cross_center": _center_w * mscale(cross_center_i, cross_center_t),
         "psi_readout": cfg.psi_readout_weight * mscale(psi_readout_i, psi_readout_t),
@@ -1690,6 +2098,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["token_anchor"]
         + base["token_center_anchor"]  # 当前 microbatch rank-local，不乘 world
         + base["token_center_pr"]      # 同上；DDP 只归并参数梯度
+        + base["token_c9"]             # 逐序列 rank-local token 加权，不自动做 DDP 全局计数
+        + base["token_c10"]            # 同为当前 microbatch 逐序列弱方向目标
         + base["cross_pred"]
         + base["cross_center"]
         + base["cross_cf"]
@@ -1736,6 +2146,12 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_center_pr": center_pr_i + center_pr_t,
         "token_center_pr_img": center_pr_i.detach(),
         "token_center_pr_txt": center_pr_t.detach(),
+        "token_c9": c9_i + c9_t,
+        "token_c9_img": c9_i.detach(),
+        "token_c9_txt": c9_t.detach(),
+        "token_c10": c10_i + c10_t,
+        "token_c10_img": c10_i.detach(),
+        "token_c10_txt": c10_t.detach(),
         "cross_pred": cross_pred_i + cross_pred_t,
         "cross_pred_img": cross_pred_i.detach(),
         "cross_pred_txt": cross_pred_t.detach(),
@@ -1784,6 +2200,43 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 if info.get(key) is not None:
                     value = int(info[key]) if key in ("valid", "r", "sequences", "tokens") else info[key]
                     parts[f"token_center_pr_{key}_{mod}"] = value
+    if _c9_w > 0.0:
+        for mod in ("img", "txt"):
+            info = c9_info[mod]
+            for key in ("valid", "loss_valid", "gate", "energy", "sequences", "tokens",
+                        "observed_tokens", "excluded_tokens", "eligible_fraction",
+                        "excluded_fraction", "r_mean", "r_min", "r_max", "r99_mean",
+                        "anchor_energy_mean", "online_energy_mean", "alpha_top_mean",
+                        "online_trace_min", "online_topr_trace_min", "raw_loss_d"):
+                if info.get(key) is not None:
+                    value = int(info[key]) if key in (
+                        "valid", "loss_valid", "sequences", "tokens", "observed_tokens",
+                        "excluded_tokens", "r_min", "r_max"
+                    ) else info[key]
+                    parts[f"token_c9_{key}_{mod}"] = value
+            for reason, count in info.get("reasons", {}).items():
+                parts[f"token_c9_reason_{reason}_{mod}"] = int(count)
+            for reason, count in info.get("reason_tokens", {}).items():
+                parts[f"token_c9_reason_tokens_{reason}_{mod}"] = int(count)
+            top1_fraction = info.get("anchor_r99_lt_2_top1_fraction_mean")
+            if top1_fraction is not None:
+                parts[f"token_c9_r99_lt_2_top1_fraction_{mod}"] = float(top1_fraction)
+    if _c10_w > 0.0:
+        for mod in ("img", "txt"):
+            info = c10_info[mod]
+            for key in ("valid", "loss_valid", "sequences", "tokens", "r_mean",
+                        "weak_mean", "weak_min", "active_directions", "raw_loss",
+                        "observed_tokens"):
+                if info.get(key) is not None:
+                    value = info[key]
+                    if key in ("valid", "loss_valid", "sequences", "tokens",
+                               "active_directions", "observed_tokens"):
+                        value = int(value)
+                    parts[f"token_c10_{key}_{mod}"] = value
+            for reason, count in info.get("reasons", {}).items():
+                parts[f"token_c10_reason_{reason}_{mod}"] = int(count)
+            for reason, count in info.get("reason_tokens", {}).items():
+                parts[f"token_c10_reason_tokens_{reason}_{mod}"] = int(count)
     # 细粒度 W/B 与 online/context/target/anchor 局部能量只在完整诊断或显式
     # micro-trace 时计算，避免默认每步额外 GPU→CPU 标量同步。均为只读 detach。
     detail_diagnostics = full_diagnostics or bool(os.environ.get("JEPA_MICRO_TRACE"))
@@ -2076,6 +2529,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             "escape_loss": world, "align_higher": world,
             "ssm_spec": 1.0, "gram_anchor": 1.0, "token_anchor": 1.0,
             "token_center_anchor": 1.0, "token_center_pr": 1.0,
+            "token_c9": 1.0,
+            "token_c10": 1.0,
             "cross_pred": 1.0,
             "cross_center": 1.0,
             "psi_readout": gates["psi_read"], "psi_stop": gates["psi_read"],
@@ -2136,5 +2591,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                     for (name, _), g in zip(probe_params, grads)
                 }
             stats["grad_trace"] = grad_records
+        if return_weighted:
+            weighted = {key: value * gate_factor[key] for key, value in base.items()}
+            return total, parts, stats, contrib, weighted
         return total, parts, stats, contrib
     return total, parts, stats

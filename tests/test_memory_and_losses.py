@@ -32,6 +32,8 @@ from training.losses import (
     frozen_token_anchor_loss,
     centered_anchor_normalized_loss,
     sequence_energy_gated_pr_loss,
+    anchor_spectral_interpolation_loss,
+    weak_direction_floor_loss,
     covariance_rank_diagnostics,
     token_ipr_evidence,
     valid_token_rows,
@@ -1545,6 +1547,191 @@ class LossContributionTests(unittest.TestCase):
         self.assertIn("loss_contrib_cross_center", contrib)
 
 
+class AnchorSpectralInterpolationTests(unittest.TestCase):
+    @staticmethod
+    def _sequence(values):
+        return torch.tensor([values], dtype=torch.float32)
+
+    def test_eta_zero_matches_anchor_spectrum_and_fixed_basis_gradient_is_finite(self):
+        torch.manual_seed(7)
+        z = torch.randn(1, 7, 4, requires_grad=True)
+        a = torch.randn(1, 7, 4)
+        loss, info = anchor_spectral_interpolation_loss(
+            z, a, r_cap=2, eta=0.0, energy_low=0.001, energy_high=1.0)
+        self.assertTrue(info["valid"])
+        self.assertEqual(info["r_mean"], 2)
+        # η=0 时 beta=lambda_a；前向值等于 Σ(top λz−λa)²/d。
+        rz = z.detach()[0] - z.detach()[0].mean(0)
+        ra = a[0] - a[0].mean(0)
+        ev_z = torch.linalg.eigvalsh(rz.t() @ rz / 7).flip(0)[:2]
+        ev_a = torch.linalg.eigvalsh(ra.t() @ ra / 7).flip(0)[:2]
+        expected = (ev_z - ev_a).square().sum() / 4
+        self.assertAlmostEqual(loss.item(), expected.item(), places=5)
+        loss.backward()
+        self.assertTrue(torch.isfinite(z.grad).all())
+        self.assertGreater(float(z.grad.abs().sum()), 0.0)
+
+    def test_constant_online_skips_eigh_without_nan_and_reports_gate_off(self):
+        a = torch.randn(1, 7, 4)
+        z = torch.full((1, 7, 4), 0.25, requires_grad=True)
+        loss, info = anchor_spectral_interpolation_loss(z, a, r_cap=2)
+        self.assertEqual(loss.item(), 0.0)
+        self.assertTrue(info["valid"])
+        self.assertFalse(info["loss_valid"])
+        self.assertEqual(info["gate_state"], "off")
+        loss.backward()
+        # 零损失仍连接 z，但不伪造谱梯度；C7 才提供常数点的锚方向。
+        self.assertIsNotNone(z.grad)
+        self.assertTrue(torch.isfinite(z.grad).all())
+        self.assertEqual(float(z.grad.abs().sum()), 0.0)
+
+    def test_singleton_and_rank_cap_lt2_have_distinct_reasons(self):
+        a = torch.arange(12, dtype=torch.float32).reshape(1, 3, 4)
+        z = a.clone().requires_grad_(True)
+        valid = torch.tensor([[True, False, False]])
+        _, info = anchor_spectral_interpolation_loss(z, a, valid, r_cap=2)
+        self.assertEqual(info["reasons"]["singleton"], 1)
+        self.assertEqual(info["reason_tokens"]["singleton"], 1)
+        self.assertEqual(info["sequences"], 0)
+
+        valid2 = torch.tensor([[True, True, False]])
+        _, info2 = anchor_spectral_interpolation_loss(
+            z, a, valid2, r_cap=2, min_anchor_energy=10.0)
+        self.assertEqual(info2["reasons"]["rank_cap_lt_2"], 1)
+        self.assertEqual(info2["reason_tokens"]["rank_cap_lt_2"], 2)
+        # N=2 的锚协方差也只有一个非零方向；低能量与 r99=1 必须可共存，
+        # 不能被 rank_cap 的提前跳过吞掉。原因码是可重叠诊断，不是互斥分区。
+        self.assertEqual(info2["reasons"]["anchor_low_energy"], 1)
+        self.assertEqual(info2["reasons"]["anchor_r99_lt_2"], 1)
+        self.assertEqual(info2["reason_tokens"]["anchor_low_energy"], 2)
+        self.assertEqual(info2["reason_tokens"]["anchor_r99_lt_2"], 2)
+        self.assertIsNone(info2["r_mean"])
+        self.assertIsNone(info2["r99_mean"])
+        self.assertEqual(info2["observed_tokens"], 2)
+        self.assertEqual(info2["eligible_fraction"], 0.0)
+        self.assertEqual(info2["sequences"], 0)
+
+    def test_r99_one_is_not_forced_to_r2(self):
+        # 单一非零方向且占满锚迹：r99=1；不得虚构第二方向。
+        a = torch.zeros(1, 5, 4)
+        a[0, :, 0] = torch.tensor([-2.0, -1.0, 0.0, 1.0, 2.0])
+        z = torch.randn(1, 5, 4, requires_grad=True)
+        loss, info = anchor_spectral_interpolation_loss(z, a, r_cap=2)
+        self.assertEqual(loss.item(), 0.0)
+        self.assertEqual(info["sequences"], 0)
+        self.assertEqual(info["reasons"]["anchor_r99_lt_2"], 1)
+        self.assertEqual(info["reason_tokens"]["anchor_r99_lt_2"], 5)
+        self.assertAlmostEqual(
+            info["anchor_r99_lt_2_top1_fraction_mean"], 1.0, places=6)
+
+    def test_online_trace_gate_uses_full_trace_and_reports_topr_trace(self):
+        # 5 行、4 维且列和为 0：R^T R=diag(20,4,4,4)，故在线 T=6.4、top2=4.8。
+        # eps=5 时完整迹为正，但 top-r 迹低于 eps；不能因此误报 online_zero_trace。
+        rows = torch.tensor([
+            [1.0, 1.0, 1.0, 1.0],
+            [1.0, -1.0, 1.0, -1.0],
+            [1.0, 1.0, -1.0, -1.0],
+            [1.0, -1.0, -1.0, 1.0],
+            [-4.0, 0.0, 0.0, 0.0],
+        ])
+        z = rows.unsqueeze(0).requires_grad_(True)
+        a = (10.0 * rows).unsqueeze(0)
+        loss, info = anchor_spectral_interpolation_loss(
+            z, a, r_cap=2, eps=5.0, energy_low=0.001, energy_high=2.0)
+        self.assertTrue(info["valid"])
+        self.assertEqual(info["reasons"]["online_zero_trace"], 0)
+        self.assertAlmostEqual(info["online_trace_min"], 6.4, places=5)
+        self.assertAlmostEqual(info["online_topr_trace_min"], 4.8, places=5)
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        self.assertTrue(torch.isfinite(z.grad).all())
+
+    def test_low_energy_and_empty_are_invalid_connected_zero(self):
+        a = torch.full((1, 5, 4), 3.0)
+        z = torch.randn(1, 5, 4, requires_grad=True)
+        loss, info = anchor_spectral_interpolation_loss(z, a, r_cap=2)
+        self.assertEqual(info["reasons"]["anchor_zero_trace"], 1)
+        self.assertFalse(info["valid"])
+        self.assertEqual(loss.item(), 0.0)
+        self.assertTrue(loss.requires_grad)
+
+        empty_valid = torch.zeros(1, 5, dtype=torch.bool)
+        _, einfo = anchor_spectral_interpolation_loss(z, a, empty_valid)
+        self.assertEqual(einfo["reasons"]["empty_valid"], 1)
+        self.assertFalse(einfo["valid"])
+
+
+class WeakDirectionFloorTests(unittest.TestCase):
+    @staticmethod
+    def _rank_one(n=5):
+        t = torch.linspace(-1.0, 1.0, n)
+        return torch.stack([t, torch.zeros_like(t), torch.zeros_like(t),
+                            torch.zeros_like(t)], dim=-1).unsqueeze(0)
+
+    def test_exact_rank_one_has_zero_induced_representation_gradient(self):
+        # 精确秩 1：R 的行只在 top1 方向，弱基 U_w 与 R 正交。矩阵梯度
+        # U_w U_w^T 非零，但 dΣ/dR 与 R 的乘积使 dL/dR=0；不能把 h'(0)=-2
+        # 误称为真实编码器在该点的一阶逃逸保证。
+        z = self._rank_one().requires_grad_(True)
+        loss, info = weak_direction_floor_loss(z, alpha=0.02, r_cap=4)
+        self.assertTrue(info["valid"])
+        self.assertEqual(info["r_mean"], 4)
+        # 三个弱方向均为 0，每个 h(0)=α，平均仍为 α。
+        self.assertAlmostEqual(loss.item(), 0.02, places=6)
+        loss.backward()
+        self.assertTrue(torch.isfinite(z.grad).all())
+        self.assertEqual(float(z.grad.abs().sum()), 0.0)
+
+        z2 = self._rank_one()
+        z2[..., 0] *= 37.0
+        loss2, _ = weak_direction_floor_loss(z2, alpha=0.02, r_cap=4)
+        self.assertAlmostEqual(loss2.item(), loss.item(), places=6)
+
+    def test_near_rank_one_has_nonzero_weak_gradient(self):
+        z = self._rank_one()
+        t = torch.linspace(-1.0, 1.0, 5)
+        z[..., 1] = 0.05 * t
+        z = z.requires_grad_(True)
+        loss, info = weak_direction_floor_loss(z, alpha=0.02, r_cap=4)
+        self.assertTrue(info["valid"])
+        self.assertGreater(loss.item(), 0.0)
+        loss.backward()
+        self.assertGreater(float(z.grad[..., 1:].abs().sum()), 0.0)
+
+    def test_satisfied_weak_directions_zero_and_n_boundaries(self):
+        # N=3,d=4 时 r=2，只约束第二方向；构造两个非零正交方向且均>=α。
+        z = torch.tensor([[[1.0, 0.2, 0.0, 0.0],
+                           [0.0, -0.2, 0.0, 0.0],
+                           [-1.0, 0.0, 0.0, 0.0]]], requires_grad=True)
+        loss, info = weak_direction_floor_loss(z, alpha=0.001, r_cap=16)
+        self.assertEqual(info["r_mean"], 2)
+        self.assertAlmostEqual(loss.item(), 0.0, places=6)
+        loss.backward()
+        self.assertEqual(float(z.grad.abs().sum()), 0.0)
+
+        two = self._rank_one(n=2).requires_grad_(True)
+        loss2, info2 = weak_direction_floor_loss(two, alpha=0.02)
+        self.assertEqual(loss2.item(), 0.0)
+        self.assertFalse(info2["valid"])
+        self.assertEqual(info2["reasons"]["rank_cap_lt_2"], 1)
+
+        empty = torch.zeros_like(z)
+        loss3, info3 = weak_direction_floor_loss(
+            z, valid=torch.zeros(1, 3, dtype=torch.bool))
+        self.assertEqual(loss3.item(), 0.0)
+        self.assertTrue(loss3.requires_grad)
+        self.assertFalse(info3["valid"])
+
+    def test_constant_online_zero_trace_is_invalid_connected_zero(self):
+        z = torch.full((1, 5, 4), 0.25, requires_grad=True)
+        loss, info = weak_direction_floor_loss(z, alpha=0.02)
+        self.assertEqual(loss.item(), 0.0)
+        self.assertFalse(info["valid"])
+        self.assertEqual(info["reasons"]["zero_trace"], 1)
+        loss.backward()
+        self.assertTrue(torch.isfinite(z.grad).all())
+
+
 class TraceNormWindowTrainTests(unittest.TestCase):
     def test_B1_g4_forward_backward_and_reset(self):
         from training.train import train
@@ -1560,6 +1747,7 @@ class TraceNormWindowTrainTests(unittest.TestCase):
             token_anchor_weight=0.05,
             token_center_anchor_weight=0.1,
             token_center_pr_weight=0.1, token_center_pr_r_cap=4,
+            token_c9_weight=0.1, token_c9_r_cap=2,
             cross_pred_center_weight=0.05,
         )
         model = MultimodalJEPA(cfg, 32)
@@ -1583,6 +1771,8 @@ class TraceNormWindowTrainTests(unittest.TestCase):
         self.assertIn(("train/token_center_pr_gate_img", 1), writer.scalars)
         self.assertIn(("train/loss_contrib_token_center_anchor", 1), writer.scalars)
         self.assertIn(("train/loss_contrib_token_center_pr", 1), writer.scalars)
+        self.assertIn(("train/loss_contrib_token_c9", 1), writer.scalars)
+        self.assertIn(("train/token_c9_reason_singleton_txt", 1), writer.scalars)
         # 诊断 stats 目前保留窗口最后一个 microbatch；该 tiny 配置最后一块可能
         # 恒定 target，但 cross_center 损失本身已实际计算并参与对账。
         self.assertIn(("train/cross_pred_center_n_img", 1), writer.scalars)
@@ -1612,6 +1802,80 @@ class TraceNormWindowTrainTests(unittest.TestCase):
               diag_every=1, schedule_steps=1)
         self.assertGreater(writer.scalars[("train/token_corr_m_img", 1)], 0.0)
         self.assertIn(("train/token_center_pr_gate_img", 1), writer.scalars)
+        self.assertTrue(torch.isfinite(torch.tensor(
+            writer.scalars[("train/loss", 1)])))
+
+    def test_B1_g1_c9_update_is_finite_and_checkpoint_roundtrips(self):
+        import tempfile
+        from pathlib import Path
+        from training.train import save_checkpoint, train
+        from model.config import config_from_checkpoint
+
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
+            patch_size=8, text_max_len=6, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=True, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            token_corr_weight=0.0, token_anchor_weight=0.0,
+            token_center_anchor_weight=0.0, token_center_pr_weight=0.0,
+            token_c9_weight=0.1, token_c9_r_cap=2,
+        )
+        torch.manual_seed(11)
+        model = MultimodalJEPA(cfg, 32)
+        sample = (torch.randn(1, 3, 16, 16),
+                  torch.tensor([[1, 2, 3, 4, 5, 6]]))
+        # tiny 的 hidden_dim=dim，head 是 Identity；取一定可训练的 core 矩阵，
+        # 避免把“没有该层”误报成 C9 更新失败。
+        update_param = next(p for p in model.text_online.core.parameters()
+                            if p.ndim == 2 and p.requires_grad)
+        before = update_param.detach().clone()
+        writer = RecordingWriter()
+        train(model, lambda: sample, pad_id=0, mask_id=10,
+              device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+              writer=writer, max_grad_norm=1.0, grad_accum=1,
+              diag_every=1, schedule_steps=1)
+        after = update_param.detach()
+        self.assertFalse(torch.equal(before, after))
+        self.assertTrue(torch.isfinite(after).all())
+        self.assertIn(("train/loss_contrib_token_c9", 1), writer.scalars)
+        self.assertTrue(torch.isfinite(torch.tensor(writer.scalars[("train/loss", 1)])))
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "c9.pt"
+            save_checkpoint(path, model, cfg, 32, step=1,
+                            tokenizer_meta={"type": "char"}, save_dtype="fp32")
+            blob = torch.load(path, map_location="cpu", weights_only=False)
+            restored = config_from_checkpoint(blob["cfg"])
+            self.assertEqual(restored.token_c9_weight, 0.1)
+            self.assertEqual(restored.token_c9_r_cap, 2)
+            self.assertEqual(int(blob["step"]), 1)
+
+
+    def test_B1_g1_c10_update_and_contribution_reconcile(self):
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
+            patch_size=8, text_max_len=6, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            token_corr_weight=0.0, token_anchor_weight=0.0,
+            token_center_anchor_weight=0.0, token_center_pr_weight=0.0,
+            token_c9_weight=0.0, token_c10_weight=0.1,
+            token_c10_alpha=0.02, token_c10_r_cap=4,
+        )
+        model = MultimodalJEPA(cfg, 32)
+        sample = (torch.randn(1, 3, 16, 16),
+                  torch.tensor([[1, 2, 3, 4, 5, 6]]))
+        writer = RecordingWriter()
+        from training.train import train
+        train(model, lambda: sample, pad_id=0, mask_id=10,
+              device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+              writer=writer, max_grad_norm=1.0, grad_accum=1,
+              diag_every=1, schedule_steps=1)
+        self.assertIn(("train/loss_contrib_token_c10", 1), writer.scalars)
+        self.assertIn(("train/token_c10_valid_img", 1), writer.scalars)
         self.assertTrue(torch.isfinite(torch.tensor(
             writer.scalars[("train/loss", 1)])))
 

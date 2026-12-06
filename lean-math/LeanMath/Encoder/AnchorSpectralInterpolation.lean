@@ -349,6 +349,72 @@ theorem rmax_lt_two_of_N_le_two (d N : ℕ)
   have hsub : N - 1 ≤ 1 := by omega
   exact lt_of_le_of_lt (min_le_right d (N - 1)) (by omega)
 
+/-- 固定特征基下的第 k 个投影谱坐标 `U_kᵀ C U_k`。这是 C9 实现反向所使用的
+线性坐标，不是重特征值处唯一可微的 ordered-eigh 接口。 -/
+def fixedQuadratic {d r : ℕ} (C : Fin d → Fin d → ℝ)
+    (U : Fin d → Fin r → ℝ) (k : Fin r) : ℝ :=
+  ∑ i, ∑ j, U i k * C i j * U j k
+
+theorem fixedQuadratic_hasDerivAt {d r : ℕ} (C V : Fin d → Fin d → ℝ)
+    (U : Fin d → Fin r → ℝ) (k : Fin r) :
+    HasDerivAt
+      (fun t : ℝ => fixedQuadratic (fun i j => C i j + t * V i j) U k)
+      (fixedQuadratic V U k) 0 := by
+  have hrow (i : Fin d) :
+      HasDerivAt
+        (fun t : ℝ => ∑ j, U i k * (C i j + t * V i j) * U j k)
+        (∑ j, U i k * V i j * U j k) 0 := by
+    have hterm (j : Fin d) :
+        HasDerivAt
+          (fun t : ℝ => U i k * (C i j + t * V i j) * U j k)
+          (U i k * V i j * U j k) 0 := by
+      have ht : HasDerivAt (fun t : ℝ => C i j + t * V i j) (V i j) 0 := by
+        simpa using ((hasDerivAt_id (0 : ℝ)).mul_const (V i j)).add_const (C i j)
+      have hm := ht.const_mul (U i k * U j k)
+      convert hm using 1
+      · funext t; ring
+      · ring
+    have hs := HasDerivAt.sum (u := Finset.univ) (fun j _ => hterm j)
+    convert hs using 1
+    · funext t; simp only [Finset.sum_apply]
+  have hs := HasDerivAt.sum (u := Finset.univ) (fun i _ => hrow i)
+  convert hs using 1
+  · funext t; simp only [fixedQuadratic, Finset.sum_apply]
+  · simp only [fixedQuadratic]
+
+/-- 共同 `1/d` 归一化的固定基平方损失沿任意对称（或一般）矩阵方向的导数。
+`δ_k=U_kᵀ C U_k-β_k`。这是固定基代理目标的精确一阶变化；不包含 `U(C)`
+随 C 旋转的项，因此不能在重根处冒充完整 eigvalsh 导数。 -/
+def fixedBasisLoss {d r : ℕ} (C : Fin d → Fin d → ℝ)
+    (U : Fin d → Fin r → ℝ) (β : Fin r → ℝ) : ℝ :=
+  (∑ k, (fixedQuadratic C U k - β k) ^ 2) / (d : ℝ)
+
+theorem fixedBasisLoss_hasDerivAt {d r : ℕ} (C V : Fin d → Fin d → ℝ)
+    (U : Fin d → Fin r → ℝ) (β : Fin r → ℝ) :
+    HasDerivAt
+      (fun t : ℝ => fixedBasisLoss (fun i j => C i j + t * V i j) U β)
+      ((2 / (d : ℝ)) * ∑ k,
+        (fixedQuadratic C U k - β k) * fixedQuadratic V U k) 0 := by
+  have hk (k : Fin r) :
+      HasDerivAt
+        (fun t : ℝ =>
+          (fixedQuadratic (fun i j => C i j + t * V i j) U k - β k) ^ 2)
+        (2 * (fixedQuadratic C U k - β k) * fixedQuadratic V U k) 0 := by
+    have hs := (fixedQuadratic_hasDerivAt C V U k).sub_const (β k)
+    have hp := hs.pow 2
+    convert hp using 1 <;> ring
+  have hsum := HasDerivAt.sum (u := Finset.univ) (fun k _ => hk k)
+  have hdiv := hsum.div_const (d : ℝ)
+  convert hdiv using 1
+  · funext t
+    unfold fixedBasisLoss
+    simp only [Finset.sum_apply]
+  · simp only [Finset.sum_div]
+    rw [Finset.mul_sum]
+    apply Finset.sum_congr rfl
+    intro k _
+    ring
+
 end
 
 end AnchorSpectralInterpolation

@@ -56,6 +56,9 @@ for k in ["preset", "dim", "hidden_dim", "depth", "attn_layers", "heads", "image
           "token_center_anchor_weight", "token_center_anchor_min_energy",
           "token_center_pr_weight", "token_center_pr_r_cap",
           "token_center_pr_energy_low", "token_center_pr_energy_high",
+          "token_c9_weight", "token_c9_r_cap", "token_c9_eta",
+          "token_c9_r99_fraction",
+          "token_c10_weight", "token_c10_alpha", "token_c10_r_cap",
           "recon_weight", "cross_weight", "jepa_weight", "pac_z_lr_scale",
           "batch_size", "grad_accum", "optim"]:
     if k in cfg:

@@ -157,6 +157,48 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(restored.token_center_pr_weight, 0.0)
         self.assertEqual(restored.token_center_pr_r_cap, 4)
 
+    def test_c9_config_roundtrip_and_old_checkpoint_defaults_off(self):
+        raw = dataclasses.asdict(build_config(
+            "tiny", token_c9_weight=0.05, token_c9_r_cap=8,
+            token_c9_eta=0.2, token_c9_r99_fraction=0.98,
+            token_c9_min_anchor_energy=0.02,
+            token_c9_energy_low=0.015, token_c9_energy_high=0.04))
+        cfg = config_from_checkpoint(raw)
+        self.assertEqual(cfg.token_c9_weight, 0.05)
+        self.assertEqual(cfg.token_c9_r_cap, 8)
+        self.assertEqual(cfg.token_c9_eta, 0.2)
+        self.assertEqual(cfg.token_c9_r99_fraction, 0.98)
+        self.assertEqual(cfg.token_c9_min_anchor_energy, 0.02)
+        self.assertEqual(cfg.token_c9_energy_low, 0.015)
+        self.assertEqual(cfg.token_c9_energy_high, 0.04)
+
+        old = dataclasses.asdict(build_config("tiny"))
+        for key in list(old):
+            if key.startswith("token_c9_"):
+                del old[key]
+        restored = config_from_checkpoint(old)
+        self.assertEqual(restored.token_c9_weight, 0.0)
+        self.assertEqual(restored.token_c9_r_cap, 16)
+        self.assertEqual(restored.token_c9_eta, 0.125)
+
+
+    def test_c10_config_roundtrip_and_old_defaults_off(self):
+        raw = dataclasses.asdict(build_config(
+            "tiny", token_c10_weight=0.1, token_c10_alpha=0.03,
+            token_c10_r_cap=8))
+        cfg = config_from_checkpoint(raw)
+        self.assertEqual(cfg.token_c10_weight, 0.1)
+        self.assertEqual(cfg.token_c10_alpha, 0.03)
+        self.assertEqual(cfg.token_c10_r_cap, 8)
+        old = dataclasses.asdict(build_config("tiny"))
+        for key in list(old):
+            if key.startswith("token_c10_"):
+                del old[key]
+        restored = config_from_checkpoint(old)
+        self.assertEqual(restored.token_c10_weight, 0.0)
+        self.assertEqual(restored.token_c10_alpha, 0.02)
+        self.assertEqual(restored.token_c10_r_cap, 16)
+
 
 class VisualGridTests(unittest.TestCase):
     def test_siglip_config_uses_16px_decoder_grid(self):

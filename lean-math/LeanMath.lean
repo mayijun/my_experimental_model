@@ -50,6 +50,7 @@ import LeanMath.AntiCollapse.Spectral.GeneralizedSpectralAntiCollapse
 import LeanMath.AntiCollapse.Spectral.SpectralLogBarrier
 import LeanMath.AntiCollapse.Spectral.LowerSpectralPotential
 import LeanMath.AntiCollapse.Spectral.MinimumParticipationRatio
+import LeanMath.AntiCollapse.Spectral.WeakDirectionFloor
 
 -- 反塌缩：核 / 全分布推广
 import LeanMath.AntiCollapse.Kernel.KernelFullDistribution

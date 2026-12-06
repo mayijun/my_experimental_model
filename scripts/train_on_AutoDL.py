@@ -763,6 +763,18 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--token-center-pr-energy-low", getattr(args, "token_center_pr_energy_low", None)),
         ("--token-center-pr-energy-high", getattr(args, "token_center_pr_energy_high", None)),
         ("--token-center-pr-eps", getattr(args, "token_center_pr_eps", None)),
+        ("--token-c9-weight", getattr(args, "token_c9_weight", None)),
+        ("--token-c9-r-cap", getattr(args, "token_c9_r_cap", None)),
+        ("--token-c9-eta", getattr(args, "token_c9_eta", None)),
+        ("--token-c9-r99-fraction", getattr(args, "token_c9_r99_fraction", None)),
+        ("--token-c9-min-anchor-energy", getattr(args, "token_c9_min_anchor_energy", None)),
+        ("--token-c9-energy-low", getattr(args, "token_c9_energy_low", None)),
+        ("--token-c9-energy-high", getattr(args, "token_c9_energy_high", None)),
+        ("--token-c9-eps", getattr(args, "token_c9_eps", None)),
+        ("--token-c10-weight", getattr(args, "token_c10_weight", None)),
+        ("--token-c10-alpha", getattr(args, "token_c10_alpha", None)),
+        ("--token-c10-r-cap", getattr(args, "token_c10_r_cap", None)),
+        ("--token-c10-eps", getattr(args, "token_c10_eps", None)),
         ("--text-embedding-init", getattr(args, "text_embedding_init", None)),
         ("--text-embedding-init-path", getattr(args, "text_embedding_init_path", None)),
         ("--text-embedding-projection", getattr(args, "text_embedding_projection", None)),
@@ -971,6 +983,18 @@ def parse_args():
     p.add_argument("--token-center-pr-energy-low", type=float, default=None)
     p.add_argument("--token-center-pr-energy-high", type=float, default=None)
     p.add_argument("--token-center-pr-eps", type=float, default=None)
+    p.add_argument("--token-c9-weight", type=float, default=None)
+    p.add_argument("--token-c9-r-cap", type=int, default=None)
+    p.add_argument("--token-c9-eta", type=float, default=None)
+    p.add_argument("--token-c9-r99-fraction", type=float, default=None)
+    p.add_argument("--token-c9-min-anchor-energy", type=float, default=None)
+    p.add_argument("--token-c9-energy-low", type=float, default=None)
+    p.add_argument("--token-c9-energy-high", type=float, default=None)
+    p.add_argument("--token-c9-eps", type=float, default=None)
+    p.add_argument("--token-c10-weight", type=float, default=None)
+    p.add_argument("--token-c10-alpha", type=float, default=None)
+    p.add_argument("--token-c10-r-cap", type=int, default=None)
+    p.add_argument("--token-c10-eps", type=float, default=None)
     p.add_argument("--text-embedding-init", choices=["random", "llada_pca"], default=None)
     p.add_argument("--text-embedding-init-path", type=str, default=None)
     p.add_argument("--text-embedding-projection", choices=["random_orthogonal", "prefix"], default=None)

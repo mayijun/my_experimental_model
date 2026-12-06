@@ -3451,12 +3451,16 @@ L_{PR}=\left[\operatorname{relu}\left(\frac{S}{T^2}-\frac1r\right)\right]^2.
 
 **C8.6b 实现口径修正（2026-12-06）。** CPU 审查发现归一化实现曾写成 `raw_l / clamp_min(raw_a,1)`，与 C8.1 的 \(R^L/R^A\) 不一致：当 \(0<R^A<1\) 时会额外缩小损失。已改为仅在非正/非有限分母时走精确零旁路，正分母直接相除；`online_energy` 诊断也已限定为同一 \(Q_C\) 的在线能量，不再混入被排除序列。新增 \(R^A=0.16<1\) 的常数在线回归和不合格高能量序列排除测试。E1 的 step30 原始损失≈1.18 表明该点未触发 clamp，但不能据此保证所有 step/microbatch 均未受影响；旧 E1 的逐点数值不自动等于修复后公式，后续复现必须使用修正版并保留此边界。
 
+**C8.6c E0 同开关对照（2026-12-06）。** 为区分 C7-N 与关闭 gauss/escape/higher 的共同漂移，E0 使用与 E1 相同代码、数据、seed 和其余开关，仅令 C7-N=0。step30 E0/E1 图像 std=0.0345/0.2268、within-PR≈1.62/1.09、within-top1=0.763/0.958；32 样本 held-out 聚合 std=0.0243/0.1776、dead=40.6%/0%、PR=1.52/1.08、rank99=24/3。E0 同样未通过联合验收，E1 则表现为“能量提高但方向更集中”，故 C7-N 并非完全无效，也不是只缺少权重。E0 step27 另有 grad norm≈33.8、图像 std≈0.789 的单步瞬态，不能把稳定性简单归因于 C7-N。两臂检索 top-1 均为 1/32。E2 继续暂停，下一步为 G1 逐参数梯度/更新归因与弱方向谱形目标，详见 [E0 报告](../experiments/2026-12-06_c8-e0-control/README.md)。
+
+**C8.6d G1 梯度归因（2026-12-06）。** 在 E1 step30 checkpoint 的两个真实 held-out batch 上，C7-N 的全可训练参数梯度范数约 0.112/0.092，与 JEPA≈0.11 同量级、小于 recon≈1.4；image frontend/shared core 代表层梯度均值约 0.0031/0.0081，均非零。C7-N 与 recon/cross/JEPA 在 shared core 上近似正交（逐 batch 余弦约 −0.08～+0.05），不支持“recon 直接反向压制”；它与 psi_var/psi_h_var 的代表层余弦均值约 −0.38～−0.50，存在较稳定反向。历史组范数也显示 E1 anchor 梯度高于 E0。故“C7-N 无梯度/权重太小”不是主要解释，优先处理与 psi 方差/高阶目标的冲突，并评估直接弱方向谱形。**逐损失 Adam 更新分解未完成**：bitsandbytes 量化状态移植到克隆优化器产生 NaN，已弃用；上述结论只是 2 个 batch、代表参数的梯度几何，不是历史更新因果证明。详见 [G1 报告](../experiments/2026-12-06_c8-g1-gradient/README.md)。
+
 **C8.7 E1 结果与归因更正（2026-12-06）。** C7-N w=0.1 的 0.3B/B=1/g=4/30 步实验已完成，PR 未开。step30 图像/文本 std≈0.227/0.137、局部 \(E_z≈0.0535/0.0282\)，但全局 top1≈0.974/0.961、PR≈1.05/1.08；当前块序列内 PR 也仅约 1.09/1.07、top1≈0.958/0.964，远未达到联合秩门槛。C7-N 原始损失 step30≈1.177、实际贡献≈0.057，未明显趋近零。后期 JEPA/cross_pred≈0.0186/0.0192 较平稳。
 
 初版“step3/17/25 图像能量尖峰 28.8/127.6/80.0”经复核是**无合格序列时的诊断除零/跨 microbatch 平均伪影**；同期独立局部居中能量仅约 0.0013/0.0176/0.0089，不支持真实能量爆炸。诊断已修为无定义时缺席、只对有效观测平均，损失公式不变。当前证据支持“序列内弱方向未保持、锚回归被高能量方向主导”，但不证明“权重过小”或 C7-N 的单独因果效应，因为缺少同开关 E0 与逐参数梯度/更新余弦。因此 **E2 暂缓，不转默认，不直接调大同一权重**。下一步先做 E0 对照与 G1 梯度归因；若继续锚回归，应另立 C9 的方向/坐标能量均衡归一化并重新过 Lean。本次没有 held-out GPU 探针，dead/rank99/配对结论仍空缺；训练窗 PR 不能与 held-out 聚合谱混写。详见 [E1 报告](../experiments/2026-12-06_c8-e1-c7n/README.md)。
 
 <a id="sec-2.2.16-c9"></a>
-**C9. 锚谱插值的 top-\(r\) 目标与低能量/低秩标记（DEV；仅数学候选，未实现）。** C8 的 PR 是尺度不变的集中hinge，不直接保持锚的能量尺度；C7 又只约束逐位置几何。C9 的目标是把锚前 \(r\) 个特征值向其均值轻微拉平，同时保持这 \(r\) 个方向的总能量。它不替代 C7 的方向对应，也不把 PR 上升当作语义对齐。
+**C9. 锚谱插值的 top-\(r\) 目标与低能量/低秩标记（DEV；CPU/GPU 已跑通，w=5 的 C9-E1 未通过联合验收并否定转默认）。** C8 的 PR 是尺度不变的集中hinge，不直接保持锚的能量尺度；C7 又只约束逐位置几何。C9 的目标是把锚前 \(r\) 个特征值向其均值轻微拉平，同时保持这 \(r\) 个方向的总能量。它不替代 C7 的方向对应，也不把 PR 上升当作语义对齐。
 
 **C9.1 序列秩与标记是正交状态。** 对当前 microbatch 的每条序列 \(g\)，仍令 \(N_g=|s_g|\)、\(d>0\)、\(\Sigma_a=R_a^\top R_a/N_g\)、\(T_a=\operatorname{tr}\Sigma_a\)、\(E_a=T_a/d\)，并定义
 
@@ -3478,7 +3482,7 @@ r_g=\min(16,r_{99},r_{\max}),\qquad r_g\ge2.
 |---|---|---|---|
 | `EMPTY_VALID` | \(N_g=0\) | 无序列几何，剔除并计数 | 不激活 |
 | `SINGLETON` | \(N_g=1\) | 居中量精确为零，但不能称为健康；从 \(N_g\ge2\) 的归一化集合剔除 | 不激活，\(r_{\max}=0\) |
-| `RANK_CAP_LT_2` | \(N_g\ge2\) 但 \(r_{\max}<2\)（本处即 \(N_g=2,d>1\)） | 可计算 | 不激活，不能估计有意义的 PR 目标 |
+| `RANK_CAP_LT_2` | \(N_g\ge2\) 但 \(r_{\max}<2\)（\(N_g=2\) 或 \(d=1\)；当前 \(d=256\) 时仅前者） | 可计算 | 不激活，不能估计有意义的 PR 目标 |
 | `ANCHOR_ZERO_TRACE` | \(T_a\le\epsilon_T\) 或 \(E_a=0\) | 不安全：C7 退化为 \(E_z\)，应剔除而非当作零损失合格 | 不激活 |
 | `ANCHOR_LOW_ENERGY` | \(0<E_a<E_{\min}^a\)，首轮沿用 0.01 | 按预注册阈值剔除并报告 | 不激活 |
 | `ANCHOR_R99_LT_2` | 锚能量合格且 \(r_{99}=1\) | 保留 | 不激活；另记 `anchor_top1_fraction≥0.99`，不是精确秩结论 |
@@ -3573,9 +3577,86 @@ D_{a,r}=\sum_i(\lambda^a_i-\bar\lambda_{a,r})^2
 
 这只是目标谱自身的 PR，不是在线 \(\lambda^z\) 已达到的 PR，也不证明 top-r 特征向量方向与锚一致。C9 只比较排序后的特征值，可能在特征向量完全不同的时候为零；逐位置方向对应仍由 C7 负责。重特征值处 top-r 选择不唯一，矩阵到有序特征值的接口、特征向量旋转项与动态 \(r_g\) 的 autograd 尚未证明；首轮应在 fp32 中计算并把选择/门控视为 detach 常量。精确常数在线点仍有 \(\lambda^z=0\)，故谱项对 \(z\) 的一阶导数为零，不能替代 C7 的锚方向 witness。
 
-**C9.5 选点、证明范围与后续门禁。** 2026-12-06 的 32 eval + 32 train 锚测量支持首轮研究值 \(r_{\rm cap}=16\)、\(\eta=0.125\)：图像 top-16 覆盖约 94%–95% 的 \(T_a\)，文本约 99% 以上；文本再用 \(r_{99}\) 截去弱尾部后，eval/train 的平均实际 \(r\) 约 11.1/8.9。该 \(\eta\) 下锚点 \(\ell^d/E_a\) 的均值约 0.08–0.10，但逐序列最大值更高。上述是描述性选点，不是最优性或训练稳定性证明。
+**C9.5 实现口径（2026-12-06）。** `token_c9_weight` 默认 0；`token_c9_r_cap=16`、`token_c9_eta=0.125`、`r99_fraction=0.99`、`min_anchor_energy=0.01`、在线能量门 0.01/0.03。锚的 r99、β 和在线 γ 均在 no_grad/detach 下计算；只有选中且 \(r_g\ge2\) 的序列进入 token 加权的共同 \(1/d\) 损失。原因码分别以 `token_c9_reason_*`（序列数）和 `token_c9_reason_tokens_*`（该原因覆盖的有效 token 数）记录；`observed_tokens` 是该 microbatch 全部有效 token，`tokens` 是进入 \(Q_R\) 的 token，`excluded_tokens=observed_tokens-tokens`（不含在线数值失败后的进一步剔除）；step 末合格/排除比例由各 microbatch 的选中/观测 token 总数相除，而不是平均各块比例。各原因码可重叠，尤其 `RANK_CAP_LT_2`、`ANCHOR_LOW_ENERGY` 与 `ANCHOR_R99_LT_2` 不是互斥分区，不能把它们的 token 数相加核对排除总数。`anchor_r99_lt_2_top1_fraction_mean` 只在至少一条 \(r_{99}=1\) 序列出现时存在，并只对这些序列求均值。其余均值类诊断只对有定义的 microbatch 取平均；计数/原因码沿用每块等权平均，不是全局序列率。总损失通过 `mscale` 与 PAC 组合，rank-local、不乘 DDP world size，也不自动获得全局 token 计数。
 
-`AnchorSpectralInterpolation.lean` 覆盖 β 的迹保持、平方和展开、非负与零集、共同 \(1/d\) 缩放、锚点残差及能量比、PR 倒数恒等式，以及 \(N<2\Rightarrow r_{\max}<2\) 的有限算术；不覆盖真实锚质量、top-r 矩阵谱接口、重根、autograd、DDP、Adam、训练收敛或跨模态收益。Lean 通过后才允许实现默认关闭字段和 CPU 测试；实验必须先固定 lr 混淆因素，并与 C8 的 PR 方案分开做单变量对照。
+在线谱的反向**不直接调用可微 `eigvalsh`**：实现对 detach 的 fp32 协方差做 `eigh`，前向使用真实 top-r 特征值，反向注入固定特征基表达式
+
+\[
+G_\Sigma=\frac2dU_r\operatorname{diag}(\lambda^z_{1:r}-\beta)U_r^\top.
+\]
+
+这对应 C9.4 的**固定基 surrogate 一阶近似**，不是有序特征值完整函数的必然次梯度：实现把 detach 的 \(U_r\) 视为常量，只对 \(U_k^\top\Sigma U_k\) 的二次型求导，不包含特征向量旋转项；重特征值处 \(U_r\) 不唯一，也不能据此声称覆盖全部 eigh 次微分。`AnchorSpectralInterpolation.lean` 的 `fixedQuadratic_hasDerivAt` / `fixedBasisLoss_hasDerivAt` 已证明该固定坐标及其共同 \(1/d\) 平方损失沿 \(\Sigma+tV\) 的方向导数。在线总能量低于 `energy_low` 时直接返回连接 \(z\) 的零并跳过在线 eigh，避免精确常数/重零谱处的 NaN；这也意味着谱项在该点没有一阶逃逸方向，仍需 C7/C6 提供直接锚方向。选中序列的**完整**协方差迹非正或全部特征值非有限时整项 `valid=False` 并走零旁路；判定不使用较小的 top-\(r\) 迹，日志分别记录完整迹与 top-\(r\) 迹的最小值。不能把该零解释为谱目标已满足。原因码按序列计数，并另记对应 token 数；低能量与 r99=1 等正交原因不互相吞掉。CPU 已覆盖 η=0 前向、有限梯度、常数在线无 NaN、空/单 token/r<2/r99=1/零迹原因码、B=1/g=4 与严格 B=1/g=1 更新及 cfg roundtrip；C9-E1 已在 A800 上跑通 30 步，中位 step time≈5.58 s、采样显存≈8.0 GB，未见 OOM；尚未做数值 bf16 对照。该运行使用本轮诊断完善前的代码，不能据此声称新增的逐原因 token 计数已在远程逐块核对。
+
+**C9.5b C9-E1 30 步结果（2026-12-06，否定转默认）。** 在 C8-E1 同开关背景上仅新增 `token_c9_weight=5` 的单变量实验已完成。step17 出现 grad norm≈1878、C9 实际贡献≈10.82；step24/25/30 仍有 C9 大贡献与 grad≈38.7/201.6/9.57。step30 C9 贡献≈1.61，远高于 C7-N≈0.077，说明基于 E0 两个 batch 的“同量级”权重估计没有覆盖训练后大谱偏差。held-out 32 样本图像 std=0.187、dead=0，但 PR=1.098、rank99=3；文本 std=0.072、dead=3.91%、PR=1.136、rank99=3；pooled 检索仍为 1/32。故 C9 未通过能量—秩联合验收，不延长同一权重、不转默认，也不能声称恢复弱方向或跨模态对应。固定基导数命题不受训练结果影响；后续任何 Huber/有界化/重定权均是新候选，需重新推导和 Lean。详见 [C9-E1 报告](../experiments/2026-12-06_c9-e1-spectral/README.md)。
+
+**C9.6 选点、证明范围与后续门禁。** 2026-12-06 的 32 eval + 32 train 锚测量支持首轮研究值 \(r_{\rm cap}=16\)、\(\eta=0.125\)：图像 top-16 覆盖约 94%–95% 的 \(T_a\)，文本约 99% 以上；文本再用 \(r_{99}\) 截去弱尾部后，eval/train 的平均实际 \(r\) 约 11.1/8.9。该 \(\eta\) 下锚点 \(\ell^d/E_a\) 的均值约 0.08–0.10，但逐序列最大值更高。上述是描述性选点，不是最优性或训练稳定性证明。
+
+`AnchorSpectralInterpolation.lean` 覆盖 β 的端点、凸组合、迹保持、平方和展开、非负与零集、共同 \(1/d\) 缩放、锚点残差及能量比、PR 倒数恒等式与 \(\eta=1\) 时目标 PR=\(r\)、token 加权零集，以及 \(N\le1\Rightarrow r_{\max}=0\)、\(N\le2\Rightarrow r_{\max}<2\) 的有限算术；新增固定基投影坐标与代理平方损失的方向导数。仍不覆盖真实锚质量、top-r 有序矩阵谱接口、特征基旋转、重根处完整次微分、eigh 自动微分、DDP、Adam、训练收敛或跨模态收益。Lean 通过后才允许实现默认关闭字段和 CPU 测试；实验必须先固定 lr 混淆因素，并与 C8 的 PR 方案分开做单变量对照。
+
+<a id="sec-2.2.16-c10"></a>
+**C10. 可达子空间上的单侧弱特征值地板（DEV；CPU 已实现、默认关闭；E1 预检未过，不训练）。** C8/C9 的复盘表明：尺度不变 PR 的梯度太弱，C7-N 保持锚主方向且不恢复弱方向，关闭 psi_var/h_var 后 held-out 图像 PR 仍约 1.06、rank99=3。C10 不再拟合锚特征向量，也不主动压低 top1；它直接在当前序列可估计的前 \(r\) 个在线方向中提升第 \(2,\dots,r\) 个弱方向，允许产生锚外新方向。
+
+**C10.1 作用集合与秩上界。** 对当前 microbatch 的每条序列 \(g\)，沿用 C7.1 的有效位置 \(s_g\)、\(N_g\) 与去均值 \(R_g\)，令
+
+\[
+\Sigma_g=\frac{R_g^\top R_g}{N_g},\qquad
+r_{\max,g}=\min(d,N_g-1),\qquad
+r_g=\min(r_{\rm cap},r_{\max,g}),\qquad r_{\rm cap}=16. \tag{C10.1}
+\]
+
+仅当 \(N_g\ge2\)、\(r_g\ge2\)、\(T_g=\operatorname{tr}\Sigma_g>0\) 且有限时激活。弱方向集合固定为 \(W_g=\{2,\dots,r_g\}\)，共 \(r_g-1\) 个方向；top1 永不进入 C10 惩罚。\(N_g=1\) 无居中几何，\(N_g=2\) 时 \(r_{\max}=1\) 不激活，\(N_g=3\) 时只约束第 2 方向。不能用 epsI、伪特征值或跨样本行拼接填满 \(N_g-1\) 之外的零空间。
+
+**C10.2 单侧地板。** 取弱方差目标 \(\alpha=0.02>0\)（对应标准差约 \(0.141\)；它不是 `dead=0.02` 的 std 阈值），令 \(\lambda_{g,1}\ge\cdots\ge\lambda_{g,d}\ge0\) 为 \(\Sigma_g\) 的有序特征值，并定义
+
+\[
+h_\alpha(\lambda)=\frac{[\alpha-\lambda]_+^2}{\alpha},\qquad
+L_{W,g}=\frac1{r_g-1}\sum_{i=2}^{r_g}h_\alpha(\lambda_{g,i}). \tag{C10.2}
+\]
+
+多序列采用 token 加权 \(\bar L_W=\sum_gN_gL_{W,g}/\sum_gN_g\)，逐模态经 `mscale` 组合；首轮不使用 M̄ window/EMA，不乘 DDP world size，也不宣称跨 rank 全局 token 加权。\(\alpha\) 与 \(r_{\rm cap}\) 是预注册实验值，不是最优性定理。
+
+**C10.3 零集、top1 豁免与零谱梯度。** 对 \(r_g\ge2\) 的合格序列，
+
+\[
+L_{W,g}\ge0,\qquad
+L_{W,g}=0\iff\forall i\in\{2,\dots,r_g\},\ \lambda_{g,i}\ge\alpha. \tag{C10.3}
+\]
+
+因此 top1 可以任意大而不增加 C10；已经达标的弱方向也为零。对 \(0\le\lambda<\alpha\)，
+
+\[
+h_\alpha'(\lambda)=-\frac{2(\alpha-\lambda)}{\alpha},
+\qquad h_\alpha'(0)=-2. \tag{C10.4}
+\]
+
+特别地，把 \(\lambda\) 当作**可自由变化的矩阵特征坐标**时，\(\lambda=0\) 有 \(h_\alpha(0)=\alpha\)，沿 \(\lambda(t)=\lambda+tv\) 的导数为 \(-2v\)。**但该结论不能直接推广为“同一居中表示 \(R\) 在精确秩 1 处有非零一阶逃逸”**：若 \(R\) 的行只在 top1 方向，弱特征向量 \(u_{2:r}\) 与 \(R\) 的行空间正交，则固定基矩阵梯度虽为 \(-2u_iu_i^\top/\alpha\) 缩放，经 \(\Sigma=R^\top R/N\) 反传到 \(R\) 时 \(Ru_i=0\)，所以 \(dL/dR=0\)。只有偏离精确秩 1、弱方向已有行投影，或编码器 Jacobian 诱导出非零切向时，参数梯度才可能非零。整个 \(\Sigma=0\) 时实现走 `INVALID` 零旁路，由 C7-N 提供直接锚方向；C10 的标量零谱导数不等于真实表示/eigh/参数梯度保证。
+
+**C10.4 固定基代理梯度与证明边界。** 对选中序列，在 detach 的 fp32 协方差上计算 eigh；把第 \(i\) 个方向视为固定单位向量 \(u_i\)，令 \(q_i=u_i^\top\Sigma u_i\)。当 \(q_i<\alpha\) 时，固定基二次型的导数为
+
+\[
+\frac{\partial h_\alpha(q_i)}{\partial\Sigma}
+=-\frac{2(\alpha-q_i)}{\alpha}u_iu_i^\top. \tag{C10.5}
+\]
+
+沿 \(\Sigma(t)=\Sigma+tV\) 的方向导数为
+
+\[
+\left.\frac{dL_{W,g}(\Sigma(t))}{dt}\right|_0
+=-\frac{2}{\alpha(r_g-1)}
+\sum_{i=2}^{r_g}[\alpha-\lambda_i]_+\,u_i^\top Vu_i. \tag{C10.6}
+\]
+
+前向使用真实特征值，反向只注入上述固定基 surrogate，不包含特征向量旋转项；重根处 \(u_i\) 不唯一，不声称覆盖完整有序特征值函数的所有次微分。若 \(T_g\le\epsilon_T\)、非有限或无合格序列，整项零旁路且 `valid=False`，不能把该零解释为弱方向已达标。
+
+**C10.5 与 C7/C9/PR 的分工及小 batch 边界。** C7-N 保持输入特异的位置几何并在常数在线点提供锚方向；C10 只提升在线弱方向，允许锚外新方向；C9 拟合锚的 \(\beta\) 谱形且包含 top1；C8 PR 只降低相对集中度且梯度较弱。首轮 C10 与 C7-N 组合，不同时开启 C9/PR。严格 B=1,g=1 时，只要 \(N_g\ge3\) 就有一个可约束的弱方向；\(N_g=2\) 必须零旁路。g>1 的各 microbatch 独立归一化后由训练循环平均，不等于全 g token 全局加权。无新增可训练参数、优化器状态或 checkpoint 统计；新配置仍需 cfg roundtrip 与旧 ckpt 默认关闭测试。计算为 \(O(BLd^2)\) 与一次 fp32 eigh，不需要 \(d\times d\) 反向 eigh，但仍须记录 GPU step time、显存和 bf16/fp32 数值差。
+
+**C10.6 Lean、实现与实验门禁。** `WeakDirectionFloor.lean` 已证明：\(h_\alpha\) 非负；\(h_\alpha(\lambda)=0\iff\lambda\ge\alpha\)；\(h_\alpha(0)=\alpha\)；\(h_\alpha'(0)=-2\)；\(\lambda\ge\alpha\) 时导数为 0；top1 不进入求和；\(N\le2\Rightarrow r_{\max}<2\)；固定基二次型与加权和的方向导数。矩阵到有序特征值、eigh 旋转、真实 autograd、参数 Jacobian、DDP、Adam、收敛与语义不在证明范围。
+
+Lean 通过后才允许实现默认关闭字段。CPU 已覆盖：精确秩 1 的表示梯度为零（不是非零逃逸）、近秩 1 非零梯度、达标方向零梯度、top1 幅度不影响损失、N=2/3 边界、空集合、零迹、B=1/g=1 更新及 cfg roundtrip。GPU 前先在 E1 checkpoint 上做 G2 式梯度预检：若 C10 全参数/shared 梯度仍明显弱于原 PR（全参数约 0.02、shared 代表层约 0.0017），或与 C7-N/recon 强烈反向，则不启动训练。
+
+建议 30 步单因子实验保持 E1 的 C7-N=0.1、PR/C9=0，只增加 C10 `weight=0.1`、\(\alpha=0.02\)、`r_cap=16`，psi 保持 E1 默认，避免同时改变多个因素。固定 32 held-out 样本联合验收：图像 std≥0.06、dead≤5%、PR≥2、rank99≥16；文本 std≥0.10、dead≤2%、PR≥1.5、rank99≥8；同时报告逐序列 \(\lambda_{2:r}\) 能量、实际 r、有效率、JEPA/cross_pred、grad norm 与 step time。若仅弱方向能量增加而 PR/rank99 不升，只能称为“弱方向能量提升”，不能称为有效秩恢复；若任务瞬态或配对恶化，不转默认、不继续调同一权重。
+
+**C10.7 E1 GPU 预检结果：不启动训练（2026-12-06）。** 两个 seed123 held-out B=1 batch 上，C10 原始损失 img/txt≈0.012/0.014 与 0.012/0.013，top-16 中约 12 个弱方向低于 α，说明目标并非无活跃方向；但 `weight=0.1` 的全可训练参数梯度范数仅约 0.00098/0.00093，shared 代表层约 3.4e−5/3.6e−5。作为对照，G2 PR 全参数约 0.020–0.021、shared 约 0.0017–0.0018，C7-N 全参数约 0.09–0.11。C10 明显弱于预定门槛，故按 C10.6 不启动 30 步训练、不转默认。该结果与精确/近秩 1 表示经 \(R\) 反传后的弱投影一致，但两个 batch 不能证明所有 checkpoint 均如此。详见 [C10 预检报告](../experiments/2026-12-06_c10-preflight/README.md)。
 
 **3. 条件 Flow 的目标与条件映射。** 沿用直线概率路径：
 

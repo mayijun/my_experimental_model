@@ -154,6 +154,12 @@ class AutoDLArgumentTests(unittest.TestCase):
             "token_center_pr_weight": None, "token_center_pr_r_cap": None,
             "token_center_pr_energy_low": None, "token_center_pr_energy_high": None,
             "token_center_pr_eps": None,
+            "token_c9_weight": None, "token_c9_r_cap": None,
+            "token_c9_eta": None, "token_c9_r99_fraction": None,
+            "token_c9_min_anchor_energy": None, "token_c9_energy_low": None,
+            "token_c9_energy_high": None, "token_c9_eps": None,
+            "token_c10_weight": None, "token_c10_alpha": None,
+            "token_c10_r_cap": None, "token_c10_eps": None,
             "pac_new_lr_scale": None,
             "spectral_smallbatch_mode": None,
             "higher_order_target_mode": None, "higher_order_joint_gate": None,
@@ -190,6 +196,25 @@ class AutoDLArgumentTests(unittest.TestCase):
         for flag, value in (("--patch-size", "16"), ("--text-max-len", "64"),
                             ("--image-frontend", "siglip2")):
             self.assertEqual(argv[argv.index(flag) + 1], value)
+
+
+class TrainingCLIArgumentTests(unittest.TestCase):
+    def test_c8_c9_loss_options_are_registered(self):
+        # 直接构造 cfg 的单元测试不会经过 argparse；此测试防止真实训练入口
+        # 因漏注册参数而在启动前退出（远程 C9 首次启动曾因此失败）。
+        import sys
+        from training.train import main
+        argv = ["training.train", "--help"]
+        output = io.StringIO()
+        with patch.object(sys, "argv", argv), contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as ctx:
+                main()
+        self.assertEqual(ctx.exception.code, 0)
+        help_text = output.getvalue()
+        for flag in ("--token-center-anchor-weight", "--token-center-pr-weight",
+                      "--token-c9-weight", "--token-c9-r-cap", "--token-c9-eta",
+                      "--token-c10-weight", "--token-c10-alpha"):
+            self.assertIn(flag, help_text)
 
 
 class AutoDLSelectionTests(unittest.TestCase):

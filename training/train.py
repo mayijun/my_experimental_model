@@ -498,6 +498,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         text_samples = 0
         parts_sum = {}
         c8_energy_obs = {}
+        c9_obs = {}
         micro_max = {}
         micro_max_arg = {}
         # 每个 optimizer step 重建 M̄ window，并清空仅用于只读诊断的 token 缓冲。
@@ -586,6 +587,15 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                 if k.startswith(("token_center_anchor_anchor_energy_",
                                  "token_center_anchor_online_energy_")):
                     c8_energy_obs[k] = c8_energy_obs.get(k, 0) + 1
+                if k.startswith("token_c9_") and k.endswith((
+                        "_img", "_txt")) and any(
+                        token in k for token in (
+                            "_r_mean_", "_r99_mean_", "_anchor_energy_mean_",
+                            "_online_energy_mean_", "_alpha_top_mean_",
+                            "_online_trace_min_", "_online_topr_trace_min_",
+                            "_raw_loss_d_", "_gate_", "_energy_",
+                            "_r99_lt_2_top1_fraction_")):
+                    c9_obs[k] = c9_obs.get(k, 0) + 1
                 if (k.startswith("token_local_center_energy_")
                         or k.startswith("token_local_absmax_")
                         or k.startswith("token_spectral_window_")):
@@ -611,6 +621,23 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                     parts[name] = parts_sum[name] / observations
                 else:
                     parts.pop(name, None)
+        # C9 的均值/能量/谱尺度只在有选中序列或有效在线迹的 microbatch 出现；
+        # 未定义不能按 0 参与平均。计数/原因码沿用 parts 的 microbatch 平均口径。
+        for name, observations in c9_obs.items():
+            if observations:
+                parts[name] = parts_sum[name] / observations
+        # 合格率按本 step 全部 microbatch 的选中/观测 token 总数计算，
+        # 而不是对各 microbatch 的比例做不加权平均。
+        for mod in ("img", "txt"):
+            name = f"token_c9_eligible_fraction_{mod}"
+            if name not in parts_sum:
+                continue
+            observed = parts_sum.get(f"token_c9_observed_tokens_{mod}", 0.0)
+            selected = parts_sum.get(f"token_c9_tokens_{mod}", 0.0)
+            eligible = selected / observed if float(observed) > 0.0 else 0.0
+            parts[name] = eligible
+            excluded_name = f"token_c9_excluded_fraction_{mod}"
+            parts[excluded_name] = 1.0 - eligible
         contrib = {k: v / micro_count for k, v in contrib_sum.items()}
         # 梯度范数 + 可选裁剪：max_grad_norm<=0 时不裁剪；有 writer 时仍记录范数，
         # 用于诊断 bf16 下梯度爆炸/消失或某分支梯度为 0（多分支加权损失下 loss 曲线看不出）。
@@ -1112,6 +1139,20 @@ def main():
     parser.add_argument("--token-center-pr-energy-low", type=float, default=None)
     parser.add_argument("--token-center-pr-energy-high", type=float, default=None)
     parser.add_argument("--token-center-pr-eps", type=float, default=None)
+    parser.add_argument("--token-c9-weight", type=float, default=None,
+                        help="C9：逐序列 top-r 锚谱插值匹配；默认 0（DEV）")
+    parser.add_argument("--token-c9-r-cap", type=int, default=None)
+    parser.add_argument("--token-c9-eta", type=float, default=None)
+    parser.add_argument("--token-c9-r99-fraction", type=float, default=None)
+    parser.add_argument("--token-c9-min-anchor-energy", type=float, default=None)
+    parser.add_argument("--token-c9-energy-low", type=float, default=None)
+    parser.add_argument("--token-c9-energy-high", type=float, default=None)
+    parser.add_argument("--token-c9-eps", type=float, default=None)
+    parser.add_argument("--token-c10-weight", type=float, default=None,
+                        help="C10：第 2..r 弱方向单侧地板；默认 0（DEV）")
+    parser.add_argument("--token-c10-alpha", type=float, default=None)
+    parser.add_argument("--token-c10-r-cap", type=int, default=None)
+    parser.add_argument("--token-c10-eps", type=float, default=None)
     parser.add_argument("--gram-max-tokens", type=int, default=None)         # Gram 采样上限（0=不采样；默认 4096 覆盖最大 N）
     # PSCO 状态依赖收缩算子（§3.7.3）
     parser.add_argument("--psi", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
@@ -1329,6 +1370,18 @@ def main():
         token_center_pr_energy_low=args.token_center_pr_energy_low,
         token_center_pr_energy_high=args.token_center_pr_energy_high,
         token_center_pr_eps=args.token_center_pr_eps,
+        token_c9_weight=args.token_c9_weight,
+        token_c9_r_cap=args.token_c9_r_cap,
+        token_c9_eta=args.token_c9_eta,
+        token_c9_r99_fraction=args.token_c9_r99_fraction,
+        token_c9_min_anchor_energy=args.token_c9_min_anchor_energy,
+        token_c9_energy_low=args.token_c9_energy_low,
+        token_c9_energy_high=args.token_c9_energy_high,
+        token_c9_eps=args.token_c9_eps,
+        token_c10_weight=args.token_c10_weight,
+        token_c10_alpha=args.token_c10_alpha,
+        token_c10_r_cap=args.token_c10_r_cap,
+        token_c10_eps=args.token_c10_eps,
         gram_max_tokens=args.gram_max_tokens,
         cross_mask=args.cross_mask,
         cross_text_all_mask_query=args.cross_text_all_mask_query,
