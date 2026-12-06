@@ -39,6 +39,9 @@ def main(argv=None):
     p.add_argument("--all-valid-targets", action="store_true",
                    help="CE 评估全部有效文本位置，而非固定奇数内容位置")
     p.add_argument("--seed", type=int, default=123)
+    p.add_argument("--skip", type=int, default=0,
+                   help="按固定数据流顺序先跳过的样本数；用于不同 eval 窗口")
+    p.add_argument("--shuffle-buffer", type=int, default=0)
     p.add_argument("--split", choices=["eval", "train"], default="eval",
                    help="eval=manifest eval（默认）；train=manifest train（训练分布探针，不等于已记忆样本）")
     p.add_argument("--output", required=True)
@@ -55,7 +58,10 @@ def main(argv=None):
         raise SystemExit(f"manifest 缺少非空 split={args.split!r}")
     gen = mixture_iterator(
         manifest[args.split], tokenizer, pad_id, cfg.text_len, cfg.image_size,
-        seed=args.seed, shuffle_buffer=0, include_source=True, augment=False)
+        seed=args.seed, shuffle_buffer=args.shuffle_buffer,
+        include_source=True, augment=False)
+    for _ in range(args.skip):
+        next(gen)
     input_dtype = next(model.image_online.parameters()).dtype
 
     records = []
@@ -166,6 +172,9 @@ def main(argv=None):
         "samples_used": len(records), "skipped_no_replaced_tokens": skipped,
         "all_mask_query": bool(args.all_mask_query),
         "all_valid_targets": bool(args.all_valid_targets), "seed": args.seed,
+        "skip": args.skip, "shuffle_buffer": args.shuffle_buffer,
+        "target_rule": ("all_valid" if args.all_valid_targets
+                        else "non_special_content_odd_index"),
         "split": args.split,
         "split_boundary": ("训练分布流；shuffle_buffer=0 且不保证是本 run 实际见过/记住的样本"
                            if args.split == "train" else "未参与本报告训练的 eval 流"),

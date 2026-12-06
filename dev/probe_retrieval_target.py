@@ -47,6 +47,8 @@ def main(argv=None):
     ap.add_argument("manifest")
     ap.add_argument("--samples", type=int, default=32)
     ap.add_argument("--seed", type=int, default=123)
+    ap.add_argument("--skip", type=int, default=0)
+    ap.add_argument("--shuffle-buffer", type=int, default=0)
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
     if not torch.cuda.is_available():
@@ -59,8 +61,10 @@ def main(argv=None):
     pad_id = tok.pad_id
     man = json.loads(Path(a.manifest).read_text(encoding="utf-8"))
     gen = mixture_iterator(man["eval"], tok, pad_id, cfg.text_len, cfg.image_size,
-                          seed=a.seed, shuffle_buffer=0, include_source=True,
-                          augment=False)
+                          seed=a.seed, shuffle_buffer=a.shuffle_buffer,
+                          include_source=True, augment=False)
+    for _ in range(a.skip):
+        next(gen)
     zi, zt, ti, tt, sources = [], [], [], [], []
     oi = vi = ot = vt = yi = yvi = yt = yvt = None
     with torch.no_grad():
@@ -79,6 +83,7 @@ def main(argv=None):
             tt.append(F.normalize(masked_token_mean(yt, yvt)[0].float(), dim=0).cpu())
             sources.append(source)
     out = {"ckpt": a.ckpt, "samples": len(zi), "seed": a.seed,
+           "skip": a.skip, "shuffle_buffer": a.shuffle_buffer,
            "augment": False, "sources": sorted(set(sources))}
     for name, imgs, txts in (("online", zi, zt), ("target", ti, tt)):
         si = torch.stack(imgs)

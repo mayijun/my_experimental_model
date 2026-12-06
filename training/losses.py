@@ -1486,6 +1486,40 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     if full_diagnostics:
         # 纯监控分项只在完整诊断步出现；非诊断步不写假零，也不为它们建图。
         parts.update({"var": var_i + var_t, "cov": cov_i + cov_t})
+    # 每步保留模态谱势/能量的未加权观测。与 base 中实际损失不同，这些键不进入
+    # total/contrib；train.py 对 grad_accum 块取平均。n/C 是截至当前块的 M̄ window。
+    if _token_spec_effective_w > 0.0 and _spec_kind != "none":
+        parts.update({
+            "token_spectral_window_img": _tsp_i.detach(),
+            "token_spectral_window_txt": _tsp_t.detach(),
+        })
+    for mod, n_x, C_x in (("img", n_tok_i, C_tok_i), ("txt", n_tok_t, C_tok_t)):
+        denom = n_x.clamp_min(torch.tensor(1.0, device=n_x.device, dtype=n_x.dtype))
+        parts[f"token_window_n_{mod}"] = n_x.detach()
+        parts[f"token_window_mean_energy_{mod}"] = (
+            C_x.diagonal().sum() / denom / max(1, cfg.dim)).detach()
+    # 当前 microbatch 的局部 Z 统计（不跨块），用于区分单块离群与窗口 Chan 项。
+    # 仅标量归约；不保存图像/文本内容，不参与损失。
+    for mod, z, valid in (("img", img_tokens, valid_i), ("txt", txt_tokens, valid_t)):
+        rows = valid_token_rows(z.detach(), valid)
+        if rows.numel():
+            row_f = rows.float()
+            row_mean = row_f.mean(dim=0)
+            center_energy = (row_f - row_mean).square().mean()
+            mean_energy = row_mean.square().mean()
+            parts[f"token_local_n_{mod}"] = rows.size(0)
+            parts[f"token_local_rms_{mod}"] = row_f.square().mean().sqrt()
+            parts[f"token_local_absmax_{mod}"] = row_f.abs().max()
+            parts[f"token_local_energy_{mod}"] = row_f.square().mean()
+            # total energy = within-block center_energy + mean_energy。
+            # 与跨块 window C/n 对照，可区分块内离群与 Chan 均值差项。
+            parts[f"token_local_center_energy_{mod}"] = center_energy
+            parts[f"token_local_mean_energy_{mod}"] = mean_energy
+        else:
+            zero = z.sum().detach() * 0.0
+            for suffix in ("n", "rms", "absmax", "energy",
+                           "center_energy", "mean_energy"):
+                parts[f"token_local_{suffix}_{mod}"] = zero
 
     # —— 诊断统计（不参与反传，仅 TensorBoard 观测；验证 math.md 核心命题是否成立）——
     # 课程 gate 的实际效果已由乘 gate 的损失分项与 train/stage 覆盖。

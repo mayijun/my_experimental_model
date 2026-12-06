@@ -32,6 +32,9 @@ def main(argv=None):
     ap.add_argument("manifest")
     ap.add_argument("--candidates", type=int, default=8)
     ap.add_argument("--seed", type=int, default=123)
+    ap.add_argument("--skip", type=int, default=0,
+                    help="按固定 eval 顺序先跳过的样本数；shuffle_buffer=0 时用于构造不同窗口")
+    ap.add_argument("--shuffle-buffer", type=int, default=0)
     ap.add_argument("--candidate-batch", type=int, default=8)
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
@@ -43,7 +46,10 @@ def main(argv=None):
     pad_id, mask_id = tok.pad_id, tok.mask_id
     man = json.loads(Path(a.manifest).read_text(encoding="utf-8"))
     gen = mixture_iterator(man["eval"], tok, pad_id, cfg.text_len, cfg.image_size,
-                          seed=a.seed, shuffle_buffer=0, include_source=True, augment=False)
+                          seed=a.seed, shuffle_buffer=a.shuffle_buffer,
+                          include_source=True, augment=False)
+    for _ in range(a.skip):
+        next(gen)
     dtype = next(model.image_online.parameters()).dtype
     images, ids, valid, targets, sources = [], [], [], [], []
     with torch.no_grad():
@@ -107,7 +113,10 @@ def main(argv=None):
                 }
             records.append(row)
     n = len(records)
-    summary = {"ckpt": a.ckpt, "candidates": n, "seed": a.seed, "modes": {}}
+    summary = {"ckpt": a.ckpt, "candidates": n, "seed": a.seed,
+               "skip": a.skip, "shuffle_buffer": a.shuffle_buffer,
+               "augment": False, "target_rule": "non_special_content_odd_index",
+               "modes": {}}
     for mode in ("context", "allmask"):
         rows = [r["modes"][mode] for r in records]
         summary["modes"][mode] = {

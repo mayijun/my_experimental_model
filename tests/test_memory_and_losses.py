@@ -670,19 +670,28 @@ class SmallBatchDiagnosticsTests(unittest.TestCase):
             escape_loss_weight=0.0, higher_order_weight=0.0,
             gram_anchor_weight=0.0,
         )
+        cfg.token_spectral_weight = 0.3
         model = MultimodalJEPA(cfg, 11)
         model.train()
         torch.manual_seed(11)
         for microbatch in range(1, 4):
             img = torch.randn(1, 3, 16, 16)
             txt = torch.tensor([[1, 4, 5, 2]])
-            _loss, _parts, stats = model(
+            _loss, parts, stats = model(
                 img, txt, pad_id=0, mask_id=10, step=1, total_steps=10,
             )
             self.assertIn("txt_pad_frac", stats)
             self.assertAlmostEqual(
                 stats["txt_nonpad_frac"].item(), 4.0 / 4.0)
             self.assertEqual(stats["txt_len_mean"].item(), 4.0)
+            for key in ("token_spectral_window_img", "token_spectral_window_txt",
+                        "token_window_n_img", "token_window_n_txt",
+                        "token_window_mean_energy_img", "token_window_mean_energy_txt"):
+                self.assertIn(key, parts)
+                self.assertTrue(torch.isfinite(parts[key]).all())
+            # 纯观测键不进入 total；总损失仍只由既有 base 分量组成。
+            self.assertNotIn("token_spectral_window_img", {
+                k for k in parts if k.startswith("loss_contrib_")})
             if microbatch == 1:
                 # IPR 作用于有效 token 行而非 batch 样本；单样本有 4 个 token。
                 self.assertIn("token_ipr_img", stats)
