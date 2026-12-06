@@ -732,21 +732,44 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--escape-loss-tau", args.escape_loss_tau),
         ("--attn-layers", args.attn_layers),
         ("--patch-size", getattr(args, "patch_size", None)),
+        ("--text-max-len", getattr(args, "text_max_len", None)),
+        ("--tokenizer", getattr(args, "tokenizer", None)),
+        ("--text-frontend", getattr(args, "text_frontend", None)),
+        ("--siglip2-text-model", getattr(args, "siglip2_text_model", None)),
+        ("--freeze-text-tower", getattr(args, "freeze_text_tower", None)),
         ("--image-frontend", getattr(args, "image_frontend", None)),
         ("--siglip2-model", getattr(args, "siglip2_model", None)),
         ("--freeze-vision", getattr(args, "freeze_vision", None)),
         ("--depth", args.depth),
+        ("--pac-z-lr-scale", getattr(args, "pac_z_lr_scale", None)),
+        ("--recon-weight", getattr(args, "recon_weight", None)),
+        ("--cross-weight", getattr(args, "cross_weight", None)),
+        ("--jepa-weight", getattr(args, "jepa_weight", None)),
+        ("--cross-pred-center-weight", getattr(args, "cross_pred_center_weight", None)),
+        ("--cross-pred-center-eps", getattr(args, "cross_pred_center_eps", None)),
         ("--spectral-reg", args.spectral_reg),
+        ("--token-trace-norm-weight", getattr(args, "token_trace_norm_weight", None)),
+        ("--token-corr-weight", getattr(args, "token_corr_weight", None)),
+        ("--token-corr-var-eps", getattr(args, "token_corr_var_eps", None)),
+        ("--text-embedding-init", getattr(args, "text_embedding_init", None)),
+        ("--text-embedding-init-path", getattr(args, "text_embedding_init_path", None)),
+        ("--text-embedding-projection", getattr(args, "text_embedding_projection", None)),
         ("--higher-order-weight", args.higher_order_weight),
         ("--spectral-smallbatch-mode", getattr(args, "spectral_smallbatch_mode", None)),
         ("--higher-order-target-mode", getattr(args, "higher_order_target_mode", None)),
         ("--higher-order-joint-gate", getattr(args, "higher_order_joint_gate", None)),
         ("--cross-text-all-mask-query", getattr(args, "cross_text_all_mask_query", None)),
         ("--cross-text-dense-ce", getattr(args, "cross_text_dense_ce", None)),
+        ("--cross-cf-weight", getattr(args, "cross_cf_weight", None)),
+        ("--cross-cf-margin", getattr(args, "cross_cf_margin", None)),
+        ("--cross-cf-other-detach", getattr(args, "cross_cf_other_detach", None)),
         ("--token-pos-spectral-weight", getattr(args, "token_pos_spectral_weight", None)),
         ("--paired-hsic-weight", getattr(args, "paired_hsic_weight", None)),
         ("--paired-hsic-sigma", getattr(args, "paired_hsic_sigma", None)),
         ("--paired-hsic-min-pairs", getattr(args, "paired_hsic_min_pairs", None)),
+        ("--paired-contrast-weight", getattr(args, "paired_contrast_weight", None)),
+        ("--paired-contrast-temperature", getattr(args, "paired_contrast_temperature", None)),
+        ("--paired-contrast-warmup-steps", getattr(args, "paired_contrast_warmup_steps", None)),
     ]:
         if _v is not None:
             argv += [_k, str(_v)]
@@ -785,7 +808,7 @@ def run_eval(args, manifest_path, ckpt):
     seed = args.seed if args.seed is not None else DEFAULTS.seed
     gen = mixture_iterator(
         manifest["eval"], tokenizer, tokenizer.pad_id, cfg.text_len, cfg.image_size,
-        seed=seed, shuffle_buffer=0,
+        seed=seed, shuffle_buffer=0, augment=False,
     )
     print(f"\n[eval] ImageNet-1K holdout | L={cfg.text_len} d={cfg.dim} n={args.eval_samples}")
     evaluate_real(model, gen, tokenizer, tokenizer.pad_id, device, num=args.eval_samples)
@@ -814,6 +837,12 @@ def parse_args():
                         "不传则保留 preset")
     p.add_argument("--patch-size", type=int, default=None,
                    help="patch 前端边长（不传=preset）；随机初始化对照可用 16 与 siglip2 对齐 token 数")
+    p.add_argument("--text-max-len", type=int, default=None,
+                   help="文本序列长度；siglip2_text 需 <= 文本塔位置上限（通常 64）")
+    p.add_argument("--tokenizer", type=str, default=None, choices=["char", "llada", "siglip_text"])
+    p.add_argument("--text-frontend", type=str, default=None, choices=["patch", "siglip2_text"])
+    p.add_argument("--siglip2-text-model", type=str, default=None)
+    p.add_argument("--freeze-text-tower", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     p.add_argument("--image-frontend", type=str, default=None, choices=["patch", "siglip2"],
                    help="图像前端：patch=随机卷积；siglip2=预训练视觉塔 + 可训练投影")
     p.add_argument("--siglip2-model", type=str, default=None,
@@ -890,6 +919,12 @@ def parse_args():
     p.add_argument("--depth", type=int, default=None,
                    help="覆盖两个模态解码器的层数（默认 None→preset）；"
                         "前端深度/attention 分配与核心深度请在 model.config 中调整")
+    p.add_argument("--pac-z-lr-scale", type=float, default=None)
+    p.add_argument("--recon-weight", type=float, default=None)
+    p.add_argument("--cross-weight", type=float, default=None)
+    p.add_argument("--jepa-weight", type=float, default=None)
+    p.add_argument("--cross-pred-center-weight", type=float, default=None)
+    p.add_argument("--cross-pred-center-eps", type=float, default=None)
     p.add_argument("--spectral-reg", type=str, default=None, choices=["none", "gauss", "bures", "logdet"],
                    help="谱势反塌缩（默认 None→cfg 默认 gauss 开启；gauss 零集 = gauss+cov 联合零集）")
     # —— 方向 A 边际高阶矩（math.md §2.2.14.8，Lean a1–a4 无 sorry）：闭合二阶矩 M6 缺口 ——
@@ -903,10 +938,23 @@ def parse_args():
                    help="文本→图像跨模态 CE 使用全 mask query（实验开关，默认不传）")
     p.add_argument("--cross-text-dense-ce", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                    help="跨模态文本 CE 监督全部有效位置；需同时开启全 mask query")
+    p.add_argument("--cross-cf-weight", type=float, default=None)
+    p.add_argument("--cross-cf-margin", type=float, default=None)
+    p.add_argument("--cross-cf-other-detach",
+                   type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     p.add_argument("--token-pos-spectral-weight", type=float, default=None)
+    p.add_argument("--token-trace-norm-weight", type=float, default=None)
+    p.add_argument("--token-corr-weight", type=float, default=None)
+    p.add_argument("--token-corr-var-eps", type=float, default=None)
+    p.add_argument("--text-embedding-init", choices=["random", "llada_pca"], default=None)
+    p.add_argument("--text-embedding-init-path", type=str, default=None)
+    p.add_argument("--text-embedding-projection", choices=["random_orthogonal", "prefix"], default=None)
     p.add_argument("--paired-hsic-weight", type=float, default=None)
     p.add_argument("--paired-hsic-sigma", type=float, default=None)
     p.add_argument("--paired-hsic-min-pairs", type=int, default=None)
+    p.add_argument("--paired-contrast-weight", type=float, default=None)
+    p.add_argument("--paired-contrast-temperature", type=float, default=None)
+    p.add_argument("--paired-contrast-warmup-steps", type=int, default=None)
     return p.parse_args()
 
 

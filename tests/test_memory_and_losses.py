@@ -1,4 +1,5 @@
 import copy
+import tempfile
 import unittest
 from unittest import mock
 
@@ -16,19 +17,23 @@ from model.cumulative_memory import (
     chan_merge_higher,
     higher_order_from_moments,
     higher_order_target,
+    correlation_spectral_from_moments,
     rank_adaptive_spectral_from_moments,
     spectral_from_moments,
+    trace_normalized_spectral_from_moments,
     IncompleteHigherMomentsError,
     MEMORY_FORMAT_VERSION,
 )
 from training.losses import (
     cosine_loss,
+    centered_prediction_loss,
     covariance_rank_diagnostics,
     token_ipr_evidence,
     valid_token_rows,
     token_within_between,
     position_centered_diagnostics,
     paired_hsic_loss,
+    paired_contrastive_loss,
 )
 from evaluation.health import (
     check_health, collect_health_stats, assert_health,
@@ -247,6 +252,97 @@ class MemoryTests(unittest.TestCase):
         self.assertAlmostEqual(loss.item(), 1.0, places=8)
         loss.backward()
         self.assertTrue(torch.isfinite(C.grad).all())
+
+    def test_trace_normalized_spectral_scale_zero_rank_and_bypass(self):
+        n = torch.tensor(8.0)
+        for scale in (0.01, 1.0, 100.0):
+            C = scale * torch.diag(torch.tensor([3.0, 3.0, 3.0], dtype=torch.float64))
+            loss, valid = trace_normalized_spectral_from_moments(n, C)
+            self.assertTrue(valid)
+            self.assertLess(abs(loss.item()), 1e-10)
+        rank1 = torch.diag(torch.tensor([2.0, 0.0, 0.0], dtype=torch.float64))
+        loss, valid = trace_normalized_spectral_from_moments(n, rank1)
+        self.assertTrue(valid)
+        self.assertAlmostEqual(loss.item(), 1.0, places=10)
+        C = torch.diag(torch.tensor([4.0, 1.0, 0.0], dtype=torch.float64))
+        loss, _ = trace_normalized_spectral_from_moments(n, C)
+        # T=5, S=17, d=3: (51-25)/(2*25)=0.52。
+        self.assertAlmostEqual(loss.item(), 0.52, places=10)
+        zero = torch.zeros(3, 3, requires_grad=True)
+        loss0, valid0 = trace_normalized_spectral_from_moments(n, zero)
+        self.assertEqual(loss0.item(), 0.0)
+        self.assertFalse(valid0)
+        loss0.backward()
+        self.assertTrue(torch.equal(zero.grad, torch.zeros_like(zero)))
+        loss1, valid1 = trace_normalized_spectral_from_moments(torch.tensor(1.0), C)
+        self.assertEqual(loss1.item(), 0.0)
+        self.assertFalse(valid1)
+
+    def test_trace_normalized_gradient_matches_documented_formula(self):
+        n = torch.tensor(8.0)
+        A = torch.randn(5, 5, dtype=torch.float64)
+        C = (A @ A.t()).requires_grad_(True)
+        loss, valid = trace_normalized_spectral_from_moments(n, C)
+        self.assertTrue(valid)
+        grad, = torch.autograd.grad(loss, C)
+        cov = 0.5 * (C / n + (C / n).t())
+        T = cov.trace()
+        S = cov.square().sum()
+        d = 5
+        expected = (2 * d / ((d - 1) * T.square()) * cov
+                    - 2 * (d * S - T.square()) / ((d - 1) * T ** 3) * torch.eye(5, dtype=C.dtype)
+                    - 2 / ((d - 1) * T) * torch.eye(5, dtype=C.dtype)) / n
+        self.assertTrue(torch.allclose(grad, expected, atol=1e-10, rtol=1e-8))
+
+    def test_correlation_spectral_scale_invariant_closed_form_and_active_set(self):
+        n = torch.tensor(4.0)
+        A = torch.randn(4, 4, dtype=torch.float64)
+        C = (A @ A.t()) + 2.0 * torch.eye(4, dtype=torch.float64)
+        loss, info = correlation_spectral_from_moments(n, C)
+        self.assertTrue(info["valid"])
+        self.assertEqual(info["m"], 4)
+        a = torch.tensor([0.5, 1.3, 2.0, 0.8], dtype=torch.float64)
+        scaled = a[:, None] * C * a[None, :]
+        scaled_loss, scaled_info = correlation_spectral_from_moments(n, scaled)
+        self.assertEqual(scaled_info["m"], 4)
+        torch.testing.assert_close(loss, scaled_loss, atol=1e-12, rtol=1e-10)
+
+        # 两活跃维：C=[[4,1.2],[1.2,1]]，ρ=0.6，m(m-1)=2 故 L=ρ²。
+        two = torch.tensor([[4.0, 1.2], [1.2, 1.0]], dtype=torch.float64)
+        loss2, info2 = correlation_spectral_from_moments(n, two)
+        self.assertTrue(info2["valid"])
+        self.assertAlmostEqual(loss2.item(), 0.36, places=12)
+
+        # 第三维零方差且与前两维的协方差为 0：不进入活跃子集，也不产生 0/0。
+        three = torch.zeros(3, 3, dtype=torch.float64, requires_grad=True)
+        with torch.no_grad():
+            three[:2, :2] = two
+        loss3, info3 = correlation_spectral_from_moments(n, three)
+        self.assertTrue(info3["valid"])
+        self.assertEqual(info3["m"], 2)
+        self.assertAlmostEqual(loss3.item(), 0.36, places=12)
+        loss3.backward()
+        self.assertTrue(torch.isfinite(three.grad).all())
+        self.assertEqual(three.grad[2, 2].item(), 0.0)
+        self.assertEqual(three.grad[0, 2].item(), 0.0)
+
+    def test_correlation_spectral_bypasses_and_nonfinite(self):
+        C = torch.diag(torch.tensor([4.0, 1.0, 0.0], dtype=torch.float64))
+        loss, info = correlation_spectral_from_moments(torch.tensor(1.0), C)
+        self.assertEqual(loss.item(), 0.0)
+        self.assertEqual(info, {"m": 0, "valid": False})
+
+        one = torch.diag(torch.tensor([4.0, 0.0], dtype=torch.float64))
+        loss, info = correlation_spectral_from_moments(torch.tensor(4.0), one)
+        self.assertEqual(loss.item(), 0.0)
+        self.assertEqual(info["m"], 1)
+        self.assertFalse(info["valid"])
+
+        nan_c = C.clone()
+        nan_c[0, 0] = float("nan")
+        loss, info = correlation_spectral_from_moments(torch.tensor(4.0), nan_c)
+        self.assertTrue(torch.isfinite(loss))
+        self.assertFalse(info["valid"])
 
     def test_logsq_spectral_finite_zero_at_identity_and_clamped_region(self):
         n = torch.tensor(4.0)
@@ -829,10 +925,11 @@ class CrossModalLeakageTests(unittest.TestCase):
                 losses_mod.forward_losses(
                     model, img, ids, pad_id=7, mask_id=10,
                     step=100, total_steps=100, diagnostics=False)
-        # clean target、JEPA、CE all-mask、cross_pred source、cross_pred query。
-        self.assertEqual(len(calls), 5)
-        torch.testing.assert_close(calls[-2], source_masked)
-        self.assertEqual(calls[-1].tolist(), [[10, 10, 10, 7]])
+        # clean target、JEPA、CE all-mask、cross_pred source。cross_pred 的
+        # all-mask query 直接复用 CE query，不再进行第五次文本编码器前向。
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(calls[-2].tolist(), [[10, 10, 10, 7]])
+        torch.testing.assert_close(calls[-1], source_masked)
 
     def test_text_cross_ce_reaches_image_encoder_and_reader_at_init(self):
         cfg = build_config(
@@ -975,6 +1072,110 @@ class DenseCEWindowTrainTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(torch.tensor(writer.scalars[("train/loss", 1)])))
 
 
+class CounterfactualRankingTests(unittest.TestCase):
+    def test_loss_value_zero_bypass_and_detached_other(self):
+        from training.losses import counterfactual_source_ranking_loss
+        reader = mock.Mock()
+        decoder = mock.Mock()
+        query = torch.randn(1, 2, 4, requires_grad=True)
+        target = torch.tensor([[1, 2]])
+        valid = torch.tensor([[True, True]])
+        own = torch.tensor(3.0, requires_grad=True)
+        other_z = torch.randn(1, 2, 4, requires_grad=True)
+        # other 为 None：精确零且不调用 reader。
+        zero, info = counterfactual_source_ranking_loss(
+            reader, decoder, query, target, valid, own, None, None, 0.1)
+        self.assertEqual(zero.item(), 0.0)
+        self.assertFalse(info["valid"])
+        reader.assert_not_called()
+
+    def test_full_pairwise_mode_backpropagates_shared_query(self):
+        from training.losses import counterfactual_source_ranking_loss
+        query = torch.randn(1, 2, 4, requires_grad=True)
+        other_z = torch.randn(1, 2, 4)
+        reader = lambda q, z, **kwargs: q + z
+        decoder = torch.nn.Identity()
+
+        def fake_ce(_decoder, read, _target, _pad=0, **kwargs):
+            # 用 read 的标量和模拟可微 CE；mask 全有效。
+            ce = read.square().mean()
+            return ce, read, torch.ones(1, 2, dtype=torch.bool)
+
+        own = query.square().mean()
+        with mock.patch("training.losses.text_reconstruction_loss", side_effect=fake_ce):
+            loss, info = counterfactual_source_ranking_loss(
+                reader, decoder, query, torch.tensor([[1, 2]]),
+                torch.ones(1, 2, dtype=torch.bool), own, other_z, None, 0.1,
+                other_detach=False)
+        loss.backward()
+        self.assertTrue(info["valid"])
+        self.assertIsNotNone(query.grad)
+        self.assertTrue(torch.isfinite(query.grad).all())
+
+    def test_g1_bypass_and_B2_rotation(self):
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            cross_text_all_mask_query=True, cross_cf_weight=0.05,
+        )
+        model = MultimodalJEPA(cfg, 32)
+        model.train()
+        img = torch.randn(1, 3, 8, 8)
+        txt = torch.tensor([[1, 2, 3, 4]])
+        with mock.patch("training.losses.counterfactual_source_ranking_loss") as cf:
+            _loss, parts, stats = model(img, txt, pad_id=0, mask_id=10,
+                                       step=1, total_steps=1, diagnostics=True)
+            cf.assert_not_called()
+            self.assertEqual(float(parts["cross_cf"]), 0.0)
+            self.assertEqual(stats["cross_cf_valid"], 0)
+        img2 = torch.randn(2, 3, 8, 8)
+        txt2 = torch.tensor([[1, 2, 3, 4], [2, 3, 4, 5]])
+        from training import losses as losses_mod
+        with mock.patch("training.losses.counterfactual_source_ranking_loss",
+                        wraps=losses_mod.counterfactual_source_ranking_loss) as cf:
+            _loss2, _parts2, stats2 = model(img2, txt2, pad_id=0, mask_id=10,
+                                            step=1, total_steps=1, diagnostics=True)
+            cf.assert_called_once()
+            self.assertEqual(stats2["cross_cf_valid"], 1)
+
+    def test_B1_g4_update_and_window_state_detach(self):
+        from training.train import train
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            cross_text_all_mask_query=True, cross_cf_weight=0.05,
+            cross_cf_margin=0.1,
+        )
+        model = MultimodalJEPA(cfg, 32)
+        samples = iter([
+            (torch.randn(1, 3, 8, 8), torch.tensor([[1, 2, 3, 4]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[2, 3, 4, 5]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[3, 4, 5, 6]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[4, 5, 6, 7]])),
+        ])
+        writer = RecordingWriter()
+        train(model, lambda: next(samples), pad_id=0, mask_id=10,
+              device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+              writer=writer, max_grad_norm=1.0, grad_accum=4,
+              diag_every=1, schedule_steps=1)
+        self.assertIn(("train/cross_cf", 1), writer.scalars)
+        self.assertGreater(writer.scalars[("train/cross_cf", 1)], 0.0)
+        self.assertLess(abs(writer.scalars[("train/loss_recon_residual", 1)]), 2e-5)
+        self.assertTrue(torch.isfinite(torch.tensor(writer.scalars[("train/loss", 1)])))
+        prev_z, _ = model._cross_cf_prev_image
+        self.assertFalse(prev_z.requires_grad)
+        model._reset_ac_buffer()
+        self.assertIsNone(model._cross_cf_prev_image)
+
+
 class PairedHSICTests(unittest.TestCase):
     def test_G1_and_constant_sides_are_zero(self):
         x = torch.randn(1, 4, requires_grad=True)
@@ -1055,6 +1256,137 @@ class PairedHSICWindowTrainTests(unittest.TestCase):
             writer.scalars[("train/loss", 1)])))
 
 
+class PairedContrastiveTests(unittest.TestCase):
+    def test_G1_and_empty_current_block_are_zero(self):
+        x = torch.randn(1, 4, requires_grad=True)
+        y = torch.randn(1, 4, requires_grad=True)
+        loss, info = paired_contrastive_loss(x, y, current_count=1)
+        self.assertEqual(loss.item(), 0.0)
+        self.assertFalse(info["valid"])
+        loss.backward()
+        self.assertEqual(x.grad.abs().sum().item(), 0.0)
+
+        x2 = torch.randn(2, 4)
+        y2 = torch.randn(2, 4)
+        loss2, info2 = paired_contrastive_loss(x2, y2, current_count=0)
+        self.assertEqual(loss2.item(), 0.0)
+        self.assertFalse(info2["valid"])
+
+    def test_G2_value_and_equal_logit_current_gradients(self):
+        # 全部向量共线时，cosine logits 相等，完整对称均值为 log 2。
+        x = torch.tensor([[1.0, 0.0], [2.0, 0.0]], requires_grad=True)
+        y = torch.tensor([[1.0, 0.0], [3.0, 0.0]], requires_grad=True)
+        loss, info = paired_contrastive_loss(x, y, current_count=2)
+        self.assertAlmostEqual(loss.item(), torch.log(torch.tensor(2.0)).item(), places=6)
+        self.assertTrue(info["valid"])
+        loss.backward()
+        # 归一化后共线向量的径向梯度为零；改为非共线检查有限、非零梯度。
+        x = torch.tensor([[1.0, 0.0], [0.0, 1.0]], requires_grad=True)
+        y = torch.tensor([[1.0, 0.0], [0.0, 1.0]], requires_grad=True)
+        loss, _ = paired_contrastive_loss(x, y, current_count=2)
+        loss.backward()
+        self.assertTrue(torch.isfinite(x.grad).all())
+        self.assertGreater(x.grad.abs().sum().item(), 0.0)
+
+    def test_only_current_block_receives_gradient(self):
+        old_i = torch.randn(2, 4)
+        old_t = torch.randn(2, 4)
+        cur_i = torch.randn(1, 4, requires_grad=True)
+        cur_t = torch.randn(1, 4, requires_grad=True)
+        loss, info = paired_contrastive_loss(
+            torch.cat([old_i, cur_i]), torch.cat([old_t, cur_t]), current_count=1)
+        self.assertTrue(info["valid"])
+        # 1/(2G)=1/6；只保留最后一行/列，数值可直接重算。
+        zi = F.normalize(torch.cat([old_i, cur_i]).float(), dim=-1)
+        zt = F.normalize(torch.cat([old_t, cur_t]).float(), dim=-1)
+        logits = zi @ zt.t() / 0.07
+        labels = torch.arange(3)
+        expected = (F.cross_entropy(logits, labels, reduction="none")[-1]
+                    + F.cross_entropy(logits.t(), labels, reduction="none")[-1]) / 6
+        torch.testing.assert_close(loss, expected)
+        loss.backward()
+        self.assertIsNone(old_i.grad)
+        self.assertIsNone(old_t.grad)
+        self.assertIsNotNone(cur_i.grad)
+        self.assertIsNotNone(cur_t.grad)
+        self.assertTrue(torch.isfinite(cur_i.grad).all())
+
+    def test_B1_g4_window_accumulates_resets_and_updates(self):
+        from training.train import train
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            paired_contrast_weight=0.05, paired_contrast_warmup_steps=0,
+        )
+        model = MultimodalJEPA(cfg, 32)
+        samples = iter([
+            (torch.randn(1, 3, 8, 8), torch.tensor([[1, 2, 3, 4]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[2, 3, 4, 5]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[3, 4, 5, 6]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[4, 5, 6, 7]])),
+        ])
+        writer = RecordingWriter()
+        train(model, lambda: next(samples), pad_id=0, mask_id=10,
+              device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+              writer=writer, max_grad_norm=1.0, grad_accum=4,
+              diag_every=1, schedule_steps=1)
+        self.assertEqual(len(model._paired_contrast_rows), 4)
+        self.assertIn(("train/paired_contrast_g", 1), writer.scalars)
+        self.assertEqual(writer.scalars[("train/paired_contrast_g", 1)], 4.0)
+        self.assertTrue(torch.isfinite(torch.tensor(
+            writer.scalars[("train/loss", 1)])))
+        model._reset_ac_buffer()
+        self.assertEqual(model._paired_contrast_rows, [])
+
+        # 配对窗口不是 checkpoint 状态；保存/恢复模型与 M̄ 后从空窗口继续。
+        from training.train import save_checkpoint
+        with tempfile.TemporaryDirectory() as td:
+            path = f"{td}/pc.pt"
+            save_checkpoint(path, model, cfg, 32, save_dtype="fp32", step=1)
+            blob = torch.load(path, map_location="cpu", weights_only=False)
+            restored = MultimodalJEPA(cfg, 32)
+            restored.load_state_dict_for_restore(blob["model"])
+            restored.memory_bank.load_state_dict(blob["memory_bank"])
+            restored.train()
+            self.assertEqual(restored._paired_contrast_rows, [])
+            img = torch.randn(1, 3, 8, 8)
+            ids = torch.tensor([[1, 2, 3, 4]])
+            loss, _parts, _stats = restored(
+                img, ids, pad_id=0, mask_id=10, step=2, total_steps=2,
+                diagnostics=False)
+            self.assertTrue(torch.isfinite(loss))
+            loss.backward()
+            self.assertEqual(len(restored._paired_contrast_rows), 1)
+
+    def test_strict_B1_g1_bypasses_with_finite_update(self):
+        from training.train import train
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            paired_contrast_weight=0.05, paired_contrast_warmup_steps=0,
+        )
+        model = MultimodalJEPA(cfg, 32)
+        writer = RecordingWriter()
+        train(model, lambda: (torch.randn(1, 3, 8, 8),
+                              torch.tensor([[1, 2, 3, 4]])),
+              pad_id=0, mask_id=10, device=torch.device("cpu"), steps=1,
+              lr=1e-4, optim="adamw", writer=writer, max_grad_norm=1.0,
+              grad_accum=1, diag_every=1, schedule_steps=1)
+        self.assertEqual(writer.scalars[("train/paired_contrast", 1)], 0.0)
+        self.assertEqual(writer.scalars[("train/paired_contrast_g", 1)], 1.0)
+        self.assertEqual(writer.scalars[("train/paired_contrast_valid", 1)], 0.0)
+        self.assertTrue(torch.isfinite(torch.tensor(
+            writer.scalars[("train/loss", 1)])))
+
+
 class LossContributionTests(unittest.TestCase):
     def test_detached_weighted_contributions_reconcile_with_total(self):
         cfg = build_config(
@@ -1064,7 +1396,11 @@ class LossContributionTests(unittest.TestCase):
             score_enabled=False, token_spectral_weight=0.3,
             escape_loss_weight=0.5, higher_order_weight=0.1,
             paired_hsic_weight=0.05, paired_hsic_min_pairs=1,
+            paired_contrast_weight=0.05, paired_contrast_warmup_steps=0,
             token_pos_spectral_weight=0.05,
+            token_trace_norm_weight=0.05,
+            token_corr_weight=0.05,
+            cross_pred_center_weight=0.05,
             curriculum_enabled=True, curriculum_s1_end=0.0,
             curriculum_s3_start=0.0,
         )
@@ -1083,6 +1419,67 @@ class LossContributionTests(unittest.TestCase):
         # 课程已到 S3，psi_gen 的贡献必须包含实际 gate 与权重，而非原始值。
         self.assertIn("loss_contrib_psi_gen", contrib)
         self.assertIn("loss_contrib_token_spectral", contrib)
+        self.assertIn("loss_contrib_token_trace_norm", contrib)
+        self.assertIn("loss_contrib_token_corr", contrib)
+        self.assertIn("loss_contrib_cross_center", contrib)
+
+
+class TraceNormWindowTrainTests(unittest.TestCase):
+    def test_B1_g4_forward_backward_and_reset(self):
+        from training.train import train
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=True,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            token_trace_norm_weight=0.05, token_corr_weight=0.05,
+            cross_pred_center_weight=0.05,
+        )
+        model = MultimodalJEPA(cfg, 32)
+        samples = iter([
+            (torch.randn(1, 3, 8, 8), torch.tensor([[1, 2, 3, 4]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[2, 3, 4, 5]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[3, 4, 5, 6]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[4, 5, 6, 7]])),
+        ])
+        writer = RecordingWriter()
+        train(model, lambda: next(samples), pad_id=0, mask_id=10,
+              device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+              writer=writer, max_grad_norm=1.0, grad_accum=4,
+              diag_every=1, schedule_steps=1)
+        self.assertEqual(writer.scalars[("train/token_trace_norm_valid_img", 1)], 1.0)
+        self.assertGreater(writer.scalars[("train/token_corr_m_img", 1)], 0.0)
+        self.assertEqual(writer.scalars[("train/token_corr_valid_txt", 1)], 1.0)
+        # 诊断 stats 目前保留窗口最后一个 microbatch；该 tiny 配置最后一块可能
+        # 恒定 target，但 cross_center 损失本身已实际计算并参与对账。
+        self.assertIn(("train/cross_pred_center_n_img", 1), writer.scalars)
+        self.assertIn(("train/cross_center", 1), writer.scalars)
+        self.assertTrue(torch.isfinite(torch.tensor(
+            writer.scalars[("train/loss", 1)])))
+
+    def test_B1_g1_single_microbatch_is_finite(self):
+        from training.train import train
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            token_corr_weight=0.05,
+        )
+        model = MultimodalJEPA(cfg, 32)
+        sample = (torch.randn(1, 3, 16, 16), torch.tensor([[1, 2, 3, 4]]))
+        writer = RecordingWriter()
+        train(model, lambda: sample, pad_id=0, mask_id=10,
+              device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+              writer=writer, max_grad_norm=1.0, grad_accum=1,
+              diag_every=1, schedule_steps=1)
+        self.assertGreater(writer.scalars[("train/token_corr_m_img", 1)], 0.0)
+        self.assertTrue(torch.isfinite(torch.tensor(
+            writer.scalars[("train/loss", 1)])))
 
 
 class MaskAndHealthTests(unittest.TestCase):
@@ -1098,6 +1495,30 @@ class MaskAndHealthTests(unittest.TestCase):
         b2 = b.clone()
         b2[~valid] += 100.0
         torch.testing.assert_close(masked, cosine_loss(a, b2, valid=valid))
+
+    def test_centered_prediction_ignores_common_mean_and_pad(self):
+        target = torch.tensor([[[1.0, 0.0], [0.0, 1.0], [9.0, 9.0]]])
+        common = torch.tensor([[[5.0, -3.0], [5.0, -3.0], [5.0, -3.0]]])
+        pred = target.clone() + common
+        valid = torch.tensor([[True, True, False]])
+        loss, info = centered_prediction_loss(pred, target, valid=valid)
+        self.assertAlmostEqual(loss.item(), 0.0, places=6)
+        self.assertEqual(info["count"], 2)
+        self.assertTrue(info["valid"])
+
+        # 预测与目标的共同均值可以任意不同，中心化后结果不变。
+        loss2, _ = centered_prediction_loss(target + 100.0, target, valid=valid)
+        self.assertAlmostEqual(loss2.item(), 0.0, places=6)
+
+    def test_centered_prediction_constant_target_bypasses(self):
+        target = torch.ones(1, 4, 8)
+        pred = torch.randn(1, 4, 8, requires_grad=True)
+        loss, info = centered_prediction_loss(pred, target)
+        self.assertEqual(loss.item(), 0.0)
+        self.assertEqual(info["count"], 0)
+        self.assertFalse(info["valid"])
+        loss.backward()
+        self.assertTrue(torch.equal(pred.grad, torch.zeros_like(pred)))
 
     def test_all_invalid_returns_zero_with_gradient(self):
         a = torch.randn(2, 5, 4, requires_grad=True)

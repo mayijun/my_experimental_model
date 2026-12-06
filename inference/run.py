@@ -211,6 +211,9 @@ def load_checkpoint(path, device):
     cfg = config_from_checkpoint(blob["cfg"])
     model = MultimodalJEPA(cfg, blob["vocab_size"])
     model.load_state_dict_for_restore(blob["model"])
+    tokenizer = _restore_tokenizer(blob)
+    from model.config import validate_tokenizer_frontend
+    validate_tokenizer_frontend(cfg, tokenizer)
     model.eval()
     # 推理只使用在线编码器、解码器和 velocity；EMA target 与冻结 anchor 均不参与。
     for attr in ("image_target", "text_target", "shared_target",
@@ -218,7 +221,7 @@ def load_checkpoint(path, device):
         if getattr(model, attr, None) is not None:
             delattr(model, attr)
     model = model.to(device=device, dtype=torch.bfloat16 if device.type == "cuda" else None)
-    return model, cfg, _restore_tokenizer(blob)
+    return model, cfg, tokenizer
 
 
 def _restore_tokenizer(blob):
@@ -228,6 +231,10 @@ def _restore_tokenizer(blob):
         from data_prepare.hf_datasets import LLaDATokenizer
 
         return LLaDATokenizer(meta["model"])
+    if meta and meta.get("type") == "siglip_text":
+        from data_prepare.hf_datasets import SigLIPTokenizer
+
+        return SigLIPTokenizer(meta["model"], mask_id=meta.get("mask_id", 4))
     if meta and meta.get("type") == "char" and meta.get("itos"):
         return CharTokenizer.from_itos(meta["itos"])
     itos = blob.get("vocab_itos")

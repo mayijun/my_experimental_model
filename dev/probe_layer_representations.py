@@ -26,9 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from model import ImageEncoder, TextEncoder  # noqa: E402
 from model.config import config_from_checkpoint  # noqa: E402
-from data_prepare.hf_datasets import (  # noqa: E402
-    LLaDATokenizer, mixture_iterator, real_batch_fn,
-)
+from data_prepare.hf_datasets import mixture_iterator, real_batch_fn  # noqa: E402
+from dev.common.ckpt import restore_tok  # noqa: E402
 
 
 def canon(k: str) -> str:
@@ -227,7 +226,8 @@ def main():
         attn_layers=cfg.attn_layers, image_frontend=cfg.image_frontend,
         frontend_depth=cfg.frontend_depth, core_depth=cfg.core_depth,
         core_attn_layers=cfg.core_attn_layers,
-        siglip2_model=cfg.siglip2_model, freeze_vision=True, grad_checkpoint=False,
+        siglip2_model=cfg.siglip2_model, freeze_vision=cfg.freeze_vision,
+        grad_checkpoint=False,
         shared_encoder=trunk if cfg.share_trunk else None,
         ssm_selective=cfg.ssm_selective, ssm_delta_min=cfg.ssm_delta_min,
         ssm_delta_max=cfg.ssm_delta_max, ssm_spec_gamma=cfg.ssm_spec_gamma,
@@ -238,6 +238,8 @@ def main():
         frontend_depth=cfg.frontend_depth, core_depth=cfg.core_depth,
         core_attn_layers=cfg.core_attn_layers,
         embed_factor=cfg.embed_factor, grad_checkpoint=False,
+        text_frontend=cfg.text_frontend, siglip2_text_model=cfg.siglip2_text_model,
+        freeze_text_tower=cfg.freeze_text_tower,
         shared_encoder=trunk if cfg.share_trunk else None,
         ssm_selective=cfg.ssm_selective, ssm_delta_min=cfg.ssm_delta_min,
         ssm_delta_max=cfg.ssm_delta_max, ssm_spec_gamma=cfg.ssm_spec_gamma,
@@ -282,7 +284,9 @@ def main():
         txt_batches = [(torch.stack(ids[i:i + args.batch_size]).to(device), pad_id)
                        for i in range(0, args.samples, args.batch_size)]
     else:
-        tok = LLaDATokenizer(blob.get("tokenizer_meta", {}).get("model", "GSAI-ML/LLaDA-8B-Instruct"))
+        tok = restore_tok(blob)
+        if tok is None:
+            raise SystemExit("checkpoint 缺少可恢复的 tokenizer_meta，无法读取真实文本")
         manifest = json.load(open(args.manifest))
         gen = mixture_iterator(manifest["train"], tok, tok.pad_id, cfg.text_len,
                                cfg.image_size, seed=args.seed, shuffle_buffer=200)

@@ -550,6 +550,56 @@ class ImageEncoder(nn.Module):
         return z, valid
 
 
+class SigLIPTextFrontend(nn.Module):
+    """Frozen SigLIP text tower + trainable projection to hidden_dim.
+
+    Input IDs must use the matching SigLIP tokenizer.  The tower has its own
+    absolute positions, so TextEncoder must not add its content-position
+    embedding on top.  Valid masks are returned downstream because pad positions
+    still carry nonzero hidden states.
+    """
+
+    def __init__(self, model_name, hidden_dim, freeze=True, shared_text=None):
+        super().__init__()
+        if shared_text is not None:
+            self.text = shared_text
+        else:
+            from transformers import AutoModel
+            full = AutoModel.from_pretrained(model_name)
+            self.text = full.text_model
+        self.freeze = freeze
+        if freeze:
+            self.text.eval()
+            for p in self.text.parameters():
+                p.requires_grad_(False)
+        text_dim = int(self.text.config.hidden_size)
+        self.max_length = int(getattr(self.text.config, "max_position_embeddings", 0) or 0)
+        self.proj = nn.Sequential(
+            nn.Linear(text_dim, text_dim * 4), nn.GELU(),
+            nn.Linear(text_dim * 4, hidden_dim),
+        )
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.freeze:
+            self.text.eval()
+        return self
+
+    def forward(self, ids, valid):
+        if self.max_length and ids.size(1) > self.max_length:
+            raise ValueError(
+                f"SigLIP 文本序列长度 {ids.size(1)} 超过塔位置上限 {self.max_length}；"
+                "请下调 --text-max-len，不能复用旧 LLaDA 预设的 1024。"
+            )
+        attention_mask = valid.to(dtype=torch.long)
+        if self.freeze:
+            with torch.no_grad():
+                feat = self.text(input_ids=ids, attention_mask=attention_mask).last_hidden_state
+        else:
+            feat = self.text(input_ids=ids, attention_mask=attention_mask).last_hidden_state
+        return self.proj(feat)
+
+
 class TextEncoder(nn.Module):
     """E^T：把 token id 序列 [B,L] 编译为逐 token 共同 Z 与有效位 mask。
 
@@ -563,20 +613,31 @@ class TextEncoder(nn.Module):
                  embed_factor=0, grad_checkpoint=False, shared_encoder=None,
                  ssm_selective=False, ssm_delta_min=0.001,
                  ssm_delta_max=1.0, ssm_spec_gamma=0.05,
-                 frontend_depth=None, core_depth=0, core_attn_layers=1):
+                 frontend_depth=None, core_depth=0, core_attn_layers=1,
+                 text_frontend="patch", siglip2_text_model="google/siglip2-base-patch16-224",
+                 freeze_text_tower=True, shared_text_tower=None):
         super().__init__()
         hidden_dim = hidden_dim or dim
-        # 词嵌入低秩分解（§2.2.7，ALBERT factorized embedding）：V×H → V×F + F×H。
-        # 中型档 hidden_dim 大（1024–4096）× 词表大（~126k）时，embedding 可占 ~500M 参数，
-        # 低秩分解到 F（如 128）可省一个量级，且不动主干、成熟低风险。
-        if 0 < embed_factor < hidden_dim:
-            self.embedding = nn.Embedding(vocab_size, embed_factor)
-            self.embed_proj = nn.Linear(embed_factor, hidden_dim, bias=False)
-        else:
-            self.embedding = nn.Embedding(vocab_size, hidden_dim)
+        self.frontend_name = text_frontend
+        if text_frontend == "siglip2_text":
+            self.patch_embed = SigLIPTextFrontend(
+                siglip2_text_model, hidden_dim, freeze=freeze_text_tower,
+                shared_text=shared_text_tower)
+            self.embedding = None
             self.embed_proj = None
-        # B″-2（math.md §2.2.8.1）：移除 CLS，位置编码覆盖纯 token 序列（max_len）。
-        self.pos_embed = nn.Parameter(torch.zeros(1, max_len, hidden_dim))
+            self.pos_embed = None
+        else:
+            # 词嵌入低秩分解（§2.2.7，ALBERT factorized embedding）：V×H → V×F + F×H。
+            # 中型档 hidden_dim 大（1024–4096）× 词表大（~126k）时，embedding 可占 ~500M 参数，
+            # 低秩分解到 F（如 128）可省一个量级，且不动主干、成熟低风险。
+            if 0 < embed_factor < hidden_dim:
+                self.embedding = nn.Embedding(vocab_size, embed_factor)
+                self.embed_proj = nn.Linear(embed_factor, hidden_dim, bias=False)
+            else:
+                self.embedding = nn.Embedding(vocab_size, hidden_dim)
+                self.embed_proj = None
+            # B″-2（math.md §2.2.8.1）：移除 CLS，位置编码覆盖纯 token 序列（max_len）。
+            self.pos_embed = nn.Parameter(torch.zeros(1, max_len, hidden_dim))
         ssm_kw = dict(
             ssm_selective=ssm_selective, ssm_delta_min=ssm_delta_min,
             ssm_delta_max=ssm_delta_max, ssm_spec_gamma=ssm_spec_gamma,
@@ -591,7 +652,8 @@ class TextEncoder(nn.Module):
             else build_backbone(backbone, dim, heads, core_depth, mlp_ratio,
                                 core_attn_layers, grad_checkpoint, **ssm_kw)
         )
-        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        if self.pos_embed is not None:
+            nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
     def forward(self, ids, pad_id=None, valid=None, position_ids=None):
         """ids ``[B,L]``；``valid=True`` 表示真实内容（mask token 仍有效）。
@@ -606,6 +668,14 @@ class TextEncoder(nn.Module):
             valid = valid.to(device=ids.device, dtype=torch.bool)
             if valid.shape != ids.shape:
                 raise ValueError(f"valid 形状 {tuple(valid.shape)} 必须与 ids {tuple(ids.shape)} 相同")
+        if self.frontend_name == "siglip2_text":
+            if valid is None:
+                valid = torch.ones(ids.shape, dtype=torch.bool, device=ids.device)
+            x = self.patch_embed(ids, valid)
+            # 预训练塔已有自己的绝对位置；此处不再叠加旧内容位置表。
+            h = self.frontend(x, valid=valid)
+            z = self.core(self.head(h), valid=valid)
+            return z, valid
         x = self.embedding(ids)
         if self.embed_proj is not None:
             x = self.embed_proj(x)  # 低秩分解：F → H

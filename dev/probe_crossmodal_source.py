@@ -25,8 +25,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from data_prepare.hf_datasets import mixture_iterator  # noqa: E402
 from inference.run import load_checkpoint  # noqa: E402
-from model.encoder import content_position_ids  # noqa: E402
 from training.losses import text_reconstruction_loss  # noqa: E402
+from dev.common.ckpt import text_content_mask  # noqa: E402
 
 
 def main(argv=None):
@@ -39,6 +39,8 @@ def main(argv=None):
     p.add_argument("--all-valid-targets", action="store_true",
                    help="CE 评估全部有效文本位置，而非固定奇数内容位置")
     p.add_argument("--seed", type=int, default=123)
+    p.add_argument("--split", choices=["eval", "train"], default="eval",
+                   help="eval=manifest eval（默认）；train=manifest train（训练分布探针，不等于已记忆样本）")
     p.add_argument("--output", required=True)
     args = p.parse_args(argv)
 
@@ -49,25 +51,29 @@ def main(argv=None):
     model.eval()
     pad_id, mask_id = tokenizer.pad_id, tokenizer.mask_id
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    if args.split not in manifest or not manifest[args.split]:
+        raise SystemExit(f"manifest 缺少非空 split={args.split!r}")
     gen = mixture_iterator(
-        manifest["eval"], tokenizer, pad_id, cfg.text_len, cfg.image_size,
-        seed=args.seed, shuffle_buffer=0)
+        manifest[args.split], tokenizer, pad_id, cfg.text_len, cfg.image_size,
+        seed=args.seed, shuffle_buffer=0, include_source=True, augment=False)
     input_dtype = next(model.image_online.parameters()).dtype
 
     records = []
     skipped = 0
     with torch.no_grad():
         for i in range(args.samples):
-            img, ids = next(gen)
-            other_img, _ = next(gen)
+            img, ids, source = next(gen)
+            other_img, _, other_source = next(gen)
             img = img.unsqueeze(0).to(device=device, dtype=input_dtype)
             other_img = other_img.unsqueeze(0).to(device=device, dtype=input_dtype)
             ids = torch.as_tensor(ids, dtype=torch.long).unsqueeze(0).to(device)
             valid_t = ids != pad_id
-            q = content_position_ids(valid_t)
-            # 固定选择奇数内容槽，且至少 4 个有效 token；不随机变化。
+            content_t = text_content_mask(ids, tokenizer, pad_id)
+            q = content_t.to(torch.long).cumsum(dim=1) - 1
+            # 稀疏模式固定选择奇数内容序号，且至少 4 个非特殊 token；不随机变化。
+            # all-valid 仍保留原有“全部非 pad 位置”口径，包括句界特殊 token。
             replaced = (valid_t if args.all_valid_targets
-                        else valid_t & ((q[0] % 2 == 1)) & (valid_t.sum() >= 4))
+                        else content_t & ((q[0] % 2 == 1)) & (content_t.sum() >= 4))
             if int(replaced.sum()) == 0:
                 skipped += 1
                 continue
@@ -92,20 +98,31 @@ def main(argv=None):
                     model.text_decoder, z, ids, pad_id,
                     source_is_text=False, loss_valid=replaced)
                 loss = F.cross_entropy(logits.float(), ids[ce_valid])
-                return loss, z, int(ce_valid.sum())
+                return loss, z, logits, int(ce_valid.sum())
 
             other_z, other_valid = model.image_online(other_img)
-            own_loss, own_read, n_ce = conditional(img_z, valid_i)
-            other_loss, other_read, _ = conditional(other_z, other_valid)
-            zero_loss, zero_read, _ = conditional(img_z, valid_i, zero_attention=True)
+            own_loss, own_read, own_logits, n_ce = conditional(img_z, valid_i)
+            other_loss, other_read, other_logits, _ = conditional(other_z, other_valid)
+            zero_loss, zero_read, zero_logits, _ = conditional(img_z, valid_i, zero_attention=True)
             own_loss, other_loss, zero_loss = map(
                 lambda x: float(x), (own_loss, other_loss, zero_loss))
             records.append({
-                "index": i, "n_ce": n_ce, "n_text": int(valid_t.sum()),
+                "index": i, "source": source, "other_source": other_source,
+                "same_source_type": source == other_source,
+                "n_ce": n_ce, "n_text": int(valid_t.sum()),
                 "image_input_absdiff_other_vs_own": float((other_img - img).abs().mean()),
                 "source_z_absdiff_other_vs_own": float((other_z - img_z).abs().mean()),
                 "reader_z_absdiff_other_vs_own": float((other_read - own_read).abs().mean()),
                 "reader_z_absdiff_zeroattn_vs_own": float((zero_read - own_read).abs().mean()),
+                "logits_other_absdiff": float((other_logits.float() - own_logits.float()).abs().mean()),
+                "logits_zeroattn_absdiff": float((zero_logits.float() - own_logits.float()).abs().mean()),
+                "logits_own_rms": float(own_logits.float().square().mean().sqrt()),
+                "target_logit_other_minus_own": float(
+                    (other_logits.float() - own_logits.float())
+                    .gather(-1, ids[replaced].unsqueeze(-1)).mean()),
+                "target_logit_zeroattn_minus_own": float(
+                    (zero_logits.float() - own_logits.float())
+                    .gather(-1, ids[replaced].unsqueeze(-1)).mean()),
                 "own": own_loss, "other": other_loss, "zero_attention": zero_loss,
                 "delta_other_minus_own": other_loss - own_loss,
                 "delta_zeroattn_minus_own": zero_loss - own_loss,
@@ -115,11 +132,43 @@ def main(argv=None):
     def mean(key):
         return sum(r[key] for r in records) / n
 
+    numeric_keys = [
+        "n_ce", "own", "other", "zero_attention",
+        "delta_other_minus_own", "delta_zeroattn_minus_own",
+        "image_input_absdiff_other_vs_own", "source_z_absdiff_other_vs_own",
+        "reader_z_absdiff_other_vs_own", "reader_z_absdiff_zeroattn_vs_own",
+        "logits_other_absdiff", "logits_zeroattn_absdiff", "logits_own_rms",
+        "target_logit_other_minus_own", "target_logit_zeroattn_minus_own",
+    ]
+
+    def group_summary(rows):
+        if not rows:
+            return {"n": 0}
+        return {
+            "n": len(rows),
+            **{f"mean_{k}": sum(r[k] for r in rows) / len(rows) for k in numeric_keys},
+            "other_worse_count": sum(r["delta_other_minus_own"] > 0 for r in rows),
+            "zeroattn_worse_count": sum(r["delta_zeroattn_minus_own"] > 0 for r in rows),
+            "target_logit_other_higher_count": sum(
+                r["target_logit_other_minus_own"] > 0 for r in rows),
+        }
+
+    by_source = {}
+    for source in sorted({r["source"] for r in records}):
+        by_source[source] = group_summary([r for r in records if r["source"] == source])
+    by_source["__same_source_type__"] = group_summary(
+        [r for r in records if r["same_source_type"]])
+    by_source["__cross_source_type__"] = group_summary(
+        [r for r in records if not r["same_source_type"]])
+
     summary = {
         "ckpt": args.ckpt, "samples_requested": args.samples,
         "samples_used": len(records), "skipped_no_replaced_tokens": skipped,
         "all_mask_query": bool(args.all_mask_query),
         "all_valid_targets": bool(args.all_valid_targets), "seed": args.seed,
+        "split": args.split,
+        "split_boundary": ("训练分布流；shuffle_buffer=0 且不保证是本 run 实际见过/记住的样本"
+                           if args.split == "train" else "未参与本报告训练的 eval 流"),
         "mean_n_ce": mean("n_ce"),
         "mean_own_ce": mean("own"), "mean_other_ce": mean("other"),
         "mean_zero_attention_ce": mean("zero_attention"),
@@ -131,6 +180,14 @@ def main(argv=None):
         "mean_source_z_absdiff_other_vs_own": mean("source_z_absdiff_other_vs_own"),
         "mean_reader_z_absdiff_other_vs_own": mean("reader_z_absdiff_other_vs_own"),
         "mean_reader_z_absdiff_zeroattn_vs_own": mean("reader_z_absdiff_zeroattn_vs_own"),
+        "mean_logits_other_absdiff": mean("logits_other_absdiff"),
+        "mean_logits_zeroattn_absdiff": mean("logits_zeroattn_absdiff"),
+        "mean_logits_own_rms": mean("logits_own_rms"),
+        "mean_target_logit_other_minus_own": mean("target_logit_other_minus_own"),
+        "mean_target_logit_zeroattn_minus_own": mean("target_logit_zeroattn_minus_own"),
+        "target_logit_other_higher_count": sum(
+            r["target_logit_other_minus_own"] > 0 for r in records),
+        "by_source": by_source,
         "boundary": "Only source sensitivity at this checkpoint/sample/mask; "
                     "not retrieval, pairing accuracy, semantic alignment or convergence.",
         "records": records,

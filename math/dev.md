@@ -624,6 +624,96 @@ GSP 仍只覆盖「**单个对称矩阵的谱 → 固定目标集**」这一轴�
 GSP 与谱势族 / `CovarianceReg` 落地口径完全一致：只需对一个 $d\times d$ 对称矩阵求特征值（每 batch 一次 `eigvalsh` 或 Newton–Schulz 纯 matmul 迭代，$O(d^3)$，$d=768$ ~ms），batch 完全并行、无跨样本串行依赖；连续 $\varphi$ 保持 §2.6 的 $Z$ 连续性契约（不引入量化瓶颈）。切换实例（点目标 / 区间目标 / 不同对象矩阵 $M$）只是 config，三档（tiny / small / large）共用同一实现，符合 AGENTS.md 可伸缩规则。
 
 
+<a id="sec-2.2.11.6"></a>
+##### 2.2.11.6 迹归一化谱势：移除整体能量尺度，只约束相对集中（2026-12-06，默认关闭实验）
+
+**问题与非目标。** 现行 gauss 谱为 $\|\Sigma-I\|_F^2/d$，$\Sigma=C/n$。它同时要求谱形状与绝对尺度 $\lambda_i\approx1$。在真实 0.3B checkpoint 的单图像窗口（$n=1024,d=256$）上，未加权 gauss 的当前块输入梯度范数为 $2.45\times10^{-4}$，escape 为 $1.95\times10^{-3}$；shared/image-thin 参数梯度分别约为 escape 的 0.134/0.103。乘配置权重 0.3 与 0.5 后，谱项相对 escape 更弱。该测量只覆盖一个 checkpoint/图像，不是普遍常数或更新方向证明，但提示在低能量、强低秩状态下，绝对单位目标的谱梯度可能不足。
+
+**定义。** 对对称 PSD $\Sigma$，令
+
+\[
+T=\operatorname{tr}\Sigma=\sum_i\lambda_i,\qquad
+S=\|\Sigma\|_F^2=\sum_i\lambda_i^2,\qquad
+p_i=\frac{\lambda_i}{T}\quad(T>0).
+\]
+
+当 $d>1,T>0$ 时定义
+
+\[
+L_{\mathrm{tn}}
+=\frac{dS-T^2}{(d-1)T^2}
+=\frac{d\sum_i p_i^2-1}{d-1}. \tag{TN-def}
+\]
+
+等价地，它是参与比 $PR=1/\sum_i p_i^2$ 的单调变换：$L_{\mathrm{tn}}=(d/PR-1)/(d-1)$。实现直接用 $\Sigma$ 的 Frobenius 与迹，不做特征分解；分子在精确实数算术下是 Cauchy–Schwarz 非负形式。
+
+**已证有限代数（`TraceNormalizedSpectral.lean`，TN1–TN5）。** 对非负谱、$T>0,d>1$：
+
+1. $0\le L_{\mathrm{tn}}\le1$。非负由 $\sum p_i^2\ge1/d$ 得到；上界可由 $p_i\ge0,\sum p_i=1$ 时 $\sum p_i^2\le(\sum p_i)^2=1$ 得到。当前 Lean 文件已形式化非负、均匀谱零值与秩 1 为 1；一般上界与完整零集逆命题尚未单独提交 Lean。
+2. $L_{\mathrm{tn}}(c\lambda)=L_{\mathrm{tn}}(\lambda)$，$c>0$。因此它**不要求** $\lambda_i=1$，也不约束整体方差大小。
+3. 所有 $\lambda_i=c>0$ 时 $L_{\mathrm{tn}}=0$，即使 $c\ne1$；只有一个非零特征值时 $L_{\mathrm{tn}}=1$。$d=2$ 时 $L_{\mathrm{tn}}=(\lambda_1-\lambda_0)^2/(\lambda_0+\lambda_1)^2$。
+4. 因而 $L_{\mathrm{tn}}=0$ 的谱条件是所有特征值相等且为正，而不是 $\Sigma=I$。若矩阵为零迹，则本式无定义；实现必须在 $T\le\epsilon_T$ 时返回连接输入的零并标记 `valid=False`，不能用 clamp 后的分母制造“健康零谱”或巨大梯度。零迹/低能量 onset 仍由 escape、高阶项和其他既有机制负责。
+
+**梯度与小 batch 边界。** 令 $A=\partial L_{\mathrm{tn}}/\partial\Sigma$。在 $T>0$ 处，直接由 $L=(dS-T^2)/((d-1)T^2)$ 以及 $\partial S/\partial\Sigma=2\Sigma$、$\partial T/\partial\Sigma=I$ 求导可得
+
+\[
+A=\frac{2d}{(d-1)T^2}\Sigma
+-\frac{2(dS-T^2)}{(d-1)T^3}I
+-\frac{2}{(d-1)T}I. \tag{TN-grad}
+\]
+
+实现可用 autograd 验证该矩阵公式；Lean 尚未形式化 TN2 的导数。当前块梯度仍经 M̄ 的 Chan 合并回传，历史块 detach；因此 B=1/g=4 时每个 microbatch 只得到当时部分窗口的当前块梯度，不等价于最终完整窗口整体求导。与 gauss 相同，精确常数输入处 $d\Sigma/dt$ 的一阶项为零；迹归一化**不改变**这一事实，不能声称能从精确常数点独立逃逸。它的目标是在 $T>0$ 但能量高度集中时提供比绝对 gauss 更直接的形状压力。
+
+**尺度与风险。** 真实 ckpt 的同一探针上，$L_{\mathrm{tn}}$ 的输入/shared/image-thin 梯度范数分别约为 $2.85\times10^{-2}$、$0.733$、$0.827$，约为 gauss 的 116/75/44 倍。该数值说明归一化会显著放大低能量谱的梯度，但也可能在早期或小 $T$ 时造成梯度爆炸、主任务退化或只提高总能量而不增加有效秩。故首个实验权重取 0.05，保留全局梯度裁剪，与原 gauss/escape 并行，不替换默认谱势；若梯度/主任务不稳定则停止，不继续放大。
+
+**成本与三档。** 不增加参数、状态、特征分解或跨 step 统计；只需 $O(d^2)$ 的 Frobenius/迹和一次除法，GPU 友好。tiny/small 可验证公式、零迹旁路与梯度；0.3B/1B 需记录 $T,S,L_{\mathrm{tn}}$、参数梯度和 step time；7B 的 $d$ 更大，但该路径与现有 gauss 同为 $d^2$，不引入 $L$ 次小矩阵分解。窗口仍每 step 重置，不入 checkpoint、EMA 或 DDP 新通信；DDP 下沿用现有全局 token 矩与 world-size 口径。
+
+**验证、短程结果与停止条件。** Python 的尺度不变、均匀/秩 1/零迹、float64 矩阵梯度公式、B=1,g=4 前反向和贡献对账已通过。2026-12-06 完成 0.3B/B=1/g=4/100 步、w=0.05 单 seed 实验：训练窗图像 top-1 从 ctx 对照的 82.8% 降至 58.0%，PR/d 从 0.00554 升至 0.00879，但 std 从 0.0867 降至 0.0326，\(L_{\rm tn}\) 在 0.41–0.59 波动而非持续收敛。held-out image online/target PR 约 2.10/2.88、rank99=24/77，同时 std median 仅 0.023/0.018；32 对换图 ΔCE 仍约 −0.0002，pooled top-1=1/32。8 候选 context CE top-1/top-3 为 1/8、3/8（ctx 为 0/8、0/8），但 own−other 均值仅 \(+7.4\times10^{-5}\)，不足以证明配对改善。
+
+因此 `token_trace_norm_weight` 保持默认 0，不继续上调权重或重复同配置短训。该构造只取得“增强谱形状梯度、改变相对谱”的部分机械效果，伴随整体能量收缩且没有可迁移配对收益；这不否定所有尺度归一化谱目标，但说明 **PR 上升或 \(L_{\rm tn}\) 下降不能单独作为反塌缩/对齐成功证据**。若未来重新研究，必须联合报告 \(T\)、逐维 std、held-out PR、主任务、源 CE 与候选排序，并先解决总能量下降问题。详见 [实验报告](../experiments/2026-12-06_trace-norm-spectrum/README.md)。
+
+
+<a id="sec-2.2.11.7"></a>
+##### 2.2.11.7 活跃维相关谱：逐维去尺度后的非对角约束（2026-12-06，默认关闭实验）
+
+**动机与非目标。** 迹归一化只去掉一个全局尺度 \(T\)，仍允许少数高方差方向主导 \(S\)。真实 ckpt 的只读诊断中，逐维除以 \(\sqrt{\Sigma_{ii}\Sigma_{jj}}\) 后，`corrTop1` 仍约 92%、`corrPR` 约 1.2；这提示“低有效秩”不只是各方差尺度悬殊。相关谱直接惩罚活跃坐标之间的线性相关，是与 VICReg 协方差项同族、但逐维尺度归一化的有限二阶目标。它**不是**跨模态配对协方差/HSIC，不知道图像与文本是否对应，也不直接约束样本级语义。
+
+**定义与实现协议。** 令 \(\Sigma=C/n\)，并对称化 \(\Sigma\leftarrow(\Sigma+\Sigma^\top)/2\)。给定 \(\epsilon_\sigma>0\)，定义活跃集
+
+\[
+\mathcal A=\{i:\Sigma_{ii}>\epsilon_\sigma\},\qquad m=|\mathcal A|.
+\]
+
+只在 \(\mathcal A\) 上定义
+
+\[
+R_{ij}=\frac{\Sigma_{ij}}{\sqrt{\Sigma_{ii}\Sigma_{jj}}},\qquad
+L_{\rm corr}=\frac{\|R_{\mathcal A}-I_m\|_F^2}{m(m-1)}
+=\frac{1}{m(m-1)}\sum_{i\in\mathcal A}\sum_{j\in\mathcal A,\,j\ne i}R_{ij}^2. \tag{CR-def}
+\]
+
+因此 \(m=2\) 且 \(\Sigma_{01}=\Sigma_{10}\) 时 \(L_{\rm corr}=R_{01}^2\)；一般 \(m\) 下它是所有有序非对角相关平方的均值，也等于无序对 \(\binom m2\) 个 \(R_{ij}^2\) 的均值。实现使用 `token_corr_var_eps=1e-8`，仅排除数值上不能可靠形成相关系数的零/极小方差坐标；它**不是**“健康标准差”阈值。\(n<2\)、\(d<2\)、\(m<2\)、非有限方差或非有限损失时返回连接 \(C\) 的零与 `valid=False`/相应 `m`，不把单样本或死维窗口称为健康。
+
+**已证有限代数（`CorrelationSpectral.lean`，CR1–CR4）。** 在正方差坐标上：
+
+1. \(R_{ii}=1\)。
+2. 对任意 \(a_i>0\)，令 \(\Sigma'_{ij}=a_ia_j\Sigma_{ij}\)，则 \(R'_{ij}=R_{ij}\)。所以 \(L_{\rm corr}\) 对活跃维的逐维正尺度不变，而不只对全局 \(c>0\) 不变。
+3. \(L_{\rm corr}\ge0\)；其非对角平方和为零当且仅当所有 \(i\ne j\) 的 \(R_{ij}=0\)。对角 \(R_{ii}=1\) 不进入分子，零集不是 \(R=0\) 矩阵。
+4. \(m=2\) 的闭式如上；该闭式在 Lean 中显式要求 \(C_{01}=C_{10}\)。实现先对称化，故满足该前提；不能把未对称任意矩阵的等式当作已证。
+
+以上只覆盖实数有限代数。Lean 未形式化动态活跃集、浮点 epsilon、矩阵 PSD、自动微分公式、编码器参数梯度、DDP 通信、训练收敛或语义收益。
+
+**与 gauss、迹归一化和 VICReg 协方差的区别。** gauss 的零集是 \(\Sigma=I\)，同时约束绝对方差与相关；迹归一化只约束 \(\lambda_i/T\) 的相对集中；\(L_{\rm corr}\) 只约束活跃维的相关系数，不约束 \(\Sigma_{ii}\) 的大小，也不要求不同坐标方差相等。普通 VICReg 协方差项 \(\sum_{i\ne j}\widetilde C_{ij}^2/d\) 保留绝对尺度且分母固定为 \(d\)，两者梯度尺度和死维行为不同。因此 \(L_{\rm corr}=0\) 只说明活跃坐标两两线性不相关，**不说明** \(\Sigma=I\)、各向同性、非线性独立、分布健康或跨模态对齐。
+
+**动态活跃集、梯度与小 batch 边界。** 活跃集由当前合并矩决定，会随 microbatch、历史窗口和训练变化；所以损失不是固定坐标子集上的单一光滑函数。阈值处存在成员切换，不能声称全局连续或在固定 \(m\) 下具有统一梯度界。被排除坐标的 \(R_{ij}\) 不计算，\(L_{\rm corr}\) 对它们的直接梯度为零；死维本身不会被该目标激活，仍由 escape、gauss/高阶项及其他既有机制负责。反之，若一个维从死维变为活跃维，它会突然进入分母 \(m(m-1)\)，损失尺度可能跳变，必须同时记录 `token_corr_m_img/txt` 与 valid 位，不能只看损失值。
+
+当前块梯度经 \(C\) 的 Chan 合并回传，历史块 detach；B=1/g=4 时第 \(k\) 个 microbatch 使用当时的部分窗口，不等价于对最终完整窗口的 \(L_{\rm corr}\) 整体求导。\(n\) 是有效 token 行数，不是独立图像数；相邻 token 相关不提供独立样本量。与 gauss/迹归一化相同，精确常数表示在该点的一阶变化为零，相关谱不能从精确常数点独立逃逸，也不证明小 batch 下方差估计稳定。\(m\) 接近 2 时，单个相关系数即可决定损失，估计噪声和梯度可能很大；因此保留全局梯度裁剪，并把 \(m\) 作为可解释性/门控候选而非忽略。
+
+**成本、尺度与实验裁决。** 活跃子集构造和相关矩阵为 \(O(m^2)\)，不做特征分解、不增加参数或跨 step 状态；tiny/small 已验证尺度不变、闭式、零集、非有限旁路、贡献对账和 B=1/g=4、g=1 前反向，0.3B/1B 需记录 \(m\)、valid、参数梯度、主任务和 step time。首个实验权重取 0.05，与默认 gauss/escape 并行，不替换绝对幅度约束；DDP 下沿用 `escale` 与 `world_size` 口径。短训只有在 held-out 谱、std/死维、主任务和固定跨模态探针同时改善时才考虑提高默认权重；单纯 \(R\) 对角化、PR 上升或训练损失下降不构成对齐成功。
+
+2026-12-06 的 0.3B/B=1/g=4/100 步、w=0.05 单 seed 实验中，训练日志的 \(L_{\rm corr}\) 从约 0.23 升至 0.39；训练后 checkpoint 窗口图像 `corrTop1/corrPR` 为 62.8%/2.3（历史同结构参照约 92%/1.2），但绝对 λtop1/PR 仍为 82.3%/1.4，held-out image online PR=1.54、std median=0.095、target std=0.018。32 候选 context 平均排名为 19.13/17.31（seed 123/456），`other−own` 均为负；pooled top-1=1/32，source 扰动没有稳定正确源优势。训练后当前块的相关谱 shared/image-thin 梯度约 0.037–0.070/0.026–0.044，与 gauss/escape 同量级，未显示迹归一化式放大。故 `token_corr_weight` 保持默认 0；这只是否定该单一短程配方的明显配对/整体健康收益，不证明所有相关谱、其他权重、活跃集门控或更长训练无效。本次训练的 `m/valid` TB 曲线因记录顺序错误恒为 0，不能用于分析；代码已修正并有非零断言。详见 [实验报告](../experiments/2026-12-06_correlation-spectrum/README.md)。本项保留在 DEV。
+
+
 <a id="math-L1518"></a>
 <a id="sec-2.2.12"></a>
 #### 2.2.12 从二阶谱到全分布：核技巧、核均值嵌入与 MMD
@@ -1863,6 +1953,43 @@ C_{RR}=C_{UU}+C_{VV}-C_{UV}-C_{UV}^\top.
 
 它可用于分析共同变化与残差变化，但不是 \(\frac1N\sum_i\|u_i-v_i\|^2\) 的配对重建/对齐误差：后者还包含 \(\mu_u-\mu_v\) 及非中心化的逐对误差，不能由 \(C_{RR}\) 单独替代。\(C_{UV}=0\) 只表示线性不相关，不表示独立或没有共享语义；原始 \(\|C_{UV}\|_F\) 还依赖坐标尺度，不能直接声称“越大越好”或设置 \(I\) 为目标。CCA/白化互谱需要额外的正则、维度和数值前提。\(N=1\) 时中心化 \(C_{UV}=0\)；跨编码器更新后，历史 \(C_{UV}\) 也与旧 \(C_{UU}\) 一样会陈旧，(C2) 的精确性只适用于各块来自同一固定表示映射。
 
+**配对窗口对称对比目标（2026-12-05，默认关闭；先作短程判别实验）。** 动机是已有 token/位置谱与 HSIC 都没有直接建立“正确配对优于其他配对”的几何：Flickr-only 100 步 baseline 的 32 对 masked-mean 检索 top-1 为 1/32，平均 own−other cosine 约 \(9.0\times10^{-5}\)（EMA target 约 \(1.6\times10^{-6}\)），13/32 的 other−own CE 差不大于 0。该观察只说明需要检验直接配对梯度，不证明 pooled 对比必然泛化，也不证明应恢复独立 CLS/投影头。
+
+对当前 rank-local optimizer window 中 \(G\) 个有效配对，取每条序列的有效 token masked mean 并 L2 归一化：
+
+\[
+u_i=\frac{\bar z_{I,i}}{\max(\|\bar z_{I,i}\|_2,\epsilon)},\qquad
+v_j=\frac{\bar z_{T,j}}{\max(\|\bar z_{T,j}\|_2,\epsilon)},\qquad
+s_{ij}=\frac{u_i^\top v_j}{\tau}. \tag{PC1}
+\]
+
+这里 masked mean **只用于该辅助统计和独立检索评测**，不替代任何 JEPA、reader、解码器或 Flow 的 token 主路径；空有效序列不进入 \(G\)，不用零向量伪造配对。定义行交叉熵及其对称平均
+
+\[
+\ell^I_i=-\log\frac{e^{s_{ii}}}{\sum_{j=1}^G e^{s_{ij}}},\qquad
+\ell^T_j=-\log\frac{e^{s_{jj}}}{\sum_{i=1}^G e^{s_{ij}}},
+\]
+
+\[
+\mathcal L_{\mathrm{pc}}=\frac1{2G}\left(\sum_i\ell^I_i+\sum_j\ell^T_j\right). \tag{PC2}
+\]
+
+实现用 fp32 logits 与稳定 `cross_entropy`；total 加入 \(w_{\mathrm{pc}}\mathcal L_{\mathrm{pc}}\)，可选线性 warmup 乘子 \(\min(1,\mathrm{step}/T_{\mathrm{pc}})\)。它不乘 DDP world size，不跨 rank 拼负样本，也不使用跨 step 队列；每 step 清空，不入 EMA/calib/checkpoint。历史 microbatch 的 \(u_i,v_j\) detach，只有当前块行保留梯度；若当前块没有有效配对，则不反向传播历史常数损失。实现仍按 \(2G\) 归一化，但只计算当前块对应的行/列，因此 B=1 时每次反传的是**当时部分窗口目标对当前块的部分导数**，不是对全部历史行重新求导，也不等价于对最终完整窗口损失整体求导；B>1 且当前块包含全部 G 对时才与 PC2 的完整对称均值一致。B=1,g=1、窗口尚无历史且当前仅一对时 \(G=1\)，没有负样本，必须精确旁路；B=1,g=4 可在后续 microbatch 形成至多 4 对，但这些样本可能相邻、重复或语义近似，不能宣称独立同分布。B>1 时 \(G\) 是当前窗口有效序列对数，不是 token 数 \(BL\)。resume 后窗口为空，首块同样按当时 \(G\) 处理。
+
+**有限代数与梯度边界。** 对任意有限 \(G\ge1\) 和有限 logits，\(\sum_j e^{s_{ij}}\ge e^{s_{ii}}>0\)，故 \(\ell_i^I\ge0\)；当 \(G\ge2\) 且正确 logit 严格大于所有错误 logit 时，\(\ell_i^I<\log G\)，但一般并不会精确为零，只有正确 logit 相对其他 logit 趋于 \(+\infty\) 时才趋近零。所有 \(s_{ij}=c\) 时 \(\ell_i^I=\log G\)。以 \(G=2\) 的单行损失 \(\ell(a,b)=\log(1+e^{b-a})\) 为例，在 \(a=b\) 处
+
+\[
+\partial_a\ell=-\frac12,\qquad \partial_b\ell=+\frac12. \tag{PC3}
+\]
+
+因此在 pooled 表示完全相同、所有 cosine logits 相等的精确退化点，只要 \(G\ge2\)，对比项仍有把正确对与错误对分开的一阶压力；这与全局/位置中心 Gram 在精确常数点的一阶梯度消失不同。可是该导数只针对归一化后的 pooled cosine 标量：masked mean、归一化、编码器 Jacobian、共享参数、PAC 与梯度裁剪都可能改变或抵消最终参数更新。若 \(\bar z=0\) 或范数极小，归一化梯度需按实现的 epsilon 单独审查；不能把 PC3 写成整个编码器的非零参数梯度定理。它也不约束 token 内部的秩、局部对应或解码器是否利用源信息，不能替代 token 谱势、escape、JEPA 与重建。
+
+**与替代构造比较。** 配对 HSIC 只要求统计依赖，不要求正确配对在相似度排序中胜出，已完成的 G=4 置换检验也未显示正确配对优势；other-source CE margin 直接作用于 reader/decoder，但短程固定探针没有迁移收益，full 差分还增加约 17% step time。PC2 直接约束编码端配对几何，只需一次 \(G\times G\) 矩阵乘和两行交叉熵，不重跑 reader/decoder，计算/显存为 \(O(G^2+Gd)\)（另有当前块编码器激活，不属于本项新增），比保存 token 队列、逐对解码或全互协方差 \(d_I\times d_T\) 更便宜。代价是引入显式集合摘要和批次内错误配对：语义相近的其他 caption/image 可能是“假负例”，小 G 的梯度噪声大，且对称损失可能只学到数据集捷径。故它只是受限的辅助对照，不是恢复 CLS 头或宣称 pooled 对齐优于 token 对应的依据。
+
+**验证、短程负面结果与停止条件。** Lean `PairedContrastive.lean` 验证一般 \(G\) 的非负性、全相等时 \(\log G\)、正确 logit 严格最大时小于 \(\log G\)，以及 \(G=2\) 相等点的两侧导数；不证明 softmax 数值稳定实现、假负例语义、参数梯度、检索泛化或收敛。Python 已覆盖 G=1/g=1 零旁路、G=2 数值与梯度、仅当前块反传、B=1,g=4 更新/清零和贡献对账；该状态不入 checkpoint，故没有新增恢复字段。
+
+2026-12-06 完成 0.3B/B=1/g=4/100 步、w=0.05、τ=0.07、warmup=100 的单 seed 对照。训练窗口 own/other cosine 从约 0 升至 0.953/0.951，但固定 32 个 Flickr val 候选的 online/EMA target top-1 均为 1/32，clean own−other 约 \(-2.1\times10^{-5}\)，2048 个随机置换中 1531 个得分高于恒等配对；all-mask own−other 约 \(+1.2\times10^{-5}\)。sparse/dense 换图 ΔCE 约 +0.00022/+0.00024，未形成正确源优势；JEPA/cross_pred 保持同量级，cross_txt/recon_txt@100 略差，grad_norm@100=4.36。故 `paired_contrast_weight` 保持默认 0，不继续调权/温度、扩大 B 或恢复独立投影头。该结果只否定当前 G=4、小权重、100 步构造的短程收益，不证明所有更大 G、更长训练或 token 对应目标无效。详见 [实验报告](../experiments/2026-12-06_paired-contrast/README.md)。后续若研究 token/query 条件对应，必须重新明确配对、无效位、假负例、梯度通道与 Lean 边界，并用未参与训练的候选集验收。
+
 **7. n、G 与有效样本量必须分开。** \(N\) 是有效 token 数或配对数，\(G\) 是非空序列数；二者都不是跨图像独立样本量的普遍有效值。若同一序列内 token 相关，token 级 \(N\gg2\) 不能作为“跨样本置信充分”的依据。只有在等规模、可交换相关等额外假设下，才可使用
 
 \[
@@ -2876,7 +3003,7 @@ t_j\notin\operatorname{Dep}(q_j),\qquad j\in Y,
 
 一个更强的运行时不变量是：若两个 batch 只改变标签 \(t_j\)，而 mask 后的模型输入、图像和其他上下文完全相同，则条件分支在 \(j\) 处的 logits 不变。随机损坏方案只应在原 token 确实被替换的位置计算这种条件 CE；未替换位置不能冒充无泄漏目标。当前实现已按 `valid_t & (txt != txt_masked)` 选择条件 CE 位置，并有文本稀疏 CE、reader source pad/空集合回归，以及固定 mask 下被替换标签扰动不改变跨模态解码器输入 \(Z\) 的 CPU 测试。另有临时 checkpoint 的 16 对源扰动：换图与仅移除 source attention 对 fp32 条件 CE 的平均影响约为 \(-3.6\times10^{-4}\) 与 \(-1.2\times10^{-3}\) nats/token，reader 输出差异很小；这只是该短训点的负面经验证据，不是普遍定理。后续全 mask 对照结果见上段与实验报告，仍不足以证明样本级对齐。标签扰动测试不覆盖所有可能的干净答案旁路，不能把损失掩码审查称为完整无泄漏证明。该性质主要通过计算图审计与扰动测试验证，不需要把完整 PyTorch 图形式化为 Lean 定理。
 
-**2B. 候选：全 mask query 上的 dense 条件 CE（2026-12-05，默认关闭，尚未实验）。** 既有条件 CE 的目标集合是随机损坏中实际被替换的位置 \(Y_{\rm rep}=\{j\in V:t_j\ne\tilde t_j\}\)。在通常 mask ratio 下，这只是有效文本位置的一部分；短文本每个 microbatch 可能只有 1–4 个目标。新增候选把目标集合改为全部有效位置 \(Y_{\rm all}=V\)，但**必须同时**启用 `cross_text_all_mask_query`，即 query 编码器只接收统一 mask token、pad 与位置协议；否则未替换位置的原始标签会经 query 回灌，直接成为答案捷径。图像源 \(Z_I\)、reader、目标 token ids 与 decoder 权重不变，CE 仍只在非 pad 位置计算。
+**2B. 实验：全 mask query 上的 dense 条件 CE（2026-12-05，默认关闭；短程无收益证据）。** 既有条件 CE 的目标集合是随机损坏中实际被替换的位置 \(Y_{\rm rep}=\{j\in V:t_j\ne\tilde t_j\}\)。在通常 mask ratio 下，这只是有效文本位置的一部分；短文本每个 microbatch 可能只有 1–4 个目标。新增候选把目标集合改为全部有效位置 \(Y_{\rm all}=V\)，但**必须同时**启用 `cross_text_all_mask_query`，即 query 编码器只接收统一 mask token、pad 与位置协议；否则未替换位置的原始标签会经 query 回灌，直接成为答案捷径。图像源 \(Z_I\)、reader、目标 token ids 与 decoder 权重不变，CE 仍只在非 pad 位置计算。
 
 对每个有效位置的逐 token 交叉熵 \(\ell_j\ge0\)，定义
 
@@ -2898,7 +3025,95 @@ N=|V|,\qquad
 
 **小 batch 与成本。** 该目标不引入跨样本统计，\(B=1,g=1\) 仍有定义；没有配对数、负样本或秩估计要求。梯度累积仍对各 microbatch 的平均 CE 等权平均，而不是按有效 token 数合并；长短文本的 microbatch 权重不同。dense 只增加 LM head/CE 的位置数，不增加图像/文本编码次数；全 mask query 本身已有一次额外文本编码。对 \(L_T\) 个文本位置和词表 \(V_{\rm vocab}\)，logits/CE 成本约为 \(O(L_TdV_{\rm vocab})\)，与文本自重建同一量级；在 0.3B 的大词表下这不是可忽略项，需记录 step time 和显存。它不改变 \(Z\) 的连续性，也不引入离散潜变量瓶颈。
 
-**证明边界。** `SharedZAlgebra.applyMask_all_true_eq_const` 与 `allMask_encoder_independent_of_raw_labels` 已覆盖全 mask 输入与原始标签无关；`MaskedJepaLoss` 的 active/count/empty 代数可直接实例化到 \(V,Y\)。新增 Lean 只验证 \(Y_{\rm rep}\subseteq V\)、dense 在全部有效位置上求和、非负逐项损失的部分和不超过总和以及空集合零分支。**不证明** dense CE 必然降低、图像源梯度非零、注意力不再均匀、样本配对可辨识、检索改善或训练收敛。它与既有稀疏 CE 是不同目标；实验应同时记录 dense/sparse 两种固定探针 CE、有效目标数、源扰动与注意力，不能只比较训练日志中的 `cross_txt`。
+**证明边界与实验结果。** `SharedZAlgebra.applyMask_all_true_eq_const` 与 `allMask_encoder_independent_of_raw_labels` 已覆盖全 mask 输入与原始标签无关；`DenseCrossModalCE.lean` 验证 \(Y_{\rm rep}\subseteq V\)、非负逐项损失的部分和不超过 dense 总和、全部替换时相等以及空集合零分支。**不证明** dense CE 必然降低、图像源梯度非零、注意力不再均匀、样本配对可辨识、检索改善或训练收敛。它与既有稀疏 CE 是不同目标；实验必须同时记录 dense/sparse 两种固定探针 CE、有效目标数、源扰动与注意力，不能只比较训练日志中的 `cross_txt`。
+
+修复非零 pad 后，0.3B/B=1/g=4/100 步 sparse/dense 单 seed 对照已完成。dense 组在 16 样本固定探针上的 other−own ΔCE 为 −0.00195（sparse 目标）和 −0.00205（dense 目标），sparse 组为 −0.00165/−0.00112；两组 reader 的 other−own Z 平均绝对差均约 \(6\times10^{-4}\)。8 样本的免训练 QK 温度扫描（1/4/8/16 倍）也没有稳定改善换图 CE。故 `cross_text_dense_ce` 保持默认 0，不继续通过提高 CE 权重或温度放大该方向；这只是否定当前短程设置下的收益，不是所有 dense 监督或局部对应目标的一般否定。完整数值与边界见 [实验报告](../experiments/2026-12-05_dense-cross-ce/README.md)。
+
+**C1. 实验：other-source 反事实 CE 排序（2026-12-05，默认关闭；短程未显示可迁移配对收益）。** 固定文本 query 与目标 token，令 \(Z_I^{\rm own}\) 为配对图像源、\(Z_I^{\rm other}\) 为另一条样本的 detached 源，\(\ell_{\rm own},\ell_{\rm other}\) 为同一 reader/decoder 下的平均条件 CE。实验目标为
+
+\[
+x=m+\ell_{\rm own}-\ell_{\rm other}^{\rm sg},\qquad
+\mathcal L_{\rm cf}=\operatorname{softplus}(x)=\log(1+e^x), \tag{C1.1}
+\]
+
+其中 \(m>0\) 是边际；默认 `sg` 表示 other 分支在 `no_grad` 下计算且不回传。实验开关 `cross_cf_other_detach=False` 可保留 other reader/decoder/query 的梯度（other 源 Z 仍 detach），此时使用完整差分 \(\nabla\ell_{\rm own}-\nabla\ell_{\rm other}\)，与 stop-grad 版不是同一目标梯度。实际 total 再乘独立配置权重与文本侧 PAC gate，不乘 DDP world size。它只要求正确源的 CE 比错误源低 \(m\)，不是 InfoNCE、不是全局图文相似度，也不使用大 batch 负样本分母。
+
+**小 batch 负源。** \(B>1\) 时在当前 microbatch 内循环轮换图像源；\(B=1\) 时使用同一 optimizer window 内**上一个 microbatch** 的 detached \(Z_I\) 与 valid；严格 \(B=1,g=1\)、窗口尚无历史或当前文本无有效目标时精确旁路。每步清空，不使用跨 step 队列、不入 checkpoint。故默认额外状态只有上一块图像 Z/valid，约一份 \(B L_I d\) 激活的 detached 存储；不保存全量历史。负源不要求独立同分布，连续轨迹或相邻样本可能近似重复；other 也可能与 own 语义相近，因此“other 一定是错误配对”只是实验构造，不是数据定理。
+
+**梯度边界。** 因 \(\ell_{\rm other}\) stop-gradient，实际使用的导数为
+
+\[
+\frac{\partial\mathcal L_{\rm cf}}{\partial\theta}
+=\sigma(x)\frac{\partial\ell_{\rm own}}{\partial\theta},\qquad
+\sigma(x)=\frac{e^x}{1+e^x}. \tag{C1.2}
+\]
+
+`CounterfactualSourceRanking.lean` 证明 softplus 正值、正违反时大于 \(\log2\)、own 导数及 \(m=0,\ell_{\rm own}=\ell_{\rm other}\) 时 \(\sigma(0)=1/2\)。文件也保留 other 导数 \(-\sigma(x)\) 作为一般双分支代数；只有显式 `cross_cf_other_detach=False` 的实验分支使用它，默认 detach 模式不使用。任何模式下 other 源 Z 都 detach，因此不直接训练 other 图像编码器。由于 softplus 对有限 \(x\) 严格为正，它不是“满足边际即精确零”的 hinge；当 \(x\to-\infty\) 才趋近零。
+
+该梯度只说明标量 CE 对 own 路径的导数，不保证图像编码器参数梯度非零、源注意力改变、own/other 差异扩大或检索改善。若 own CE 可由文本先验而非图像降低，C1 也可能只训练语言先验；other 基线不能自动保证梯度具有样本特异性。other 与 own 共享 reader/query 时，把 other 也反向会产生 \(\nabla\ell_{\rm own}-\nabla\ell_{\rm other}\) 的共享参数冲突，因此默认版本显式选择 other stop-gradient；full 对照保留该差分，但二者都不保证语义上正确的分离方向。
+
+**成本、验证与实验结果。** other 源已 detached，且不需再次运行图像编码器；detach 版只需一次 reader + 文本 decoder 前向，不保存 other 激活。full 版保留 other reader/decoder/query 计算图，有额外反向成本。两者都不改变 \(Z\) 连续性，不引入离散瓶颈，B=1/g=1 可安全旁路。实验须报告 own/other CE、\(x\)、有效负源数、梯度范数、换图/zero-attention 固定探针、主任务与 step time；若只降低 own CE 而 other−own 差异不扩大，不能宣称配对对应改善。
+
+2026-12-05 的 0.3B/B=1/g=4/100 步单 seed 对照（w=0.05,m=0.1）：detach 与 full 的固定 16 样本 other−own ΔCE 分别约 −0.00068/−0.00101（sparse 目标）和 −0.00060/−0.00003（dense 目标），reader 换图 Z 差约 0.0005–0.0006，均未建立正确源优势。full 组最后训练 batch 的 own−other 约 −0.056，但固定探针没有对应改善；不能把窗口内 `cross_cf` 下降当成可迁移配对。full 组中位 step time 约 7.10 s，detach 组约 6.04 s。`cross_cf_weight` 保持 0，不继续调权；负源可能语义近似、当前 reader 的样本特异选择很弱，因此这不是所有 pairing 目标的一般否定。详见 [实验报告](../experiments/2026-12-05_counterfactual-source/README.md)。
+
+**C2. 损失量级失衡与 recon 降权诊断（2026-12-06，实验性；默认权重仍为 1）。** 在 grad100 checkpoint 的两个真实 eval microbatch 上，按 `return_contrib` 的同一 PAC/world 口径重建各项加权损失并分别求梯度。shared 参数上，recon 梯度范数为 0.796/0.237，cross 为 0.042/0.058，JEPA 为 0.017/0.031；token 谱、escape、higher、psi_var/h_var/h_cov 的合计约 0.090/0.069。text-thin 上 recon 同样占主导（0.606/0.288），而 image-thin 的反塌缩合计约 0.129/0.068，高于任务梯度。任务合计与反塌缩合计在 shared 上的余弦约 0.09，未显示强烈直接反向；更明显的是**量级失衡与参数位置差异**。这只是两批当前块梯度，不覆盖全 optimizer window、Adam/Adafactor、裁剪、参数分组和多步更新，不能据此宣称 recon 是所有塌缩的原因。
+
+对非负 recon 权重 \(c\)，若 \(g_{\rm rec}=\nabla_\theta\mathcal L_{\rm rec}\)、\(g_{\rm rest}=\nabla_\theta\mathcal L_{\rm rest}\)，则
+
+\[
+g(c)=c g_{\rm rec}+g_{\rm rest},\qquad
+\|c g_{\rm rec}\|_2=c\|g_{\rm rec}\|_2\quad(c\ge0). \tag{C2.1}
+\]
+
+`LossWeightScaling.lean` 已验证一维导数缩放、总导数线性性与范数齐次性。它**不**证明 \(\|g(c)\|\) 单调下降、实际 Adam 更新按同比例缩小、能量必然恢复或跨模态对应改善；若 \(g_{\rm rec}\) 与 \(g_{\rm rest}\) 不正交，缩小 \(c\) 还可能改变方向与冲突。
+
+实验保持其他配置不变，只把 `recon_weight` 从 1.0 降到 0.1（新增 CLI 透传，默认仍 None→1.0）。100 步时图像训练窗 std 从 grad100 的约 0.087 升至 0.160，PR/d=0.00737；recon_txt/cross_txt 为 5.70/6.38，未显示明显崩溃。32 个 held-out 样本的 image online/target std median 为 0.135/0.052，高于此前低能量实验；8 候选 context CE top-1=4/8。扩展到 32 候选、seed 123/456 后，recon01 的 top-1 均为 2/32，平均排名 12.75/11.50，而 grad100 为 17.03/16.97；top-5 分别为 7/32、7/32 对 5/32、4/32。该信号方向一致但幅度有限，pooled top-1 仍为 1/32，且只有单训练 run。故不能把 8 候选结果外推为 32 候选 top-1 改善，也不能宣布对齐成功。200 步延长实验（`steps=200,schedule_steps=100`）中，图像 std/PR 仍约 0.165/0.00856，但 32 候选 context CE 平均排名回落到 16.25/18.13，own−other 约 \(-1.3\times10^{-5}\)/\(-3.0\times10^{-4}\)，100 步的排序优势未持续。因此 `recon_weight` 保持默认 1.0，不把 0.1 转为默认或继续延长；能量维持不等于 reader 配对改善。完整数据见 [梯度平衡报告](../experiments/2026-12-06_gradient-balance/README.md)。
+
+**C3. 序列内中心化 cross-prediction：去掉共同均值，约束相对 token 变化（2026-12-06，默认关闭实验）。** 现有 `cross_pred` 是 reader+predictor 输出与 stop-gradient target Z 的逐位置余弦。真实 token 间余弦约 0.98，提示共同均值/共同方向可能主导该损失；但低余弦数值本身不能证明模型只预测均值，也不能证明中心化一定改善样本对应。
+
+对每条序列 \(b\)，令有效位置集合为 \(S_b\)、\(N_b=|S_b|\)，定义
+
+\[
+\mu_b(x)=\frac1{N_b}\sum_{j\in S_b}x_{bj},\qquad
+\bar x_{bi}=x_{bi}-\mu_b(x)\quad(i\in S_b). \tag{C3.1}
+\]
+
+实验损失只作用于交叉掩码分支已经算出的 \(p_i=P(R(q_i,s))\) 与 \(t_i=\operatorname{sg}(Z^{tgt}_i)\)：
+
+\[
+L_{\rm cpc}=\frac{\sum_{b,i\in S_b}m_{bi}\left[1-\cos(\bar p_{bi},\bar t_{bi})\right]}
+{\sum_{b,i\in S_b}m_{bi}}. \tag{C3.2}
+\]
+
+其中 \(m_{bi}=1\) 仅当原位置有效且 \(\|\bar t_{bi}\|_2>\epsilon_{\rm center}\)；其余位置不进入分子或分母。没有有效目标残差时返回精确零并记录 `valid=False/count=0`，**不把零目标残差上的零向量余弦当作健康预测**。\(\epsilon_{\rm center}\) 是数值门限，不是健康方差阈值。
+
+`CenteredPrediction.lean` 已证明非空有限集合上 \(\sum_{i\in S}\bar x_i=0\) 与常数输入的中心化为零。它不证明余弦门控、浮点实现、参数梯度非零、跨模态语义、收敛或训练收益。中心化只移除**每条序列自己的共同均值向量**，不等于去除前几个主成分、样本级对比或跨模态互协方差；它也不能保证 source 被使用。若 target 只剩很少非零残差位置，有效 token 数会下降，必须同时报告 `cross_pred_center_n_{img,txt}`；小 batch 下不使用跨样本均值，因此 B=1/g=1 有定义（但每条序列的 token 数仍不是独立样本数）。
+
+该项目不新增编码器前向、参数或跨 step 状态，只在已有 `cm_read_*`/target 上做 \(O(BLd)\) 中心化与余弦；与原 `cross_pred` 并行，权重默认 0，并沿用 `cross_mask_weight`、PAC `mscale` 与现有课程/前向开关。原目标仍是绝对方向契约，中心化项只是辅助相对结构压力；不能用它替代 token 反塌缩的绝对幅度约束。实验需同时看原/中心 cross_pred、有效残差数、图像 std/PR、source CE、候选排名与 step time。
+
+2026-12-06 完成 0.3B/B=1/g=4/100 步、w=0.1 的 seed42/43 实验：中心损失均从约 2.0 降至 0.4–0.6 后波动；seed42 的 32 候选 context 平均排名为 12.19/13.59（seed123/456），优于随机基线 16.00/16.84，但 top-1 仅 1/32，seed43 回到 17.91/17.84；all-mask、source CE 与 pooled top-1 均无稳定改善，seed43 的 recon/cross/PR 还明显变差。故 `cross_pred_center_weight` 保持默认 0，不能把单 seed 的排名波动解释为对齐收益。详见 [实验报告](../experiments/2026-12-06_centered-cross-pred/README.md)。
+
+同一报告中的预训练 SigLIP-2 参照在相同 Flickr val 前 32 对达到 32/32 top-1、own−other cosine=+0.1886，而 JEPA pooled top-1=1/32。这只证明候选可被成熟图文表示区分，不是同空间/同训练预算的公平基线。
+
+**C4. 预训练文本塔前端：固定语义先验与可训练 Z 投影（2026-12-06，已实现但默认关闭实验）。** 随机词嵌入与随机文本主干在 100 步短训中起跑信噪比很弱，而同一批候选上的预训练 SigLIP-2 文本/图像参照达到 32/32 top-1。该观察只说明成熟表示含有可区分配对的信息，不证明把文本塔接入 JEPA 就能把这些信息 preserve 到共同 \(Z\)，更不证明 reader 会使用图像源。C4 要检验的是：**在不改变现有共同 Z、预测器、reader、谱势和损失主体的前提下，只提高文本输入端的初始表示质量，是否能改善小 batch 对齐与反塌缩。** 非目标包括：不把 SigLIP 的对比 pooled 空间当作 JEPA 的 Z，不增加 pooled 对齐头，不引入离散视觉/文本潜变量，也不宣称预训练塔解决跨样本对应。
+
+对文本 id 序列 \(T\in\{0,\ldots,V_T-1\}^{L_T}\) 与有效位 \(v\in\{0,1\}^{L_T}\)，实验前端定义为
+
+\[
+H^0=T_{\theta_0}(T,M_v),\qquad
+H^1=P_{\phi}(H^0),\qquad
+Z_T=E_{\psi}^{\rm core}(E_{\psi}^{\rm front}(H^1;v)), \tag{C4.1}
+\]
+
+其中 \(M_v\) 是 HF 文本塔的 attention mask，\(P_\phi\) 是两层 GELU MLP，\(\theta_0\) 默认冻结，\(\phi\) 与后续前端/核心可训练。文本塔自带绝对位置，故该分支不再叠加旧的学习式内容位置表；但仍把 \(v\) 传给后续 front/core、JEPA、reader 和损失。**不能假设塔输出的 pad 行等于 0**：实测 pad 行可有非零范数；下游有效位屏蔽不可省略。词表、`pad_id`、`mask_id` 必须与文本塔一致。当前适配器使用 SigLIP/Gemma tokenizer 的 \(V_T=256000\)、`pad_id=0`，并显式选择词表中存在但并非 HF 特殊 mask token 的 `mask_id=4`；这是新的输入协议，不能与 LLaDA/字符级 checkpoint 的 decoder 词表或 mask 约定混用。所选固定分辨率文本塔只有 64 个位置，因此实现必须拒绝 \(L_T>64\)，而不是让位置嵌入越界；不同模型的上限以其 `text.config.max_position_embeddings` 为准。
+
+**梯度与 EMA 边界。** 冻结分支在前向中使用 `no_grad`，优化器只更新 \(\phi\) 及后续可训练参数。对固定塔输出 \(h=T_{\theta_0}(T,M_v)\)，标量玩具模型 \(L(\theta_0,\phi)=\ell(P_\phi h)\) 的 **detached 版本**把 \(h\) 当作与 \(\theta_0\) 无关的常数，故 \(\partial L/\partial\theta_0=0\)；同一损失对 \(\phi\) 的导数一般为 \(\ell'(P_\phi h)\,\partial P_\phi h/\partial\phi\)，并不因塔冻结而消失。`TextTowerFrontend.lean` 用 \(L=\ell(pt)\) 的一维实例证明这一“塔常量、投影可导”的对照；它**不**证明真实 PyTorch 图已 detach、所有投影/编码器参数梯度非零、文本语义被保留或样本配对可辨识。未冻结实验分支会保留塔的反向图，与默认分支不是同一显存/计算合同。
+
+在线、target、anchor 共享同一个冻结塔对象；target/anchor 的可训练投影仍各自存在，target 投影照常 EMA，anchor 投影保持冻结。冻结塔不进入 optimizer、EMA 或实验 checkpoint，恢复时由同一模型名/本地路径重新加载；其余投影、前端、核心、decoder 与 tokenizer 元数据必须正常保存恢复。这里的“不写 checkpoint”只适用于固定且可由配置精确重建的塔，不适用于 `freeze_text_tower=False`。恢复时还必须核对 \(V_T\)、\(L_T\) 与 tokenizer 类型，否则可能出现形状匹配但语义 id 错位的静默错误。
+
+**小 batch、连续性与代价。** C4 不新增任何跨样本统计或负样本要求，\(B=1,g=1\) 与梯度累积路径均可运行；文本有效 token 数仍不是独立图像样本数，既有谱势/M̄ 的估计边界完全不变。塔输出与 MLP 都是连续映射，不引入量化瓶颈；文本 decoder 仍使用同一离散交叉熵目标。冻结减少了塔参数梯度与优化器状态，但不免除文本塔前向和激活/权重驻留；额外成本约为 \(O(BL_T^2d_T)\) 的塔注意力及 \(O(BL_Td_Td_h)\) 的投影。0.3B/1B 可训练投影分别约数百万参数，而非把整个预训练文本塔计入可训练参数；确切总数以运行日志为准。GPU 路径沿用 HF/SDPA、bf16、梯度检查点与现有前端编译，不能因“冻结”宣称开销可忽略。为与旧随机文本前端做单因子对照，两组应使用相同的 \(L_T=64\)、图像前端、数据顺序和其余损失开关；与旧 \(L_T=1024\) 运行的曲线差异同时包含长度、padding 与计算量变化，只能作历史参考。
+
+**验证与否定条件。** 单元测试需覆盖 tokenizer 的 pad/mask/vocab、越界长度/词表拒绝、前向形状、冻结塔训练模式、共享对象、EMA 不更新、checkpoint 省略与恢复，以及 \(B=1,g=4\) 的更新/保存恢复。远程 A/B 必须同时看主任务损失、图像/文本谱与 std、grad norm/EMA 距离、step time，以及固定 held-out 候选 CE、换图 source CE 和 pooled 检索。若只有 recon/cross CE 下降而候选 own−other、source 扰动或检索不改善，则只能说明语言建模/平均条件先验改善，不能宣称跨模态对齐成功；若文本谱或图像谱恶化，也不能以预训练先验为由忽略反塌缩目标。本候选可能被证伪为“更强语言先验降低 CE，但样本级对应仍不变”，这属于当前短程设置的负面结果，不是对所有预训练语言前端或长程训练的一般否定。
 
 **3. 条件 Flow 的目标与条件映射。** 沿用直线概率路径：
 

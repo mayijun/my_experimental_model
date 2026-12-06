@@ -23,6 +23,8 @@ from model.cumulative_memory import (
     higher_order_target,
     excess_trace_energy_from_moments,
     rank_adaptive_spectral_from_moments,
+    trace_normalized_spectral_from_moments,
+    correlation_spectral_from_moments,
     std_from_moments,
 )
 
@@ -165,6 +167,44 @@ def observe_valid_rows(model, modality, space, tokens, valid=None, use_history=T
     return model.memory_bank.observe(
         modality, space, rows, training=model.training,
         use_history=use_history, return_higher_valid=True, within=within)
+
+
+def centered_prediction_loss(pred, target, valid=None, eps=1e-6):
+    """Per-sequence token-centered cosine residual (DEV C3, default off).
+
+    The mean is computed independently for every sequence over valid tokens,
+    never across the batch.  Positions whose detached target residual has
+    norm<=eps are excluded from both numerator and denominator: zero-vector
+    cosine is not evidence of a correct prediction.  Empty/all-degenerate
+    sequences return a zero connected to pred and count=0/valid=False.
+    """
+    if pred.shape != target.shape:
+        raise ValueError(f"pred/target shape mismatch: {pred.shape} vs {target.shape}")
+    if pred.ndim != 3:
+        raise ValueError(f"expected [B,L,d], got {tuple(pred.shape)}")
+    if valid is None:
+        valid = torch.ones(pred.shape[:2], dtype=torch.bool, device=pred.device)
+    valid = valid.to(device=pred.device, dtype=torch.bool)
+    mask = valid.unsqueeze(-1).to(pred.dtype)
+    count = valid.sum(dim=1).clamp_min(1).to(pred.dtype)
+    pred_mean = (pred * mask).sum(dim=1) / count.unsqueeze(-1)
+    target_mean = (target * mask).sum(dim=1) / count.unsqueeze(-1)
+    pred_c = (pred - pred_mean.unsqueeze(1)) * mask
+    target_c = (target - target_mean.unsqueeze(1)) * mask
+    # Target is stop-gradient in the JEPA branch; detach only for the gate so
+    # no thresholding gradient is introduced through the validity decision.
+    target_norm = target_c.detach().float().norm(dim=-1)
+    use = valid & (target_norm > float(eps))
+    cos = F.cosine_similarity(pred_c, target_c, dim=-1)
+    weights = use.to(cos.dtype)
+    denom = weights.sum()
+    zero = pred.sum() * 0.0
+    loss = torch.where(denom > 0, ((1.0 - cos) * weights).sum() / denom.clamp_min(1.0), zero)
+    info = {"count": int(use.sum().detach().cpu()),
+            "valid": bool(denom.detach() > 0),
+            "target_residual_norm_mean": float(target_norm[valid].mean().detach().cpu())
+            if bool(valid.any()) else 0.0}
+    return loss, info
 
 
 def cosine_loss(a, b, valid=None):
@@ -655,6 +695,91 @@ def paired_hsic_loss(rows_i, rows_t, explicit_sigma=0.0, min_pairs=3):
     return loss.to(rows_i.dtype), info
 
 
+def paired_contrastive_loss(rows_i, rows_t, current_count, temperature=0.07):
+    """当前窗口 paired pooled 行的对称 InfoNCE（PC1–PC2）。
+
+    rows_i/rows_t: [G,d]，第 g 行必须来自同一条 paired sample；历史行已 detach，
+    末尾 current_count 行来自当前 microbatch。G<2 或当前块为空时返回连接输入的
+    精确零；只对当前块反向，避免把历史常数损失误报为当前编码器梯度。
+    """
+    if rows_i.ndim != 2 or rows_t.ndim != 2 or rows_i.shape != rows_t.shape:
+        raise ValueError("paired contrast 需要同形 [G,d] 的两个张量")
+    G = int(rows_i.size(0))
+    current_count = int(current_count)
+    zero = rows_i.sum() * 0.0 + rows_t.sum() * 0.0
+    info = {"g": G, "current_g": current_count, "valid": False,
+            "own_cos": None, "other_cos": None}
+    if G < 2 or current_count <= 0:
+        return zero, info
+    if not (0 < current_count <= G):
+        raise ValueError("current_count 必须位于 [0,G]")
+    # fp32 计算 logits；归一化与 CE 仍连接当前块输入。
+    zi = F.normalize(rows_i.float(), dim=-1)
+    zt = F.normalize(rows_t.float(), dim=-1)
+    if not math.isfinite(float(temperature)) or temperature <= 0:
+        raise ValueError("paired_contrast_temperature 必须为正")
+    logits = zi @ zt.t() / float(temperature)
+    labels = torch.arange(G, device=rows_i.device)
+    # 只保留末尾当前块的梯度通道；历史行和当前块之外的配对均为常量。
+    keep = torch.zeros(G, dtype=torch.bool, device=rows_i.device)
+    keep[G - current_count:] = True
+    loss_i = F.cross_entropy(logits, labels, reduction="none")
+    loss_t = F.cross_entropy(logits.t(), labels, reduction="none")
+    # 与 PC2 的 1/(2G) 一致；只对当前块对应的行/列求导，历史项不重复反传。
+    active = (loss_i * keep).sum() + (loss_t * keep).sum()
+    loss = active / (2.0 * G)
+    with torch.no_grad():
+        sim = zi @ zt.t()
+        own = sim.diag()
+        other = (sim.sum(dim=1) - own) / max(G - 1, 1)
+        info.update(valid=True, own_cos=float(own.mean()),
+                    other_cos=float(other.mean()))
+    return loss.to(rows_i.dtype), info
+
+
+def counterfactual_source_ranking_loss(reader, decoder, query_z, target_ids, ce_valid,
+                                       own_ce, other_z, other_valid, margin,
+                                       other_detach=True):
+    """other-source 反事实排序；默认 other 分支 no_grad/detach。
+
+    ``other_detach=False`` 时保留 other reader/decoder/query 的共享参数梯度，
+    得到完整的 ``∇own−∇other``；other 源 Z 本身仍 detach。没有负源或有效目标时
+    返回连接 query_z 的精确零。返回 ``(loss, info)``，info 只含 detached 标量。
+    """
+    zero = query_z.sum() * 0.0
+    info = {"valid": False, "own_ce": None, "other_ce": None, "x": None}
+    if other_z is None or int(ce_valid.sum().detach().cpu()) == 0:
+        return zero, info
+    if other_z.size(0) != query_z.size(0):
+        return zero, info
+    other_z = other_z.detach()
+    other_valid = None if other_valid is None else other_valid.detach()
+
+    def _other_ce():
+        other_query = query_z.detach() if other_detach else query_z
+        other_read = reader(other_query, other_z,
+                            q_valid=None, source_valid=other_valid)
+        return text_reconstruction_loss(
+            decoder, other_read, target_ids, pad_id=0,
+            source_is_text=False, loss_valid=ce_valid)
+
+    if other_detach:
+        with torch.no_grad():
+            other_ce, _, other_mask = _other_ce()
+        other_ce_for_loss = other_ce.detach()
+    else:
+        other_ce, _, other_mask = _other_ce()
+        other_ce_for_loss = other_ce
+    if int(other_mask.sum()) == 0:
+        return zero, info
+    x = float(margin) + own_ce - other_ce_for_loss
+    loss = F.softplus(x)
+    info.update(valid=True, own_ce=float(own_ce.detach()),
+                other_ce=float(other_ce.detach()),
+                x=float((float(margin) + own_ce.detach() - other_ce.detach())))
+    return loss, info
+
+
 def _position_spectral_term(model, mod, tokens, valid, dim):
     """当前 optimizer window 的 pooled 位置残差谱（默认关闭的实验项）。
 
@@ -832,6 +957,26 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         model.text_decoder, txt_cross_z, txt, pad_id,
         source_is_text=False, loss_valid=cross_ce_targets,
     )
+    cross_cf_loss = torch.zeros((), device=device)
+    cf_info = {"valid": False, "own_ce": None, "other_ce": None, "x": None}
+    _cf_w = float(getattr(cfg, "cross_cf_weight", 0.0) or 0.0)
+    if _cf_w > 0.0 and model.training:
+        prev = getattr(model, "_cross_cf_prev_image", None)
+        if batch > 1:
+            other_z = torch.roll(img_tokens.detach(), shifts=1, dims=0)
+            other_valid = torch.roll(valid_i, shifts=1, dims=0)
+        elif prev is not None:
+            other_z, other_valid = prev
+        else:
+            other_z = other_valid = None
+        if other_z is not None:
+            cross_cf_loss, cf_info = counterfactual_source_ranking_loss(
+                model.txt_from_img, model.text_decoder, txt_cross_ctx, txt,
+                cross_ce_valid, recon_txt_cross, other_z, other_valid,
+                float(getattr(cfg, "cross_cf_margin", 0.1)),
+                other_detach=bool(getattr(cfg, "cross_cf_other_detach", True)))
+        # 只保存 detach 图像 Z；下一个 B=1 microbatch 使用，step 开始时清空。
+        model._cross_cf_prev_image = (img_tokens.detach(), valid_i.detach())
 
     _within_w = float(getattr(cfg, "token_within_weight", 0.0) or 0.0)
     _mbar_enabled = bool(getattr(getattr(model, "memory_bank", None), "enabled", False))
@@ -868,6 +1013,10 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         var_i = var_t = cov_i = cov_t = torch.zeros((), device=device)
     token_spectral = torch.zeros((), device=device)
     token_trace = torch.zeros((), device=device)
+    token_trace_norm = torch.zeros((), device=device)
+    tn_info = {"img_valid": False, "txt_valid": False}
+    token_corr = torch.zeros((), device=device)
+    corr_info = {"img_m": 0, "txt_m": 0, "img_valid": False, "txt_valid": False}
     token_within_spectral = torch.zeros((), device=device)
     token_pos_spectral = torch.zeros((), device=device)
     pos_loss_i = pos_loss_t = None
@@ -883,13 +1032,56 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         token_pos_spectral = 0.5 * (pos_loss_i + pos_loss_t)
     paired_hsic = torch.zeros((), device=device)  # 实际加入 total 的 -HSIC
     hsic_info = {"g": 0, "valid": False}
+    paired_contrast = torch.zeros((), device=device)
+    pc_info = {"g": 0, "current_g": 0, "valid": False,
+               "own_cos": None, "other_cos": None}
+    stats = {}
+    _pc_w = float(getattr(cfg, "paired_contrast_weight", 0.0) or 0.0)
+    if _pc_w > 0.0 and model.training:
+        # 与 HSIC 相同的 paired masked-mean 行，但单独保存：HSIC 可能跳过无变异
+        # 窗口，对比损失仍需要全部配对；两者都不进入 M̄ 或 checkpoint。
+        pi = masked_token_mean(img_tokens, valid_i)
+        pt = masked_token_mean(txt_tokens, valid_t)
+        paired = valid_i.any(dim=1) & valid_t.any(dim=1)
+        current_i = pi[paired]
+        current_t = pt[paired]
+        current_g = int(current_i.size(0))
+        history = getattr(model, "_paired_contrast_rows", None) or []
+        if history:
+            old_i, old_t = (torch.cat([h[k] for h in history], dim=0).detach()
+                            for k in (0, 1))
+            if current_g:
+                all_i = torch.cat([old_i, current_i], dim=0)
+                all_t = torch.cat([old_t, current_t], dim=0)
+            else:
+                all_i, all_t = old_i, old_t
+        else:
+            all_i, all_t = current_i, current_t
+        if current_g:
+            model._paired_contrast_rows = history + [(
+                current_i.detach(), current_t.detach())]
+        if all_i.size(0):
+            paired_contrast, pc_info = paired_contrastive_loss(
+                all_i, all_t, current_g,
+                float(getattr(cfg, "paired_contrast_temperature", 0.07)))
+            if full_diagnostics:
+                stats["paired_contrast_g"] = pc_info["g"]
+                stats["paired_contrast_current_g"] = pc_info["current_g"]
+                stats["paired_contrast_valid"] = int(pc_info["valid"])
+                if pc_info["own_cos"] is not None:
+                    stats["paired_contrast_own_cos"] = pc_info["own_cos"]
+                    stats["paired_contrast_other_cos"] = pc_info["other_cos"]
     escape_loss = torch.zeros((), device=device)
     align_higher = torch.zeros((), device=device)
-    stats = {}
     if full_diagnostics:
         stats["cross_txt_ce_tokens_last_microbatch"] = int(
             cross_ce_valid.sum().detach().cpu())
         stats["cross_txt_dense_ce"] = int(_dense_cross_ce)
+        stats["cross_cf_valid"] = int(cf_info["valid"])
+        if cf_info["valid"]:
+            stats["cross_cf_own_ce"] = cf_info["own_ce"]
+            stats["cross_cf_other_ce"] = cf_info["other_ce"]
+            stats["cross_cf_violation"] = cf_info["x"]
     _esc_w = float(getattr(cfg, "escape_loss_weight", 0.0) or 0.0)
     _higher_w = float(getattr(cfg, "higher_order_weight", 0.0) or 0.0)
     _spec_kind = str(getattr(cfg, "spectral_reg", "none") or "none")
@@ -935,6 +1127,35 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             excess_trace_energy_from_moments(n_tok_i, C_tok_i),
             excess_trace_energy_from_moments(n_tok_t, C_tok_t),
         )
+
+    _tn_w = float(getattr(cfg, "token_trace_norm_weight", 0.0) or 0.0)
+    if _tn_w > 0.0:
+        _tn_i, tn_i_ok = trace_normalized_spectral_from_moments(n_tok_i, C_tok_i)
+        _tn_t, tn_t_ok = trace_normalized_spectral_from_moments(n_tok_t, C_tok_t)
+        token_trace_norm = escale(_tn_i, _tn_t)
+        tn_info = {"img_valid": tn_i_ok, "txt_valid": tn_t_ok}
+
+    _corr_w = float(getattr(cfg, "token_corr_weight", 0.0) or 0.0)
+    if _corr_w > 0.0:
+        _corr_eps = float(getattr(cfg, "token_corr_var_eps", 1e-8))
+        _corr_i, ci_info = correlation_spectral_from_moments(
+            n_tok_i, C_tok_i, var_eps=_corr_eps)
+        _corr_t, ct_info = correlation_spectral_from_moments(
+            n_tok_t, C_tok_t, var_eps=_corr_eps)
+        token_corr = escale(_corr_i, _corr_t)
+        corr_info = {
+            "img_m": ci_info["m"], "txt_m": ct_info["m"],
+            "img_valid": ci_info["valid"], "txt_valid": ct_info["valid"],
+        }
+
+    if full_diagnostics:
+        # 必须在各实验项计算后写入；否则 TB 只会记录初始化的 False/0。
+        stats["token_trace_norm_valid_img"] = int(tn_info["img_valid"])
+        stats["token_trace_norm_valid_txt"] = int(tn_info["txt_valid"])
+        stats["token_corr_m_img"] = corr_info["img_m"]
+        stats["token_corr_m_txt"] = corr_info["txt_m"]
+        stats["token_corr_valid_img"] = int(corr_info["img_valid"])
+        stats["token_corr_valid_txt"] = int(corr_info["txt_valid"])
 
     if _within_w > 0.0:
         # 现有实验损失仍只使用当前 microbatch 的 Cw；持久化 W/G 是独立
@@ -1021,6 +1242,11 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     # 交叉掩码：复用共同 Z reader，不要求图文等长；目标为 stop-gradient target Z。
     cross_pred_i = torch.zeros((), device=device)
     cross_pred_t = torch.zeros((), device=device)
+    cross_center_i = torch.zeros((), device=device)
+    cross_center_t = torch.zeros((), device=device)
+    _center_w = float(getattr(cfg, "cross_pred_center_weight", 0.0) or 0.0)
+    center_info_i = {"count": 0, "valid": False, "target_residual_norm_mean": 0.0}
+    center_info_t = dict(center_info_i)
     if cfg.cross_mask:
         cm_ratio = cross_mask_ratio(
             step, total_steps, cfg.cross_mask_ratio_start, cfg.cross_mask_ratio_end)
@@ -1032,16 +1258,36 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         if getattr(cfg, "cross_text_all_mask_query", False):
             # query 与 source 必须分开：只把目标侧 query 全 mask，源上下文
             # 仍保留上面的随机掩码；否则会意外同时移除两侧源信息。
-            cm_q_i, _ = model.image_online(
-                img, mask=torch.ones_like(cm_img_mask, dtype=torch.bool))
-            cm_all_txt = txt.masked_fill(valid_t, mask_id)
-            cm_q_t, _ = model.text_online(cm_all_txt, pad_id=pad_id)
+            # CE 分支已经编码过完全相同的全 mask query，直接复用其 Z 与计算图，
+            # 避免每个 microbatch 再跑一次图像/文本编码器；两个损失的梯度在同一
+            # 图上累加，与两次确定性前向后分别反传等价（编码器无 dropout）。
+            cm_q_i = img_cross_q
+            cm_q_t = txt_cross_ctx
         cm_read_i = model.txt_from_img(
             cm_q_i, cm_src_t, q_valid=cm_valid_i, source_valid=cm_valid_t)
         cm_read_t = model.img_from_txt(
             cm_q_t, cm_src_i, q_valid=cm_valid_t, source_valid=cm_valid_i)
-        cross_pred_i = cosine_loss(model.predictor(cm_read_i), img_tgt, valid=cm_valid_i)
-        cross_pred_t = cosine_loss(model.predictor(cm_read_t), txt_tgt, valid=cm_valid_t)
+        pred_i = model.predictor(cm_read_i)
+        pred_t = model.predictor(cm_read_t)
+        cross_pred_i = cosine_loss(pred_i, img_tgt, valid=cm_valid_i)
+        cross_pred_t = cosine_loss(pred_t, txt_tgt, valid=cm_valid_t)
+        if _center_w > 0.0:
+            cross_center_i, center_info_i = centered_prediction_loss(
+                pred_i, img_tgt, valid=cm_valid_i,
+                eps=float(getattr(cfg, "cross_pred_center_eps", 1e-6)))
+            cross_center_t, center_info_t = centered_prediction_loss(
+                pred_t, txt_tgt, valid=cm_valid_t,
+                eps=float(getattr(cfg, "cross_pred_center_eps", 1e-6)))
+        else:
+            center_info_i = {"count": 0, "valid": False, "target_residual_norm_mean": 0.0}
+            center_info_t = dict(center_info_i)
+    if full_diagnostics:
+        stats["cross_pred_center_n_img"] = center_info_i["count"]
+        stats["cross_pred_center_n_txt"] = center_info_t["count"]
+        stats["cross_pred_center_valid_img"] = int(center_info_i["valid"])
+        stats["cross_pred_center_valid_txt"] = int(center_info_t["valid"])
+        stats["cross_pred_center_target_norm_img"] = center_info_i["target_residual_norm_mean"]
+        stats["cross_pred_center_target_norm_txt"] = center_info_t["target_residual_norm_mean"]
 
     # —— PSCO 算子（§3.7.3 + §3.7）：防塌缩五道 + 推理两目标（L_stop / L_consist）——
     psi_readout_i = psi_readout_t = torch.zeros((), device=device)
@@ -1132,20 +1378,30 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     # base 只缓存已经算过的张量组合，不重复执行任何编码器/解码器前向。total 保持原有
     # 分组与相加顺序；return_contrib 时另生成逐模态、实际加权后的 detached 归因表。
     world = ddp_world_size()
+    _pc_warmup = int(getattr(cfg, "paired_contrast_warmup_steps", 100) or 0)
+    if _pc_warmup > 0:
+        _pc_ramp = min(1.0, max(0, int(step or 1)) / float(_pc_warmup))
+    else:
+        _pc_ramp = 1.0
     base = {
         "jepa": cfg.jepa_weight * mscale(jepa_i, jepa_t),
         "recon": cfg.recon_weight * mscale(recon_img_self, recon_txt_self),
         "cross": cfg.cross_weight * mscale(recon_img_cross, recon_txt_cross),
+        "cross_cf": _cf_w * gates["new"] * cross_cf_loss,
         "token_spectral": _token_spec_effective_w * token_spectral,
         "token_trace": _trace_w * token_trace,
+        "token_trace_norm": _tn_w * token_trace_norm,
+        "token_corr": _corr_w * token_corr,
         "token_within": _within_w * token_within_spectral,
         "token_pos_spectral": _pos_w * token_pos_spectral,
         "paired_hsic": _hsic_w * paired_hsic,
+        "paired_contrast": _pc_w * _pc_ramp * paired_contrast,
         "escape_loss": _esc_w * escape_loss,
         "align_higher": _higher_w * align_higher,
         "ssm_spec": _ssm_spec_w * ssm_spec,
         "gram_anchor": cfg.gram_anchor_weight * mscale(gram_i, gram_t),
         "cross_pred": cfg.cross_mask_weight * mscale(cross_pred_i, cross_pred_t),
+        "cross_center": _center_w * mscale(cross_center_i, cross_center_t),
         "psi_readout": cfg.psi_readout_weight * mscale(psi_readout_i, psi_readout_t),
         "psi_stop": cfg.psi_stop_weight * mscale(psi_stop_i, psi_stop_t),
         "psi_var": cfg.psi_var_weight * escale(psi_var_i, psi_var_t),
@@ -1167,6 +1423,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + world * (
             base["token_spectral"]
             + base["token_trace"]
+            + base["token_trace_norm"]
+            + base["token_corr"]
             + base["token_within"]
             + base["escape_loss"]
             + base["align_higher"]
@@ -1175,7 +1433,10 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["ssm_spec"]
         + base["gram_anchor"]
         + base["cross_pred"]
+        + base["cross_center"]
+        + base["cross_cf"]
         + base["paired_hsic"]  # rank-local 配对统计，不乘 DDP world size
+        + base["paired_contrast"]  # 同为 rank-local 窗口配对，不跨 rank 归并
         + base["psi_readout"] * gates["psi_read"]
         + base["psi_stop"] * gates["psi_read"]
         + world * gates["psi_reg"] * (
@@ -1194,15 +1455,20 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     parts = {
         "jepa": jepa_i + jepa_t, "recon_img": recon_img_self, "recon_txt": recon_txt_self,
         "cross_img": recon_img_cross, "cross_txt": recon_txt_cross,
+        "cross_cf": cross_cf_loss,
         "token_spectral": token_spectral,
         "token_trace": token_trace,
+        "token_trace_norm": token_trace_norm,
+        "token_corr": token_corr,
         "token_within": token_within_spectral,
         "token_pos_spectral": token_pos_spectral,
         "paired_hsic": paired_hsic,  # -HSIC；paired_hsic_value 是原始正值
+        "paired_contrast": paired_contrast,
         "escape_loss": escape_loss, "align_higher": align_higher,
         "ssm_spec": ssm_spec,
         "gram_anchor": gram_i + gram_t,
         "cross_pred": cross_pred_i + cross_pred_t,
+        "cross_center": cross_center_i + cross_center_t,
         "psi_readout": psi_readout_i + psi_readout_t,
         "psi_var": psi_var_i + psi_var_t,
         "psi_h_var": (psi_h_var_i + psi_h_var_t) * gates["psi_reg"],
@@ -1432,11 +1698,14 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         # 图像与文本，这里保留总损失的组合键，便于逐项求和与总 loss 对账。
         gate_factor = {
             "jepa": 1.0, "recon": 1.0, "cross": 1.0,
+            "cross_cf": gates["new"],
             "token_spectral": world, "token_trace": world,
+            "token_trace_norm": world, "token_corr": world,
             "token_within": world, "token_pos_spectral": 1.0,
-            "paired_hsic": 1.0,
+            "paired_hsic": 1.0, "paired_contrast": 1.0,
             "escape_loss": world, "align_higher": world,
             "ssm_spec": 1.0, "gram_anchor": 1.0, "cross_pred": 1.0,
+            "cross_center": 1.0,
             "psi_readout": gates["psi_read"], "psi_stop": gates["psi_read"],
             "psi_var": world * gates["psi_reg"],
             "psi_h_var": world * gates["psi_reg"],

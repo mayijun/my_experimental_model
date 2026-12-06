@@ -23,6 +23,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from data_prepare.hf_datasets import (
     LLaDATokenizer,
+    SigLIPTokenizer,
     ensure_special_tokens,
     load_hf_tokenizer,
     mixture_iterator,
@@ -34,7 +35,7 @@ from data_prepare.synthetic import CharTokenizer, build_dataset, synthetic_batch
 from evaluation.health import assert_health, collect_health_stats
 from evaluation.metrics import evaluate, evaluate_real
 from model import PRESETS, MultimodalJEPA, build_config
-from model.config import config_from_checkpoint
+from model.config import config_from_checkpoint, validate_tokenizer_frontend
 from model.representation import update_target
 from training.losses import curriculum_stage, maybe_autocast, pac_anchor_prob
 from training.train_config import DEFAULTS
@@ -208,6 +209,8 @@ def _restore_tokenizer(blob):
     meta = blob.get("tokenizer_meta") or {}
     if meta.get("type") == "llada":
         return LLaDATokenizer(meta["model"])
+    if meta.get("type") == "siglip_text":
+        return SigLIPTokenizer(meta["model"], mask_id=meta.get("mask_id", 4))
     if meta.get("type") == "char":
         return CharTokenizer.from_itos(meta["itos"])
     return None
@@ -839,6 +842,9 @@ def main():
     parser.add_argument("--psi-var-ac-buffer", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="psi 输出 Z* 方差正则接入 M̄（默认开启；传 0 退回 per-microbatch 矩的单因子对照）")
     # 图像前端（§2.2.7）：patch（单层卷积）/ siglip2（LLaDA-V 前端：SigLIP-2 + MLP）
+    parser.add_argument("--text-frontend", choices=["patch", "siglip2_text"], default=None)
+    parser.add_argument("--siglip2-text-model", type=str, default=None)
+    parser.add_argument("--freeze-text-tower", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     parser.add_argument("--image-frontend", choices=["patch", "siglip2"], default=None)
     parser.add_argument("--siglip2-model", type=str, default=None)
     parser.add_argument("--freeze-vision", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
@@ -861,6 +867,24 @@ def main():
                         help="文本→图像跨模态 CE 使用全 mask 文本 query（默认关闭）")
     parser.add_argument("--cross-text-dense-ce", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="跨模态文本 CE 监督全部有效位置；必须同时开启全 mask query（默认关闭）")
+    parser.add_argument("--cross-cf-weight", type=float, default=None,
+                        help="other-source 反事实 CE 排序权重；other 分支 detach，默认 0")
+    parser.add_argument("--cross-cf-margin", type=float, default=None)
+    parser.add_argument("--cross-cf-other-detach",
+                        type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="1=other 分支 stop-gradient（默认）；0=保留完整 own-other 差分梯度")
+    parser.add_argument("--pac-z-lr-scale", type=float, default=None,
+                        help="覆盖 S2 起 shared/Z 参数组 lr 倍率（默认 None→0.1；1=不缩小）")
+    parser.add_argument("--recon-weight", type=float, default=None,
+                        help="自重建总权重（默认 None→cfg=1.0；仅用于损失平衡实验）")
+    parser.add_argument("--cross-weight", type=float, default=None,
+                        help="跨模态重建总权重（默认 None→cfg=0.5）")
+    parser.add_argument("--jepa-weight", type=float, default=None,
+                        help="JEPA 总权重（默认 None→cfg=1.0）")
+    parser.add_argument("--cross-pred-center-weight", type=float, default=None,
+                        help="序列内中心化 cross-prediction 辅助权重，默认 0")
+    parser.add_argument("--cross-pred-center-eps", type=float, default=None,
+                        help="中心化目标残差范数门限，默认 1e-6")
     parser.add_argument("--pac", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="覆盖 PAC 开关（默认开启；传 0 关闭）")
     parser.add_argument("--anchor-modality", choices=["image", "text"], default=None)
@@ -876,6 +900,18 @@ def main():
     parser.add_argument("--spectral-reg", type=str, default=None)            # 谱势反塌缩（math.md §2.2.10）：none|gauss|bures|logdet|logsq（默认 gauss；logsq eps=1e-4 为候选实验）
     parser.add_argument("--token-spectral-weight", type=float, default=None) # 谱势→有效 token Z；默认 0.3 开启
     parser.add_argument("--token-trace-weight", type=float, default=None) # 平均谱能量 >1 的 hinge²；0=关闭
+    parser.add_argument("--token-trace-norm-weight", type=float, default=None,
+                        help="迹归一化相对谱集中惩罚；T<=eps 旁路，默认 0")
+    parser.add_argument("--token-corr-weight", type=float, default=None,
+                        help="活跃维相关矩阵非对角均方；m<2/n<2/非有限时旁路，默认 0")
+    parser.add_argument("--token-corr-var-eps", type=float, default=None,
+                        help="相关谱仅排除 Σ_ii<=eps 的坐标，默认 1e-8")
+    parser.add_argument("--text-embedding-init", choices=["random", "llada_pca"],
+                        default=None, help="仅全新训练的文本嵌入初始化；resume/init-from 不覆盖权重")
+    parser.add_argument("--text-embedding-init-path", type=str, default=None,
+                        help="含 left/right_vectors、eigenvalues 的 LLaDA PCA .pt")
+    parser.add_argument("--text-embedding-projection", choices=["random_orthogonal", "prefix"],
+                        default=None, help="wte 4096→H 的初始化坐标投影，默认固定 seed 随机正交")
     parser.add_argument("--token-within-weight", type=float, default=None) # 序列内 rank-adaptive 谱势；0=关闭
     parser.add_argument("--token-pos-spectral-weight", type=float, default=None,
                         help="按内容位置跨 microbatch 中心化的 pooled 谱；ν=N-Q，默认 0")
@@ -883,6 +919,10 @@ def main():
                         help="当前 step 配对 masked-mean 的 RBF HSIC；G<min-pairs 为 0（默认 0）")
     parser.add_argument("--paired-hsic-sigma", type=float, default=None,
                         help="RBF 带宽平方；0=当前窗口非零距离中位数（默认 0）")
+    parser.add_argument("--paired-contrast-weight", type=float, default=None,
+                        help="当前 step paired masked-mean 对称对比损失；G<2 为 0（默认 0）")
+    parser.add_argument("--paired-contrast-temperature", type=float, default=None)
+    parser.add_argument("--paired-contrast-warmup-steps", type=int, default=None)
     parser.add_argument("--paired-hsic-min-pairs", type=int, default=None,
                         help="HSIC 最少配对序列数，默认 3")
     parser.add_argument("--spectral-smallbatch-mode", choices=["full", "rank_adaptive"],
@@ -1004,7 +1044,7 @@ def main():
     # 数据源：synthetic（内置合成图文对，离线） / real（HF datasets 真实图文对）
     parser.add_argument("--data", choices=["synthetic", "real"], default=None)
     # 文本 tokenizer：llada（现成词表，内置 mask id，见 math.md §2.2.7） / char（字符级，离线冒烟）
-    parser.add_argument("--tokenizer", choices=["char", "llada"], default=None)
+    parser.add_argument("--tokenizer", choices=["char", "llada", "siglip_text"], default=None)
     parser.add_argument("--llada-model", type=str, default=None)
     parser.add_argument("--dataset-name", type=str, default=None)
     parser.add_argument("--dataset-config", type=str, default=None)
@@ -1066,6 +1106,9 @@ def main():
         heads=args.heads,
         backbone=args.backbone,
         attn_layers=args.attn_layers,
+        text_frontend=args.text_frontend,
+        siglip2_text_model=args.siglip2_text_model,
+        freeze_text_tower=args.freeze_text_tower,
         image_frontend=args.image_frontend,
         siglip2_model=args.siglip2_model,
         freeze_vision=args.freeze_vision,
@@ -1075,17 +1118,35 @@ def main():
         spectral_reg=args.spectral_reg,
         token_spectral_weight=args.token_spectral_weight,
         token_trace_weight=args.token_trace_weight,
+        token_trace_norm_weight=args.token_trace_norm_weight,
+        token_corr_weight=args.token_corr_weight,
+        token_corr_var_eps=args.token_corr_var_eps,
+        text_embedding_init=args.text_embedding_init,
+        text_embedding_init_path=args.text_embedding_init_path,
+        text_embedding_projection=args.text_embedding_projection,
         token_within_weight=args.token_within_weight,
         token_pos_spectral_weight=args.token_pos_spectral_weight,
         paired_hsic_weight=args.paired_hsic_weight,
         paired_hsic_sigma=args.paired_hsic_sigma,
         paired_hsic_min_pairs=args.paired_hsic_min_pairs,
+        paired_contrast_weight=args.paired_contrast_weight,
+        paired_contrast_temperature=args.paired_contrast_temperature,
+        paired_contrast_warmup_steps=args.paired_contrast_warmup_steps,
         spectral_smallbatch_mode=args.spectral_smallbatch_mode,
         gram_anchor_weight=args.gram_anchor_weight,
         gram_max_tokens=args.gram_max_tokens,
         cross_mask=args.cross_mask,
         cross_text_all_mask_query=args.cross_text_all_mask_query,
         cross_text_dense_ce=args.cross_text_dense_ce,
+        cross_cf_weight=args.cross_cf_weight,
+        cross_cf_margin=args.cross_cf_margin,
+        cross_cf_other_detach=args.cross_cf_other_detach,
+        pac_z_lr_scale=args.pac_z_lr_scale,
+        recon_weight=args.recon_weight,
+        cross_weight=args.cross_weight,
+        jepa_weight=args.jepa_weight,
+        cross_pred_center_weight=args.cross_pred_center_weight,
+        cross_pred_center_eps=args.cross_pred_center_eps,
         pac_enabled=args.pac,
         anchor_modality=args.anchor_modality,
         psi_enabled=args.psi,
@@ -1147,6 +1208,7 @@ def main():
     )
     if resume_blob is not None:
         # resume：cfg 以 checkpoint 为准，忽略本次 CLI 覆盖项（保证权重形状一致）。
+        # 初始化来源是一次性操作元数据，不应在 resume 时重新触发外部 PCA 加载。
         # 过滤掉已删除/未知字段（如历史 ckpt 中的压缩配置 rho_*），兼容旧 ckpt resume。
         # 旧 ckpt 的未知字段过滤与 align_var_weight → escape_loss_weight 迁移
         # 统一由 config_from_checkpoint 完成，推理/诊断共用同一入口。
@@ -1189,6 +1251,10 @@ def main():
             cfg.adapt_gate_gamma = float(args.adapt_gate_gamma)
         if args.adapt_gate_space is not None:
             cfg.adapt_gate_space = args.adapt_gate_space
+        # resume 不重新执行一次性嵌入初始化，也不要求原 PCA 文件仍存在。
+        cfg.text_embedding_init = "random"
+        cfg.text_embedding_init_path = ""
+        cfg.text_embedding_projection = "random_orthogonal"
     # —— 主干 SSM 选择性扫描后端（math.md §3.7.4）：显式 CLI >（fresh auto）> ckpt/fresh 默认 ——
     # ssm_selective 是结构开关（换 SSM 层类）：resume 时默认沿用 ckpt（旧 ckpt 缺省 False → 逐字旧行为）；
     # fresh 未显式传时 auto = CUDA 且 backbone∈{mamba,hybrid}。ssm_spec_weight 是纯损失标量，resume 可覆盖。
@@ -1222,6 +1288,11 @@ def main():
         tokenizer = LLaDATokenizer(args.llada_model)
         pad_id, mask_id, vocab_size = tokenizer.pad_id, tokenizer.mask_id, tokenizer.vocab_size
         tokenizer_meta = {"type": "llada", "model": args.llada_model}
+    elif args.tokenizer == "siglip_text":
+        tokenizer = SigLIPTokenizer(args.siglip2_text_model)
+        pad_id, mask_id, vocab_size = tokenizer.pad_id, tokenizer.mask_id, tokenizer.vocab_size
+        tokenizer_meta = {"type": "siglip_text", "model": args.siglip2_text_model,
+                          "mask_id": mask_id}
     elif args.data == "real":
         if args.hf_endpoint:
             os.environ["HF_ENDPOINT"] = args.hf_endpoint
@@ -1244,7 +1315,9 @@ def main():
     # —— 数据装配 ——
     eval_gen = None
     if args.data == "real":
-        tok_name = args.llada_model if args.tokenizer == "llada" else args.tokenizer_name
+        tok_name = (args.llada_model if args.tokenizer == "llada"
+                    else args.siglip2_text_model if args.tokenizer == "siglip_text"
+                    else args.tokenizer_name)
         if data_cfg and data_cfg.get("train"):
             # 中档 manifest：train 多数据集加权混合 + 独立 eval 集。
             train_specs = data_cfg["train"]
@@ -1257,6 +1330,7 @@ def main():
             eval_gen = mixture_iterator(
                 eval_specs, tokenizer, pad_id, cfg.text_len, cfg.image_size,
                 seed=args.seed + rank, shuffle_buffer=args.shuffle_buffer,
+                augment=False,
             )
             source = f"{len(train_specs)} 个数据集（manifest）"
         else:
@@ -1286,16 +1360,34 @@ def main():
             tokenizer_meta = {"type": "char", "itos": getattr(tokenizer, "itos", None)}
         batch_fn = synthetic_batch_fn(images, caption_ids, args.batch_size, device)
 
+    validate_tokenizer_frontend(cfg, tokenizer)
+
     if resume_blob is not None:
         vocab_size = resume_blob["vocab_size"]  # 词表大小以 checkpoint 为准
     model = MultimodalJEPA(cfg, vocab_size).to(device)
+    raw = _unwrap(model)
+    if cfg.text_frontend == "siglip2_text":
+        tower_limit = raw.text_online.patch_embed.max_length
+        if tower_limit and cfg.text_len > tower_limit:
+            raise ValueError(
+                f"text_max_len={cfg.text_len} 超过 {cfg.siglip2_text_model} "
+                f"文本塔位置上限 {tower_limit}；请显式下调 --text-max-len。"
+            )
     if init_blob is not None:
-        _unwrap(model).load_state_dict_for_restore(init_blob["model"])
-        _unwrap(model).restore_missing_targets_from_online(init_blob["model"])
+        raw.load_state_dict_for_restore(init_blob["model"])
+        raw.restore_missing_targets_from_online(init_blob["model"])
         if rank == 0:
             print(f"init-from: 仅加载模型权重 {args.init_from}；optimizer/step/memory 重新开始")
+    elif resume_blob is None and cfg.text_embedding_init == "llada_pca":
+        if cfg.text_frontend == "siglip2_text":
+            raise ValueError("text_embedding_init=llada_pca 与 siglip2_text 不兼容")
+        # 只在全新训练且没有 init-from 时应用；resume 永远以 ckpt 权重为准。
+        from model.text_init import initialize_text_from_llada, sync_initialized_text_copies
+        init_info = initialize_text_from_llada(raw.text_online, cfg, vocab_size)
+        sync_initialized_text_copies(raw)
+        if rank == 0:
+            print("text-embedding-init: " + json.dumps(init_info, ensure_ascii=False))
     if resume_blob is not None:
-        raw = _unwrap(model)
         raw.load_state_dict_for_restore(resume_blob["model"])
         # 新 checkpoint 保存完整 target/anchor；旧 checkpoint 缺这些键时才从
         # online 重建，避免无条件覆盖已恢复的 EMA 目标与冻结 f0。

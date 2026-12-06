@@ -90,6 +90,8 @@ class MultimodalJEPA(nn.Module):
             frontend_depth=cfg.frontend_depth, core_depth=cfg.core_depth,
             core_attn_layers=cfg.core_attn_layers,
             embed_factor=cfg.embed_factor,
+            text_frontend=cfg.text_frontend, siglip2_text_model=cfg.siglip2_text_model,
+            freeze_text_tower=cfg.freeze_text_tower,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_online,
             **ssm_kw,
         )
@@ -97,6 +99,10 @@ class MultimodalJEPA(nn.Module):
         shared_vision = (
             self.image_online.patch_embed.vision
             if cfg.image_frontend == "siglip2" and cfg.freeze_vision else None
+        )
+        shared_text = (
+            self.text_online.patch_embed.text
+            if cfg.text_frontend == "siglip2_text" and cfg.freeze_text_tower else None
         )
         self.image_target = ImageEncoder(
             cfg.image_size, cfg.patch_size, cfg.image_channels, cfg.dim,
@@ -115,6 +121,8 @@ class MultimodalJEPA(nn.Module):
             frontend_depth=cfg.frontend_depth, core_depth=cfg.core_depth,
             core_attn_layers=cfg.core_attn_layers,
             embed_factor=cfg.embed_factor,
+            text_frontend=cfg.text_frontend, siglip2_text_model=cfg.siglip2_text_model,
+            freeze_text_tower=cfg.freeze_text_tower, shared_text_tower=shared_text,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_target,
             **ssm_kw,
         )
@@ -142,7 +150,14 @@ class MultimodalJEPA(nn.Module):
                 self.anchor_image.patch_embed.vision = online_vision
             else:
                 self.anchor_image = copy.deepcopy(self.image_online)
-            self.anchor_text = copy.deepcopy(self.text_online)
+            if shared_text is not None:
+                online_text = self.text_online.patch_embed.text
+                self.text_online.patch_embed.text = None
+                self.anchor_text = copy.deepcopy(self.text_online)
+                self.text_online.patch_embed.text = online_text
+                self.anchor_text.patch_embed.text = online_text
+            else:
+                self.anchor_text = copy.deepcopy(self.text_online)
             if cfg.share_trunk:
                 # deepcopy 会各自复制一份 trunk；文本锚点复用图像锚点的主干，避免重复两份。
                 self.anchor_text.core = self.anchor_image.core
@@ -203,6 +218,10 @@ class MultimodalJEPA(nn.Module):
         self._pos_diag_t = None
         # 配对 HSIC 的当前 optimizer window：历史块 detach，当前块带梯度。
         self._paired_hsic_rows = []
+        # 配对对比的当前窗口行：(image pooled, text pooled)；历史由调用方 detach。
+        self._paired_contrast_rows = []
+        # other-source 反事实排序的上一 microbatch 图像 Z/valid；每步清空。
+        self._cross_cf_prev_image = None
 
     def _reset_ac_buffer(self):
         """清空本 optimizer step 的 M̄ window 与只读诊断缓冲。
@@ -215,6 +234,8 @@ class MultimodalJEPA(nn.Module):
         self._pos_diag_i = None
         self._pos_diag_t = None
         self._paired_hsic_rows = []
+        self._paired_contrast_rows = []
+        self._cross_cf_prev_image = None
 
     def forward(self, img, txt, pad_id=None, mask_id=None, step=None, total_steps=None,
                 mode="pretrain", drift=None, mbar_delta=None, diagnostics=True,
@@ -304,6 +325,10 @@ class MultimodalJEPA(nn.Module):
             allowed_missing += ("image_online.patch_embed.vision.",
                                 "image_target.patch_embed.vision.",
                                 "anchor_image.patch_embed.vision.")
+        if self.cfg.text_frontend == "siglip2_text" and self.cfg.freeze_text_tower:
+            allowed_missing += ("text_online.patch_embed.text.",
+                                "text_target.patch_embed.text.",
+                                "anchor_text.patch_embed.text.")
         if self.cfg.share_trunk:
             allowed_missing += ("image_online.core.", "text_online.core.")
         missing = [k for k in result.missing_keys if not k.startswith(allowed_missing)]
@@ -342,6 +367,10 @@ class MultimodalJEPA(nn.Module):
             skip += ("image_online.patch_embed.vision.",
                      "image_target.patch_embed.vision.",
                      "anchor_image.patch_embed.vision.")
+        if self.cfg.text_frontend == "siglip2_text" and self.cfg.freeze_text_tower:
+            skip += ("text_online.patch_embed.text.",
+                     "text_target.patch_embed.text.",
+                     "anchor_text.patch_embed.text.")
         out = {}
         for key, value in full.items():
             if key.startswith(skip):

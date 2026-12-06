@@ -36,6 +36,8 @@ import LeanMath.AntiCollapse.SecondOrder.CalibrationRefresh
 import LeanMath.AntiCollapse.SecondOrder.MbarSpaceUnification
 import LeanMath.AntiCollapse.SecondOrder.SingleSampleAnchors
 import LeanMath.AntiCollapse.SecondOrder.TraceEnergy
+import LeanMath.AntiCollapse.SecondOrder.TraceNormalizedSpectral
+import LeanMath.AntiCollapse.SecondOrder.CorrelationSpectral
 import LeanMath.AntiCollapse.SecondOrder.GroupedDispersion
 import LeanMath.AntiCollapse.SecondOrder.PositionPooledSpectral
 import LeanMath.AntiCollapse.SecondOrder.RankDeficiencyMemory
@@ -73,6 +75,12 @@ import LeanMath.Encoder.SharedZBoundary
 import LeanMath.Encoder.MaskedJepaLoss
 import LeanMath.Encoder.PairedHSIC
 import LeanMath.Encoder.DenseCrossModalCE
+import LeanMath.Encoder.CounterfactualSourceRanking
+import LeanMath.Encoder.PairedContrastive
+import LeanMath.Encoder.LossWeightScaling
+import LeanMath.Encoder.EmbeddingLowRankInit
+import LeanMath.Encoder.CenteredPrediction
+import LeanMath.Encoder.TextTowerFrontend
 
 -- 阶段二·对齐与推理 / 算子谱系
 import LeanMath.Reasoning.Affine

@@ -56,6 +56,8 @@ def make_caption(color, shape, pos, text_len):
 class CharTokenizer:
     """字符级词表。保留 0=PAD、1=MASK 两个特殊 token。"""
 
+    tokenizer_type = "char"
+
     def __init__(self, corpus):
         chars = sorted(set(corpus))
         self.itos = ["<pad>", "<mask>"] + chars

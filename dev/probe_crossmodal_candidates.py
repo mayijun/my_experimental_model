@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Cross-modal CE ranking over a fixed candidate-image set.
+
+Usage:
+  python dev/probe_crossmodal_candidates.py CKPT MANIFEST \
+      --candidates 32 --seed 123 --output out.json
+
+For each text query, every candidate image is scored by the same reader and
+text decoder on fixed masked target positions. Unlike pooled cosine retrieval,
+this directly evaluates the conditional cross-encoder path. It is descriptive:
+a small candidate set may contain near-duplicates and does not establish full
+retrieval, semantic correspondence or causal image use.
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from data_prepare.hf_datasets import mixture_iterator  # noqa: E402
+from inference.run import load_checkpoint  # noqa: E402
+from dev.common.ckpt import text_content_mask  # noqa: E402
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("ckpt")
+    ap.add_argument("manifest")
+    ap.add_argument("--candidates", type=int, default=8)
+    ap.add_argument("--seed", type=int, default=123)
+    ap.add_argument("--candidate-batch", type=int, default=8)
+    ap.add_argument("--output", required=True)
+    a = ap.parse_args(argv)
+    if not torch.cuda.is_available():
+        raise SystemExit("需要 CUDA")
+    device = torch.device("cuda")
+    model, cfg, tok = load_checkpoint(a.ckpt, device)
+    model.eval()
+    pad_id, mask_id = tok.pad_id, tok.mask_id
+    man = json.loads(Path(a.manifest).read_text(encoding="utf-8"))
+    gen = mixture_iterator(man["eval"], tok, pad_id, cfg.text_len, cfg.image_size,
+                          seed=a.seed, shuffle_buffer=0, include_source=True, augment=False)
+    dtype = next(model.image_online.parameters()).dtype
+    images, ids, valid, targets, sources = [], [], [], [], []
+    with torch.no_grad():
+        while len(images) < a.candidates:
+            img, text_ids, source = next(gen)
+            text_ids = torch.as_tensor(text_ids).unsqueeze(0).to(device)
+            v = text_ids != pad_id
+            # Same deterministic sparse target rule as source perturbation;
+            # ordinal counts only non-special content tokens, so BOS/EOS do
+            # not shift the parity between tokenizers.
+            content = text_content_mask(text_ids, tok, pad_id)
+            q = content.to(torch.long).cumsum(dim=1) - 1
+            target = content & ((q[0] % 2 == 1)) & (content.sum() >= 4)
+            if int(target.sum()) == 0:
+                continue
+            images.append(img.unsqueeze(0).to(device, dtype=dtype))
+            ids.append(text_ids)
+            valid.append(v)
+            targets.append(target)
+            sources.append(source)
+        image_z = [model.image_online(im) for im in images]
+
+    records = []
+    with torch.no_grad():
+        for i in range(len(images)):
+            row = {"index": i, "source": sources[i], "modes": {}}
+            for mode in ("context", "allmask"):
+                masked = ids[i].clone()
+                masked[targets[i]] = mask_id
+                if mode == "allmask":
+                    masked[valid[i]] = mask_id
+                q, _ = model.text_online(masked, pad_id=pad_id)
+                ces = []
+                for start in range(0, len(images), a.candidate_batch):
+                    stop = min(start + a.candidate_batch, len(images))
+                    count = stop - start
+                    qb = q.expand(count, -1, -1)
+                    vb = valid[i].expand(count, -1)
+                    zb = torch.cat([image_z[j][0] for j in range(start, stop)], dim=0)
+                    zvb = torch.cat([image_z[j][1] for j in range(start, stop)], dim=0)
+                    read = model.txt_from_img(qb, zb, q_valid=vb, source_valid=zvb)
+                    h = model.text_decoder(read, return_logits=False, valid=vb)
+                    hh = h[targets[i].expand(count, -1)].reshape(count, -1, cfg.dim)
+                    logits = model.text_decoder.head(hh).float()
+                    labels = ids[i][targets[i]].unsqueeze(0).expand(count, -1)
+                    ce = F.cross_entropy(
+                        logits.reshape(-1, logits.size(-1)), labels.reshape(-1),
+                        reduction="none").reshape(count, -1).mean(dim=1)
+                    ces.extend(ce.cpu().tolist())
+                order = sorted(range(len(images)), key=lambda j: ces[j])
+                own = ces[i]
+                other_mean = sum(ces[j] for j in range(len(ces)) if j != i) / (len(ces) - 1)
+                row["modes"][mode] = {
+                    "ce": ces, "own": own, "other_mean": other_mean,
+                    "other_minus_own": other_mean - own,
+                    "own_rank_zero_best": order.index(i),
+                    "top1": order[0] == i,
+                    "top3": i in order[:3],
+                    "top5": i in order[:5],
+                    "predicted_index": order[0],
+                }
+            records.append(row)
+    n = len(records)
+    summary = {"ckpt": a.ckpt, "candidates": n, "seed": a.seed, "modes": {}}
+    for mode in ("context", "allmask"):
+        rows = [r["modes"][mode] for r in records]
+        summary["modes"][mode] = {
+            "top1": sum(r["top1"] for r in rows) / n,
+            "top3": sum(r["top3"] for r in rows) / n,
+            "top5": sum(r.get("top5", False) for r in rows) / n,
+            "mean_rank_zero_best": sum(r["own_rank_zero_best"] for r in rows) / n,
+            "own_ce_mean": sum(r["own"] for r in rows) / n,
+            "other_ce_mean": sum(r["other_mean"] for r in rows) / n,
+            "other_minus_own_mean": sum(r["other_minus_own"] for r in rows) / n,
+            "own_better_than_other_count": sum(r["other_minus_own"] > 0 for r in rows),
+            "top1_correct": sum(r["top1"] for r in rows),
+        }
+    summary["records"] = records
+    summary["boundary"] = (
+        "Cross-encoder CE ranking over a fixed small candidate set; not a full "
+        "retrieval benchmark, semantic proof or causal image-necessity test. "
+        "Visible non-target text can provide language context; CE is computed "
+        "only at masked target positions.")
+    Path(a.output).write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(json.dumps({k: v for k, v in summary.items() if k != "records"}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -233,6 +233,73 @@ def spectral_from_moments(n, C, kind="gauss", eps=1e-6):
     return pen.mean()
 
 
+def correlation_spectral_from_moments(n, C, var_eps=1e-8):
+    """活跃维相关矩阵的非对角均方（默认关闭的实验目标）。
+
+    Σ=C/n；仅保留 Σ_ii>var_eps 的坐标。R_ij=Σ_ij/sqrt(Σ_iiΣ_jj)，
+    L=||R-I||_F²/[m(m-1)]（m=活跃维数），即非对角项除以 m(m-1)。
+    m<2、n<2 或非有限方差时返回零与有效信息；不约束绝对方差/死维，
+    也不把动态活跃子集声称为固定坐标连续目标。数学见 dev §2.2.11.7。
+    """
+    d = C.size(0)
+    # 非有限 C 上不能用 C.sum()*0 构造零（inf*0=nan）；这种旁路没有有效梯度。
+    finite_c = bool(torch.isfinite(C).all())
+    zero = C.sum() * 0.0 if finite_c else C.new_zeros(())
+    info = {"m": 0, "valid": False}
+    if d < 2 or float(n.detach().cpu()) < 2.0:
+        return zero, info
+    denom = n.clamp_min(torch.tensor(1.0, device=n.device, dtype=n.dtype))
+    cov = 0.5 * (C / denom + (C / denom).t())
+    var = cov.diagonal()
+    if not bool(torch.isfinite(var).all()):
+        return C.new_zeros(()), info
+    active = var > float(var_eps)
+    m = int(active.sum().item())
+    info["m"] = m
+    if m < 2:
+        return zero, info
+    sub = cov[active][:, active]
+    std = sub.diagonal().clamp_min(float(var_eps)).sqrt()
+    corr = sub / (std.unsqueeze(1) * std.unsqueeze(0))
+    corr = 0.5 * (corr + corr.t())
+    off = corr - torch.eye(m, device=C.device, dtype=corr.dtype)
+    loss = off.square().sum() / float(m * (m - 1))
+    valid = bool(torch.isfinite(loss.detach()))
+    info["valid"] = valid
+    if not valid:
+        return zero, {"m": m, "valid": False}
+    return loss, info
+
+
+def trace_normalized_spectral_from_moments(n, C, eps=1e-12):
+    """迹归一化谱势：``(d||Σ||_F²-T²)/((d-1)T²)``，Σ=C/n、T=trΣ。
+
+    只约束相对能量集中，不要求 T=d 或 Σ=I；必须与 escape 的幅度约束并行。
+    d<2、n<2、非有限迹或 T<=eps 时返回连接 C 的精确零与 valid=False，
+    不用 clamp 分母制造巨大梯度或把零迹称为健康。数学边界见
+    math/dev.md §2.2.11.6 与 TraceNormalizedSpectral.lean。
+    """
+    d = C.size(0)
+    zero = C.sum() * 0.0
+    if d < 2:
+        return zero, False
+    n_value = float(n.detach().cpu())
+    if n_value < 2.0:
+        return zero, False
+    denom = n.clamp_min(torch.tensor(1.0, device=n.device, dtype=n.dtype))
+    cov = 0.5 * (C / denom + (C / denom).t())
+    trace = cov.diagonal().sum()
+    if not bool(torch.isfinite(trace.detach()) and trace.detach() > eps):
+        return zero, False
+    trace_sq = trace.square()
+    frob_sq = cov.square().sum()
+    loss = (d * frob_sq - trace_sq) / ((d - 1) * trace_sq)
+    valid = bool(torch.isfinite(loss.detach()))
+    if not valid:
+        return zero, False
+    return loss, True
+
+
 def rank_adaptive_spectral_from_moments(n, C, r=None, eps=1e-12):
     """在至多 ``r`` 个可估计方向上比较协方差与单位谱（默认关闭的实验目标）。
 

@@ -49,7 +49,9 @@ print("\n--- cfg 关键项 ---")
 for k in ["preset", "dim", "hidden_dim", "depth", "attn_layers", "heads", "image_size",
           "patch_size", "share_trunk", "anchor_modality",
           "escape_loss_weight", "escape_loss_tau",
-          "spectral_reg", "token_spectral_weight", "higher_order_weight",
+          "spectral_reg", "token_spectral_weight", "token_trace_norm_weight",
+          "token_corr_weight", "token_corr_var_eps", "higher_order_weight",
+          "recon_weight", "cross_weight", "jepa_weight", "pac_z_lr_scale",
           "batch_size", "grad_accum", "optim"]:
     if k in cfg:
         print(f"  {k} = {cfg[k]}")

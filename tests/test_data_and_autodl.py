@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from data_prepare.ledger import Ledger
 from data_prepare import medium
-from data_prepare.hf_datasets import prefetch_iterator, real_batch_fn
+from data_prepare.hf_datasets import _make_stream, prefetch_iterator, real_batch_fn
 from scripts.train_on_AutoDL import run_train, select_coco_train_files
 
 
@@ -89,6 +89,38 @@ class RealBatchTests(unittest.TestCase):
         self.assertEqual(fn.last_sources, ("coco", "imagenet"))
 
 
+class DeterministicProbeStreamTests(unittest.TestCase):
+    def test_augment_false_uses_same_image_transform_across_reads(self):
+        from PIL import Image
+        import numpy as np
+        import torch
+        import data_prepare.hf_datasets as hf_datasets
+
+        img = Image.fromarray(np.zeros((8, 8, 3), dtype=np.uint8))
+        ds = [{"image": img, "caption": ["a caption"]}]
+
+        class Tokenizer:
+            pad_id = 0
+
+            def encode(self, text, add_special_tokens=False):
+                return [1, 2, 3, 4]
+
+        kwargs = dict(image_key="image", text_key="caption", tokenizer=Tokenizer(),
+                      pad_id=0, text_len=8, image_size=8)
+        default_stream = _make_stream(ds, **kwargs)
+        deterministic_stream = _make_stream(ds, augment=False, **kwargs)
+        image_default, _ = next(default_stream)
+        image_det, _ = next(deterministic_stream)
+        self.assertEqual(tuple(image_det.shape), (3, 8, 8))
+        # 关闭增强时不调用随机翻转；默认路径仍允许增强，不能把它误改成 deterministic。
+        with patch("data_prepare.hf_datasets.image_transform",
+                   wraps=hf_datasets.image_transform) as transform:
+            next(_make_stream(ds, augment=False, **kwargs))
+            self.assertFalse(transform.call_args.kwargs["train"])
+        self.assertTrue(torch.isfinite(image_det).all())
+        self.assertEqual(image_default.shape, image_det.shape)
+
+
 class RobotDefaultTests(unittest.TestCase):
     def test_single_sample_forward_and_accumulated_update_defaults(self):
         from model.config import DEFAULTS
@@ -109,7 +141,10 @@ class AutoDLArgumentTests(unittest.TestCase):
             "score_sigma_min": None, "score_sigma_max": None, "score_anchor_sigma": None,
             "score_anchor_start": None, "escape_loss_weight": None,
             "escape_loss_tau": None, "attn_layers": None, "depth": None,
-            "patch_size": 16, "image_frontend": "siglip2", "siglip2_model": None,
+            "patch_size": 16, "text_max_len": 64,
+            "tokenizer": None, "text_frontend": None,
+            "siglip2_text_model": None, "freeze_text_tower": None,
+            "image_frontend": "siglip2", "siglip2_model": None,
             "freeze_vision": None,
             "spectral_reg": None, "higher_order_weight": None,
             "spectral_smallbatch_mode": None,
@@ -144,7 +179,8 @@ class AutoDLArgumentTests(unittest.TestCase):
 
             with patch("training.train.main", side_effect=capture):
                 run_train(args, Path("m.json"), Path("c.pt"), Path("logs"))
-        for flag, value in (("--patch-size", "16"), ("--image-frontend", "siglip2")):
+        for flag, value in (("--patch-size", "16"), ("--text-max-len", "64"),
+                            ("--image-frontend", "siglip2")):
             self.assertEqual(argv[argv.index(flag) + 1], value)
 
 

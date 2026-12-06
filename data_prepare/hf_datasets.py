@@ -38,6 +38,36 @@ def ensure_special_tokens(tokenizer):
     return tokenizer.pad_token_id, tokenizer.mask_token_id, len(tokenizer)
 
 
+class SigLIPTokenizer:
+    """SigLIP text tokenizer adapter for the existing training interface.
+
+    Padding id 0 and a dedicated unused/mask slot are explicit configuration:
+    SigLIP has no native mask token.  The default mask id is 4 (<mask>), which
+    exists in its SentencePiece vocabulary but is not a special HF mask token.
+    Changing it changes model inputs and must not be mixed with old checkpoints.
+    """
+
+    tokenizer_type = "siglip_text"
+
+    def __init__(self, model="google/siglip2-base-patch16-224", mask_id=4):
+        from transformers import AutoTokenizer
+        self.model = model
+        self.tok = AutoTokenizer.from_pretrained(model)
+        self.pad_id = self.tok.pad_token_id
+        if self.pad_id is None:
+            self.pad_id = 0
+        self.mask_id = int(mask_id)
+        self.vocab_size = len(self.tok)
+
+    def encode(self, text, length):
+        ids = self.tok.encode(text, add_special_tokens=True)[:length]
+        return ids + [self.pad_id] * (length - len(ids))
+
+    def decode(self, ids, skip_special_tokens=True):
+        keep = [i for i in ids if i not in (self.pad_id, self.mask_id)]
+        return self.tok.decode(keep, skip_special_tokens=skip_special_tokens)
+
+
 class LLaDATokenizer:
     """LLaDA 现成 tokenizer（Qwen2 扩展词表，内置专用 mask token `<|md|>`）。
 
@@ -46,6 +76,8 @@ class LLaDATokenizer:
     复用 LLaDA 的 masked diffusion 词表，避免自建 BPE。
     """
 
+    tokenizer_type = "llada"
+
     def __init__(self, model="GSAI-ML/LLaDA-8B-Instruct"):
         from transformers import AutoTokenizer
 
@@ -53,10 +85,13 @@ class LLaDATokenizer:
         self.tok = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
         if self.tok.pad_token is None:            # Qwen2 系兜底：用 eos 作 pad
             self.tok.pad_token = self.tok.eos_token
-        if self.tok.mask_token is None:           # LLaDA 词表内置 <|md|>，此处仅兜底
+        if self.tok.mask_token is None:
+            # 实测 LLaDA-8B-Instruct 原始 tokenizer 没有 mask_token，词表中已有
+            # <|mdm_mask|>=126336；这里沿用历史行为新增 <|md|>=126349，保证旧
+            # checkpoint 的掩码协议不变。未来若切换原生 id，必须作为独立配置/迁移。
             self.tok.add_special_tokens({"mask_token": "<|md|>"})
         self.pad_id = self.tok.pad_token_id
-        self.mask_id = self.tok.mask_token_id     # = 126336
+        self.mask_id = self.tok.mask_token_id     # 当前 wrapper 实测 126349，不是 126336
         self.vocab_size = len(self.tok)
 
     def encode(self, text, length):
@@ -213,8 +248,13 @@ def real_batch_fn(gen, batch_size, device, pin_memory=False, non_blocking=False)
     return fn
 
 
-def _make_stream(ds, image_key, text_key, tokenizer, pad_id, text_len, image_size):
-    """单个数据集的无限流式生成器：顺序遍历完一轮后自动重头再来。"""
+def _make_stream(ds, image_key, text_key, tokenizer, pad_id, text_len, image_size,
+                 augment=True):
+    """单个数据集的无限流式生成器：顺序遍历完一轮后自动重头再来。
+
+    ``augment=False`` 关闭随机水平翻转，供只读 checkpoint 探针在不同模型间使用
+    完全相同的图像；默认 True 保持训练数据增强行为不变。
+    """
     def gen():
         while True:
             for ex in ds:
@@ -222,7 +262,8 @@ def _make_stream(ds, image_key, text_key, tokenizer, pad_id, text_len, image_siz
                 text = _first_text(ex.get(text_key))
                 if img is None or not text:
                     continue
-                yield image_transform(img, image_size), encode_text(tokenizer, text, text_len, pad_id)
+                yield (image_transform(img, image_size, train=augment),
+                       encode_text(tokenizer, text, text_len, pad_id))
 
     return gen()
 
@@ -293,7 +334,8 @@ def _imagefolder_items(root, split, holdout, seed):
     return items, classes
 
 
-def _imagefolder_stream(spec, tokenizer, pad_id, text_len, image_size, seed, ledger=None):
+def _imagefolder_stream(spec, tokenizer, pad_id, text_len, image_size, seed, ledger=None,
+                        augment=True):
     """ImageFolder 目录（ImageNet-1K）的无限流式生成器：类名模板生成文本。
 
     每个 epoch 打乱全量 (图, 类) 对；训练时随机选 caption 模板增加文本多样性，
@@ -326,7 +368,9 @@ def _imagefolder_stream(spec, tokenizer, pad_id, text_len, image_size, seed, led
                 tmpl = templates[rng.randrange(len(templates))] if split == "train" else templates[0]
                 try:
                     with Image.open(path) as im:
-                        tensor = image_transform(im.convert("RGB"), image_size)
+                        tensor = image_transform(
+                            im.convert("RGB"), image_size,
+                            train=augment and split == "train")
                 except (OSError, ValueError):
                     continue
                 caption = tmpl.format(names.get(cls, cls))
@@ -357,7 +401,8 @@ def _load_spec_dataset(spec, seed, shuffle_buffer):
 
 
 def mixture_iterator(specs, tokenizer, pad_id, text_len, image_size, seed=42,
-                     shuffle_buffer=10000, ledger=None, include_source=False):
+                     shuffle_buffer=10000, ledger=None, include_source=False,
+                     augment=True):
     """多个数据集的加权混合流：每步按 weight 抽样选数据集，再从该数据集取一个样本，无限循环。
 
     等价于「有放回地按比例混合多个无限数据集」，而非顺序遍历各数据集。每个数据集各自维护
@@ -376,12 +421,12 @@ def mixture_iterator(specs, tokenizer, pad_id, text_len, image_size, seed=42,
     for source_index, spec in enumerate(specs):
         if spec.get("type") == "imagefolder":
             stream = _imagefolder_stream(spec, tokenizer, pad_id, text_len, image_size, seed,
-                                         ledger=ledger)
+                                         ledger=ledger, augment=augment)
         else:
             ds = _load_spec_dataset(spec, seed, shuffle_buffer)
             stream = _make_stream(
                 ds, spec.get("image_key", "image"), spec.get("text_key", "text"),
-                tokenizer, pad_id, text_len, image_size,
+                tokenizer, pad_id, text_len, image_size, augment=augment,
             )
         streams.append(stream)
         weights.append(float(spec.get("weight", 1.0)))

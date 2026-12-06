@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Paired pooled retrieval and online/target spectrum probe (general ckpt CLI).
+
+Usage:
+  python dev/probe_retrieval_target.py CKPT MANIFEST --output out.json
+
+Read-only descriptive metrics; pooled cosine retrieval is not a training
+objective and does not prove token-level semantic correspondence. The last
+batch spectrum is only one image/text pair and must not be read as a held-out
+aggregate covariance estimate.
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from data_prepare.hf_datasets import mixture_iterator  # noqa: E402
+from model.encoder import masked_token_mean  # noqa: E402
+from dev.common.ckpt import build_model  # noqa: E402
+
+
+def spectrum(z, valid=None):
+    rows = z.reshape(-1, z.size(-1)) if valid is None else z[valid]
+    x = rows.float()
+    x = x - x.mean(0, keepdim=True)
+    n = x.size(0)
+    if n < 2:
+        return {"n": int(n)}
+    c = x.t() @ x / n
+    ev = torch.linalg.eigvalsh(c).clamp_min(0).flip(0)
+    total = ev.sum().clamp_min(1e-12)
+    p = ev / total
+    pr = total.square() / ev.square().sum().clamp_min(1e-12)
+    return {"n": int(n), "top1": float(p[0]), "pr": float(pr),
+            "rank99": int((ev.cumsum(0) < 0.99 * total).sum() + 1),
+            "std_med": float(c.diagonal().clamp_min(0).sqrt().median())}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("ckpt")
+    ap.add_argument("manifest")
+    ap.add_argument("--samples", type=int, default=32)
+    ap.add_argument("--seed", type=int, default=123)
+    ap.add_argument("--output", required=True)
+    a = ap.parse_args(argv)
+    if not torch.cuda.is_available():
+        raise SystemExit("需要 CUDA；该探针按 bf16 加载 checkpoint")
+    device = torch.device("cuda")
+    from dev.common.ckpt import load_blob
+    blob = load_blob(a.ckpt)
+    cfg, tok, model = build_model(blob, device, eval_mode=True)
+    model.to(dtype=torch.bfloat16)
+    pad_id = tok.pad_id
+    man = json.loads(Path(a.manifest).read_text(encoding="utf-8"))
+    gen = mixture_iterator(man["eval"], tok, pad_id, cfg.text_len, cfg.image_size,
+                          seed=a.seed, shuffle_buffer=0, include_source=True,
+                          augment=False)
+    zi, zt, ti, tt, sources = [], [], [], [], []
+    oi = vi = ot = vt = yi = yvi = yt = yvt = None
+    with torch.no_grad():
+        for _ in range(a.samples):
+            img, ids, source = next(gen)
+            img = img.unsqueeze(0).to(device, dtype=torch.bfloat16)
+            ids = torch.as_tensor(ids).unsqueeze(0).to(device)
+            valid = ids != pad_id
+            oi, vi = model.image_online(img)
+            ot, vt = model.text_online(ids, pad_id=pad_id)
+            yi, yvi = model.image_target(img)
+            yt, yvt = model.text_target(ids, pad_id=pad_id)
+            zi.append(F.normalize(masked_token_mean(oi, vi)[0].float(), dim=0).cpu())
+            zt.append(F.normalize(masked_token_mean(ot, vt)[0].float(), dim=0).cpu())
+            ti.append(F.normalize(masked_token_mean(yi, yvi)[0].float(), dim=0).cpu())
+            tt.append(F.normalize(masked_token_mean(yt, yvt)[0].float(), dim=0).cpu())
+            sources.append(source)
+    out = {"ckpt": a.ckpt, "samples": len(zi), "seed": a.seed,
+           "augment": False, "sources": sorted(set(sources))}
+    for name, imgs, txts in (("online", zi, zt), ("target", ti, tt)):
+        si = torch.stack(imgs)
+        st = torch.stack(txts)
+        sim = si @ st.t()
+        labels = torch.arange(len(si))
+        i2t = (sim.argmax(1) == labels).float().mean().item()
+        t2i = (sim.argmax(0) == labels).float().mean().item()
+        own = sim.diag()
+        other = (sim.sum(1) - own) / (len(si) - 1)
+        out[name] = {"i2t_top1": i2t, "t2i_top1": t2i,
+                     "own_cos_mean": float(own.mean()),
+                     "other_cos_mean": float(other.mean()),
+                     "own_minus_other": float((own - other).mean()),
+                     "own_rank_mean": float((sim > own[:, None]).sum(1).float().mean())}
+    out["spectrum_last_batch"] = {
+        "image_online": spectrum(oi, vi), "text_online": spectrum(ot, vt),
+        "image_target": spectrum(yi, yvi), "text_target": spectrum(yt, yvt)}
+    out["boundary"] = (
+        "Pooled masked-mean cosine retrieval and last-pair spectrum only; "
+        "not token correspondence, mutual information, held-out aggregate "
+        "covariance, or semantic proof.")
+    Path(a.output).write_text(json.dumps(out, indent=2), encoding="utf-8")
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

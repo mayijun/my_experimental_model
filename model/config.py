@@ -33,7 +33,13 @@ class MJEPAConfig:
     attn_layers: int = 2       # 前端 hybrid 下前 attn_layers 层为注意力，其余为 SSM。
     share_trunk: bool = False   # 图文共享同一个 d 维 Z 关系核心；前端仍按模态独立。
     embed_factor: int = 0       # 文本词嵌入低秩分解维 F（0=关闭）。
+    text_embedding_init: str = "random"  # random|llada_pca；只初始化，不加载 LLaDA 主干。
+    text_embedding_init_path: str = ""   # llada_pca 的 .pt（含 right/left_vectors/eigenvalues）。
+    text_embedding_projection: str = "random_orthogonal"  # random_orthogonal|prefix；仅初始化坐标。
     text_max_len: int = 16      # 文本独立最大长度，不再由图像 patch 数推导。
+    text_frontend: str = "patch"  # patch|siglip2_text；后者需 SigLIP tokenizer 与独立 vocab。
+    siglip2_text_model: str = "google/siglip2-base-patch16-224"
+    freeze_text_tower: bool = True  # text_frontend=siglip2_text 时冻结预训练文本塔。
     # 图像前端：patch（单层卷积，冒烟）/ siglip2（LLaDA-V 前端：SigLIP-2 + MLP 投影 → 连续 Z）
     image_frontend: str = "patch"
     siglip2_model: str = "google/siglip2-base-patch16-224"
@@ -52,6 +58,10 @@ class MJEPAConfig:
     # True=跨模态文本 CE 监督全部有效位置，而非仅随机替换位置。
     # 必须与 cross_text_all_mask_query=True 同时使用，否则未替换标签会经 query 回灌。
     cross_text_dense_ce: bool = False
+    # other-source 反事实 CE 排序；other 分支 stop-gradient，B=1/g=1 无历史时旁路。
+    cross_cf_weight: float = 0.0
+    cross_cf_margin: float = 0.1
+    cross_cf_other_detach: bool = True
     # 配对集合 HSIC：在当前 optimizer window 的 paired masked-mean 上估计
     # 跨模态统计依赖；总损失为 -w*HSIC（最大化依赖）。G<min_pairs 或任一侧
     # 无变异时为 0；不是单独反塌缩或语义证明。
@@ -59,6 +69,11 @@ class MJEPAConfig:
     paired_hsic_weight: float = 0.0
     paired_hsic_sigma: float = 0.0
     paired_hsic_min_pairs: int = 3
+    # 当前 step 配对 masked-mean 的对称 InfoNCE 辅助对照；G<2 精确旁路。
+    # 历史 detach、当前块可微；不跨 rank/step 收集负源，不是 token 对应目标。
+    paired_contrast_weight: float = 0.0
+    paired_contrast_temperature: float = 0.07
+    paired_contrast_warmup_steps: int = 100
     # —— 二阶反塌缩统一为谱势（math.md §2.2.10.7，2026-12-03 架构精简）——
     # 原 token 空间 var/cov、align 空间 gauss/cov、align_ema_var、token_rank 均为谱势族可等价替代项
     # （零集 {C=I} 被谱势覆盖，Lean spectralPenalty_zero_iff_gauss_cov_zero /
@@ -85,6 +100,9 @@ class MJEPAConfig:
     # escape_loss 保留作 onset 放大器（用户决策）；spectral_reg="none" 关闭谱势（退回仅 escape+higher+score）。
     spectral_reg: str = "gauss"      # none | gauss | bures | logdet | logsq（候选实验）
     token_spectral_weight: float = 0.3  # 有效 token Z 的谱势权重；不再观察 align/pooled 空间。
+    token_trace_norm_weight: float = 0.0  # 迹归一化相对谱集中惩罚；默认关闭，与幅度项并行。
+    token_corr_weight: float = 0.0       # 活跃维相关矩阵非对角均方；不处理死维/绝对方差。
+    token_corr_var_eps: float = 1e-8      # 仅排除数值不可靠的零方差维，不是健康 std 阈值。
     token_trace_weight: float = 0.0     # 平均谱能量 >1 时的 hinge²；候选防膨胀项，默认关闭。
     token_within_weight: float = 0.0    # 序列内 Cw 的 rank-adaptive 谱势；0=关闭。
     # 按内容位置 q 跨 microbatch 中心化的 pooled 谱（dev §2.2.14.18 P8–P11）。
@@ -156,6 +174,8 @@ class MJEPAConfig:
     # —— 交叉掩码（§3.2 式 18）：本模态剩余 + 其他模态联合预测被掩部分，防模态坍缩 ——
     cross_mask: bool = True          # 启用跨模态交叉掩码
     cross_mask_weight: float = 1.0   # 交叉掩码损失权重
+    cross_pred_center_weight: float = 0.0  # 序列内中心化辅助预测；默认关闭
+    cross_pred_center_eps: float = 1e-6   # 目标残差范数门限，不是健康 std 阈值
     cross_mask_ratio_start: float = 0.2  # ρ_mask(t) 起始掩码比
     cross_mask_ratio_end: float = 0.8    # ρ_mask(t) 终点掩码比
 
@@ -307,10 +327,26 @@ PRESETS = {
 
 
 def validate_cross_modal_config(cfg):
-    """阻止 dense CE 与可见文本 query 组合造成直接标签回灌。"""
+    """阻止已知会造成标签泄漏或前端 id 协议错位的配置组合。"""
     if (getattr(cfg, "cross_text_dense_ce", False)
             and not getattr(cfg, "cross_text_all_mask_query", False)):
         raise ValueError("cross_text_dense_ce=True 要求 cross_text_all_mask_query=True")
+    return cfg
+
+
+def validate_tokenizer_frontend(cfg, tokenizer):
+    """运行时核对词表/id 协议；cfg 本身不持久化 tokenizer 的全部身份。
+
+    只在训练/诊断已经构造 tokenizer 后调用，避免 config 层 import transformers。
+    不验证文本语义或 checkpoint 中旧 id 映射是否一致；那些由 tokenizer_meta 和
+    同一模型名负责。
+    """
+    frontend = getattr(cfg, "text_frontend", "patch")
+    meta_type = getattr(tokenizer, "tokenizer_type", None)
+    if frontend == "siglip2_text" and meta_type != "siglip_text":
+        raise ValueError("text_frontend=siglip2_text 必须配套 --tokenizer siglip_text")
+    # 反向组合（siglip_text 词表 + patch 随机 embedding）是合法消融：
+    # 词表可独立于预训练文本塔使用，不能禁止。
     return cfg
 
 

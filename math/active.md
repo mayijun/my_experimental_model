@@ -386,7 +386,7 @@ $$\mathcal L_1=\mathcal L_{\mathrm{JEPA}}+\mathcal L_{\mathrm{recon}}
 
 **词表（tokenizer）选型——用现成 mask 预测模型词表，不自建 BPE。** 自建 BPE 脱离主流研究生态，直接复用带 mask id 的现成 tokenizer：
 
-- **首选 LLaDA tokenizer**（`GSAI-ML/LLaDA-8B-Instruct` 或 `GSAI-ML/LLaDA-8B-Base`）：LLaDA 本身即 masked diffusion 模型，词表内置专用 mask token `<|md|>`（`mask_token_id=126336`，词表约 12.6 万、基于 Qwen2 扩展）；多模态方向已有 LLaDA-V（CVPR 2026）/ MMaDA 证明该 tokenizer 的 mask 机制可扩展到视觉；
+- **首选 LLaDA tokenizer**（`GSAI-ML/LLaDA-8B-Instruct` 或 `GSAI-ML/LLaDA-8B-Base`）：LLaDA 本身即 masked diffusion 模型，词表含原生 `<|mdm_mask|>=126336`（词表约 12.6 万、基于 Qwen2 扩展）；但实测 `GSAI-ML/LLaDA-8B-Instruct` 的 HF tokenizer 未设置 `mask_token`，当前包装器为兼容历史 checkpoint 新增 `<|md|>`，实际 `mask_id=126349`，不是 126336；多模态方向已有 LLaDA-V（CVPR 2026）/ MMaDA 证明该 tokenizer 的 mask 机制可扩展到视觉；
 - **备选 Qwen2.5-VL / Qwen3-VL tokenizer**：视觉特殊 token（`<|vision_start|>`、`<|image_pad|>` 等）已内置，但无专用 mask token，需 `add_special_tokens({'mask_token': '<|mask|>'})` 自补。
 
 注意：本架构图像通道走连续潜空间（§2.6「$Z$ 全程连续、不量化」），**不引入** LLaDA-V / MMaDA 的视觉 VQ tokenizer（MAGVIT-v2 / SigLIP-VQ）；统一发生在连续 $Z$ 层（§3.2），不在离散 token 层。故只需文本侧 mask id，视觉侧沿用本模型的 `ImageEncoder` 连续 patch 化。
@@ -402,10 +402,10 @@ class LLaDATokenizer:
         self.tok = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
         if self.tok.pad_token is None:            # Qwen2 系兜底：用 eos 作 pad
             self.tok.pad_token = self.tok.eos_token
-        if self.tok.mask_token is None:           # LLaDA 词表内置 <|md|>，此处仅兜底
+        if self.tok.mask_token is None:
             self.tok.add_special_tokens({"mask_token": "<|md|>"})
         self.pad_id = self.tok.pad_token_id
-        self.mask_id = self.tok.mask_token_id     # = 126336
+        self.mask_id = self.tok.mask_token_id     # 当前实测 126349；原生 mdm_mask=126336
         self.vocab_size = len(self.tok)
 
     def encode(self, text, length):
@@ -422,6 +422,20 @@ class LLaDATokenizer:
 **词表扩展对比例的影响**：$d:d_{\text{hidden}}=1:4$ 的比例与 $|V|$ 大小无关（只要 $|V|\gg d$）。词表从字符级（合成语料）→ 12.6 万的实际影响只有两处：(i) embedding 层参数量 $|V|\times d_{\text{hidden}}$（7B 档约 $12.6\text{万}\times4096\approx5.2\text{亿}$，占 ~7.4%，需计入参数量预算或对 embedding 层单独处理）；(ii) 拉回度量秩上界从字符级放宽到 $\min(|V|,d)=d$，方案 (a)/(c) 不再受词表约束。
 
 **结论（3B–7B）**：主干 $d_{\text{hidden}}=3072$（3B）/ $4096$（7B），潜空间 $d=768$（3B）/ $1024$（7B），即 $r=4$ 等比例缩放（冲生成，与 [config.py](file:///home/simon-ma/JEPA/model/config.py) `PRESETS` 一致），词表用 LLaDA 现成 tokenizer（内置 mask id）。潜空间 $d$ 的最终值仍须按 §2.2.6 的实验判据实测（$I(Z;Y)$ 饱和点 + $\widehat{\mathrm{Var}}(Z\mid T)$），比例 $r$ 可在 $[4,16]$ 内据实调整（纯表征阶段可回到 $r=8$）。
+
+**LLaDA wte 低秩初始化（2026-12-06，默认关闭的实验）。** “复用 LLaDA tokenizer”不等于“使用 LLaDA 预训练权重”。当前文本 embedding 与 8 层 hybrid 前端均随机初始化；为在不增加参数量、不加载 8B transformer 的前提下检验词向量迁移，新增 `text_embedding_init="llada_pca"` 与一次性初始化产物。设原始 wte 为 \(E\in\mathbb R^{V\times4096}\)，其 top-\(F\) 精确 SVD（数值上由 \(E^\top E\) 的特征分解得到）为
+
+\[
+E\approx U_FS_FR_F^\top,\qquad
+A=U_FS_F^{1/2}\in\mathbb R^{V\times F},\quad
+B=S_F^{1/2}R_F^\top\Omega_H\in\mathbb R^{F\times H},
+\]
+
+其中 \(F=\) `embed_factor`，\(\Omega_H\in\mathbb R^{4096\times H}\) 是固定 seed 的正交列矩阵（默认 `random_orthogonal`），`embedding.weight=A`、`embed_proj.weight=B`。因此现有前向 \(x\mapsto \operatorname{Embed}(x)B^\top\) 的初始化乘积是 \(U_FS_FR_F^\top\Omega_H\)，即先秩 \(F\) 截断、再投影到 \(H\) 维前端坐标，而不是完整 \(E\)，也不是训练后的前端输出。另提供 `prefix` 模式 \(R_F^\top\Pi_H\) 仅用于对照；它只保留前 H 个原始坐标，不应默认采用。
+
+已测 LLaDA-8B-Instruct wte：top-128 解释 **35.41%** 的 \(\|E\|_F^2\)，top-1024 解释 87.97%。所以 0.3B 的 F=128 只能称部分词向量迁移；主方向能量占比不是语义保留率，也不证明 token 最近邻、downstream 理解或跨模态对齐保持。有限代数见 `EmbeddingLowRankInit.lean`：精确 SVD 列关系 \(ER=US\) 下均衡因子乘积等于 \((ER)R^\top\)，复合等于 \(ERR^\top\)，且 \(R^\top R=I\) 时 \(RR^\top R=R\)。Lean **不**证明 SVD 算法/截断最优性、数值误差、随机正交矩阵的具体实现、\(\Omega_H\) 投影后的距离/语义保持或训练收益；\(R_F^\top\Omega_H\) 是 H×F 矩阵，不能把未投影的 \(R_F\) 正交恒等式直接当成它的恒等保证。固定 \(\Omega_H\) 只消除初始化 seed 的额外随机性，不表示对任意 token 配对距离无偏或严格保距。
+
+初始化只在无 `--resume`、无 `--init-from` 的全新训练执行，并同步到 target/anchor；resume 时配置强制回 `random` 且不读取外部 PCA 文件，已有 checkpoint 权重不会被覆盖。初始化产物不写入模型 checkpoint，恢复只依赖已保存的 A/B。三档共用同一实现：F=0 的非分解路径当前明确拒绝 `llada_pca`，tiny/small 可用小型合成 SVD 做 CPU 公式测试；0.3B/1B 只改变初始权重，不改变形状、FLOPs、显存或优化器状态数量。2026-12-06 已完成 0.3B/B=1/g=4/100 步、F=128 的单 seed 实验：recon_txt@100 从随机基线 6.290 降至 5.256、JEPA=0.0129，但图像 std@100 从 0.174 降至 0.041、window dead(<0.02)=12.89%；32 候选 context 平均排名 16.75/17.72（seed123/456），pooled top-1=1/32，source ΔCE 仍近零。故保持默认 random；这只否定当前低秩 wte + 随机文本 hybrid 的短程配方，不否定完整预训练文本塔或其他 rank/投影。详见 [实验报告](../experiments/2026-12-06_llada-wte-init/README.md)。
 
 <a id="math-L667"></a>
 <a id="sec-2.2.8"></a>
@@ -544,12 +558,12 @@ $$C=I \iff \bigl(\mathcal L_{\mathrm{gauss}}=0\;\wedge\;\mathcal L_{\mathrm{cov}
 >       - **逃逸方向不反转**（`varPenalty_strictly_decreasing` / `weighted_strictly_decreasing`）：varPenalty 在 $\sigma\le1$ 严格递减，乘 $c>0$ 后仍严格递减，梯度仍把 σ 推离 0；
 >       - **联合非对称损失保持**（`joint_asymmetric_zero_iff` / `joint_asymmetric_excludes_unilateral_collapse`）：$L=c_1\mathrm{varPenalty}(\sigma_1)+c_2\mathrm{varPenalty}(\sigma_2)$（$c_1,c_2>0$）的零损失集 $=\{\sigma_1\ge1\land\sigma_2\ge1\}$，任一侧塌缩（σ=0）时 $L>0$——加强 image 侧逃逸后，image 塌缩仍被惩罚。
 >       结合 `Uniformity.combined_excludes_collapse`（正系数组合仍排除塌缩），方案 D 在反塌缩层面是**安全的**：它只改逃逸力幅度（意图），不改零点结构与方向。
->     - **为何不实行（工程取舍，非 Lean 否定）**：D 会改变 img/txt 损失的对称性，从而改变跨模态对齐梯度的相对大小，需长程实验确认不破坏对齐；而方案 B（项目 12）用纯优化器调度达到同一目标——加速 image query 学习——且**完全不改变损失景观**，无对齐平衡风险。B 严格支配 D：D 能给的逃逸力增幅，B 通过 lr 正缩放给出（正缩放不改变驻点集，与 `weighted_zero_iff` 同构），且零景观改动。故 D 验证后不实行，实行 B。
+>     - **为何不实行（工程取舍，非 Lean 否定）**：D 会改变 img/txt 损失的对称性，从而改变跨模态对齐梯度的相对大小，需长程实验确认不破坏对齐；而方案 B（项目 12）用优化器调度达到同一目标——加速 image query 学习——且**不改变损失函数**。但“B 严格支配 D、无对齐平衡风险”是当时过强的判断：参数组 lr 变化同样会改变多目标相对更新与训练轨迹，并无未经验证的支配关系；实际收益与风险需由 A/B 检验。故当时选择 B，只能视为工程取舍，不是数学支配定理。
 > 12. **读出头 attn_pool.query 独立高 lr（方案 B）——已实施**（对应 [config.py](file:///home/simon-ma/JEPA/model/config.py) `pac_readout_lr_scale` + [train.py](file:///home/simon-ma/JEPA/training/train.py) `build_param_groups` 新增 `readout` 组 + CLI `--pac-readout-lr-scale`）：把所有可训练的 `*.attn_pool.query` 参数（image/text online + psi_layer，共 3 个；target/anchor 的冻结 query 不剥离）从原 PAC 组剥离，单独建 `readout` 组，lr = `lr * pac_readout_lr_scale`。
 >     - **针对实测根因**：image query 不动不是冻结/梯度 detach（梯度流探针确认三侧均收到梯度），而是 anchor 组低 lr + warmup 内逃逸项弱。B 直接提高 query 的有效 lr，让它在 warmup 内就开始学非平凡 token 加权（命题 A 的核心）。
 >     - **数学安全性（无需新 Lean，沿用既有结论）**：
->       1. **不改变损失景观**：B 只调优化器步长，不改变任何损失项 $\Rightarrow$ 所有已 Lean 验证的反塌缩命题（`varPenalty_*`、`combined_excludes_collapse`、`frozen_anchor_stationary` 等）的前提与结论逐字保持，B 不引入任何新风险；
->       2. **正 lr 缩放不改变驻点集**：$\partial(cL)/\partial\theta=c\cdot\partial L/\partial\theta$，$c>0$ 时零点集不变（与 D 的 `weighted_zero_iff` 同构），故 query 高 lr 不会制造新的塌缩驻点；
+>       1. **损失函数本身不变**：B 只调优化器步长，不改变任何损失项或其零点；因此已 Lean 验证的单损失代数命题仍适用于原函数。但“不改变损失景观”不等于“不改变优化轨迹、跨模态相对更新或最终稳定性”，不得由零点不变推出训练无风险；
+>       2. **正 lr 缩放的局部边界（2026-12-06 收窄）**：对单个损失 $L$，$c>0$ 时 $\partial(cL)/\partial\theta=c\,\partial L/\partial\theta$，其驻点集不变；但**多目标中只缩放某一参数组或某一模态的 lr，并不等价于把总损失乘同一个 $c$**，会改变各任务/正则的相对更新、Adam 状态与课程动力学，因此不能据此声称“不改变总驻点集”“不破坏对齐”或“不会制造新的塌缩轨迹”。它也不保证实际更新方向与当前负梯度一致；这些需由真实优化器与 A/B 验证；
 >       3. **不破坏 $Z$ 连续契约（§2.6）**：query 是读出加权参数，位于产生 $Z$ 的主干**下游**，只把 token 序列加权成一个 $[B,d]$ 读出向量；lr 变化不使其离散化、不引入量化瓶颈；
 >       4. **不破坏软锚定（§3.4）**：`anchor_frozen=True` 的真锚 `anchor_image` 是独立冻结副本（`requires_grad=False`），在线 image query 的 lr 变化不影响它，`frozen_anchor_stationary` 前提不变；
 >       5. **不被 PAC 阶段调度误伤**：`apply_pac_schedule` 只缩放 `shared` 组（S2 起 ×0.1），`readout` 组保持 base_lr 全程——读出 query 需持续学习，不应在 S2 被降 lr。
