@@ -1204,6 +1204,8 @@ def main():
                              "CUDA+mamba 可用走融合核，否则回退同递推 torch 实现；False 逐字等价旧行为。")
     parser.add_argument("--ssm-spec-weight", type=float, default=None,
                         help="L_spec 谱正则权重（软推 Ā 上界远离 1，默认 0.0 关闭）")
+    parser.add_argument("--ssm-token-center", type=float, default=None,
+                        help="C12：SSM norm1 前逐序列 token 共模插值 λ∈[0,1]；默认 None→cfg=0 旧路径")
     # 平稳性门控多阶段课程（§3.4.2；默认开启，传 0 退回旧行为）
     parser.add_argument("--curriculum-enabled", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="平稳性门控多阶段课程（默认开启；传 0 关闭，退回旧行为）")
@@ -1389,6 +1391,7 @@ def main():
         token_c10_eps=args.token_c10_eps,
         token_mid_cos_weight=args.token_mid_cos_weight,
         token_mid_cos_block=args.token_mid_cos_block,
+        ssm_token_center=args.ssm_token_center,
         gram_max_tokens=args.gram_max_tokens,
         cross_mask=args.cross_mask,
         cross_mask_weight=args.cross_mask_weight,
@@ -1521,6 +1524,9 @@ def main():
         cfg.ssm_selective = bool(device.type == "cuda" and cfg.backbone in ("mamba", "hybrid"))
     if args.ssm_spec_weight is not None:
         cfg.ssm_spec_weight = float(args.ssm_spec_weight)
+    if args.ssm_token_center is not None:
+        cfg.ssm_token_center = float(args.ssm_token_center)
+    assert 0.0 <= float(cfg.ssm_token_center) <= 1.0
     assert cfg.width % cfg.heads == 0, f"前端宽度 ({cfg.width}) 必须能被 heads ({cfg.heads}) 整除"
     assert cfg.dim % cfg.heads == 0, f"Z/核心宽度 ({cfg.dim}) 必须能被 heads ({cfg.heads}) 整除"
     assert cfg.image_size % cfg.vision_patch == 0, "image_size 必须能被前端 patch 边长整除"

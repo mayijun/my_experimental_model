@@ -7,7 +7,10 @@ import torch
 import torch.nn.functional as F
 
 from model.config import build_config
-from model.encoder import TextEncoder, content_position_ids
+from model.encoder import (
+    SSMBlock, SelectiveSSMBlock, TextEncoder, center_ssm_norm_input,
+    content_position_ids,
+)
 from model.decoder import TextDecoder
 from model.jepa import MultimodalJEPA
 from training.losses import text_reconstruction_loss
@@ -1915,6 +1918,73 @@ class IntermediateCosineAnchorTests(unittest.TestCase):
             torch.randn(1, 3, 16, 16), torch.tensor([[1, 2, 3, 4]]),
             pad_id=0, mask_id=10, diagnostics=False)
         self.assertTrue(torch.isfinite(loss))
+
+
+class SSMTokenCenteringTests(unittest.TestCase):
+    def test_masked_mean_interpolation_idempotence_and_constant(self):
+        x = torch.tensor([[[1.0, 2.0], [3.0, 6.0], [100.0, -100.0]]],
+                         requires_grad=True)
+        valid = torch.tensor([[True, True, False]])
+        y_half = center_ssm_norm_input(x, valid, 0.5)
+        expected_mean = torch.tensor([[[2.0, 4.0]]])
+        self.assertTrue(torch.allclose(y_half[:, :2], x[:, :2] - 0.5 * expected_mean))
+        self.assertTrue(torch.equal(y_half[:, 2], x[:, 2]))
+        y1 = center_ssm_norm_input(x, valid, 1.0)
+        self.assertTrue(torch.allclose(y1[:, :2].mean(dim=1), torch.zeros(1, 2)))
+        self.assertTrue(torch.allclose(center_ssm_norm_input(y1, valid, 1.0), y1))
+        y0 = center_ssm_norm_input(x, valid, 0.0)
+        self.assertIs(y0, x)
+        constant = torch.full((1, 3, 2), 0.75)
+        self.assertTrue(torch.allclose(
+            center_ssm_norm_input(constant, None, 1.0), torch.zeros_like(constant)))
+        empty = center_ssm_norm_input(x, torch.zeros_like(valid), 1.0)
+        self.assertTrue(torch.isfinite(empty).all())
+        self.assertTrue(torch.equal(empty, x))
+        y_half.sum().backward()
+        self.assertIsNotNone(x.grad)
+        self.assertTrue(torch.isfinite(x.grad).all())
+
+    def test_lambda_zero_block_identical_and_both_ssm_backends_b1(self):
+        torch.manual_seed(7)
+        x = torch.randn(1, 5, 8)
+        valid = torch.tensor([[True, True, True, False, False]])
+        for cls in (SSMBlock, SelectiveSSMBlock):
+            off = cls(8, mlp_ratio=2.0, token_center=0.0).eval()
+            on = cls(8, mlp_ratio=2.0, token_center=1.0).eval()
+            on.load_state_dict(off.state_dict())
+            with torch.no_grad():
+                y0 = off(x, valid=valid)
+                y1 = on(x, valid=valid)
+            self.assertEqual(y0.shape, x.shape)
+            self.assertTrue(torch.isfinite(y1).all())
+            self.assertFalse(torch.equal(y0, y1))
+
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=2, heads=4, image_size=16,
+            patch_size=8, text_max_len=6, flow_heads=2, flow_depth=1,
+            attn_layers=0, core_attn_layers=0,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            token_corr_weight=0.0, token_anchor_weight=0.0,
+            token_center_anchor_weight=0.0, token_center_pr_weight=0.0,
+            token_c9_weight=0.0, token_c10_weight=0.0,
+            token_mid_cos_weight=0.0, ssm_token_center=0.25,
+        )
+        model = MultimodalJEPA(cfg, 32)
+        sample = (torch.randn(1, 3, 16, 16),
+                  torch.tensor([[1, 2, 3, 4, 5, 0]]))
+        from training.train import train
+        before = model.image_online.frontend.blocks[-1].in_proj.weight.detach().clone()
+        writer = RecordingWriter()
+        train(model, lambda: sample, pad_id=0, mask_id=10,
+              device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+              writer=writer, max_grad_norm=1.0, grad_accum=1,
+              diag_every=1, schedule_steps=1)
+        after = model.image_online.frontend.blocks[-1].in_proj.weight.detach()
+        self.assertFalse(torch.equal(before, after))
+        self.assertTrue(torch.isfinite(torch.tensor(writer.scalars[("train/loss", 1)])))
 
 
 class FrozenTokenAnchorTests(unittest.TestCase):

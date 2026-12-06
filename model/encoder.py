@@ -59,6 +59,25 @@ def _ckpt(fn, *args, enabled, training):
     return fn(*args)
 
 
+def center_ssm_norm_input(x, valid, lam):
+    """C12：仅去除进入 SSM norm1 的逐序列 token 共同偏移。
+
+    x: [B,L,d]；valid: [B,L] 或 None。lam=0 时直接返回原对象，保证旧路径
+    逐字等价。有效位置的均值保持可微；空序列计数 clamp 到 1，避免除零。
+    无效行不参与均值，并在输出中保留原值（后续扫描仍按 valid 隔离）。
+    """
+    if lam == 0.0:
+        return x
+    if valid is None:
+        mean = x.mean(dim=1, keepdim=True)
+        return x - float(lam) * mean
+    keep = valid.to(dtype=x.dtype).unsqueeze(-1)
+    count = keep.sum(dim=1, keepdim=True)
+    mean = (x * keep).sum(dim=1, keepdim=True) / count.clamp_min(1.0)
+    centered = x - float(lam) * mean * keep
+    return torch.where(keep.bool(), centered, x)
+
+
 def _rescale_residual(linear, scale):
     """B″-2（math.md §2.2.8.1）：残差分支输出投影初始化缩放到 std=scale 且 bias 置零。
 
@@ -148,10 +167,12 @@ class SSMBlock(nn.Module):
     这是 Mamba/S4 对角状态空间（ZOH 离散化）的简化实现，满足「Z 全程连续、不量化」。
     """
 
-    def __init__(self, dim, mlp_ratio=4.0, delta=0.05, gamma=0.10, residual_scale=1.0):
+    def __init__(self, dim, mlp_ratio=4.0, delta=0.05, gamma=0.10, residual_scale=1.0,
+                 token_center=0.0):
         super().__init__()
         self.delta = delta
         self.gamma = gamma
+        self.token_center = float(token_center)
         self.norm1 = nn.LayerNorm(dim)
         self.in_proj = nn.Linear(dim, dim * 2, bias=False)  # -> (a_raw, b)
         self.norm2 = nn.LayerNorm(dim)
@@ -161,7 +182,8 @@ class SSMBlock(nn.Module):
         _rescale_residual(self.mlp[-1], residual_scale)
 
     def forward(self, x, valid=None):
-        x = x + self._scan(self.norm1(x), valid=valid)
+        h = center_ssm_norm_input(x, valid, self.token_center)
+        x = x + self._scan(self.norm1(h), valid=valid)
         x = x + self.mlp(self.norm2(x))
         return x
 
@@ -186,12 +208,14 @@ _MAMBA_SELF_TEST: dict[str, bool] = {}
 
 
 def _make_ssm_block(dim, mlp_ratio, residual_scale, ssm_selective,
-                    delta_min, delta_max, spec_gamma):
+                    delta_min, delta_max, spec_gamma, token_center=0.0):
     """按 ssm_selective 选择 SSM 块：True→SelectiveSSMBlock（§3.7.4），False→SSMBlock（旧行为）。"""
     if ssm_selective:
         return SelectiveSSMBlock(dim, mlp_ratio, delta_min=delta_min, delta_max=delta_max,
-                                 spec_gamma=spec_gamma, residual_scale=residual_scale)
-    return SSMBlock(dim, mlp_ratio, residual_scale=residual_scale)
+                                 spec_gamma=spec_gamma, residual_scale=residual_scale,
+                                 token_center=token_center)
+    return SSMBlock(dim, mlp_ratio, residual_scale=residual_scale,
+                    token_center=token_center)
 
 
 class SelectiveSSMBlock(nn.Module):
@@ -209,9 +233,10 @@ class SelectiveSSMBlock(nn.Module):
     """
 
     def __init__(self, dim, mlp_ratio=4.0, delta_min=0.001, delta_max=1.0,
-                 spec_gamma=0.05, residual_scale=1.0):
+                 spec_gamma=0.05, residual_scale=1.0, token_center=0.0):
         super().__init__()
         self.dim = dim
+        self.token_center = float(token_center)
         self.delta_min = float(delta_min)
         self.delta_max = float(delta_max)
         self.spec_gamma = float(spec_gamma)
@@ -226,7 +251,8 @@ class SelectiveSSMBlock(nn.Module):
         self._last_abar = None          # detach 后 Ā，供 dev 监控 min/max/mean（不参与反传）
 
     def forward(self, x, valid=None):
-        x = x + self._scan(self.norm1(x), valid=valid)
+        h = center_ssm_norm_input(x, valid, self.token_center)
+        x = x + self._scan(self.norm1(h), valid=valid)
         x = x + self.mlp(self.norm2(x))
         return x
 
@@ -307,11 +333,12 @@ class MambaEncoder(nn.Module):
     """全 SSM 主干：堆叠若干 SSMBlock（ssm_selective 时为 SelectiveSSMBlock）。"""
 
     def __init__(self, dim, depth, mlp_ratio=4.0, grad_checkpoint=False, residual_scale=1.0,
-                 ssm_selective=False, ssm_delta_min=0.001, ssm_delta_max=1.0, ssm_spec_gamma=0.05):
+                 ssm_selective=False, ssm_delta_min=0.001, ssm_delta_max=1.0, ssm_spec_gamma=0.05,
+                 token_center=0.0):
         super().__init__()
         self.blocks = nn.ModuleList([
             _make_ssm_block(dim, mlp_ratio, residual_scale, ssm_selective,
-                            ssm_delta_min, ssm_delta_max, ssm_spec_gamma)
+                            ssm_delta_min, ssm_delta_max, ssm_spec_gamma, token_center)
             for _ in range(depth)
         ])
         self.norm = nn.LayerNorm(dim)
@@ -331,12 +358,12 @@ class HybridEncoder(nn.Module):
 
     def __init__(self, dim, heads, depth, mlp_ratio=4.0, attn_layers=2, grad_checkpoint=False,
                  residual_scale=1.0, ssm_selective=False, ssm_delta_min=0.001,
-                 ssm_delta_max=1.0, ssm_spec_gamma=0.05):
+                 ssm_delta_max=1.0, ssm_spec_gamma=0.05, token_center=0.0):
         super().__init__()
         attn_layers = max(0, min(attn_layers, depth))
         blocks = [TransformerBlock(dim, heads, mlp_ratio, residual_scale) for _ in range(attn_layers)]
         blocks += [_make_ssm_block(dim, mlp_ratio, residual_scale, ssm_selective,
-                                   ssm_delta_min, ssm_delta_max, ssm_spec_gamma)
+                                   ssm_delta_min, ssm_delta_max, ssm_spec_gamma, token_center)
                    for _ in range(attn_layers, depth)]
         self.blocks = nn.ModuleList(blocks)
         self.norm = nn.LayerNorm(dim)
@@ -349,7 +376,8 @@ class HybridEncoder(nn.Module):
 
 
 def build_backbone(backbone, dim, heads, depth, mlp_ratio=4.0, attn_layers=2, grad_checkpoint=False,
-                   ssm_selective=False, ssm_delta_min=0.001, ssm_delta_max=1.0, ssm_spec_gamma=0.05):
+                   ssm_selective=False, ssm_delta_min=0.001, ssm_delta_max=1.0, ssm_spec_gamma=0.05,
+                   ssm_token_center=0.0):
     """按 §2.2.5 的主干选型返回序列编码器（transformer / mamba / hybrid）。
 
     ssm_selective=True 时 mamba/hybrid 的 SSM 层用 SelectiveSSMBlock（§3.7.4 真选择性扫描，
@@ -359,7 +387,8 @@ def build_backbone(backbone, dim, heads, depth, mlp_ratio=4.0, attn_layers=2, gr
     # tiny(L=2)/small/3b(L=32) 同构生效，越深缩放越强，不引入仅 GPU 可用组件（三档规则）。
     residual_scale = 0.02 / math.sqrt(2.0 * max(depth, 1))
     ssm_kw = dict(ssm_selective=ssm_selective, ssm_delta_min=ssm_delta_min,
-                  ssm_delta_max=ssm_delta_max, ssm_spec_gamma=ssm_spec_gamma)
+                  ssm_delta_max=ssm_delta_max, ssm_spec_gamma=ssm_spec_gamma,
+                  token_center=ssm_token_center)
     if backbone == "mamba":
         return MambaEncoder(dim, depth, mlp_ratio, grad_checkpoint, residual_scale, **ssm_kw)
     if backbone == "hybrid":
@@ -493,8 +522,8 @@ class ImageEncoder(nn.Module):
                  image_frontend="patch", siglip2_model="google/siglip2-base-patch16-224",
                  freeze_vision=True, grad_checkpoint=False, shared_encoder=None,
                  ssm_selective=False, ssm_delta_min=0.001,
-                 ssm_delta_max=1.0, ssm_spec_gamma=0.05, shared_vision=None,
-                 frontend_depth=None, core_depth=0, core_attn_layers=1):
+                 ssm_delta_max=1.0, ssm_spec_gamma=0.05, ssm_token_center=0.0,
+                 shared_vision=None, frontend_depth=None, core_depth=0, core_attn_layers=1):
         super().__init__()
         hidden_dim = hidden_dim or dim
         self.frontend_name = image_frontend
@@ -521,6 +550,7 @@ class ImageEncoder(nn.Module):
         ssm_kw = dict(
             ssm_selective=ssm_selective, ssm_delta_min=ssm_delta_min,
             ssm_delta_max=ssm_delta_max, ssm_spec_gamma=ssm_spec_gamma,
+            ssm_token_center=ssm_token_center,
         )
         self.frontend = build_backbone(
             backbone, hidden_dim, heads, frontend_depth or depth, mlp_ratio,
@@ -612,7 +642,7 @@ class TextEncoder(nn.Module):
                  mlp_ratio=4.0, hidden_dim=0, backbone="hybrid", attn_layers=2,
                  embed_factor=0, grad_checkpoint=False, shared_encoder=None,
                  ssm_selective=False, ssm_delta_min=0.001,
-                 ssm_delta_max=1.0, ssm_spec_gamma=0.05,
+                 ssm_delta_max=1.0, ssm_spec_gamma=0.05, ssm_token_center=0.0,
                  frontend_depth=None, core_depth=0, core_attn_layers=1,
                  text_frontend="patch", siglip2_text_model="google/siglip2-base-patch16-224",
                  freeze_text_tower=True, shared_text_tower=None):
@@ -641,6 +671,7 @@ class TextEncoder(nn.Module):
         ssm_kw = dict(
             ssm_selective=ssm_selective, ssm_delta_min=ssm_delta_min,
             ssm_delta_max=ssm_delta_max, ssm_spec_gamma=ssm_spec_gamma,
+            ssm_token_center=ssm_token_center,
         )
         self.frontend = build_backbone(
             backbone, hidden_dim, heads, frontend_depth or depth, mlp_ratio,

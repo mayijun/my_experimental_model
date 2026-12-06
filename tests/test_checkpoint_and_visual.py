@@ -215,6 +215,18 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(restored.token_mid_cos_block, 5)
 
 
+    def test_c12_config_roundtrip_and_old_defaults_off(self):
+        raw = dataclasses.asdict(build_config("tiny", ssm_token_center=0.25))
+        cfg = config_from_checkpoint(raw)
+        self.assertEqual(cfg.ssm_token_center, 0.25)
+        old = dataclasses.asdict(build_config("tiny"))
+        del old["ssm_token_center"]
+        restored = config_from_checkpoint(old)
+        self.assertEqual(restored.ssm_token_center, 0.0)
+        with self.assertRaises(ValueError):
+            build_config("tiny", ssm_token_center=1.5)
+
+
 class VisualGridTests(unittest.TestCase):
     def test_siglip_config_uses_16px_decoder_grid(self):
         # 构造时拦截 from_pretrained，避免任何公网请求；只验证网格契约。

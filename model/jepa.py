@@ -57,6 +57,7 @@ class MultimodalJEPA(nn.Module):
         ssm_kw = dict(
             ssm_selective=cfg.ssm_selective, ssm_delta_min=cfg.ssm_delta_min,
             ssm_delta_max=cfg.ssm_delta_max, ssm_spec_gamma=cfg.ssm_spec_gamma,
+            ssm_token_center=getattr(cfg, "ssm_token_center", 0.0),
         )
         # —— 共享主干（§2.8 共享 E）：图文复用同一条 trunk，薄接口每模态一份 ——
         if cfg.share_trunk:

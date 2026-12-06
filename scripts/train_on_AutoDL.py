@@ -778,6 +778,7 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--token-c10-eps", getattr(args, "token_c10_eps", None)),
         ("--token-mid-cos-weight", getattr(args, "token_mid_cos_weight", None)),
         ("--token-mid-cos-block", getattr(args, "token_mid_cos_block", None)),
+        ("--ssm-token-center", getattr(args, "ssm_token_center", None)),
         ("--text-embedding-init", getattr(args, "text_embedding_init", None)),
         ("--text-embedding-init-path", getattr(args, "text_embedding_init_path", None)),
         ("--text-embedding-projection", getattr(args, "text_embedding_projection", None)),
@@ -1001,6 +1002,7 @@ def parse_args():
     p.add_argument("--token-c10-eps", type=float, default=None)
     p.add_argument("--token-mid-cos-weight", type=float, default=None)
     p.add_argument("--token-mid-cos-block", type=int, default=None)
+    p.add_argument("--ssm-token-center", type=float, default=None)
     p.add_argument("--text-embedding-init", choices=["random", "llada_pca"], default=None)
     p.add_argument("--text-embedding-init-path", type=str, default=None)
     p.add_argument("--text-embedding-projection", choices=["random_orthogonal", "prefix"], default=None)

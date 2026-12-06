@@ -130,7 +130,9 @@ def main(argv=None):
                 total_steps=a.total_steps, diagnostics=False,
                 return_contrib=True, return_weighted=True)
         keys = [k for k, v in weighted.items() if k in {
-            "jepa", "recon", "cross", "cross_pred", "token_center_anchor",
+            "jepa", "recon", "cross", "cross_pred", "token_spectral",
+            "escape_loss", "align_higher", "token_trace_norm", "token_mpr",
+            "token_within", "token_center_anchor",
             "token_center_pr", "token_c9", "token_c10", "gram_anchor", "psi_readout",
             "psi_var", "psi_h_var", "psi_h_cov", "score_dsm", "score_anchor"}]
         grads = {}

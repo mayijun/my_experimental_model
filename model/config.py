@@ -11,6 +11,7 @@
 修改任意字段即可在「冒烟验证」与「大规模训练」间伸缩；PRESETS 只是常用起点。
 """
 
+import math
 from dataclasses import dataclass
 
 
@@ -264,6 +265,9 @@ class MJEPAConfig:
     ssm_delta_max: float = 1.0       # Δ clip 上界：与 A∈[A_lo,A_hi] 一起把 Ā 夹进谱夹层（命题1）
     ssm_spec_gamma: float = 0.05     # L_spec 上界余量 γ：软惩罚 Ā>1-γ（§3.7.4，默认 0 权重=关闭）
     ssm_spec_weight: float = 0.0     # L_spec 权重（>0 时兜底上界远离 1；默认 0 逐字等价旧行为）
+    # C12：SSM norm1 前逐序列有效 token 共模插值 x-λ·mean(x)；0=旧路径，1=完整去共模。
+    # 只改变扫描分支输入，不改残差主路；不是跨样本统计或新的反塌缩损失（DEV §2.2.16-c12）。
+    ssm_token_center: float = 0.0
 
     # —— EBReg 反塌缩 score 场（§2.2.9 速度-分数对偶）：复用 Flow 速度场主干 + score 头 ——
     # Lean `velocity_score_duality` 证明 OT 直线路径下速度 u 与 score s 仿射等价，可共享主干只换一个头。
@@ -356,7 +360,10 @@ PRESETS = {
 
 
 def validate_cross_modal_config(cfg):
-    """阻止已知会造成标签泄漏或前端 id 协议错位的配置组合。"""
+    """阻止已知会造成标签泄漏、前端 id 协议错位或无效结构参数的组合。"""
+    center = float(getattr(cfg, "ssm_token_center", 0.0))
+    if not math.isfinite(center) or not 0.0 <= center <= 1.0:
+        raise ValueError("ssm_token_center 必须是 [0,1] 内的有限数")
     if (getattr(cfg, "cross_text_dense_ce", False)
             and not getattr(cfg, "cross_text_all_mask_query", False)):
         raise ValueError("cross_text_dense_ce=True 要求 cross_text_all_mask_query=True")

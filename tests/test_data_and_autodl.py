@@ -161,6 +161,7 @@ class AutoDLArgumentTests(unittest.TestCase):
             "token_c10_weight": None, "token_c10_alpha": None,
             "token_c10_r_cap": None, "token_c10_eps": None,
             "token_mid_cos_weight": None, "token_mid_cos_block": None,
+            "ssm_token_center": None,
             "cross_mask_weight": None,
             "pac_new_lr_scale": None,
             "spectral_smallbatch_mode": None,

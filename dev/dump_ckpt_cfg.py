@@ -21,6 +21,7 @@ KEYS = [
     "token_c9_weight", "token_c9_r_cap", "token_c9_eta",
     "token_c9_r99_fraction", "token_c9_min_anchor_energy",
     "token_c10_weight", "token_c10_alpha", "token_c10_r_cap",
+    "token_mid_cos_weight", "token_mid_cos_block", "ssm_token_center",
     "higher_order_weight",
     "psi_h_var_weight", "psi_h_cov_weight", "psi_h_ac_buffer",
     "grad_accum", "batch_size", "optim", "seed",

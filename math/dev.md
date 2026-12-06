@@ -3292,6 +3292,8 @@ C5.4–C5.6 的有限非负谱代数现已由 C5.8 覆盖；其余空有效集�
 
 **C5.10 A1 短程实验裁决（2026-12-06）。** 已按上述定义接入默认关闭的 `token_mpr_weight`、`token_mpr_r_cap=32` 与 `token_mpr_eps`，使用 `calib⊕window` 联合矩；CPU 新增零集/尺度不变/旁路、贡献对账和 B=1/g=4 测试。0.3B/B=1/g=4/30 步、w=0.3、关闭 full gauss、recon 保持 1.0 的单 seed 实验未通过：32 个 held-out 样本的图像 online 聚合谱为 `n=32768, std_med=0.00902, dead<0.02=99.22%, PR=3.93, rank99=156`，文本 PR≈1.26；checkpoint window 图像 std=0.0091、dead=98.44%、PR≈3.4。后期 step30 JEPA/cross_pred≈1.30/1.35。context 候选平均排名 13.375、other−own≈+0.000279，source other−own≈+0.000502，但 all-mask 为负、top-1=1/32、pooled top-1=1/32，不能据此宣称配对改善。因此 **A1 否决，不进入 A2 教师联合，不转默认，不继续调同一权重**。这只否定当前 30 步配方，不证明所有 r_cap/权重/能量门控或更长训练无效；但“PR 上升而绝对能量近零”已足以否定把该相对秩改善称为反塌缩成功。详见 [实验报告](../experiments/2026-12-06_min-pr-hinge/README.md)。
 
+**C5.10b 教师体检否决稠密伪标签（2026-12-06）。** 在 32 个 held-out 样本上，对 SigLIP-2 文本内容 token 的 last hidden 施加 pooled text head，再与 196 个视觉 patch hidden 归一化并 softmax：平均 top1 概率≈0.00546（均匀 1/196≈0.00510）、margin≈3.6e−5、熵≈5.278（均匀 ln196≈5.278）。256 次 token 对应遮挡中，top1/top4 区域对全局 pooled 图文分数的平均变化为 +0.00091/+0.00354，随机4/bottom4 为 +0.00349/+0.00443；没有 top 区域更重要的特异下降。故 **C5.10/C5.11 的教师区域蒸馏与 reader 偏置不进入实现**。这只否决“last hidden + pooled text head”的低成本 dense-similarity 伪标签及当前全局遮挡体检，不排除其他层、attention、prompt 或教师；pooled 检索成功不能作为稠密定位前提。详见 [教师体检报告](../experiments/2026-12-06_teacher-grounding-health/README.md)。
+
 **C5.11 预注册验收与否决条件。** 为避免再次只挑有利指标，能量、秩和对应必须同时报告：
 
 - **能量**：固定 32 个 held-out 样本的聚合有效 token \(\sigma\) 中位数、`dead<0.02` 比例、online/target 分开；不能只看训练窗最后一块。相对 A0，A1/A2 的 std 中位数下降超过 10% 或 dead 比例上升，不称为能量改善；
@@ -3676,6 +3678,51 @@ L_{M,m}=\frac{\sum_i v_{m,i}\ell_{m,i}}{\sum_i v_{m,i}},
 **C11.4 30 步结果（2026-12-06）。** 实验已完成：step30 中间余弦 image/txt≈0.098/0.180、实际贡献≈0.0128，JEPA txt≈0.0064、grad norm≈1.48，未见 C9 式大尖峰或 step21/22 文本反转。但 held-out 32 样本图像 PR=1.072/rank99=3、std=0.125/dead=1.17%，文本 PR=1.088/rank99=2、std=0.115/dead=1.95%，pooled 检索仍 1/32。故 **C11 不转默认、不延长同一权重**：稳定降低中间层锚距离不等于最终 Z 弱方向或样本配对恢复。详见 [C11 报告](../experiments/2026-12-06_c11-mid-cos/README.md)。
 
 **C11.5 解码目标必要性消融（2026-12-06）。** C8-E1 同背景的 recon=0 与 recon=0/cross=0 两个 30 步机制实验中，图像 block5 PR 仍约 1.027/1.014、top1≈0.987/0.993，文本 block6 PR 仍约 1.023/1.032、top1≈0.989/0.984；held-out 最终 Z 的 PR/rank99 与检索也均未改善。因此不能把前端集中简单归因于 recon/cross CE，也不支持继续扫描其权重。该结论只限单 seed/30 步；JEPA、psi、优化器、数据共模与前端动力学尚未分离。详见 [recon0 报告](../experiments/2026-12-06_recon0-frontend-mechanism/README.md) 与 [双关闭报告](../experiments/2026-12-06_nocrossrec-frontend-mechanism/README.md)。
+
+<a id="sec-2.2.16-c12"></a>
+**C12. SSM 归一化前的逐序列共模插值（DEV；候选结构修正，尚未转默认）。** JEPA-only 机制消融把问题进一步定位到 SSM 扫描：在 Gram0 的 30 步 ckpt 上，文本前端 block6/7 的扫描增量 PR≈1.019/1.018、top1≈0.991、rank99≈1；共享 core 的首个 SSM block2 也使文本 rank99 从 7 降到 2。图像则在 attention/MLP/残差累积中逐步集中，不能套用同一因果叙述。直接缩放扫描输出、输出端 RMS/LayerNorm 或整段绕过 block6/7 均未恢复最终 Z；绕过 core 后段虽提高 rank99，绝对能量仍可很低。因此 C12 只检验一个更窄的假设：**进入 SSM `norm1` 的 token 共模偏移是否使递归输入和后续 LayerNorm 过度由公共方向支配。**
+
+**C12.1 定义与作用点。** 对每条序列 \(b\)，令有效位置集合为 \(I_b\)、\(N_b=|I_b|\)。当 \(N_b>0\) 时定义有效 token 的共同偏移
+\[
+c_b=\frac1{N_b}\sum_{i\in I_b}x_{b,i},\qquad
+T_\lambda(x_{b,i})=x_{b,i}-\lambda c_b,\quad 0\le\lambda\le1. \tag{C12.1}
+\]
+\(N_b=0\) 时取 \(c_b=0\)，实现必须避免除零并保留 pad/无效行原值。该变换只作用于 SSM 块的 `norm1` 输入；原残差 \(x\) 不变，即
+\[
+h_b=\operatorname{LN}_1(T_\lambda(x_b)),\qquad
+x'_b=x_b+S_\theta(h_b)+M_\theta(\operatorname{LN}_2(x_b)). \tag{C12.2}
+\]
+attention 块不变。λ=0 必须逐字回到旧路径；λ=1 为完整逐序列均值消除，\(0<λ<1\) 为插值。均值默认是当前输入的可微函数，不 stop-gradient；这不是跨 batch 统计、M̄、pooled 读出或新的样本级损失。
+
+**C12.2 已证有限代数与不可推出的结论。** 对任意有效 \(i,j\)，
+\[
+T_\lambda(x_i)-T_\lambda(x_j)=x_i-x_j, \tag{C12.3}
+\]
+且
+\[
+\frac1N\sum_iT_\lambda(x_i)=(1-\lambda)c,\qquad
+\frac1N\sum_iT_1(x_i)=0,\qquad T_1(T_1(x_i))=T_1(x_i). \tag{C12.4}
+\]
+若所有 \(x_i=u\)，则 \(c=u\)、\(T_1(x_i)=0\)。因此 C12 只移除相对当前序列均值的公共分量，**不能从完全相同的 token 中创造差异，也不保证增加秩、恢复语义或改善跨模态配对**。它不使用跨样本负样本，B=1 且序列有多个有效 token 时仍有定义；单 token/空序列没有可恢复的位置间差异。
+
+式 (C12.3) 只成立于进入逐维 LayerNorm 之前。LayerNorm 还会减去每个 token 自己的特征维均值并除以特征维标准差，随后还有输入投影、门控、递归扫描和 MLP；故**不能把差分不变性写成“经过整个 SSM/编码器后不变”**，也不能由 (C12.3) 推出最终谱、JEPA、梯度、训练稳定或检索改善。对 λ 的反向经 \(c_b\) 分配到所有有效 token，精确 Jacobian 是 \(I-\lambda P_{I_b}\)（沿 token 维），不是逐 token 独立缩放。
+
+**C12.3 只读反事实（不是训练证据）。** 在在线编码器的 SSM `norm1` 前临时应用变换、不修改 target/anchor，32 个 seed123 held-out 样本的聚合 token 谱为：
+
+| checkpoint / 设置 | image std / PR / rank99 | text std / PR / rank99 |
+|---|---:|---:|
+| Gram0 λ=0 | 0.0081 / 1.568 / 125 | 0.0360 / 1.163 / 3 |
+| Gram0 λ=1，全部 SSM | 0.6118 / 1.263 / 31 | 0.3835 / 2.393 / 87 |
+| C8-E1 λ=0 | 0.1776 / 1.077 / 3 | 0.1055 / 1.083 / 2 |
+| C8-E1 λ=1，全部 SSM | 0.6794 / 1.278 / 7 | 0.5092 / 1.610 / 19 |
+
+仅 core 或仅前端也有部分作用，说明不是单一 block 的孤立开关。E1 的 λ 扫描中，λ=0.1/0.25/0.5/0.75/1.0 的文本 rank99 分别为 2/2/2/3/19，图像为 3/3/3/5/7；谱改善在大 λ 才明显，且所有这些反事实的 pooled 检索仍为 1/32。固定 E1 batch、只保留 JEPA 的带梯度预检中，λ=0 的 JEPA≈0.0137（img 0.0061/txt 0.0076），λ=1 时 JEPA≈0.1836（img 0.1631/txt 0.0200），image/text/shared/ predictor 梯度范数从约 0.026/0.028/0.023/0.102 增至约 1.65/1.20/1.20/1.06。故 full λ=1 有明显任务扰动，不能直接声称是安全默认；需先做小 λ/短训或有界化的单变量实验。
+
+**C12.4 实现与实验门禁。** λ 默认 0，已同时覆盖手写 SSM 与选择性 SSM；online/target/anchor/共享核心使用同一结构参数。CPU 已验证 masked 均值、pad/空序列、幂等、常数、有限梯度、两种后端及 B=1/g=1 更新；旧 ckpt 缺省字段为 0，非法 λ>1 拒绝。无新增参数、优化器状态、M̄ 统计或 \(d\times d\) eigh；额外开销仅为 \(O(BLd)\) 归约与逐元素运算。全量 Python 175 tests、Lean 18432 jobs 与数学检查均通过。
+
+首轮训练固定其余配方、只改变 λ，并预先登记：若 JEPA/任务损失或梯度出现与 C9 同量级瞬态，立即停止；在 32 held-out 上同时报告 std/dead、PR/rank99、逐序列与聚合谱、JEPA/cross_pred、检索和 step time。只有能量与秩同时改善且任务/配对不恶化，才允许讨论下一 λ；检索仍随机时只能称“几何改善”，不能称跨模态对齐成功。
+
+**C12.5 λ0.25 的 30 步裁决（2026-12-06）。** 按上述门禁仅运行 λ=0.25，未扫描更多训练 λ。step30 loss≈7.041、JEPA img/txt≈0.012/0.015、grad≈1.50；但 C7 online center energy img/txt≈0.0023/0.0317。held-out 图像 std=0.040、dead=10.55%、PR=1.908、rank99=7、top1=0.672；文本 std=0.143、dead=0.39%、PR=1.269、rank99=2；检索仍 1/32。图像 PR 上升伴随能量下降与 dead 增加，文本 rank99 未改善，故 **C12 不转默认、不增大 λ、不延长同一配方**。pooled 去 top2 PC 的 own−other≈0.020、平均排名≈12.4 仅是使用全部候选的 transductive 信号；128 对 train→32 eval 的 pooled ridge 未获得稳定对应，own−other 近零。整段残差 RMS/LayerNorm 反事实也未恢复文本 rank99。详见 [C12 报告](../experiments/2026-12-06_c12-token-center/README.md)。
 
 **3. 条件 Flow 的目标与条件映射。** 沿用直线概率路径：
 
