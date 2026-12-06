@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-11-23T03:17:17Z",
-  "updated_at": "2026-12-06T09:55:16Z",
+  "updated_at": "2026-12-06T10:56:40Z",
   "files": {
     ".env.autodl.example": {
       "role": "index",
@@ -35,9 +35,9 @@
     },
     "Architecture.md": {
       "role": "index",
-      "sha256": "833165eaf9e7e2e21a01f6464e7c64d7a1390e8775e36c4daaabeae698d0f83b",
-      "size": 40289,
-      "normalized_sha256": "833165eaf9e7e2e21a01f6464e7c64d7a1390e8775e36c4daaabeae698d0f83b"
+      "sha256": "019136dc36b1056f5dc317f65354590e1beea84328e7aeebcf5a2f04b155049b",
+      "size": 40546,
+      "normalized_sha256": "019136dc36b1056f5dc317f65354590e1beea84328e7aeebcf5a2f04b155049b"
     },
     "README.md": {
       "role": "index",
@@ -53,9 +53,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "74f831bc322dc045065645d1ba9a8a92aad9578599a497be87bb393ba81a9399",
-      "size": 89621,
-      "normalized_sha256": "74f831bc322dc045065645d1ba9a8a92aad9578599a497be87bb393ba81a9399"
+      "sha256": "5279017df30a8e867acca934078a6d1ef8afc4263b6f88517ae8192a951599dd",
+      "size": 90113,
+      "normalized_sha256": "5279017df30a8e867acca934078a6d1ef8afc4263b6f88517ae8192a951599dd"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -497,9 +497,9 @@
     },
     "lean-math/LeanMath.lean": {
       "role": "index",
-      "sha256": "f8ffcca610c79868e759d9e7d02c0b4dd465253aec0978ffdbc631f29f0e762d",
-      "size": 5230,
-      "normalized_sha256": "f8ffcca610c79868e759d9e7d02c0b4dd465253aec0978ffdbc631f29f0e762d"
+      "sha256": "4c9b6650f47bf59f3d5081ab291821ee5d436b7f61eae7201b6f91349335f13e",
+      "size": 5279,
+      "normalized_sha256": "4c9b6650f47bf59f3d5081ab291821ee5d436b7f61eae7201b6f91349335f13e"
     },
     "lean-math/LeanMath/Affine.lean": {
       "role": "index",
@@ -861,6 +861,12 @@
       "size": 7139,
       "normalized_sha256": "7ddc80d932d9b0a44f00001b8f1a08ffe82f0693b6a71a91a11c00d20e38abd3"
     },
+    "lean-math/LeanMath/Encoder/IntermediateCosineAnchor.lean": {
+      "role": "index",
+      "sha256": "3d71ec56631c890796e05ae693c7d398e29a230ee31d3edce23b76b64cd5f53d",
+      "size": 4350,
+      "normalized_sha256": "3d71ec56631c890796e05ae693c7d398e29a230ee31d3edce23b76b64cd5f53d"
+    },
     "lean-math/LeanMath/Encoder/LoopedEncoder.lean": {
       "role": "index",
       "sha256": "707415b8a96565a3e4c4085e0376e67056d66a8cefad4ece81228b079d9cf3e3",
@@ -1109,9 +1115,9 @@
     },
     "lean-math/README.md": {
       "role": "index",
-      "sha256": "13624df2823d6360e7d16bc24a2b678b8ea78f50b14db4c4cac7fb68cff1f6c7",
-      "size": 144601,
-      "normalized_sha256": "13624df2823d6360e7d16bc24a2b678b8ea78f50b14db4c4cac7fb68cff1f6c7"
+      "sha256": "f34259ecd83ffbebf23addd65ad76a5160b6325683b5ca27994de91bdc44ebf8",
+      "size": 144975,
+      "normalized_sha256": "f34259ecd83ffbebf23addd65ad76a5160b6325683b5ca27994de91bdc44ebf8"
     },
     "lean-math/lake-manifest.json": {
       "role": "index",
@@ -1133,9 +1139,9 @@
     },
     "math.md": {
       "role": "index",
-      "sha256": "60eec4b7c32e197cecf0447f080e286edfc03beac749c43edce4fbc3f32c6f67",
-      "size": 6900,
-      "normalized_sha256": "60eec4b7c32e197cecf0447f080e286edfc03beac749c43edce4fbc3f32c6f67"
+      "sha256": "4f8d41658312359ce76e5d9a8aeb28ce0424a8f5678e70c077147385efd739f4",
+      "size": 6952,
+      "normalized_sha256": "4f8d41658312359ce76e5d9a8aeb28ce0424a8f5678e70c077147385efd739f4"
     },
     "math/active.md": {
       "role": "index",
@@ -1151,21 +1157,21 @@
     },
     "math/current-contract.md": {
       "role": "index",
-      "sha256": "5abb0ad260a3314c2e08f018074b60e57d9f94c8711921e7dde181b9b4604df7",
-      "size": 59842,
-      "normalized_sha256": "5abb0ad260a3314c2e08f018074b60e57d9f94c8711921e7dde181b9b4604df7"
+      "sha256": "a3bdfcfa6aee5c2e9b2c3220552c47eb6b34d7ed6095b502bf3b25356840e566",
+      "size": 60197,
+      "normalized_sha256": "a3bdfcfa6aee5c2e9b2c3220552c47eb6b34d7ed6095b502bf3b25356840e566"
     },
     "math/dev.md": {
       "role": "index",
-      "sha256": "2e737465ddfbf2224f93d7d9187ca202238af29df05bda3dfbe579c8a0c2e812",
-      "size": 595727,
-      "normalized_sha256": "2e737465ddfbf2224f93d7d9187ca202238af29df05bda3dfbe579c8a0c2e812"
+      "sha256": "85c5eb7c8ec4519484dc28dc1129d262974cebb37da0c179c20ef40820f1da4f",
+      "size": 599835,
+      "normalized_sha256": "85c5eb7c8ec4519484dc28dc1129d262974cebb37da0c179c20ef40820f1da4f"
     },
     "math/section-index.md": {
       "role": "index",
-      "sha256": "66ac6b2db33202a24dff4dffc9eeea80152636c09a1cae327b6ab396ef1cb467",
-      "size": 46124,
-      "normalized_sha256": "66ac6b2db33202a24dff4dffc9eeea80152636c09a1cae327b6ab396ef1cb467"
+      "sha256": "2f64d0f9b2f01025e0fb7f909e8c72b70d78a565e891e8848e890387462b9f2d",
+      "size": 46549,
+      "normalized_sha256": "2f64d0f9b2f01025e0fb7f909e8c72b70d78a565e891e8848e890387462b9f2d"
     },
     "model/__init__.py": {
       "role": "index",
@@ -1181,9 +1187,9 @@
     },
     "model/config.py": {
       "role": "index",
-      "sha256": "31a3959181c631e8563e041869368ecce5c3ec667c87f35d387d1894431a60fe",
-      "size": 37186,
-      "normalized_sha256": "31a3959181c631e8563e041869368ecce5c3ec667c87f35d387d1894431a60fe"
+      "sha256": "c403dbca1e59acb3e18ea71f2b66a5c843612a201ec269d53fc576cba0f0a562",
+      "size": 37353,
+      "normalized_sha256": "c403dbca1e59acb3e18ea71f2b66a5c843612a201ec269d53fc576cba0f0a562"
     },
     "model/cumulative_memory.py": {
       "role": "index",
@@ -1277,9 +1283,9 @@
     },
     "scripts/train_on_AutoDL.py": {
       "role": "index",
-      "sha256": "3a1e047acac69b4e993329bb448af612a5aa71a2a1b501635d1408b248112c12",
-      "size": 55852,
-      "normalized_sha256": "3a1e047acac69b4e993329bb448af612a5aa71a2a1b501635d1408b248112c12"
+      "sha256": "54b07b6c42522e663b0b73f850bdfca3f606adc3f001587ceadeeb13ed8a5ae5",
+      "size": 56151,
+      "normalized_sha256": "54b07b6c42522e663b0b73f850bdfca3f606adc3f001587ceadeeb13ed8a5ae5"
     },
     "streaming-feedback-archive.md": {
       "role": "index",
@@ -1294,15 +1300,15 @@
     },
     "tests/test_checkpoint_and_visual.py": {
       "role": "observe",
-      "sha256": "985725d490e7f59dede4a28fc449c13f2e234b8b9e6ce1bdf69b977b0ea3a4b7",
-      "size": 15546,
-      "normalized_sha256": "985725d490e7f59dede4a28fc449c13f2e234b8b9e6ce1bdf69b977b0ea3a4b7"
+      "sha256": "92a6ca2af26bbd96fb3681b39c51ea4ec990a5257321e41bfa329cfca480a20b",
+      "size": 16207,
+      "normalized_sha256": "92a6ca2af26bbd96fb3681b39c51ea4ec990a5257321e41bfa329cfca480a20b"
     },
     "tests/test_data_and_autodl.py": {
       "role": "observe",
-      "sha256": "f4a34f2bf51177224f7f0dcfe20aa3451a28ab0ab63cca67cc74376f75c7c214",
-      "size": 12045,
-      "normalized_sha256": "f4a34f2bf51177224f7f0dcfe20aa3451a28ab0ab63cca67cc74376f75c7c214"
+      "sha256": "9631bcad5116019f0a0b6254ccd57e526f0e4f4e7637e2468c49e0ac09061a80",
+      "size": 12189,
+      "normalized_sha256": "9631bcad5116019f0a0b6254ccd57e526f0e4f4e7637e2468c49e0ac09061a80"
     },
     "tests/test_ddp_memory.py": {
       "role": "observe",
@@ -1324,9 +1330,9 @@
     },
     "tests/test_memory_and_losses.py": {
       "role": "observe",
-      "sha256": "5f6ac4773c079e46ded0fe587ae39b52adccf0a3cbacebdc8edb72e231a0a690",
-      "size": 118632,
-      "normalized_sha256": "5f6ac4773c079e46ded0fe587ae39b52adccf0a3cbacebdc8edb72e231a0a690"
+      "sha256": "d515f6fa938ca2c528c5b522081baa6cac3bb6b8f74837af8ce192c4948d3ff5",
+      "size": 120702,
+      "normalized_sha256": "d515f6fa938ca2c528c5b522081baa6cac3bb6b8f74837af8ce192c4948d3ff5"
     },
     "tests/test_score_anchor.py": {
       "role": "observe",
@@ -1354,15 +1360,15 @@
     },
     "training/losses.py": {
       "role": "index",
-      "sha256": "5095bea318b72061b9b603ac9976a965bfc9aa82a0d751d3d7d6b407503c1509",
-      "size": 139159,
-      "normalized_sha256": "5095bea318b72061b9b603ac9976a965bfc9aa82a0d751d3d7d6b407503c1509"
+      "sha256": "35b50397af2c9843dd0b00fb40c9863289aef5a0d6a3a5bce18b080f4121436a",
+      "size": 141840,
+      "normalized_sha256": "35b50397af2c9843dd0b00fb40c9863289aef5a0d6a3a5bce18b080f4121436a"
     },
     "training/train.py": {
       "role": "index",
-      "sha256": "a4426788b8ce4294497a8331e5958e824bdad65948252b89b22dbc983c88874a",
-      "size": 106799,
-      "normalized_sha256": "a4426788b8ce4294497a8331e5958e824bdad65948252b89b22dbc983c88874a"
+      "sha256": "2706e694675db91b6560186861fc72babbad986f4d778ba0aaeca18bd992134d",
+      "size": 107161,
+      "normalized_sha256": "2706e694675db91b6560186861fc72babbad986f4d778ba0aaeca18bd992134d"
     },
     "training/train_config.py": {
       "role": "index",

@@ -160,6 +160,8 @@ class AutoDLArgumentTests(unittest.TestCase):
             "token_c9_energy_high": None, "token_c9_eps": None,
             "token_c10_weight": None, "token_c10_alpha": None,
             "token_c10_r_cap": None, "token_c10_eps": None,
+            "token_mid_cos_weight": None, "token_mid_cos_block": None,
+            "cross_mask_weight": None,
             "pac_new_lr_scale": None,
             "spectral_smallbatch_mode": None,
             "higher_order_target_mode": None, "higher_order_joint_gate": None,
@@ -213,7 +215,8 @@ class TrainingCLIArgumentTests(unittest.TestCase):
         help_text = output.getvalue()
         for flag in ("--token-center-anchor-weight", "--token-center-pr-weight",
                       "--token-c9-weight", "--token-c9-r-cap", "--token-c9-eta",
-                      "--token-c10-weight", "--token-c10-alpha"):
+                      "--token-c10-weight", "--token-c10-alpha",
+                      "--token-mid-cos-weight", "--token-mid-cos-block"):
             self.assertIn(flag, help_text)
 
 

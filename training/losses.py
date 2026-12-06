@@ -849,6 +849,34 @@ def weak_direction_floor_loss(z, valid=None, *, alpha=0.02, r_cap=16,
     return loss, info
 
 
+def encode_with_frontend_block(encoder, x, block_index, **kwargs):
+    """Run the unchanged encoder and also return one frontend block output.
+
+    The hook is removed in ``finally`` and does not alter the encoder's return
+    contract. Used only by the optional C11 intermediate anchor; no second
+    forward or hidden-state bypass is introduced for decoder/reader content.
+    """
+    blocks = getattr(getattr(encoder, "frontend", None), "blocks", None)
+    if blocks is None:
+        raise ValueError("C11 requires encoder.frontend.blocks")
+    k = int(block_index)
+    if k < 0 or k >= len(blocks):
+        raise ValueError(f"C11 block {k} outside [0,{len(blocks) - 1}]")
+    store = {}
+
+    def capture(_module, _inputs, output):
+        store["h"] = output
+
+    handle = blocks[k].register_forward_hook(capture)
+    try:
+        z, valid = encoder(x, **kwargs)
+    finally:
+        handle.remove()
+    if "h" not in store:
+        raise RuntimeError(f"C11 block {k} did not execute")
+    return z, valid, store["h"]
+
+
 def cross_mask_ratio(step, total_steps, start, end):
     """交叉掩码递进（§3.4）：ρ_mask(t)=min(end, start+(end-start)·t/T)。"""
     if step is None or total_steps is None:
@@ -1404,6 +1432,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     # 训练只需在日志/健康检查步计算昂贵的纯观测项；损失、M̄ 状态和课程门控
     # 不受该开关影响。外部评估与健康检查默认 diagnostics=True。
     full_diagnostics = bool(diagnostics)
+    _mid_cos_w = float(getattr(cfg, "token_mid_cos_weight", 0.0) or 0.0)
+    _mid_cos_block = int(getattr(cfg, "token_mid_cos_block", 5))
 
     # —— Adapt-M5 自适应模态门控（math.md §2.2.14.11）：从上一步 M̄ 的双时间常数诊断算 λ_m ——
     # 读跨 step 持久的 ema（detach），与当前 batch 的 observe 解耦，避免自指循环；
@@ -1418,8 +1448,15 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     anchor_is_img = cfg.anchor_modality == "image"
 
     # —— 编码（在线，干净 + 掩码）：编码器统一返回 (逐位置 Z, valid) ——
-    img_tokens, valid_i = model.image_online(img)
-    txt_tokens, valid_t = model.text_online(txt, pad_id=pad_id)
+    mid_online_i = mid_online_t = None
+    if _mid_cos_w > 0.0:
+        img_tokens, valid_i, mid_online_i = encode_with_frontend_block(
+            model.image_online, img, _mid_cos_block)
+        txt_tokens, valid_t, mid_online_t = encode_with_frontend_block(
+            model.text_online, txt, _mid_cos_block, pad_id=pad_id)
+    else:
+        img_tokens, valid_i = model.image_online(img)
+        txt_tokens, valid_t = model.text_online(txt, pad_id=pad_id)
     valid_i = valid_i.to(device=device, dtype=torch.bool)
     valid_t = valid_t.to(device=device, dtype=torch.bool)
 
@@ -1445,17 +1482,26 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         ).detach()
         # 冻结锚点服务 Gram 和可选逐 token 回归；两者都关闭时不做额外前向。
         img_anchor = txt_anchor = None
+        mid_anchor_i = mid_anchor_t = None
         _token_anchor_w = float(getattr(cfg, "token_anchor_weight", 0.0) or 0.0)
         _center_anchor_w = float(getattr(cfg, "token_center_anchor_weight", 0.0) or 0.0)
         _c9_w = float(getattr(cfg, "token_c9_weight", 0.0) or 0.0)
         _need_anchor_forward = (
             float(getattr(cfg, "gram_anchor_weight", 0.0) or 0.0) > 0.0
-            or _token_anchor_w > 0.0 or _center_anchor_w > 0.0 or _c9_w > 0.0)
-        if (_token_anchor_w > 0.0 or _center_anchor_w > 0.0 or _c9_w > 0.0) and getattr(model, "anchor_image", None) is None:
-            raise ValueError("token_anchor/token_center_anchor/token_c9_weight>0 要求 anchor_frozen=True 且存在冻结 anchor")
+            or _token_anchor_w > 0.0 or _center_anchor_w > 0.0 or _c9_w > 0.0
+            or _mid_cos_w > 0.0)
+        if (_token_anchor_w > 0.0 or _center_anchor_w > 0.0 or _c9_w > 0.0
+                or _mid_cos_w > 0.0) and getattr(model, "anchor_image", None) is None:
+            raise ValueError("token_anchor/token_center_anchor/token_c9/token_mid_cos_weight>0 要求 anchor_frozen=True")
         if _need_anchor_forward and getattr(model, "anchor_image", None) is not None:
-            img_anchor, _ = model.anchor_image(img)
-            txt_anchor, _ = model.anchor_text(txt, pad_id=pad_id)
+            if _mid_cos_w > 0.0:
+                img_anchor, _, mid_anchor_i = encode_with_frontend_block(
+                    model.anchor_image, img, _mid_cos_block)
+                txt_anchor, _, mid_anchor_t = encode_with_frontend_block(
+                    model.anchor_text, txt, _mid_cos_block, pad_id=pad_id)
+            else:
+                img_anchor, _ = model.anchor_image(img)
+                txt_anchor, _ = model.anchor_text(txt, pad_id=pad_id)
 
     def mscale(img_term, txt_term):
         """按 PAC p_anchor 缩放锚/新模态损失（损失权重门控近似单模态投喂，§3.4.2 的调度边界）。"""
@@ -1880,6 +1926,13 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         c9_t, c9_info["txt"] = anchor_spectral_interpolation_loss(
             txt_tokens, txt_anchor, valid_t, **c9_kwargs)
 
+    mid_cos_i = mid_cos_t = torch.zeros((), device=device)
+    if _mid_cos_w > 0.0:
+        if mid_online_i is None or mid_anchor_i is None:
+            raise ValueError("token_mid_cos_weight>0 需要同次在线/锚 block 输出")
+        mid_cos_i = cosine_loss(mid_online_i, mid_anchor_i.detach(), valid=valid_i)
+        mid_cos_t = cosine_loss(mid_online_t, mid_anchor_t.detach(), valid=valid_t)
+
     c10_i = c10_t = torch.zeros((), device=device)
     c10_info = {"img": {}, "txt": {}}
     _c10_w = float(getattr(cfg, "token_c10_weight", 0.0) or 0.0)
@@ -2062,6 +2115,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_center_pr": _center_pr_w * mscale(center_pr_i, center_pr_t),
         "token_c9": _c9_w * mscale(c9_i, c9_t),
         "token_c10": _c10_w * mscale(c10_i, c10_t),
+        "token_mid_cos": _mid_cos_w * mscale(mid_cos_i, mid_cos_t),
         "cross_pred": cfg.cross_mask_weight * mscale(cross_pred_i, cross_pred_t),
         "cross_center": _center_w * mscale(cross_center_i, cross_center_t),
         "psi_readout": cfg.psi_readout_weight * mscale(psi_readout_i, psi_readout_t),
@@ -2100,6 +2154,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["token_center_pr"]      # 同上；DDP 只归并参数梯度
         + base["token_c9"]             # 逐序列 rank-local token 加权，不自动做 DDP 全局计数
         + base["token_c10"]            # 同为当前 microbatch 逐序列弱方向目标
+        + base["token_mid_cos"]        # 中间前端块方向锚，rank-local
         + base["cross_pred"]
         + base["cross_center"]
         + base["cross_cf"]
@@ -2152,6 +2207,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_c10": c10_i + c10_t,
         "token_c10_img": c10_i.detach(),
         "token_c10_txt": c10_t.detach(),
+        "token_mid_cos": mid_cos_i + mid_cos_t,
+        "token_mid_cos_img": mid_cos_i.detach(),
+        "token_mid_cos_txt": mid_cos_t.detach(),
         "cross_pred": cross_pred_i + cross_pred_t,
         "cross_pred_img": cross_pred_i.detach(),
         "cross_pred_txt": cross_pred_t.detach(),
@@ -2531,6 +2589,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             "token_center_anchor": 1.0, "token_center_pr": 1.0,
             "token_c9": 1.0,
             "token_c10": 1.0,
+            "token_mid_cos": 1.0,
             "cross_pred": 1.0,
             "cross_center": 1.0,
             "psi_readout": gates["psi_read"], "psi_stop": gates["psi_read"],

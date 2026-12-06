@@ -1880,6 +1880,43 @@ class TraceNormWindowTrainTests(unittest.TestCase):
             writer.scalars[("train/loss", 1)])))
 
 
+class IntermediateCosineAnchorTests(unittest.TestCase):
+    def test_B1_g1_mid_cos_forward_backward_contribution_and_restore(self):
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=2, heads=4, image_size=16,
+            patch_size=8, text_max_len=6, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=True, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            token_corr_weight=0.0, token_anchor_weight=0.0,
+            token_center_anchor_weight=0.0, token_center_pr_weight=0.0,
+            token_c9_weight=0.0, token_c10_weight=0.0,
+            token_mid_cos_weight=0.1, token_mid_cos_block=0,
+        )
+        model = MultimodalJEPA(cfg, 32)
+        sample = (torch.randn(1, 3, 16, 16),
+                  torch.tensor([[1, 2, 3, 4, 5, 0]]))
+        from training.train import train
+        writer = RecordingWriter()
+        train(model, lambda: sample, pad_id=0, mask_id=10,
+              device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+              writer=writer, max_grad_norm=1.0, grad_accum=1,
+              diag_every=1, schedule_steps=1)
+        self.assertIn(("train/loss_contrib_token_mid_cos", 1), writer.scalars)
+        self.assertIn(("train/token_mid_cos_img", 1), writer.scalars)
+        self.assertTrue(torch.isfinite(torch.tensor(writer.scalars[("train/loss", 1)])))
+        # 关闭时不得因非法 block 编号注册 hook。
+        cfg_off = build_config("tiny", depth=1, anchor_frozen=False,
+                               image_size=16, patch_size=8,
+                               token_mid_cos_weight=0.0, token_mid_cos_block=99)
+        off = MultimodalJEPA(cfg_off, 32)
+        loss, _parts, _stats = off(
+            torch.randn(1, 3, 16, 16), torch.tensor([[1, 2, 3, 4]]),
+            pad_id=0, mask_id=10, diagnostics=False)
+        self.assertTrue(torch.isfinite(loss))
+
+
 class FrozenTokenAnchorTests(unittest.TestCase):
     def test_masked_mse_detaches_anchor_and_empty_is_connected_zero(self):
         z = torch.tensor([[[1.0, 2.0], [4.0, 8.0], [9.0, 9.0]]], requires_grad=True)

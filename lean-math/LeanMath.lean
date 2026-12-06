@@ -86,6 +86,7 @@ import LeanMath.Encoder.FrozenTokenAnchor
 import LeanMath.Encoder.CenteredFrozenAnchor
 import LeanMath.Encoder.CenteredAnchorEnergyGate
 import LeanMath.Encoder.AnchorSpectralInterpolation
+import LeanMath.Encoder.IntermediateCosineAnchor
 import LeanMath.Encoder.CenteredPrediction
 import LeanMath.Encoder.TextTowerFrontend
 

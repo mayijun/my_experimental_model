@@ -191,6 +191,9 @@ class MJEPAConfig:
     token_c10_alpha: float = 0.02
     token_c10_r_cap: int = 16
     token_c10_eps: float = 1e-12
+    # C11：指定 frontend block 输出到冻结初始锚的逐 token 余弦，默认关闭。
+    token_mid_cos_weight: float = 0.0
+    token_mid_cos_block: int = 5
     # Gram 矩阵为 O(N²)（N=token 数）。3B/7B 档 N=4096，峰值显存 = 4·B·N²·2B（gs+gg+diff+grad，bf16）。
     # 按 A800 80GB 等比例（Gram 项占 1% ≈ 819MB）：batch≤8 时完整 Gram ≤1GB，覆盖最大 N=4096 无需采样；
     # 仅 batch≥16 才需下调（K=⌊√(819MB/(8·B))⌋：B=16→2590、B=32→1831）。默认 4096 覆盖全部档。

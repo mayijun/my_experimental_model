@@ -3658,6 +3658,25 @@ Lean 通过后才允许实现默认关闭字段。CPU 已覆盖：精确秩 1 �
 
 **C10.7 E1 GPU 预检结果：不启动训练（2026-12-06）。** 两个 seed123 held-out B=1 batch 上，C10 原始损失 img/txt≈0.012/0.014 与 0.012/0.013，top-16 中约 12 个弱方向低于 α，说明目标并非无活跃方向；但 `weight=0.1` 的全可训练参数梯度范数仅约 0.00098/0.00093，shared 代表层约 3.4e−5/3.6e−5。作为对照，G2 PR 全参数约 0.020–0.021、shared 约 0.0017–0.0018，C7-N 全参数约 0.09–0.11。C10 明显弱于预定门槛，故按 C10.6 不启动 30 步训练、不转默认。该结果与精确/近秩 1 表示经 \(R\) 反传后的弱投影一致，但两个 batch 不能证明所有 checkpoint 均如此。详见 [C10 预检报告](../experiments/2026-12-06_c10-preflight/README.md)。
 
+<a id="sec-2.2.16-c11"></a>
+**C11. 中间前端块的逐 token 余弦锚（DEV；数学已证，默认关闭；实验候选）。** C8–C10 都在最终 \(Z\) 上施力，但逐层测量显示 E1 图像在 attention block1–5 已集中，文本在首个 SSM block6 突变；最终 \(Z\) 的 C10 梯度约 \(10^{-3}\)，中间层 Gram 对文本早期块也只有 \(10^{-5}\) 量级。相比之下，E1 两个真实 batch 上的 block5 逐元素 MSE 虽有大梯度，但原始值达数十至数百，主要受尺度漂移支配；余弦锚在 `w=0.1` 时给出图像/文本全参数梯度约 0.043–0.049/0.021–0.022，故先检验方向保持而非幅度回归。
+
+**C11.1 定义与作用点。** 对模态 \(m\) 的干净在线前向，在前端第 \(k\) 块输出 \(H^m_k\) 上取同一位置的冻结初始锚 \(A^m_k\)，首轮固定 \(k=5\)（当前 `frontend_depth=8`，即最后一个 attention 块）。令
+\[
+\ell_{m,i}=1-\frac{\langle H^m_{k,i},\operatorname{sg}(A^m_{k,i})\rangle}
+{\max(\|H^m_{k,i}\|_2,\epsilon_c)\max(\|A^m_{k,i}\|_2,\epsilon_c)},\qquad
+L_{M,m}=\frac{\sum_i v_{m,i}\ell_{m,i}}{\sum_i v_{m,i}},
+\]
+空有效集合返回连接在线 \(H\) 的精确零。实现复用 `cosine_loss` 的 `F.cosine_similarity` 零向量协议，不另造数值定义；零向量不满足下述非零前提，必须由实现测试确认有限。总项为 \(w[mscale(L_{M,I},L_{M,T})]\)，`w=0.1`，rank-local、不乘 DDP world size、不使用 M̄。它不是最终 \(Z\) 的 C6，也不是 Gram，不约束跨样本谱或跨模态配对。
+
+**C11.2 已证代数与边界。** `IntermediateCosineAnchor.lean` 对非零 \(x,y\) 证明 \(x=y\Rightarrow\cos=1,L=0\)，\(y=-x\Rightarrow\cos=-1,L=2\)，以及有效位置同值则 masked mean 相同、无有效位置时代数均值按零定义、计数为零等价于所有位置无效。尚未形式化 Cauchy–Schwarz 给出的完整 \([-1,1]\) 界、Torch `F.cosine_similarity` 的 eps 行为、零向量梯度、真实 hook 只捕获干净分支、编码器参数 Jacobian 非零、DDP、Adam、训练稳定或语义收益。冻结锚方向相同不证明其含有正确区域/语义信息。
+
+**C11.3 预注册实验与否决条件。** C11-E1 使用 C8-E1 同一 0.3B/B=1/g=4/30 步/seed42 背景：C7-N=0.1、PR/C9/C10=0、psi 与其他权重不变，仅新增 `token_mid_cos_weight=0.1`、`token_mid_cos_block=5`。这样与 E1 只差一个变量。固定 32 个 seed123 held-out 样本，仍按图像 std≥0.06、dead≤5%、PR≥2、rank99≥16，文本 std≥0.10、dead≤2%、PR≥1.5、rank99≥8 的联合门槛验收，并报告 block1/5/7/head/core 的逐层谱、JEPA/cross_pred、grad norm、step time 与检索。若只有中间层余弦下降而最终 \(Z\) 谱/配对无改善，不转默认、不继续调权；若出现大梯度或任务瞬态，同样停止。
+
+**C11.4 30 步结果（2026-12-06）。** 实验已完成：step30 中间余弦 image/txt≈0.098/0.180、实际贡献≈0.0128，JEPA txt≈0.0064、grad norm≈1.48，未见 C9 式大尖峰或 step21/22 文本反转。但 held-out 32 样本图像 PR=1.072/rank99=3、std=0.125/dead=1.17%，文本 PR=1.088/rank99=2、std=0.115/dead=1.95%，pooled 检索仍 1/32。故 **C11 不转默认、不延长同一权重**：稳定降低中间层锚距离不等于最终 Z 弱方向或样本配对恢复。详见 [C11 报告](../experiments/2026-12-06_c11-mid-cos/README.md)。
+
+**C11.5 解码目标必要性消融（2026-12-06）。** C8-E1 同背景的 recon=0 与 recon=0/cross=0 两个 30 步机制实验中，图像 block5 PR 仍约 1.027/1.014、top1≈0.987/0.993，文本 block6 PR 仍约 1.023/1.032、top1≈0.989/0.984；held-out 最终 Z 的 PR/rank99 与检索也均未改善。因此不能把前端集中简单归因于 recon/cross CE，也不支持继续扫描其权重。该结论只限单 seed/30 步；JEPA、psi、优化器、数据共模与前端动力学尚未分离。详见 [recon0 报告](../experiments/2026-12-06_recon0-frontend-mechanism/README.md) 与 [双关闭报告](../experiments/2026-12-06_nocrossrec-frontend-mechanism/README.md)。
+
 **3. 条件 Flow 的目标与条件映射。** 沿用直线概率路径：
 
 \[

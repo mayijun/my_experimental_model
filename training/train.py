@@ -1072,6 +1072,8 @@ def main():
                         help="覆盖 S2 起 shared/Z 参数组 lr 倍率（默认 None→0.1；1=不缩小）")
     parser.add_argument("--recon-weight", type=float, default=None,
                         help="自重建总权重（默认 None→cfg=1.0；仅用于损失平衡实验）")
+    parser.add_argument("--cross-mask-weight", type=float, default=None,
+                        help="cross_pred 权重（默认 None→cfg.cross_mask_weight=1；0=关闭）")
     parser.add_argument("--cross-weight", type=float, default=None,
                         help="跨模态重建总权重（默认 None→cfg=0.5）")
     parser.add_argument("--jepa-weight", type=float, default=None,
@@ -1153,6 +1155,9 @@ def main():
     parser.add_argument("--token-c10-alpha", type=float, default=None)
     parser.add_argument("--token-c10-r-cap", type=int, default=None)
     parser.add_argument("--token-c10-eps", type=float, default=None)
+    parser.add_argument("--token-mid-cos-weight", type=float, default=None,
+                        help="C11：指定 frontend block 到冻结锚的逐 token 余弦；默认 0")
+    parser.add_argument("--token-mid-cos-block", type=int, default=None)
     parser.add_argument("--gram-max-tokens", type=int, default=None)         # Gram 采样上限（0=不采样；默认 4096 覆盖最大 N）
     # PSCO 状态依赖收缩算子（§3.7.3）
     parser.add_argument("--psi", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
@@ -1382,8 +1387,11 @@ def main():
         token_c10_alpha=args.token_c10_alpha,
         token_c10_r_cap=args.token_c10_r_cap,
         token_c10_eps=args.token_c10_eps,
+        token_mid_cos_weight=args.token_mid_cos_weight,
+        token_mid_cos_block=args.token_mid_cos_block,
         gram_max_tokens=args.gram_max_tokens,
         cross_mask=args.cross_mask,
+        cross_mask_weight=args.cross_mask_weight,
         cross_text_all_mask_query=args.cross_text_all_mask_query,
         cross_text_dense_ce=args.cross_text_dense_ce,
         cross_cf_weight=args.cross_cf_weight,

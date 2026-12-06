@@ -744,6 +744,7 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--pac-new-lr-scale", getattr(args, "pac_new_lr_scale", None)),
         ("--pac-z-lr-scale", getattr(args, "pac_z_lr_scale", None)),
         ("--recon-weight", getattr(args, "recon_weight", None)),
+        ("--cross-mask-weight", getattr(args, "cross_mask_weight", None)),
         ("--cross-weight", getattr(args, "cross_weight", None)),
         ("--jepa-weight", getattr(args, "jepa_weight", None)),
         ("--cross-pred-center-weight", getattr(args, "cross_pred_center_weight", None)),
@@ -775,6 +776,8 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--token-c10-alpha", getattr(args, "token_c10_alpha", None)),
         ("--token-c10-r-cap", getattr(args, "token_c10_r_cap", None)),
         ("--token-c10-eps", getattr(args, "token_c10_eps", None)),
+        ("--token-mid-cos-weight", getattr(args, "token_mid_cos_weight", None)),
+        ("--token-mid-cos-block", getattr(args, "token_mid_cos_block", None)),
         ("--text-embedding-init", getattr(args, "text_embedding_init", None)),
         ("--text-embedding-init-path", getattr(args, "text_embedding_init_path", None)),
         ("--text-embedding-projection", getattr(args, "text_embedding_projection", None)),
@@ -946,6 +949,7 @@ def parse_args():
     p.add_argument("--pac-new-lr-scale", type=float, default=None)
     p.add_argument("--pac-z-lr-scale", type=float, default=None)
     p.add_argument("--recon-weight", type=float, default=None)
+    p.add_argument("--cross-mask-weight", type=float, default=None)
     p.add_argument("--cross-weight", type=float, default=None)
     p.add_argument("--jepa-weight", type=float, default=None)
     p.add_argument("--cross-pred-center-weight", type=float, default=None)
@@ -995,6 +999,8 @@ def parse_args():
     p.add_argument("--token-c10-alpha", type=float, default=None)
     p.add_argument("--token-c10-r-cap", type=int, default=None)
     p.add_argument("--token-c10-eps", type=float, default=None)
+    p.add_argument("--token-mid-cos-weight", type=float, default=None)
+    p.add_argument("--token-mid-cos-block", type=int, default=None)
     p.add_argument("--text-embedding-init", choices=["random", "llada_pca"], default=None)
     p.add_argument("--text-embedding-init-path", type=str, default=None)
     p.add_argument("--text-embedding-projection", choices=["random_orthogonal", "prefix"], default=None)
