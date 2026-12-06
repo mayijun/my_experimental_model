@@ -497,6 +497,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         text_positions = 0
         text_samples = 0
         parts_sum = {}
+        c8_energy_obs = {}
         micro_max = {}
         micro_max_arg = {}
         # 每个 optimizer step 重建 M̄ window，并清空仅用于只读诊断的 token 缓冲。
@@ -582,6 +583,9 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                 if torch.is_tensor(v):
                     v = v.detach()
                 parts_sum[k] = parts_sum.get(k, 0.0) + v
+                if k.startswith(("token_center_anchor_anchor_energy_",
+                                 "token_center_anchor_online_energy_")):
+                    c8_energy_obs[k] = c8_energy_obs.get(k, 0) + 1
                 if (k.startswith("token_local_center_energy_")
                         or k.startswith("token_local_absmax_")
                         or k.startswith("token_spectral_window_")):
@@ -592,6 +596,21 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         stats = stats_window
         loss = agg_loss / micro_count
         parts = {k: v / micro_count for k, v in parts_sum.items()}
+        # C7-N 能量只在 N_Q>0 的 microbatch 有定义；缺失不能按 0 参与均值。
+        # 覆盖率/序列数/token 数仍按全部 microbatch 平均，保留“未覆盖”的事实。
+        for mod in ("img", "txt"):
+            for key in ("anchor_energy", "online_energy"):
+                name = f"token_center_anchor_{key}_{mod}"
+                if name not in parts_sum:
+                    continue
+                observations = 0
+                # parts_sum 只保存累加值；用该 step 的有效 token 数无法逐块恢复
+                # 观测次数，因此在累加阶段另存计数（见 c8_energy_obs）。
+                observations = c8_energy_obs.get(name, 0)
+                if observations:
+                    parts[name] = parts_sum[name] / observations
+                else:
+                    parts.pop(name, None)
         contrib = {k: v / micro_count for k, v in contrib_sum.items()}
         # 梯度范数 + 可选裁剪：max_grad_norm<=0 时不裁剪；有 writer 时仍记录范数，
         # 用于诊断 bf16 下梯度爆炸/消失或某分支梯度为 0（多分支加权损失下 loss 曲线看不出）。
@@ -1084,6 +1103,15 @@ def main():
     parser.add_argument("--gram-anchor-weight", type=float, default=None)    # 冻结锚点的逐 token Gram 权重
     parser.add_argument("--token-anchor-weight", type=float, default=None,
                         help="逐 token 有效位 MSE 到冻结初始锚；默认 0（DEV C6）")
+    parser.add_argument("--token-center-anchor-weight", type=float, default=None,
+                        help="C7-N：锚能量归一化的序列内居中几何；默认 0（DEV C8）")
+    parser.add_argument("--token-center-anchor-min-energy", type=float, default=None)
+    parser.add_argument("--token-center-pr-weight", type=float, default=None,
+                        help="能量门控的当前 microbatch 序列内 PR；默认 0（DEV C8）")
+    parser.add_argument("--token-center-pr-r-cap", type=int, default=None)
+    parser.add_argument("--token-center-pr-energy-low", type=float, default=None)
+    parser.add_argument("--token-center-pr-energy-high", type=float, default=None)
+    parser.add_argument("--token-center-pr-eps", type=float, default=None)
     parser.add_argument("--gram-max-tokens", type=int, default=None)         # Gram 采样上限（0=不采样；默认 4096 覆盖最大 N）
     # PSCO 状态依赖收缩算子（§3.7.3）
     parser.add_argument("--psi", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
@@ -1294,6 +1322,13 @@ def main():
         spectral_smallbatch_mode=args.spectral_smallbatch_mode,
         gram_anchor_weight=args.gram_anchor_weight,
         token_anchor_weight=args.token_anchor_weight,
+        token_center_anchor_weight=args.token_center_anchor_weight,
+        token_center_anchor_min_energy=args.token_center_anchor_min_energy,
+        token_center_pr_weight=args.token_center_pr_weight,
+        token_center_pr_r_cap=args.token_center_pr_r_cap,
+        token_center_pr_energy_low=args.token_center_pr_energy_low,
+        token_center_pr_energy_high=args.token_center_pr_energy_high,
+        token_center_pr_eps=args.token_center_pr_eps,
         gram_max_tokens=args.gram_max_tokens,
         cross_mask=args.cross_mask,
         cross_text_all_mask_query=args.cross_text_all_mask_query,

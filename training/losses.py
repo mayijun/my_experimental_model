@@ -363,6 +363,123 @@ def frozen_token_anchor_loss(z, anchor, valid=None):
     return torch.where(denom > 0, squared.sum() / denom.clamp_min(1.0), zero)
 
 
+def _sequence_centered(z, valid):
+    """逐序列有效 token 去均值；返回 r、N 和 mask，不跨 batch 混合。"""
+    if z.ndim != 3:
+        raise ValueError(f"expected [B,L,d], got {tuple(z.shape)}")
+    if valid is None:
+        valid = torch.ones(z.shape[:2], dtype=torch.bool, device=z.device)
+    valid = valid.to(device=z.device, dtype=torch.bool)
+    if valid.shape != z.shape[:2]:
+        raise ValueError(f"valid shape {tuple(valid.shape)} != {tuple(z.shape[:2])}")
+    zf = z.float()
+    mask = valid.unsqueeze(-1).to(zf.dtype)
+    counts = valid.sum(dim=1)
+    n_safe = counts.clamp_min(1).to(zf.dtype)
+    mean = (zf * mask).sum(dim=1) / n_safe.unsqueeze(-1)
+    centered = (zf - mean.unsqueeze(1)) * mask
+    return centered, counts, mask
+
+
+def centered_anchor_normalized_loss(z, anchor, valid=None, min_energy=0.01,
+                                     eps=1e-12):
+    """C8.1/C8.2：合格序列的居中锚损失按冻结锚 raw energy 归一化。
+
+    Q={N>=2, E_a>=min_energy}。返回 (loss, info)；无合格序列或锚总能量
+    非正时返回连接 z 的零并标记 invalid。分母完全 detach，不产生二阶梯度。
+    """
+    if z.shape != anchor.shape:
+        raise ValueError(f"center anchor shape mismatch: {tuple(z.shape)} vs {tuple(anchor.shape)}")
+    if not math.isfinite(float(min_energy)) or min_energy < 0.0:
+        raise ValueError("min_energy must be finite and non-negative")
+    anchor = anchor.detach()
+    valid = torch.ones(z.shape[:2], dtype=torch.bool, device=z.device) if valid is None else valid
+    valid = valid.to(device=z.device, dtype=torch.bool)
+    rz, counts, mask = _sequence_centered(z, valid)
+    ra, _, _ = _sequence_centered(anchor, valid)
+    d = int(z.size(-1))
+    n_safe = counts.clamp_min(1).to(z.dtype)
+    ea = ra.square().sum(dim=(1, 2)) / (n_safe * d)
+    eligible = (counts >= 2) & (ea.detach() >= float(min_energy))
+    eligible_w = eligible.to(z.dtype)
+    raw_a = (ra.detach().square().sum(dim=(1, 2)) * eligible_w).sum()
+    raw_l = ((rz - ra).square().sum(dim=(1, 2)) * eligible_w).sum()
+    raw_z = (rz.detach().square().sum(dim=(1, 2)) * eligible_w).sum()
+    zero = z.sum() * 0.0
+    positive = bool(torch.isfinite(raw_a.detach()) and raw_a.detach() > float(eps))
+    # C8.1 的分母是实际 raw anchor energy；只有空/非正集合走精确零旁路。
+    # 不能 clamp_min(1)：0<raw_a<1 时会额外改变归一化比值。
+    loss = raw_l / raw_a if positive else zero
+    nq = int(counts[eligible].sum().detach().cpu())
+    info = {
+        "valid": bool(eligible.any().detach() and positive),
+        "sequences": int(eligible.sum().detach().cpu()),
+        "tokens": nq,
+        "eligible_fraction": float(eligible.float().mean().detach().cpu()) if eligible.numel() else 0.0,
+        "anchor_energy": float((raw_a.detach() / (nq * d)).cpu()) if nq else None,
+        "online_energy": float((raw_z / (nq * d)).cpu()) if nq else None,
+        "raw_anchor_energy": float(raw_a.detach().cpu()),
+    }
+    return loss, info
+
+
+def sequence_energy_gated_pr_loss(z, valid=None, r_cap=4, energy_low=0.01,
+                                  energy_high=0.03, eps=1e-12):
+    """C8.3/C8.4：当前 microbatch 组内 PR，乘 detach 的绝对能量门。
+
+    只使用 N>=2 的序列。Cw=Σ_g r_gᵀr_g, Σ=Cw/N_R；r=min(d,r_cap,Σ(N_g-1))。
+    低能量时 γ=0，但 info.valid 仍表示 PR 数值是否有效；gate 单独记录。
+    """
+    if not (math.isfinite(energy_low) and math.isfinite(energy_high)
+            and 0.0 < energy_low < energy_high):
+        raise ValueError("energy gate requires finite 0 < energy_low < energy_high")
+    if int(r_cap) < 1:
+        raise ValueError("r_cap must be >= 1")
+    valid = torch.ones(z.shape[:2], dtype=torch.bool, device=z.device) if valid is None else valid
+    rz, counts, mask = _sequence_centered(z, valid)
+    eligible = counts >= 2
+    weights = eligible.to(z.dtype)
+    n = counts.to(z.dtype) * weights
+    nr = n.sum()
+    d = int(z.size(-1))
+    # 先按序列掩码清零，再合并所有合格序列的 centered rows。
+    rows = (rz * eligible.view(-1, 1, 1).to(rz.dtype)).reshape(-1, d)
+    cov = rows.t().matmul(rows) / nr.clamp_min(1.0)
+    cov = 0.5 * (cov + cov.t())
+    trace = cov.diagonal().sum()
+    frob = cov.square().sum()
+    local_rank = int(sum(min(d, max(0, int(c) - 1))
+                         for c in counts.detach().cpu().tolist() if c >= 2))
+    r = min(d, int(r_cap), local_rank)
+    ez = (rz.square().sum(dim=(1, 2)) * weights).sum() / (nr * d).clamp_min(1.0)
+    ez_detached = ez.detach()
+    gamma = torch.clamp((ez_detached - energy_low) / (energy_high - energy_low),
+                        min=0.0, max=1.0)
+    numerical_valid = bool(
+        r >= 2 and torch.isfinite(trace.detach()) and trace.detach() > float(eps)
+        and torch.isfinite(frob.detach()))
+    if numerical_valid:
+        pr = (trace * trace) / frob.clamp_min(torch.finfo(frob.dtype).tiny)
+        concentration = frob / (trace * trace).clamp_min(torch.finfo(trace.dtype).tiny)
+        raw_pr = torch.relu(concentration - 1.0 / float(r)).square()
+    else:
+        pr = None
+        raw_pr = z.sum() * 0.0
+    # gamma detached；raw_pr 在无效时已为连接 z 的零。
+    loss = gamma * raw_pr
+    info = {
+        "valid": numerical_valid,
+        "gate": float(gamma.cpu()),
+        "energy": float(ez_detached.cpu()),
+        "r": int(r),
+        "pr": float(pr.detach().cpu()) if pr is not None else None,
+        "sequences": int(eligible.sum().detach().cpu()),
+        "tokens": int(nr.detach().cpu()),
+        "raw_loss": float(raw_pr.detach().cpu()),
+    }
+    return loss, info
+
+
 def cross_mask_ratio(step, total_steps, start, end):
     """交叉掩码递进（§3.4）：ρ_mask(t)=min(end, start+(end-start)·t/T)。"""
     if step is None or total_steps is None:
@@ -957,11 +1074,12 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         # 冻结锚点服务 Gram 和可选逐 token 回归；两者都关闭时不做额外前向。
         img_anchor = txt_anchor = None
         _token_anchor_w = float(getattr(cfg, "token_anchor_weight", 0.0) or 0.0)
+        _center_anchor_w = float(getattr(cfg, "token_center_anchor_weight", 0.0) or 0.0)
         _need_anchor_forward = (
             float(getattr(cfg, "gram_anchor_weight", 0.0) or 0.0) > 0.0
-            or _token_anchor_w > 0.0)
-        if _token_anchor_w > 0.0 and getattr(model, "anchor_image", None) is None:
-            raise ValueError("token_anchor_weight>0 要求 anchor_frozen=True 且存在冻结 anchor")
+            or _token_anchor_w > 0.0 or _center_anchor_w > 0.0)
+        if (_token_anchor_w > 0.0 or _center_anchor_w > 0.0) and getattr(model, "anchor_image", None) is None:
+            raise ValueError("token_anchor/token_center_anchor_weight>0 要求 anchor_frozen=True 且存在冻结 anchor")
         if _need_anchor_forward and getattr(model, "anchor_image", None) is not None:
             img_anchor, _ = model.anchor_image(img)
             txt_anchor, _ = model.anchor_text(txt, pad_id=pad_id)
@@ -1344,6 +1462,32 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         token_anchor_i = frozen_token_anchor_loss(img_tokens, img_anchor, valid_i)
         token_anchor_t = frozen_token_anchor_loss(txt_tokens, txt_anchor, valid_t)
 
+    center_anchor_i = center_anchor_t = torch.zeros((), device=device)
+    center_anchor_info = {"img": {}, "txt": {}}
+    if _center_anchor_w > 0.0:
+        if img_anchor is None or txt_anchor is None:
+            raise ValueError("token_center_anchor_weight>0 需要有效冻结 anchor 前向")
+        _ca_min_e = float(getattr(cfg, "token_center_anchor_min_energy", 0.01))
+        center_anchor_i, center_anchor_info["img"] = centered_anchor_normalized_loss(
+            img_tokens, img_anchor, valid_i, min_energy=_ca_min_e)
+        center_anchor_t, center_anchor_info["txt"] = centered_anchor_normalized_loss(
+            txt_tokens, txt_anchor, valid_t, min_energy=_ca_min_e)
+
+    center_pr_i = center_pr_t = torch.zeros((), device=device)
+    center_pr_info = {"img": {}, "txt": {}}
+    _center_pr_w = float(getattr(cfg, "token_center_pr_weight", 0.0) or 0.0)
+    if _center_pr_w > 0.0:
+        _pr_r_cap = int(getattr(cfg, "token_center_pr_r_cap", 4))
+        _pr_low = float(getattr(cfg, "token_center_pr_energy_low", 0.01))
+        _pr_high = float(getattr(cfg, "token_center_pr_energy_high", 0.03))
+        _pr_eps = float(getattr(cfg, "token_center_pr_eps", 1e-12))
+        center_pr_i, center_pr_info["img"] = sequence_energy_gated_pr_loss(
+            img_tokens, valid_i, r_cap=_pr_r_cap, energy_low=_pr_low,
+            energy_high=_pr_high, eps=_pr_eps)
+        center_pr_t, center_pr_info["txt"] = sequence_energy_gated_pr_loss(
+            txt_tokens, valid_t, r_cap=_pr_r_cap, energy_low=_pr_low,
+            energy_high=_pr_high, eps=_pr_eps)
+
     # 交叉掩码：复用共同 Z reader，不要求图文等长；目标为 stop-gradient target Z。
     cross_pred_i = torch.zeros((), device=device)
     cross_pred_t = torch.zeros((), device=device)
@@ -1508,6 +1652,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "ssm_spec": _ssm_spec_w * ssm_spec,
         "gram_anchor": cfg.gram_anchor_weight * mscale(gram_i, gram_t),
         "token_anchor": _token_anchor_w * mscale(token_anchor_i, token_anchor_t),
+        "token_center_anchor": _center_anchor_w * mscale(center_anchor_i, center_anchor_t),
+        "token_center_pr": _center_pr_w * mscale(center_pr_i, center_pr_t),
         "cross_pred": cfg.cross_mask_weight * mscale(cross_pred_i, cross_pred_t),
         "cross_center": _center_w * mscale(cross_center_i, cross_center_t),
         "psi_readout": cfg.psi_readout_weight * mscale(psi_readout_i, psi_readout_t),
@@ -1542,6 +1688,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["ssm_spec"]
         + base["gram_anchor"]
         + base["token_anchor"]
+        + base["token_center_anchor"]  # 当前 microbatch rank-local，不乘 world
+        + base["token_center_pr"]      # 同上；DDP 只归并参数梯度
         + base["cross_pred"]
         + base["cross_center"]
         + base["cross_cf"]
@@ -1582,6 +1730,12 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_anchor": token_anchor_i + token_anchor_t,
         "token_anchor_img": token_anchor_i.detach(),
         "token_anchor_txt": token_anchor_t.detach(),
+        "token_center_anchor": center_anchor_i + center_anchor_t,
+        "token_center_anchor_img": center_anchor_i.detach(),
+        "token_center_anchor_txt": center_anchor_t.detach(),
+        "token_center_pr": center_pr_i + center_pr_t,
+        "token_center_pr_img": center_pr_i.detach(),
+        "token_center_pr_txt": center_pr_t.detach(),
         "cross_pred": cross_pred_i + cross_pred_t,
         "cross_pred_img": cross_pred_i.detach(),
         "cross_pred_txt": cross_pred_t.detach(),
@@ -1615,6 +1769,21 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         parts[f"token_window_n_{mod}"] = n_x.detach()
         parts[f"token_window_mean_energy_{mod}"] = (
             C_x.diagonal().sum() / denom / max(1, cfg.dim)).detach()
+    if _center_anchor_w > 0.0:
+        for mod in ("img", "txt"):
+            info = center_anchor_info[mod]
+            for key in ("valid", "sequences", "tokens", "eligible_fraction",
+                        "anchor_energy", "online_energy"):
+                if info.get(key) is not None:
+                    value = int(info[key]) if key in ("valid", "sequences", "tokens") else info[key]
+                    parts[f"token_center_anchor_{key}_{mod}"] = value
+    if _center_pr_w > 0.0:
+        for mod in ("img", "txt"):
+            info = center_pr_info[mod]
+            for key in ("valid", "gate", "energy", "r", "pr", "sequences", "tokens", "raw_loss"):
+                if info.get(key) is not None:
+                    value = int(info[key]) if key in ("valid", "r", "sequences", "tokens") else info[key]
+                    parts[f"token_center_pr_{key}_{mod}"] = value
     # 细粒度 W/B 与 online/context/target/anchor 局部能量只在完整诊断或显式
     # micro-trace 时计算，避免默认每步额外 GPU→CPU 标量同步。均为只读 detach。
     detail_diagnostics = full_diagnostics or bool(os.environ.get("JEPA_MICRO_TRACE"))
@@ -1906,6 +2075,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             "paired_hsic": 1.0, "paired_contrast": 1.0,
             "escape_loss": world, "align_higher": world,
             "ssm_spec": 1.0, "gram_anchor": 1.0, "token_anchor": 1.0,
+            "token_center_anchor": 1.0, "token_center_pr": 1.0,
             "cross_pred": 1.0,
             "cross_center": 1.0,
             "psi_readout": gates["psi_read"], "psi_stop": gates["psi_read"],

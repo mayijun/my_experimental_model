@@ -756,6 +756,13 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--token-corr-weight", getattr(args, "token_corr_weight", None)),
         ("--token-corr-var-eps", getattr(args, "token_corr_var_eps", None)),
         ("--token-anchor-weight", getattr(args, "token_anchor_weight", None)),
+        ("--token-center-anchor-weight", getattr(args, "token_center_anchor_weight", None)),
+        ("--token-center-anchor-min-energy", getattr(args, "token_center_anchor_min_energy", None)),
+        ("--token-center-pr-weight", getattr(args, "token_center_pr_weight", None)),
+        ("--token-center-pr-r-cap", getattr(args, "token_center_pr_r_cap", None)),
+        ("--token-center-pr-energy-low", getattr(args, "token_center_pr_energy_low", None)),
+        ("--token-center-pr-energy-high", getattr(args, "token_center_pr_energy_high", None)),
+        ("--token-center-pr-eps", getattr(args, "token_center_pr_eps", None)),
         ("--text-embedding-init", getattr(args, "text_embedding_init", None)),
         ("--text-embedding-init-path", getattr(args, "text_embedding_init_path", None)),
         ("--text-embedding-projection", getattr(args, "text_embedding_projection", None)),
@@ -957,6 +964,13 @@ def parse_args():
     p.add_argument("--token-corr-weight", type=float, default=None)
     p.add_argument("--token-corr-var-eps", type=float, default=None)
     p.add_argument("--token-anchor-weight", type=float, default=None)
+    p.add_argument("--token-center-anchor-weight", type=float, default=None)
+    p.add_argument("--token-center-anchor-min-energy", type=float, default=None)
+    p.add_argument("--token-center-pr-weight", type=float, default=None)
+    p.add_argument("--token-center-pr-r-cap", type=int, default=None)
+    p.add_argument("--token-center-pr-energy-low", type=float, default=None)
+    p.add_argument("--token-center-pr-energy-high", type=float, default=None)
+    p.add_argument("--token-center-pr-eps", type=float, default=None)
     p.add_argument("--text-embedding-init", choices=["random", "llada_pca"], default=None)
     p.add_argument("--text-embedding-init-path", type=str, default=None)
     p.add_argument("--text-embedding-projection", choices=["random_orthogonal", "prefix"], default=None)

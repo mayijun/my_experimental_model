@@ -169,6 +169,14 @@ class MJEPAConfig:
     # —— DINOv3 Gram-anchoring（§3.4）：冻结 Gram teacher 锚定 dense 特征 Gram 矩阵 ——
     gram_anchor_weight: float = 0.1  # ‖X_S·X_Sᵀ − X_G·X_Gᵀ‖²_F，X_G 来自冻结锚点
     token_anchor_weight: float = 0.0  # 逐 token 有效位 MSE 到冻结初始锚；默认关（DEV C6）
+    # C8：锚能量归一化居中几何 + detach 能量门控的当前 microbatch 序列内 PR。
+    token_center_anchor_weight: float = 0.0
+    token_center_anchor_min_energy: float = 0.01
+    token_center_pr_weight: float = 0.0
+    token_center_pr_r_cap: int = 4
+    token_center_pr_energy_low: float = 0.01
+    token_center_pr_energy_high: float = 0.03
+    token_center_pr_eps: float = 1e-12
     # Gram 矩阵为 O(N²)（N=token 数）。3B/7B 档 N=4096，峰值显存 = 4·B·N²·2B（gs+gg+diff+grad，bf16）。
     # 按 A800 80GB 等比例（Gram 项占 1% ≈ 819MB）：batch≤8 时完整 Gram ≤1GB，覆盖最大 N=4096 无需采样；
     # 仅 batch≥16 才需下调（K=⌊√(819MB/(8·B))⌋：B=16→2590、B=32→1831）。默认 4096 覆盖全部档。

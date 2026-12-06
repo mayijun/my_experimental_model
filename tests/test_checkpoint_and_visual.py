@@ -134,6 +134,29 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(cfg.escape_loss_weight, 0.5)
         self.assertFalse(hasattr(cfg, "rho_removed"))
 
+    def test_c8_config_roundtrip_and_old_defaults_off(self):
+        raw = dataclasses.asdict(build_config(
+            "tiny", token_center_anchor_weight=0.1,
+            token_center_anchor_min_energy=0.02,
+            token_center_pr_weight=0.2, token_center_pr_r_cap=8,
+            token_center_pr_energy_low=0.015, token_center_pr_energy_high=0.04))
+        cfg = config_from_checkpoint(raw)
+        self.assertEqual(cfg.token_center_anchor_weight, 0.1)
+        self.assertEqual(cfg.token_center_anchor_min_energy, 0.02)
+        self.assertEqual(cfg.token_center_pr_weight, 0.2)
+        self.assertEqual(cfg.token_center_pr_r_cap, 8)
+        self.assertEqual(cfg.token_center_pr_energy_low, 0.015)
+        self.assertEqual(cfg.token_center_pr_energy_high, 0.04)
+
+        old = dataclasses.asdict(build_config("tiny"))
+        for key in list(old):
+            if key.startswith("token_center_"):
+                del old[key]
+        restored = config_from_checkpoint(old)
+        self.assertEqual(restored.token_center_anchor_weight, 0.0)
+        self.assertEqual(restored.token_center_pr_weight, 0.0)
+        self.assertEqual(restored.token_center_pr_r_cap, 4)
+
 
 class VisualGridTests(unittest.TestCase):
     def test_siglip_config_uses_16px_decoder_grid(self):

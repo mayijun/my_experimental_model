@@ -30,6 +30,8 @@ from training.losses import (
     centered_prediction_loss,
     cross_prediction_observations,
     frozen_token_anchor_loss,
+    centered_anchor_normalized_loss,
+    sequence_energy_gated_pr_loss,
     covariance_rank_diagnostics,
     token_ipr_evidence,
     valid_token_rows,
@@ -1512,6 +1514,8 @@ class LossContributionTests(unittest.TestCase):
             token_trace_norm_weight=0.05,
             token_mpr_weight=0.05, token_mpr_r_cap=8,
             token_anchor_weight=0.05,
+            token_center_anchor_weight=0.1,
+            token_center_pr_weight=0.1, token_center_pr_r_cap=4,
             token_corr_weight=0.05,
             cross_pred_center_weight=0.05,
             curriculum_enabled=True, curriculum_s1_end=0.0,
@@ -1535,6 +1539,8 @@ class LossContributionTests(unittest.TestCase):
         self.assertIn("loss_contrib_token_trace_norm", contrib)
         self.assertIn("loss_contrib_token_mpr", contrib)
         self.assertIn("loss_contrib_token_anchor", contrib)
+        self.assertIn("loss_contrib_token_center_anchor", contrib)
+        self.assertIn("loss_contrib_token_center_pr", contrib)
         self.assertIn("loss_contrib_token_corr", contrib)
         self.assertIn("loss_contrib_cross_center", contrib)
 
@@ -1552,6 +1558,8 @@ class TraceNormWindowTrainTests(unittest.TestCase):
             token_trace_norm_weight=0.05, token_corr_weight=0.05,
             token_mpr_weight=0.05, token_mpr_r_cap=8,
             token_anchor_weight=0.05,
+            token_center_anchor_weight=0.1,
+            token_center_pr_weight=0.1, token_center_pr_r_cap=4,
             cross_pred_center_weight=0.05,
         )
         model = MultimodalJEPA(cfg, 32)
@@ -1571,6 +1579,10 @@ class TraceNormWindowTrainTests(unittest.TestCase):
         self.assertGreater(writer.scalars[("train/token_mpr_r_img", 1)], 0.0)
         self.assertGreater(writer.scalars[("train/token_corr_m_img", 1)], 0.0)
         self.assertEqual(writer.scalars[("train/token_corr_valid_txt", 1)], 1.0)
+        self.assertIn(("train/token_center_anchor_valid_img", 1), writer.scalars)
+        self.assertIn(("train/token_center_pr_gate_img", 1), writer.scalars)
+        self.assertIn(("train/loss_contrib_token_center_anchor", 1), writer.scalars)
+        self.assertIn(("train/loss_contrib_token_center_pr", 1), writer.scalars)
         # 诊断 stats 目前保留窗口最后一个 microbatch；该 tiny 配置最后一块可能
         # 恒定 target，但 cross_center 损失本身已实际计算并参与对账。
         self.assertIn(("train/cross_pred_center_n_img", 1), writer.scalars)
@@ -1588,6 +1600,8 @@ class TraceNormWindowTrainTests(unittest.TestCase):
             escape_loss_weight=0.0, higher_order_weight=0.0,
             gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
             token_corr_weight=0.05, token_anchor_weight=0.05,
+            token_center_anchor_weight=0.1,
+            token_center_pr_weight=0.1, token_center_pr_r_cap=4,
         )
         model = MultimodalJEPA(cfg, 32)
         sample = (torch.randn(1, 3, 16, 16), torch.tensor([[1, 2, 3, 4]]))
@@ -1597,6 +1611,7 @@ class TraceNormWindowTrainTests(unittest.TestCase):
               writer=writer, max_grad_norm=1.0, grad_accum=1,
               diag_every=1, schedule_steps=1)
         self.assertGreater(writer.scalars[("train/token_corr_m_img", 1)], 0.0)
+        self.assertIn(("train/token_center_pr_gate_img", 1), writer.scalars)
         self.assertTrue(torch.isfinite(torch.tensor(
             writer.scalars[("train/loss", 1)])))
 
@@ -1626,6 +1641,106 @@ class FrozenTokenAnchorTests(unittest.TestCase):
         # 梯度方向是 2(z-a)/(N*d)，不是中心化协方差的残差加权形式。
         expected = 2.0 * (z.detach() - anchor) / float(3 * 4)
         self.assertTrue(torch.allclose(z.grad, expected))
+
+
+class CenteredAnchorEnergyGateTests(unittest.TestCase):
+    def test_normalized_anchor_constant_witness_translation_and_empty(self):
+        anchor = torch.tensor([[[0.0, 0.0], [2.0, 0.0], [4.0, 0.0]]])
+        z = torch.full_like(anchor, 0.25, requires_grad=True)
+        loss, info = centered_anchor_normalized_loss(z, anchor)
+        self.assertAlmostEqual(loss.item(), 1.0, places=6)
+        self.assertTrue(info["valid"])
+        self.assertEqual(info["sequences"], 1)
+        loss.backward()
+        self.assertGreater(float(z.grad.abs().sum()), 0.0)
+
+        # 共同均值平移不改变 C7-N；锚本身 detach。
+        z2 = z.detach().clone().requires_grad_(True)
+        shifted, _ = centered_anchor_normalized_loss(z2 + 17.0, anchor - 9.0)
+        self.assertAlmostEqual(shifted.item(), 1.0, places=6)
+
+        empty, empty_info = centered_anchor_normalized_loss(
+            z, anchor, valid=torch.zeros(1, 3, dtype=torch.bool))
+        self.assertEqual(empty.item(), 0.0)
+        self.assertFalse(empty_info["valid"])
+        self.assertIsNone(empty_info["online_energy"])
+        self.assertIsNone(empty_info["anchor_energy"])
+        self.assertTrue(empty.requires_grad)
+
+    def test_normalized_anchor_excludes_singleton_and_low_energy_sequences(self):
+        z = torch.zeros(2, 3, 2, requires_grad=True)
+        anchor = torch.zeros(2, 3, 2)
+        anchor[0, 0, 0] = 2.0
+        anchor[0, 1, 0] = -2.0  # N=2，E_a=4，合格
+        # 第二条序列 N=3，但所有 token 相同，E_a=0，应排除。
+        anchor[1, :, :] = 3.0
+        valid = torch.tensor([[True, True, False], [True, True, True]])
+        loss, info = centered_anchor_normalized_loss(z, anchor, valid, min_energy=0.01)
+        self.assertEqual(info["sequences"], 1)
+        self.assertEqual(info["tokens"], 2)
+        self.assertAlmostEqual(loss.item(), 1.0, places=6)
+
+        only_singleton, sinfo = centered_anchor_normalized_loss(
+            z[:1, :1], anchor[:1, :1], valid[:1, :1])
+        self.assertEqual(only_singleton.item(), 0.0)
+        self.assertFalse(sinfo["valid"])
+
+    def test_normalized_anchor_uses_raw_energy_below_one_and_filters_online_energy(self):
+        # N=2,d=2, r_a=(±a,0)，raw_a=4a²；a=0.2 时 raw_a=0.16<1。
+        # 在线常数 z=0 使 raw_l=raw_a，故 L_CN=1，而不是 0.16。
+        anchor = torch.tensor([[[0.2, 0.0], [-0.2, 0.0]]])
+        z = torch.zeros(1, 2, 2, requires_grad=True)
+        loss, info = centered_anchor_normalized_loss(z, anchor, min_energy=0.01)
+        self.assertLess(info["raw_anchor_energy"], 1.0)
+        self.assertAlmostEqual(loss.item(), 1.0, places=6)
+        self.assertAlmostEqual(info["online_energy"], 0.0, places=6)
+
+        # 加入一条高能量但不合格（锚恒定）的序列，其在线能量不得混入分子。
+        anchor2 = torch.cat([anchor, torch.full((1, 2, 2), 5.0)], dim=0)
+        z2 = torch.cat([z.detach(), torch.full((1, 2, 2), 9.0)], dim=0).requires_grad_(True)
+        loss2, info2 = centered_anchor_normalized_loss(z2, anchor2, min_energy=0.01)
+        self.assertEqual(info2["sequences"], 1)
+        self.assertAlmostEqual(loss2.item(), 1.0, places=6)
+        self.assertAlmostEqual(info2["online_energy"], 0.0, places=6)
+
+    def test_gated_pr_low_energy_off_high_energy_on_and_rank_cap(self):
+        # 每条序列两个相反 token：N=2，局部秩上界 1，r=1<2，故 PR 数值无效。
+        z1 = torch.tensor([[[1.0, 0.0], [-1.0, 0.0]]], requires_grad=True)
+        low, low_info = sequence_energy_gated_pr_loss(
+            z1, r_cap=4, energy_low=0.01, energy_high=0.03)
+        self.assertEqual(low_info["r"], 1)
+        self.assertFalse(low_info["valid"])
+        self.assertEqual(low.item(), 0.0)
+
+        # N=4，r=min(2,4,3)=2；足够能量时 rank-1 集中产生正 PR 铰链。
+        z = torch.tensor([[[1.0, 0.0], [-1.0, 0.0], [1.0, 0.0], [-1.0, 0.0]]],
+                         requires_grad=True)
+        high, info = sequence_energy_gated_pr_loss(z, r_cap=4)
+        self.assertEqual(info["r"], 2)
+        self.assertTrue(info["valid"])
+        self.assertAlmostEqual(info["gate"], 1.0)
+        self.assertGreater(info["raw_loss"], 0.0)
+        self.assertGreater(high.item(), 0.0)
+        high.backward()
+        self.assertIsNotNone(z.grad)
+
+        # 同一几何整体缩小到低能量区，gamma=0，PR 不对在线 Z 反传。
+        small = (z.detach() * 0.01).clone().requires_grad_(True)
+        off, off_info = sequence_energy_gated_pr_loss(small, r_cap=4)
+        self.assertEqual(off_info["gate"], 0.0)
+        self.assertEqual(off.item(), 0.0)
+        off.backward()
+        self.assertEqual(float(small.grad.abs().sum()), 0.0)
+
+    def test_gate_is_detached_and_empty_is_connected_zero(self):
+        z = torch.randn(1, 4, 4, requires_grad=True)
+        loss, info = sequence_energy_gated_pr_loss(z, r_cap=2)
+        self.assertTrue(loss.requires_grad)
+        empty, einfo = sequence_energy_gated_pr_loss(
+            z, valid=torch.zeros(1, 4, dtype=torch.bool))
+        self.assertEqual(empty.item(), 0.0)
+        self.assertFalse(einfo["valid"])
+        self.assertTrue(empty.requires_grad)
 
 
 class MaskAndHealthTests(unittest.TestCase):
