@@ -59,6 +59,8 @@ def main(argv=None):
     ap.add_argument("--shuffle-buffer", type=int, default=0)
     ap.add_argument("--spectrum-samples", type=int, default=0,
                     help="累积前 N 个样本的有效 token 行计算聚合谱；0=只保留旧最后一对")
+    ap.add_argument("--include-anchor-spectrum", action="store_true",
+                    help="同时测量冻结 anchor 的同输入干净 token 谱；无 anchor 时记录 unavailable")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
     if not torch.cuda.is_available():
@@ -78,7 +80,8 @@ def main(argv=None):
     zi, zt, ti, tt, sources = [], [], [], [], []
     oi = vi = ot = vt = yi = yvi = yt = yvt = None
     spectrum_rows_collected = {"image_online": [], "text_online": [],
-                               "image_target": [], "text_target": []}
+                               "image_target": [], "text_target": [],
+                               "image_anchor": [], "text_anchor": []}
     with torch.no_grad():
         for sample_index in range(a.samples):
             img, ids, source = next(gen)
@@ -89,10 +92,17 @@ def main(argv=None):
             ot, vt = model.text_online(ids, pad_id=pad_id)
             yi, yvi = model.image_target(img)
             yt, yvt = model.text_target(ids, pad_id=pad_id)
+            ai = ati = av = atv = None
+            if a.include_anchor_spectrum:
+                if getattr(model, "anchor_image", None) is not None:
+                    ai, av = model.anchor_image(img)
+                    ati, atv = model.anchor_text(ids, pad_id=pad_id)
             if sample_index < a.spectrum_samples:
-                for name, z, valid_mask in (
-                        ("image_online", oi, vi), ("text_online", ot, vt),
-                        ("image_target", yi, yvi), ("text_target", yt, yvt)):
+                pairs = [("image_online", oi, vi), ("text_online", ot, vt),
+                         ("image_target", yi, yvi), ("text_target", yt, yvt)]
+                if ai is not None:
+                    pairs.extend([("image_anchor", ai, av), ("text_anchor", ati, atv)])
+                for name, z, valid_mask in pairs:
                     spectrum_rows_collected[name].append(z[valid_mask].detach().float().cpu())
             zi.append(F.normalize(masked_token_mean(oi, vi)[0].float(), dim=0).cpu())
             zt.append(F.normalize(masked_token_mean(ot, vt)[0].float(), dim=0).cpu())
@@ -124,6 +134,8 @@ def main(argv=None):
             name: spectrum_rows(torch.cat(rows, dim=0)) if rows else {"n": 0}
             for name, rows in spectrum_rows_collected.items()}
         out["spectrum_aggregate_samples"] = min(a.spectrum_samples, a.samples)
+        if a.include_anchor_spectrum and ai is None:
+            out["anchor_spectrum_status"] = "unavailable: no frozen anchor in checkpoint/model"
     out["boundary"] = (
         "Pooled masked-mean cosine retrieval; last-pair spectrum and optional "
         "aggregate token-row covariance are descriptive only, not token "

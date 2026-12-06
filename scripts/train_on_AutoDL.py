@@ -754,6 +754,7 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--token-mpr-eps", getattr(args, "token_mpr_eps", None)),
         ("--token-corr-weight", getattr(args, "token_corr_weight", None)),
         ("--token-corr-var-eps", getattr(args, "token_corr_var_eps", None)),
+        ("--token-anchor-weight", getattr(args, "token_anchor_weight", None)),
         ("--text-embedding-init", getattr(args, "text_embedding_init", None)),
         ("--text-embedding-init-path", getattr(args, "text_embedding_init_path", None)),
         ("--text-embedding-projection", getattr(args, "text_embedding_projection", None)),
@@ -953,6 +954,7 @@ def parse_args():
     p.add_argument("--token-mpr-eps", type=float, default=None)
     p.add_argument("--token-corr-weight", type=float, default=None)
     p.add_argument("--token-corr-var-eps", type=float, default=None)
+    p.add_argument("--token-anchor-weight", type=float, default=None)
     p.add_argument("--text-embedding-init", choices=["random", "llada_pca"], default=None)
     p.add_argument("--text-embedding-init-path", type=str, default=None)
     p.add_argument("--text-embedding-projection", choices=["random_orthogonal", "prefix"], default=None)

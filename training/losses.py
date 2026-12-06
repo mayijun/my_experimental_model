@@ -224,6 +224,56 @@ def cosine_loss(a, b, valid=None):
     return torch.where(denom > 0, (per_pos * mask).sum() / denom.clamp_min(1.0), zero)
 
 
+@torch.no_grad()
+def cross_prediction_observations(pred, target, source, pred_valid, target_valid,
+                                  source_valid, prefix):
+    """只读汇总现有跨模态预测的 pooled 几何，不构造新目标或计算梯度。
+
+    所有范数/误差先按序列 masked-mean，再只在 source 与 target 均非空的样本上
+    等权平均。另给 token 级 MSE（有效 token 数*d 归一化），两种口径不得混用。
+    无有效序列时数值键写零，同时 ``valid_sequences=0``；零不代表完美预测。
+    """
+    pred = pred.detach().float()
+    target = target.detach().float()
+    source = source.detach().float()
+    pred_valid = pred_valid.to(device=pred.device, dtype=torch.bool)
+    target_valid = target_valid.to(device=target.device, dtype=torch.bool)
+    source_valid = source_valid.to(device=source.device, dtype=torch.bool)
+    paired = pred_valid.any(dim=1) & target_valid.any(dim=1) & source_valid.any(dim=1)
+    count = int(paired.sum().item())
+    zero = pred.sum() * 0.0
+    out = {f"{prefix}_valid_sequences": float(count)}
+    if count:
+        pred_pool = masked_token_mean(pred, pred_valid)
+        target_pool = masked_token_mean(target, target_valid)
+        source_pool = masked_token_mean(source, source_valid)
+        p, t, s = pred_pool[paired], target_pool[paired], source_pool[paired]
+        mse = (p - t).square().mean(dim=-1).mean()
+        cos = F.cosine_similarity(p, t, dim=-1, eps=1e-12).mean()
+        out.update({
+            f"{prefix}_pooled_mse": mse,
+            f"{prefix}_pooled_cos": cos,
+            f"{prefix}_pred_pooled_rms": p.square().mean(dim=-1).sqrt().mean(),
+            f"{prefix}_target_pooled_rms": t.square().mean(dim=-1).sqrt().mean(),
+            f"{prefix}_source_pooled_rms": s.square().mean(dim=-1).sqrt().mean(),
+        })
+    else:
+        for key in ("pooled_mse", "pooled_cos", "pred_pooled_rms",
+                    "target_pooled_rms", "source_pooled_rms"):
+            out[f"{prefix}_{key}"] = zero
+    both = pred_valid & target_valid
+    n = int(both.sum().item())
+    if n:
+        d = pred.size(-1)
+        token_mse = ((pred - target).square() * both.unsqueeze(-1)).sum() / (n * d)
+        out[f"{prefix}_token_mse"] = token_mse
+        out[f"{prefix}_valid_tokens"] = float(n)
+    else:
+        out[f"{prefix}_token_mse"] = zero
+        out[f"{prefix}_valid_tokens"] = 0.0
+    return out
+
+
 def valid_token_rows(tokens, valid_mask=None):
     """把 [B,L,d] 的有效 token 展平为 [N_valid,d]；无 mask 时保留全部。"""
     if tokens.ndim != 3:
@@ -292,6 +342,25 @@ def gram_anchor_loss(z_s, z_t, max_tokens=0, valid=None):
     if not losses:
         return z_s.sum() * 0.0
     return torch.stack(losses).mean()
+
+
+def frozen_token_anchor_loss(z, anchor, valid=None):
+    """有效位置逐元素 MSE 到冻结初始 Z（DEV C6），不做归一化或池化。
+
+    anchor 由调用方在 no_grad 下生成；本函数仍 detach，避免任何意外梯度。
+    分母为 d*有效 token 数；空集合返回连接 z 的精确零。
+    """
+    if z.shape != anchor.shape:
+        raise ValueError(f"token anchor shape mismatch: {tuple(z.shape)} vs {tuple(anchor.shape)}")
+    anchor = anchor.detach()
+    if valid is None:
+        valid = torch.ones(z.shape[:2], dtype=torch.bool, device=z.device)
+    valid = valid.to(device=z.device, dtype=torch.bool)
+    mask = valid.unsqueeze(-1).to(z.dtype)
+    denom = mask.sum() * float(z.size(-1))
+    squared = (z - anchor).square() * mask
+    zero = z.sum() * 0.0
+    return torch.where(denom > 0, squared.sum() / denom.clamp_min(1.0), zero)
 
 
 def cross_mask_ratio(step, total_steps, start, end):
@@ -885,10 +954,15 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         model._last_z_tgt_centroid = 0.5 * (
             pool_img_tgt.mean(dim=0) + pool_txt_tgt.mean(dim=0)
         ).detach()
-        # 冻结锚点只服务 Gram；权重为 0 或模型无锚点时不做额外前向。
+        # 冻结锚点服务 Gram 和可选逐 token 回归；两者都关闭时不做额外前向。
         img_anchor = txt_anchor = None
-        if (float(getattr(cfg, "gram_anchor_weight", 0.0) or 0.0) > 0.0
-                and getattr(model, "anchor_image", None) is not None):
+        _token_anchor_w = float(getattr(cfg, "token_anchor_weight", 0.0) or 0.0)
+        _need_anchor_forward = (
+            float(getattr(cfg, "gram_anchor_weight", 0.0) or 0.0) > 0.0
+            or _token_anchor_w > 0.0)
+        if _token_anchor_w > 0.0 and getattr(model, "anchor_image", None) is None:
+            raise ValueError("token_anchor_weight>0 要求 anchor_frozen=True 且存在冻结 anchor")
+        if _need_anchor_forward and getattr(model, "anchor_image", None) is not None:
             img_anchor, _ = model.anchor_image(img)
             txt_anchor, _ = model.anchor_text(txt, pad_id=pad_id)
 
@@ -1263,10 +1337,17 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             img_tokens, img_anchor, cfg.gram_max_tokens, valid=valid_i)
         gram_t = gram_anchor_loss(
             txt_tokens, txt_anchor, cfg.gram_max_tokens, valid=valid_t)
+    token_anchor_i = token_anchor_t = torch.zeros((), device=device)
+    if _token_anchor_w > 0.0:
+        if img_anchor is None or txt_anchor is None:
+            raise ValueError("token_anchor_weight>0 需要有效冻结 anchor 前向")
+        token_anchor_i = frozen_token_anchor_loss(img_tokens, img_anchor, valid_i)
+        token_anchor_t = frozen_token_anchor_loss(txt_tokens, txt_anchor, valid_t)
 
     # 交叉掩码：复用共同 Z reader，不要求图文等长；目标为 stop-gradient target Z。
     cross_pred_i = torch.zeros((), device=device)
     cross_pred_t = torch.zeros((), device=device)
+    pred_i = pred_t = None
     cross_center_i = torch.zeros((), device=device)
     cross_center_t = torch.zeros((), device=device)
     _center_w = float(getattr(cfg, "cross_pred_center_weight", 0.0) or 0.0)
@@ -1426,6 +1507,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "align_higher": _higher_w * align_higher,
         "ssm_spec": _ssm_spec_w * ssm_spec,
         "gram_anchor": cfg.gram_anchor_weight * mscale(gram_i, gram_t),
+        "token_anchor": _token_anchor_w * mscale(token_anchor_i, token_anchor_t),
         "cross_pred": cfg.cross_mask_weight * mscale(cross_pred_i, cross_pred_t),
         "cross_center": _center_w * mscale(cross_center_i, cross_center_t),
         "psi_readout": cfg.psi_readout_weight * mscale(psi_readout_i, psi_readout_t),
@@ -1459,6 +1541,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["token_pos_spectral"]  # rank-local 位置统计，不乘 DDP world size
         + base["ssm_spec"]
         + base["gram_anchor"]
+        + base["token_anchor"]
         + base["cross_pred"]
         + base["cross_center"]
         + base["cross_cf"]
@@ -1480,7 +1563,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["score_anchor"] * gates["score_anchor"]
     )
     parts = {
-        "jepa": jepa_i + jepa_t, "recon_img": recon_img_self, "recon_txt": recon_txt_self,
+        "jepa": jepa_i + jepa_t, "jepa_img": jepa_i.detach(), "jepa_txt": jepa_t.detach(),
+        "recon_img": recon_img_self, "recon_txt": recon_txt_self,
         "cross_img": recon_img_cross, "cross_txt": recon_txt_cross,
         "cross_cf": cross_cf_loss,
         "token_spectral": token_spectral,
@@ -1495,7 +1579,12 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "escape_loss": escape_loss, "align_higher": align_higher,
         "ssm_spec": ssm_spec,
         "gram_anchor": gram_i + gram_t,
+        "token_anchor": token_anchor_i + token_anchor_t,
+        "token_anchor_img": token_anchor_i.detach(),
+        "token_anchor_txt": token_anchor_t.detach(),
         "cross_pred": cross_pred_i + cross_pred_t,
+        "cross_pred_img": cross_pred_i.detach(),
+        "cross_pred_txt": cross_pred_t.detach(),
         "cross_center": cross_center_i + cross_center_t,
         "psi_readout": psi_readout_i + psi_readout_t,
         "psi_var": psi_var_i + psi_var_t,
@@ -1548,6 +1637,36 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         if img_anchor is not None:
             local_sets += [("imganchor", img_anchor, valid_i),
                            ("txtanchor", txt_anchor, valid_t)]
+        prediction_sets = [
+            ("jepa", "img", img_pred, img_tgt, valid_i),
+            ("jepa", "txt", txt_pred, txt_tgt, valid_t),
+        ]
+        if pred_i is not None:
+            prediction_sets.extend([
+                ("cross_pred", "img", pred_i, img_tgt, cm_valid_i),
+                ("cross_pred", "txt", pred_t, txt_tgt, cm_valid_t),
+            ])
+            # 只读 pooled 几何：img 方向的 source 是文本，txt 方向的 source 是图像。
+            parts.update(cross_prediction_observations(
+                pred_i, img_tgt, cm_src_t, cm_valid_i, img_tgt_valid, cm_valid_t,
+                "cross_pred_i_to_img"))
+            parts.update(cross_prediction_observations(
+                pred_t, txt_tgt, cm_src_i, cm_valid_t, txt_tgt_valid, cm_valid_i,
+                "cross_pred_t_to_txt"))
+        for objective, mod, pred, target, valid in prediction_sets:
+            pred_rows = valid_token_rows(pred.detach(), valid)
+            target_rows = valid_token_rows(target.detach(), valid)
+            if pred_rows.numel() and target_rows.numel():
+                parts[f"{objective}_pred_rms_{mod}"] = pred_rows.float().square().mean().sqrt()
+                parts[f"{objective}_target_rms_{mod}"] = target_rows.float().square().mean().sqrt()
+                pred_n = F.normalize(pred_rows.float(), dim=-1, eps=1e-12)
+                target_n = F.normalize(target_rows.float(), dim=-1, eps=1e-12)
+                parts[f"{objective}_cos_{mod}"] = (pred_n * target_n).sum(-1).mean()
+            else:
+                zero = pred.sum().detach() * 0.0
+                parts[f"{objective}_pred_rms_{mod}"] = zero
+                parts[f"{objective}_target_rms_{mod}"] = zero
+                parts[f"{objective}_cos_{mod}"] = zero
         for mod, z, valid in local_sets:
             rows = valid_token_rows(z.detach(), valid)
             if rows.numel():
@@ -1786,7 +1905,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             "token_within": world, "token_pos_spectral": 1.0,
             "paired_hsic": 1.0, "paired_contrast": 1.0,
             "escape_loss": world, "align_higher": world,
-            "ssm_spec": 1.0, "gram_anchor": 1.0, "cross_pred": 1.0,
+            "ssm_spec": 1.0, "gram_anchor": 1.0, "token_anchor": 1.0,
+            "cross_pred": 1.0,
             "cross_center": 1.0,
             "psi_readout": gates["psi_read"], "psi_stop": gates["psi_read"],
             "psi_var": world * gates["psi_reg"],
@@ -1822,6 +1942,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 "escape": world * base["escape_loss"],
                 "higher": world * base["align_higher"],
                 "gram_anchor": base["gram_anchor"],
+                "token_anchor": base["token_anchor"],
                 "cross_pred": base["cross_pred"],
                 "psi_readout": base["psi_readout"] * gates["psi_read"],
                 "psi_var": world * gates["psi_reg"] * base["psi_var"],

@@ -14,6 +14,7 @@ KEYS = [
     "escape_loss_weight", "escape_loss_tau",
     "spectral_reg", "token_spectral_weight",
     "token_mpr_weight", "token_mpr_r_cap",
+    "gram_anchor_weight", "token_anchor_weight",
     "higher_order_weight",
     "psi_h_var_weight", "psi_h_cov_weight", "psi_h_ac_buffer",
     "grad_accum", "batch_size", "optim", "seed",

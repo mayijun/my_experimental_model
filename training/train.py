@@ -37,7 +37,16 @@ from evaluation.metrics import evaluate, evaluate_real
 from model import PRESETS, MultimodalJEPA, build_config
 from model.config import config_from_checkpoint, validate_tokenizer_frontend
 from model.representation import update_target
-from training.losses import curriculum_stage, maybe_autocast, pac_anchor_prob
+from training.losses import (
+    block_mask_patches,
+    cosine_loss,
+    curriculum_stage,
+    mask_patches,
+    mask_text,
+    maybe_autocast,
+    pac_anchor_prob,
+    valid_token_rows,
+)
 from training.train_config import DEFAULTS
 
 
@@ -303,6 +312,72 @@ def _grad_norms_by_param_group(optimizer):
         grads = [p.grad for p in group["params"] if p.grad is not None]
         norms[name] = torch.nn.utils.get_total_norm(grads, norm_type=2.0)
     return norms
+
+
+def _update_response_probe(raw, batch, pad_id, mask_id, device):
+    """固定输入/mask/target 的真实 optimizer-step 前后响应（仅诊断）。
+
+    在 step 前调用一次返回 ``(before, after)``。mask 在 fork RNG 中生成且只生成
+    一次，target 固定；不修改 M̄、EMA、训练 RNG、梯度或优化器状态。
+    """
+    img, txt = batch
+    cfg = raw.cfg
+    with torch.no_grad(), maybe_autocast(device):
+        img_tgt, img_valid = raw.image_target(img)
+        txt_tgt, txt_valid = raw.text_target(txt, pad_id=pad_id)
+    cuda_devices = [device.index] if device.type == "cuda" and device.index is not None else []
+    with torch.random.fork_rng(devices=cuda_devices, enabled=True):
+        img_mask = (block_mask_patches(img, cfg.n_patches, cfg.mask_ratio, device,
+                                       cfg.block_mask_num)
+                    if cfg.block_mask else mask_patches(
+                        img, cfg.n_patches, cfg.mask_ratio, device))
+        txt_masked = mask_text(txt, mask_id, cfg.mask_ratio, device, pad_id=pad_id)
+
+    def evaluate():
+        record = {}
+        with torch.no_grad(), maybe_autocast(device):
+            img_ctx, _ = raw.image_online(img, mask=img_mask)
+            txt_ctx, _ = raw.text_online(txt_masked, pad_id=pad_id)
+            img_pred = raw.predictor(img_ctx)
+            txt_pred = raw.predictor(txt_ctx)
+            for mod, pred, target, valid in (
+                    ("img", img_pred, img_tgt, img_valid),
+                    ("txt", txt_pred, txt_tgt, txt_valid)):
+                record[f"jepa_{mod}"] = float(cosine_loss(pred, target, valid).detach())
+                pr = valid_token_rows(pred, valid).float()
+                tr = valid_token_rows(target, valid).float()
+                record[f"pred_rms_{mod}"] = float(pr.square().mean().sqrt())
+                record[f"target_rms_{mod}"] = float(tr.square().mean().sqrt())
+                record[f"cos_{mod}"] = float((torch.nn.functional.normalize(pr, dim=-1)
+                                               * torch.nn.functional.normalize(tr, dim=-1)
+                                               ).sum(-1).mean())
+        return record
+
+    predictor = raw.predictor
+    before_params = {k: v.detach().float().cpu().clone()
+                     for k, v in predictor.state_dict().items()}
+    representative = []
+    modules = [("text_frontend_last", getattr(raw.text_online.frontend, "blocks", [None])[-1])]
+    if getattr(raw, "shared_online", None) is not None:
+        modules.append(("shared_last", raw.shared_online.blocks[-1]))
+    for name, block in modules:
+        if block is not None:
+            representative.append((name, block.mlp[-1].weight))
+    before_rep = {name: p.detach().float().cpu().clone() for name, p in representative}
+    before = evaluate()
+
+    def after():
+        record = evaluate()
+        sq = sum((v.detach().float().cpu() - before_params[k]).square().sum()
+                 for k, v in predictor.state_dict().items())
+        count = sum(v.numel() for v in before_params.values())
+        record["predictor_update_rms"] = float((sq / max(1, count)).sqrt())
+        for name, p in representative:
+            delta = p.detach().float().cpu() - before_rep[name]
+            record[f"{name}_update_rms"] = float(delta.square().mean().sqrt())
+        return record
+
+    return before, after
 
 
 def _source_tag(source):
@@ -985,6 +1060,8 @@ def main():
     parser.add_argument("--spectral-smallbatch-mode", choices=["full", "rank_adaptive"],
                         default=None, help="full=完整 C/n-I；rank_adaptive=只约束 r=min(n-1,d) 个可估计方向")
     parser.add_argument("--gram-anchor-weight", type=float, default=None)    # 冻结锚点的逐 token Gram 权重
+    parser.add_argument("--token-anchor-weight", type=float, default=None,
+                        help="逐 token 有效位 MSE 到冻结初始锚；默认 0（DEV C6）")
     parser.add_argument("--gram-max-tokens", type=int, default=None)         # Gram 采样上限（0=不采样；默认 4096 覆盖最大 N）
     # PSCO 状态依赖收缩算子（§3.7.3）
     parser.add_argument("--psi", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
@@ -1194,6 +1271,7 @@ def main():
         paired_contrast_warmup_steps=args.paired_contrast_warmup_steps,
         spectral_smallbatch_mode=args.spectral_smallbatch_mode,
         gram_anchor_weight=args.gram_anchor_weight,
+        token_anchor_weight=args.token_anchor_weight,
         gram_max_tokens=args.gram_max_tokens,
         cross_mask=args.cross_mask,
         cross_text_all_mask_query=args.cross_text_all_mask_query,

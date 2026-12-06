@@ -28,6 +28,8 @@ from model.cumulative_memory import (
 from training.losses import (
     cosine_loss,
     centered_prediction_loss,
+    cross_prediction_observations,
+    frozen_token_anchor_loss,
     covariance_rank_diagnostics,
     token_ipr_evidence,
     valid_token_rows,
@@ -693,6 +695,34 @@ class SparseTextLossTests(unittest.TestCase):
         loss.backward()
         self.assertTrue(all(p.grad is None or torch.isfinite(p.grad).all()
                             for p in self.decoder.parameters()))
+
+
+class CrossPredictionObservationTests(unittest.TestCase):
+    def test_pooled_and_token_metrics_use_explicit_validity(self):
+        pred = torch.tensor([[[3.0, 4.0], [1.0, 2.0]],
+                             [[9.0, 9.0], [9.0, 9.0]]], requires_grad=True)
+        target = torch.tensor([[[1.0, 0.0], [1.0, 2.0]],
+                               [[0.0, 0.0], [0.0, 0.0]]])
+        source = torch.zeros_like(pred)
+        pred_valid = torch.tensor([[True, True], [False, False]])
+        target_valid = torch.tensor([[True, True], [False, False]])
+        source_valid = torch.tensor([[True, False], [False, False]])
+        out = cross_prediction_observations(
+            pred, target, source, pred_valid, target_valid, source_valid, "x")
+        # 第一条序列 pooled pred=(2,3)、target=(1,1)，MSE=(1+4)/2=2.5。
+        self.assertEqual(out["x_valid_sequences"], 1.0)
+        self.assertAlmostEqual(out["x_pooled_mse"].item(), 2.5, places=6)
+        self.assertEqual(out["x_valid_tokens"], 2.0)
+        self.assertAlmostEqual(out["x_token_mse"].item(), 5.0, places=6)
+        self.assertFalse(out["x_pooled_mse"].requires_grad)
+        self.assertIsNone(pred.grad)
+
+        empty = cross_prediction_observations(
+            pred, target, source, torch.zeros_like(pred_valid),
+            target_valid, source_valid, "e")
+        self.assertEqual(empty["e_valid_sequences"], 0.0)
+        self.assertEqual(empty["e_valid_tokens"], 0.0)
+        self.assertEqual(empty["e_pooled_mse"].item(), 0.0)
 
 
 class SmallBatchDiagnosticsTests(unittest.TestCase):
@@ -1448,7 +1478,7 @@ class LossContributionTests(unittest.TestCase):
         cfg = build_config(
             "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
             patch_size=8, text_max_len=7, flow_heads=2, flow_depth=1, psi_enabled=True,
-            anchor_frozen=False, cross_mask=True, flow_enabled=False,
+            anchor_frozen=True, cross_mask=True, flow_enabled=False,
             score_enabled=False, token_spectral_weight=0.3,
             escape_loss_weight=0.5, higher_order_weight=0.1,
             paired_hsic_weight=0.05, paired_hsic_min_pairs=1,
@@ -1456,6 +1486,7 @@ class LossContributionTests(unittest.TestCase):
             token_pos_spectral_weight=0.05,
             token_trace_norm_weight=0.05,
             token_mpr_weight=0.05, token_mpr_r_cap=8,
+            token_anchor_weight=0.05,
             token_corr_weight=0.05,
             cross_pred_center_weight=0.05,
             curriculum_enabled=True, curriculum_s1_end=0.0,
@@ -1478,6 +1509,7 @@ class LossContributionTests(unittest.TestCase):
         self.assertIn("loss_contrib_token_spectral", contrib)
         self.assertIn("loss_contrib_token_trace_norm", contrib)
         self.assertIn("loss_contrib_token_mpr", contrib)
+        self.assertIn("loss_contrib_token_anchor", contrib)
         self.assertIn("loss_contrib_token_corr", contrib)
         self.assertIn("loss_contrib_cross_center", contrib)
 
@@ -1488,12 +1520,13 @@ class TraceNormWindowTrainTests(unittest.TestCase):
         cfg = build_config(
             "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
             patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
-            psi_enabled=False, anchor_frozen=False, cross_mask=True,
+            psi_enabled=False, anchor_frozen=True, cross_mask=True,
             flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
             escape_loss_weight=0.0, higher_order_weight=0.0,
             gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
             token_trace_norm_weight=0.05, token_corr_weight=0.05,
             token_mpr_weight=0.05, token_mpr_r_cap=8,
+            token_anchor_weight=0.05,
             cross_pred_center_weight=0.05,
         )
         model = MultimodalJEPA(cfg, 32)
@@ -1525,11 +1558,11 @@ class TraceNormWindowTrainTests(unittest.TestCase):
         cfg = build_config(
             "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
             patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
-            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            psi_enabled=False, anchor_frozen=True, cross_mask=False,
             flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
             escape_loss_weight=0.0, higher_order_weight=0.0,
             gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
-            token_corr_weight=0.05,
+            token_corr_weight=0.05, token_anchor_weight=0.05,
         )
         model = MultimodalJEPA(cfg, 32)
         sample = (torch.randn(1, 3, 16, 16), torch.tensor([[1, 2, 3, 4]]))
@@ -1541,6 +1574,33 @@ class TraceNormWindowTrainTests(unittest.TestCase):
         self.assertGreater(writer.scalars[("train/token_corr_m_img", 1)], 0.0)
         self.assertTrue(torch.isfinite(torch.tensor(
             writer.scalars[("train/loss", 1)])))
+
+
+class FrozenTokenAnchorTests(unittest.TestCase):
+    def test_masked_mse_detaches_anchor_and_empty_is_connected_zero(self):
+        z = torch.tensor([[[1.0, 2.0], [4.0, 8.0], [9.0, 9.0]]], requires_grad=True)
+        anchor = torch.tensor([[[1.0, 1.0], [0.0, 0.0], [7.0, 7.0]]], requires_grad=True)
+        valid = torch.tensor([[True, True, False]])
+        loss = frozen_token_anchor_loss(z, anchor, valid)
+        # 有效行误差平方和：(0+1) + (16+64)，分母 2 tokens * d=2。
+        self.assertAlmostEqual(loss.item(), 81.0 / 4.0, places=6)
+        self.assertFalse(loss.requires_grad is False)
+        loss.backward()
+        self.assertIsNotNone(z.grad)
+        self.assertIsNone(anchor.grad)
+        empty = frozen_token_anchor_loss(z, anchor, torch.zeros_like(valid))
+        self.assertEqual(empty.item(), 0.0)
+        self.assertTrue(empty.requires_grad)
+
+    def test_constant_online_has_directed_representation_gradient(self):
+        z = torch.full((1, 3, 4), 0.25, requires_grad=True)
+        anchor = torch.randn(1, 3, 4)
+        loss = frozen_token_anchor_loss(z, anchor)
+        loss.backward()
+        self.assertGreater(float(z.grad.abs().sum()), 0.0)
+        # 梯度方向是 2(z-a)/(N*d)，不是中心化协方差的残差加权形式。
+        expected = 2.0 * (z.detach() - anchor) / float(3 * 4)
+        self.assertTrue(torch.allclose(z.grad, expected))
 
 
 class MaskAndHealthTests(unittest.TestCase):

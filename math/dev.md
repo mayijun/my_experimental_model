@@ -3300,6 +3300,77 @@ C5.4–C5.6 的有限非负谱代数现已由 C5.8 覆盖；其余空有效集�
 - **稳定性**：全程 NaN/Inf、最大 grad norm、谱损失峰值、step time 与显存。单次尖峰后恢复不能写成“稳定”；
 - **裁决**：若 A1 在能量不下降时仍无 held-out PR/rank99 改善，则停止 C5.3 的调权；若 A2 降低教师 KL 却没有改善 own−other token CE，则只能声称拟合了教师伪标签，不能声称建立了真实跨模态对应。若两个 eval 窗口方向不一致或仅单 seed 有效，不转默认、不扩大 B。若没有独立人工/框标注，最终结论必须限定为“教师一致性与源条件使用改善”，不是人类意义上的 grounding 已验证。
 
+<a id="sec-2.2.16-c6"></a>
+**C6. 逐 token 冻结锚回归：不依赖批离散度的表示级逃逸候选（仅 DEV，默认关闭）。** MPR/within 实验后，图像 online 出现 std median≈0.009、dead≈99%，而 escape 原始损失仍约 0.89。这不能简单解释为“escape 没开”：\(\partial L_{\rm esc}/\partial\sigma_j\) 在零附近非零，但中心化 token 离差趋零时，\(\partial\sigma_j/\partial z_{b\ell}\) 与残差成正比，当前块表示梯度仍会消失；历史均值差也只提供均值方向，不保证每个位置恢复差异。现有 Gram anchor 先逐 token L2 归一化，只约束两两余弦，不约束绝对幅度；其贡献在近期 run 中仅约 \(10^{-4}\)–\(10^{-3}\)。因此检验一个更直接的外部参考：
+
+\[
+L_A^m=\frac{\sum_{b,\ell}v^m_{b\ell}\|Z^m_{b\ell}-A^m_{b\ell}\|_2^2}
+{d\sum_{b,\ell}v^m_{b\ell}},\qquad m\in\{I,T\}, \tag{C6.1}
+\]
+
+其中 \(Z^m\) 是**未掩码干净在线分支**（不是 JEPA 的 masked context），\(A^m\) 是同一未掩码输入在冻结初始编码器上的对应 token，stop-gradient，位置/有效位与在线一致；不做 L2 归一化、不池化、不经过 predictor 或 decoder。总项按现有 `mscale` 组合两模态，与 Gram 项一样不额外乘 DDP world size；首轮独立权重 `token_anchor_weight`，不复用 Gram 的 0.1，也不改变 Gram。空有效集合返回连接在线 Z 的精确零；`anchor_frozen=False` 时开启该损失是配置错误，必须显式报错而不是静默零损失。
+
+**命题与边界。** `FrozenTokenAnchor.lean` 已证明：有限平方和非负；\(L_A=0\) 当且仅当每个被比较坐标 \(Z_{b\ell j}=A_{b\ell j}\)；标量二次函数导数为 \(2(z-a)v\)；若在线序列在位置 \(i\) 为常数 \(c\)，而 \(a_i\ne c\)，沿仅作用于该位置的 \(v_i=a_i-c\) 的方向导数严格为负。它还给出参数链式法则的标量条件：残差 \(z-a\ne0\) 与局部 Jacobian \(z'\ne0\) 同时成立才保证参数导数非零。**未证明**真实冻结锚非退化、含语义、与后续共享核心坐标相容、一般编码器 Jacobian 非零、跨位置/模态梯度不抵消、Adam 更新有效、训练稳定或跨模态配对改善。冻结随机锚只是输入特异的初始几何参考，不是正确语义目标；过强拟合它可能阻碍学习，故权重必须从短程对照而非“越大越好”选择。
+
+**小 batch、成本与实验门禁。** C6.1 不使用跨样本协方差或负样本，严格 \(B=1,g=1\) 也有逐位置路径；梯度累积仍按 microbatch 等权平均，不能称为全窗口 token 加权。复用现有 anchor 前向，不增加可训练参数、M̄ 槽位或 checkpoint 状态；代价是已有冻结编码器前向（在 Gram 或本项任一开启时执行）和逐元素平方，显存随 \(BLd\)，不产生 \(L^2\) Gram。三档共用同一实现，GPU 走现有 bf16 编码器与逐元素运算；需记录 step time/峰值显存，不能宣称零开销。
+
+首轮 0.3B/B=1/g=4/30 步只检验 `token_anchor_weight∈{0.05,0.2}` 中的一个预注册值（建议 0.05），保留 gauss=0.3、higher=0.1、escape=0.5、recon=1.0，不同时改 recon/MPR/within。必须同时报告 escape/anchor/score 的实际加权贡献、逐模态参数梯度、图像/文本聚合 std/dead/PR、JEPA/cross_pred、候选/source/pooled 与 step time。若只有 anchor loss 下降而 held-out 能量、PR、任务或配对恶化，不转默认；若能量恢复但配对无改善，只能称为表示保持；若仍出现近零离差或后期任务瞬态，停止调同一权重并重新审查 anchor 坐标与共享核心。
+
+<a id="sec-2.2.16-c7"></a>
+**C7. 居中冻结锚几何保持：只约束序列内变化（仅 DEV，数学候选，未实现）。** C6 的逐 token 锚回归同时约束共同均值和局部几何，可能与共享 Z 的整体漂移/模态尺度学习冲突。C7 只保持未掩码干净在线分支与同一未掩码冻结锚的**序列内去均值差**。对非空有效位置集合 \(s_g\)、\(N_g=|s_g|\)、坐标 \(j\)，定义
+
+\[
+\mu^x_{gj}=\frac1{N_g}\sum_{i\in s_g}x_{gij},\qquad
+r^x_{gij}=x_{gij}-\mu^x_{gj},
+\]
+
+\[
+\delta_{gij}=r^z_{gij}-r^a_{gij},\qquad
+E_g(x)=\frac1{dN_g}\sum_{i\in s_g}\sum_{j=1}^d(r^x_{gij})^2,
+\]
+
+\[
+L_g=\frac1{dN_g}\sum_{i\in s_g}\sum_j\delta_{gij}^2,\qquad
+L_C=\frac{\sum_gN_gL_g}{\sum_gN_g}
+=\frac{\sum_{g,i\in s_g,j}\delta_{gij}^2}{d\sum_gN_g}. \tag{C7.1}
+\]
+
+锚 \(a\) stop-gradient，在线 \(z\) 保留梯度；空序列剔除，\(N=\sum_gN_g=0\) 时返回连接在线 Z 的精确零，不能伪造健康。\(N_g=1\) 时 \(r^z=r^a=0\)，故该序列 \(L_g=0\)；这不等于序列语义健康，只是没有可比较的内部位置几何。实现时应报告有效序列数、\(N_g=1\) 比例和锚 \(E_g(a)\)，不能把单 token 序列计入“锚几何已验证”的证据。
+
+**能量恒等式与零集。** 令 \(\langle u,v\rangle_g=(dN_g)^{-1}\sum_{i,j}u_{ij}v_{ij}\)，则
+
+\[
+L_g=E_g(z)+E_g(a)-2\langle r^z,r^a\rangle_g. \tag{C7.2}
+\]
+
+由平方和非负，\(L_g\ge0\)；在 \(d>0,N_g>0\) 时 \(L_g=0\iff\forall i\in s_g,j,\ r^z_{gij}=r^a_{gij}\)，从而 \(E_g(z)=E_g(a)\)。反向三角不等式给出 \(\sqrt{L_g}\ge|\sqrt{E_g(z)}-\sqrt{E_g(a)}|\)，且 \(L_g\le2(E_g(z)+E_g(a))\)。这些关系只说明居中能量和几何距离，不说明协方差秩、逐维方差、跨模态对应或语义。
+
+**一阶梯度与“常数在线”witness。** 对任意切方向 \(v\)，中心化是线性的：沿 \(z^{(t)}=z+tv\)，有 \(r^{z^{(t)}}=r^z+t r^v\)。又因 \(\sum_{i\in s_g}\delta_{gij}=0\)，均值项在求和后抵消：
+
+\[
+\left.\frac{dL_g(z^{(t)})}{dt}\right|_{0}
+=\frac{2}{dN_g}\sum_{i,j}\delta_{gij}r^v_{gij}
+=\frac{2}{dN_g}\sum_{i,j}\delta_{gij}v_{gij}. \tag{C7.3}
+\]
+
+因此对实际坐标 \(z_{gij}\) 的偏导为 \(2\delta_{gij}/(dN_g)\)。若在线序列为常数 \(z_{gi}=c\)，则 \(r^z=0\)、\(\delta=-r^a\)，取 \(v=r^a\) 得
+
+\[
+\left.\frac{dL_g}{dt}\right|_{0}
+=-\frac{2}{dN_g}\sum_{i,j}(r^a_{gij})^2=-2E_g(a)<0
+\quad\text{当 }E_g(a)>0. \tag{C7.4}
+\]
+
+这与全局/序列内方差 hinge 在精确常数处的一阶消失不同：C7 仍有指向锚内部几何的表示级下降方向。但它**不保证**编码器参数梯度非零：参数导数还乘编码器 Jacobian，共享 trunk、所有有效位置、模态和其他损失的梯度可能抵消；也不保证 Adam 更新后 \(E_w\) 上升、训练稳定或跨模态配对改善。
+
+**反向风险与适用前提。** 若锚在序列内本身恒定，即 \(r^a=0\)，则 \(L_g=E_g(z)\)，其零集是**任意常数在线序列**。此时 C7 会主动压制 token 间变化，必须禁止把它当作反塌缩项。即使锚非恒定，它也只是初始输入特异几何，不是语义正确目标；过强约束可能阻碍共享 Z 学习新几何。实施前必须按序列检查锚 \(E_g(a)>0\)、逐维 std/PR 和 \(N_g\) 覆盖；anchor30 的现有诊断显示 B=1 下图像/文本锚的局部中心能量在多个 step 约为 0.06/0.057，支持“锚并非全局恒定”的经验前提，但不证明逐维秩或语义。
+
+**小 batch、DDP、恢复与成本。** C7 不依赖跨样本协方差、负样本或 M̄，严格 B=1,g=1 只要 \(N_g\ge2\) 就有非零几何项；g>1 时训练循环对各 microbatch 的损失平均，不等于跨全部 g 的 token 全局加权。DDP 梯度归约也不自动实现全局 token 加权，除非另做计数 all-reduce；首轮应明确为 rank-local microbatch 归一化。它不增加可训练参数、优化器状态或 checkpoint 字段，resume 无需新统计。计算为每序列均值和逐元素平方，\(O(BLd)\) 时间/额外激活，无 \(d\times d\) Gram、eigh 或 \(L^2\) 注意力矩阵；若 Gram/C6 已开启则复用 anchor 前向，否则需要一次额外冻结编码器前向。GPU 可走向量化 mean/平方，均值累计建议 fp32；真实 kernel、 bf16 数值误差、峰值显存和 step time 仍需实测。
+
+**替代构造与实验门禁。** 相比 C6，C7 不约束共同均值；相比 within 方差，它在在线常数且锚有变化时仍有直接表示梯度；相比 MPR，它不是尺度不变的，不会把近零噪声上的相对 PR 上升误当成功。但它也不直接优化有效秩或跨模态对应。Lean `CenteredFrozenAnchor.lean` 覆盖非负、零集、能量相等、平移不变、单 token/常数锚边界、一般方向导数、常数在线负方向 witness 和归一化公式；不覆盖真实 anchor 质量、参数 Jacobian、DDP、收敛或语义。
+
+实现必须等上述证明通过，并新增有效位/空集合/单 token/梯度公式/anchor detach/平移不变 CPU 测试及 B=1/g=1、B=1/g=4 更新回归。首轮 0.3B/B=1/g=4/30 步只改变一个预先登记的 C7 权重，保留 gauss/higher/escape/recon，不同时调其他项；必须报告逐序列锚能量与覆盖率、online \(E_w\)、std/dead/PR/rank99、JEPA/cross_pred、候选/source/pooled 和 step time。若锚低能量、在线能量未恢复、任务瞬态加剧或配对恶化，不转默认；若只恢复几何而无配对，只能称为表示保持，不能称为对齐。
+
 **3. 条件 Flow 的目标与条件映射。** 沿用直线概率路径：
 
 \[
