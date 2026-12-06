@@ -149,6 +149,7 @@ class AutoDLArgumentTests(unittest.TestCase):
             "spectral_reg": None, "higher_order_weight": None,
             "token_mpr_weight": None, "token_mpr_r_cap": None,
             "token_mpr_eps": None, "token_anchor_weight": None,
+            "pac_new_lr_scale": None,
             "spectral_smallbatch_mode": None,
             "higher_order_target_mode": None, "higher_order_joint_gate": None,
             "resume": "", "save_every": 0, "grad_accum": grad_accum,

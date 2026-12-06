@@ -741,6 +741,7 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--siglip2-model", getattr(args, "siglip2_model", None)),
         ("--freeze-vision", getattr(args, "freeze_vision", None)),
         ("--depth", args.depth),
+        ("--pac-new-lr-scale", getattr(args, "pac_new_lr_scale", None)),
         ("--pac-z-lr-scale", getattr(args, "pac_z_lr_scale", None)),
         ("--recon-weight", getattr(args, "recon_weight", None)),
         ("--cross-weight", getattr(args, "cross_weight", None)),
@@ -923,6 +924,7 @@ def parse_args():
     p.add_argument("--depth", type=int, default=None,
                    help="覆盖两个模态解码器的层数（默认 None→preset）；"
                         "前端深度/attention 分配与核心深度请在 model.config 中调整")
+    p.add_argument("--pac-new-lr-scale", type=float, default=None)
     p.add_argument("--pac-z-lr-scale", type=float, default=None)
     p.add_argument("--recon-weight", type=float, default=None)
     p.add_argument("--cross-weight", type=float, default=None)

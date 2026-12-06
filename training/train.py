@@ -322,35 +322,37 @@ def _update_response_probe(raw, batch, pad_id, mask_id, device):
     """
     img, txt = batch
     cfg = raw.cfg
-    with torch.no_grad(), maybe_autocast(device):
-        img_tgt, img_valid = raw.image_target(img)
-        txt_tgt, txt_valid = raw.text_target(txt, pad_id=pad_id)
     cuda_devices = [device.index] if device.type == "cuda" and device.index is not None else []
     with torch.random.fork_rng(devices=cuda_devices, enabled=True):
-        img_mask = (block_mask_patches(img, cfg.n_patches, cfg.mask_ratio, device,
+        with torch.no_grad(), maybe_autocast(device):
+            img_tgt, img_valid = raw.image_target(img)
+            txt_tgt, txt_valid = raw.text_target(txt, pad_id=pad_id)
+    with torch.random.fork_rng(devices=cuda_devices, enabled=True):
+        img_mask = (block_mask_patches(img.size(0), cfg.n_patches, cfg.mask_ratio, device,
                                        cfg.block_mask_num)
                     if cfg.block_mask else mask_patches(
-                        img, cfg.n_patches, cfg.mask_ratio, device))
+                        img.size(0), cfg.n_patches, cfg.mask_ratio, device))
         txt_masked = mask_text(txt, mask_id, cfg.mask_ratio, device, pad_id=pad_id)
 
     def evaluate():
         record = {}
-        with torch.no_grad(), maybe_autocast(device):
-            img_ctx, _ = raw.image_online(img, mask=img_mask)
-            txt_ctx, _ = raw.text_online(txt_masked, pad_id=pad_id)
-            img_pred = raw.predictor(img_ctx)
-            txt_pred = raw.predictor(txt_ctx)
-            for mod, pred, target, valid in (
-                    ("img", img_pred, img_tgt, img_valid),
-                    ("txt", txt_pred, txt_tgt, txt_valid)):
-                record[f"jepa_{mod}"] = float(cosine_loss(pred, target, valid).detach())
-                pr = valid_token_rows(pred, valid).float()
-                tr = valid_token_rows(target, valid).float()
-                record[f"pred_rms_{mod}"] = float(pr.square().mean().sqrt())
-                record[f"target_rms_{mod}"] = float(tr.square().mean().sqrt())
-                record[f"cos_{mod}"] = float((torch.nn.functional.normalize(pr, dim=-1)
-                                               * torch.nn.functional.normalize(tr, dim=-1)
-                                               ).sum(-1).mean())
+        with torch.random.fork_rng(devices=cuda_devices, enabled=True):
+            with torch.no_grad(), maybe_autocast(device):
+                img_ctx, _ = raw.image_online(img, mask=img_mask)
+                txt_ctx, _ = raw.text_online(txt_masked, pad_id=pad_id)
+                img_pred = raw.predictor(img_ctx)
+                txt_pred = raw.predictor(txt_ctx)
+                for mod, pred, target, valid in (
+                        ("img", img_pred, img_tgt, img_valid),
+                        ("txt", txt_pred, txt_tgt, txt_valid)):
+                    record[f"jepa_{mod}"] = float(cosine_loss(pred, target, valid).detach())
+                    pr = valid_token_rows(pred, valid).float()
+                    tr = valid_token_rows(target, valid).float()
+                    record[f"pred_rms_{mod}"] = float(pr.square().mean().sqrt())
+                    record[f"target_rms_{mod}"] = float(tr.square().mean().sqrt())
+                    record[f"cos_{mod}"] = float((torch.nn.functional.normalize(pr, dim=-1)
+                                                   * torch.nn.functional.normalize(tr, dim=-1)
+                                                   ).sum(-1).mean())
         return record
 
     predictor = raw.predictor
@@ -418,6 +420,11 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
     schedule_total = int(steps if schedule_steps is None else schedule_steps)
     if schedule_total <= 0:
         raise ValueError("schedule_steps 必须为正整数")
+    update_response_steps = {
+        int(s) for s in os.environ.get("JEPA_UPDATE_RESPONSE_STEPS", "").split(",")
+        if s.strip()
+    }
+    update_response_path = os.environ.get("JEPA_UPDATE_RESPONSE", "")
     model.train()
     raw = _unwrap(model)
     cfg = raw.cfg
@@ -472,6 +479,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         t0 = time.time()
         if layer_trace is not None:
             layer_trace.begin_step(step)
+        response_before = response_after = None
         optimizer.zero_grad()
         agg_loss = torch.zeros((), device=device)
         samples_this_step = 0
@@ -512,8 +520,14 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         full_diagnostics = (step == start_step + 1 or step % max(1, diag_every) == 0
                             or step == steps)
         # 梯度累积：grad_accum 个 micro-batch 累加梯度后再 step，等效增大有效 batch。
-        for _ in range(grad_accum):
+        for micro_index in range(grad_accum):
             img, txt = batch_fn()
+            if (micro_index == 0 and rank == 0 and update_response_path
+                    and step in update_response_steps):
+                # 复用本 step 第一个真实 batch，不额外消费数据；固定 mask/target
+                # 的前向不参与 M̄，并在 fork RNG 中隔离随机性。
+                response_before, response_after = _update_response_probe(
+                    raw, (img, txt), pad_id, mask_id, device)
             # real_batch_fn 将可选来源放在副作用属性中，batch 本身始终保持二元，
             # 因此训练后的健康检查/评估可安全复用同一个 batch_fn。
             sources = getattr(batch_fn, "last_sources", None)
@@ -592,6 +606,12 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             if max_grad_norm > 0 or writer is not None else None
         )
         optimizer.step()
+        if response_after is not None and rank == 0:
+            import json
+            response_record = {"step": step, "before": response_before,
+                               "after": response_after()}
+            with open(update_response_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(response_record, ensure_ascii=False) + "\n")
         raw.memory_bank.commit_step_ema()
         apply_pac_schedule(optimizer, step, schedule_total, cfg)
         update_target(raw, cfg.ema_decay)
@@ -1000,6 +1020,8 @@ def main():
     parser.add_argument("--cross-cf-other-detach",
                         type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="1=other 分支 stop-gradient（默认）；0=保留完整 own-other 差分梯度")
+    parser.add_argument("--pac-new-lr-scale", type=float, default=None,
+                        help="覆盖新模态前端/解码器参数组 lr 倍率（默认 None→3.0）")
     parser.add_argument("--pac-z-lr-scale", type=float, default=None,
                         help="覆盖 S2 起 shared/Z 参数组 lr 倍率（默认 None→0.1；1=不缩小）")
     parser.add_argument("--recon-weight", type=float, default=None,
@@ -1279,6 +1301,7 @@ def main():
         cross_cf_weight=args.cross_cf_weight,
         cross_cf_margin=args.cross_cf_margin,
         cross_cf_other_detach=args.cross_cf_other_detach,
+        pac_new_lr_scale=args.pac_new_lr_scale,
         pac_z_lr_scale=args.pac_z_lr_scale,
         recon_weight=args.recon_weight,
         cross_weight=args.cross_weight,

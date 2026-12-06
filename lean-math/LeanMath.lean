@@ -82,6 +82,8 @@ import LeanMath.Encoder.PairedContrastive
 import LeanMath.Encoder.LossWeightScaling
 import LeanMath.Encoder.EmbeddingLowRankInit
 import LeanMath.Encoder.FrozenTokenAnchor
+import LeanMath.Encoder.CenteredFrozenAnchor
+import LeanMath.Encoder.CenteredAnchorEnergyGate
 import LeanMath.Encoder.CenteredPrediction
 import LeanMath.Encoder.TextTowerFrontend
 

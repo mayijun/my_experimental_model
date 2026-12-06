@@ -31,6 +31,7 @@
 | 严格 B=1 输入锚 / 时间差分与 noisy score 否定边界 | [§2.2.14.24](math/dev.md#sec-2.2.14.24)、[§2.2.14.24-N](math/archive.md#sec-2.2.14.24-n) |
 | 共享 / 私有分解、“厚模态接口 + 统一 Z 上的共享核心”与默认去池化候选（DEV） | [§2.12.5–§2.12.7](math/dev.md#sec-2.12.7) |
 | 非对称共享 Z：无泄漏跨模态读取、Flow 条件与解码边界 | [§2.2.16](math/dev.md#sec-2.2.16)、[§2.2.17](math/active.md#sec-2.2.17) |
+| 逐 token / 序列内居中冻结锚与能量门控 PR（C6 已实验未转默认；C7/C8 DEV 未实现） | [§2.2.16 C6](math/dev.md#sec-2.2.16-c6)、[§2.2.16 C7](math/dev.md#sec-2.2.16-c7)、[§2.2.16 C8](math/dev.md#sec-2.2.16-c8) |
 | 可选 pooled/CLS readout 与共模修复（已退出默认主路径） | [§2.2.8.1.1–.4](math/dev.md#sec-2.2.8.1.2) |
 | ρ 压缩、私有 M、统计调制、旧 codec 与跨模态 ρ 选材（已归档） | [§2.6](math/archive.md#sec-2.6)、[§2.11](math/archive.md#sec-2.11)、[§3.3](math/archive.md#sec-3.3)、[§8](math/archive.md#sec-8) |
 | W3/W3b/W4 共同 Z 接口：解码非干涉、共享 predictor、target-query、逐 token PSCO（主要路径已接入并通过 CPU 回归） | [§2.2.17](math/active.md#sec-2.2.17) |

@@ -894,6 +894,31 @@ class TrainLoopDiagnosticsTests(unittest.TestCase):
                   device=torch.device("cpu"), steps=1, lr=1e-4,
                   writer=None, schedule_steps=0)
 
+    def test_pac_new_lr_scale_and_shared_schedule_are_independent(self):
+        from training.train import apply_pac_schedule, build_param_groups
+
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            curriculum_enabled=True, pac_enabled=True, pac_new_lr_scale=1.0,
+        )
+        model = MultimodalJEPA(cfg, 11)
+        groups = {g["name"]: g for g in build_param_groups(model, 1e-4)}
+        self.assertAlmostEqual(groups["anchor"]["base_lr"], 1e-4)
+        self.assertAlmostEqual(groups["new"]["base_lr"], 1e-4)
+        self.assertAlmostEqual(groups["new_decoder"]["base_lr"], 1e-4)
+        self.assertAlmostEqual(groups["shared"]["base_lr"], 1e-4)
+        class _Optimizer:
+            param_groups = list(groups.values())
+
+        apply_pac_schedule(_Optimizer(), 50, 100, cfg)
+        self.assertAlmostEqual(groups["new"]["lr"], 1e-4)
+        self.assertAlmostEqual(groups["new_decoder"]["lr"], 1e-4)
+        self.assertAlmostEqual(groups["shared"]["lr"], 1e-5)
+
 
 class CrossModalLeakageTests(unittest.TestCase):
     def test_replaced_target_labels_do_not_change_cross_modal_logits(self):

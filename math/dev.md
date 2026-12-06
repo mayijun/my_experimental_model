@@ -3363,13 +3363,91 @@ L_g=E_g(z)+E_g(a)-2\langle r^z,r^a\rangle_g. \tag{C7.2}
 
 这与全局/序列内方差 hinge 在精确常数处的一阶消失不同：C7 仍有指向锚内部几何的表示级下降方向。但它**不保证**编码器参数梯度非零：参数导数还乘编码器 Jacobian，共享 trunk、所有有效位置、模态和其他损失的梯度可能抵消；也不保证 Adam 更新后 \(E_w\) 上升、训练稳定或跨模态配对改善。
 
-**反向风险与适用前提。** 若锚在序列内本身恒定，即 \(r^a=0\)，则 \(L_g=E_g(z)\)，其零集是**任意常数在线序列**。此时 C7 会主动压制 token 间变化，必须禁止把它当作反塌缩项。即使锚非恒定，它也只是初始输入特异几何，不是语义正确目标；过强约束可能阻碍共享 Z 学习新几何。实施前必须按序列检查锚 \(E_g(a)>0\)、逐维 std/PR 和 \(N_g\) 覆盖；anchor30 的现有诊断显示 B=1 下图像/文本锚的局部中心能量在多个 step 约为 0.06/0.057，支持“锚并非全局恒定”的经验前提，但不证明逐维秩或语义。
+**反向风险与适用前提。** 若锚在序列内本身恒定，即 \(r^a=0\)，则 \(L_g=E_g(z)\)，其零集是**任意常数在线序列**。此时 C7 会主动压制 token 间变化，必须禁止把它当作反塌缩项。即使锚非恒定，它也只是初始输入特异几何，不是语义正确目标；过强约束可能阻碍共享 Z 学习新几何。实施前必须按序列检查锚 \(E_g(a)>0\)、逐维 std/PR 和 \(N_g\) 覆盖；anchor30 的现有诊断显示 B=1 下图像/文本锚的局部中心能量在多个 step 约为 0.06/0.057。2026-12-06 的只读逐序列审计进一步在 `anchordiag30.pt` 的 32 held-out + 32 train 样本（128 个模态序列）中未发现单 token、空序列或 \(E_g(a)\le0.01\)，支持本次样本的非恒定覆盖；但逐序列 PR 中位数仅约 2.05–2.50，且短文本受 \(N_g-1\) 秩上界限制，故仍不证明逐维秩健康或语义正确，详见 [审计报告](../experiments/2026-12-06_centered-anchor-audit/README.md)。
 
 **小 batch、DDP、恢复与成本。** C7 不依赖跨样本协方差、负样本或 M̄，严格 B=1,g=1 只要 \(N_g\ge2\) 就有非零几何项；g>1 时训练循环对各 microbatch 的损失平均，不等于跨全部 g 的 token 全局加权。DDP 梯度归约也不自动实现全局 token 加权，除非另做计数 all-reduce；首轮应明确为 rank-local microbatch 归一化。它不增加可训练参数、优化器状态或 checkpoint 字段，resume 无需新统计。计算为每序列均值和逐元素平方，\(O(BLd)\) 时间/额外激活，无 \(d\times d\) Gram、eigh 或 \(L^2\) 注意力矩阵；若 Gram/C6 已开启则复用 anchor 前向，否则需要一次额外冻结编码器前向。GPU 可走向量化 mean/平方，均值累计建议 fp32；真实 kernel、 bf16 数值误差、峰值显存和 step time 仍需实测。
 
-**替代构造与实验门禁。** 相比 C6，C7 不约束共同均值；相比 within 方差，它在在线常数且锚有变化时仍有直接表示梯度；相比 MPR，它不是尺度不变的，不会把近零噪声上的相对 PR 上升误当成功。但它也不直接优化有效秩或跨模态对应。Lean `CenteredFrozenAnchor.lean` 覆盖非负、零集、能量相等、平移不变、单 token/常数锚边界、一般方向导数、常数在线负方向 witness 和归一化公式；不覆盖真实 anchor 质量、参数 Jacobian、DDP、收敛或语义。
+**替代构造与实验门禁。** 相比 C6，C7 不约束共同均值；相比 within 方差，它在在线常数且锚有变化时仍有直接表示梯度；相比 MPR，它不是尺度不变的，不会把近零噪声上的相对 PR 上升误当成功。但它也不直接优化有效秩或跨模态对应。截至 2026-12-06，`CenteredFrozenAnchor.lean` 已通过 `lake env lean LeanMath/Encoder/CenteredFrozenAnchor.lean`，覆盖非负、零集、零集能量相等、平移不变、单 token/空集合、能量展开与上下界、反向三角不等式、一般方向导数与单坐标偏导、常数在线负方向 witness、锚恒定时的常数零集，以及多序列 token 加权恒等式；不覆盖真实 anchor 逐维质量、参数 Jacobian、DDP 通信、浮点协议、收敛或语义。现有 `token_local_center_energy_*anchor` 诊断在 B=1 时就是单序列居中能量，在 B>1 时若先把整个 microbatch 的有效行合并则不是 C7 的逐序列量；实现时必须新增按序列计数的诊断，不能把二者混用。
 
-实现必须等上述证明通过，并新增有效位/空集合/单 token/梯度公式/anchor detach/平移不变 CPU 测试及 B=1/g=1、B=1/g=4 更新回归。首轮 0.3B/B=1/g=4/30 步只改变一个预先登记的 C7 权重，保留 gauss/higher/escape/recon，不同时调其他项；必须报告逐序列锚能量与覆盖率、online \(E_w\)、std/dead/PR/rank99、JEPA/cross_pred、候选/source/pooled 和 step time。若锚低能量、在线能量未恢复、任务瞬态加剧或配对恶化，不转默认；若只恢复几何而无配对，只能称为表示保持，不能称为对齐。
+实现必须等上述证明通过，并新增有效位/空集合/单 token/梯度公式/anchor detach/平移不变 CPU 测试及 B=1/g=1、B=1/g=4 更新回归。C7 原始单因子方案保留为对照；其首轮实验尚未实施。后续 C8 采用不同的锚能量归一化与联合验收，不能把两者的权重数值直接比较。
+
+<a id="sec-2.2.16-c8"></a>
+**C8. 锚能量归一化 C7 + 绝对能量门控的序列内 PR（仅 DEV，数学候选，未实现）。** C7 审计显示锚在 32 eval + 32 train 样本中均非恒定，但原始 \(E_a\) 仅约 0.05–0.06、online 图像 \(E_z\) 约 0.005；若直接取 \(w_C=0.05\)，原始 C7 的数值和实际加权贡献偏小。与此同时，MPR 实验证明尺度不变 PR 可在 std≈0.009、dead≈99% 时上升，故 C8 不把 PR 当作独立的健康替代，而将其放在绝对能量门之后。
+
+**C8.1 合格集合与锚能量归一化。** 对模态 \(m\) 的当前 microbatch，令 \(s_g\) 为有效位置，\(N_g=|s_g|\)，\(E_g(x)\)、\(L_g\)、\(r^x\) 沿用 C7.1。首轮合格集合为
+
+\[
+Q_C=\{g:N_g\ge2,\ E_g(a)\ge E_{\min}^a\},\qquad E_{\min}^a=0.01.
+\]
+
+阈值是本次审计后的预注册实验起点，不是普适常数；必须同时报告 \(|Q_C|\)、被排除 token 数和排除原因。锚 \(a\) stop-gradient，\(E_g(a)\) 只作资格筛选和归一化常数。定义
+
+\[
+N_Q=\sum_{g\in Q_C}N_g,\quad
+A_Q=\frac{\sum_{g\in Q_C}N_gE_g(a)}{N_Q},\quad
+\bar L_C=\frac{\sum_{g\in Q_C}N_gL_g}{N_Q},\quad
+L_{CN}=\frac{\bar L_C}{A_Q}
+=\frac{\sum_{g\in Q_C}dN_gL_g}{\sum_{g\in Q_C}dN_gE_g(a)}
+=\frac{\sum_{g\in Q_C}R^L_g}{\sum_{g\in Q_C}R^A_g}, \tag{C8.1}
+\]
+
+其中 \(R^L_g=\sum_{i\in s_g,j}\delta_{gij}^2\)、\(R^A_g=\sum_{i\in s_g,j}(r^a_{gij})^2\)。最后一个等号使实现无需先除 \(dN_Q\) 再除 \(A_Q\)，但仅在 \(A_Q>0\) 时使用。\(Q_C\) 为空或 \(A_Q\le0\) 时返回连接在线 Z 的精确零并标记 `INVALID`，不得把零损失解释为健康。逐模态分别归一化，再沿用现有 `mscale` 组合；不把图像和文本拼接成一个大集合，避免 \(N_I\gg N_T\) 淹没文本。
+
+**C8.2 零集、常数 witness 与梯度缩放。** 在 \(A_Q>0\) 下，\(L_{CN}\ge0\)，且
+
+\[
+L_{CN}=0\iff\forall g\in Q_C,\ i\in s_g,\ j,\quad r^z_{gij}=r^a_{gij}. \tag{C8.2}
+\]
+
+若所有合格在线序列在各自序列内为常数，则 \(r^z=0\)、\(R^L_g=R^A_g\)，故 \(L_{CN}=1\)。沿 \(z^{(t)}=z+tv\)，记 \(D_R=2\sum_{g\in Q_C,i,j}\delta_{gij}v_{gij}\)，则
+
+\[
+\left.\frac{dL_{CN}}{dt}\right|_0=\frac{D_R}{\sum_{g\in Q_C}R^A_g}
+=\frac{1}{A_Q}\left.\frac{d\bar L_C}{dt}\right|_0. \tag{C8.3}
+\]
+
+这只是表示空间导数的缩放；不保证编码器参数 Jacobian、跨位置/模态求和或 Adam 更新非零。由于分母 detach，归一化不产生锚能量的二阶项；不得把 \(A_Q\) 对在线或锚参数求导。
+
+**C8.3 当前 microbatch 的组内 PR。** 另对 \(N_g\ge2\) 的序列集合 \(Q_R\) 计算 \(r^z\) 与组内未缩放离差 Gram
+
+\[
+C_w=\sum_{g\in Q_R}\sum_{i\in s_g}(z_{gi}-\mu^z_g)(z_{gi}-\mu^z_g)^\top,
+\qquad N_R=\sum_{g\in Q_R}N_g,\qquad \Sigma_w=C_w/N_R.
+\]
+
+令 \(T=\operatorname{tr}\Sigma_w>0\)、\(S=\|\Sigma_w\|_F^2\)、\(\mathrm{PR}=T^2/S\)，并定义
+
+\[
+r=\min\left\{d,\ r_{\rm cap},\ \sum_{g\in Q_R}\min(d,N_g-1)\right\},
+\quad r_{\rm cap}=4, \tag{C8.4}
+\]
+
+\[
+L_{PR}=\left[\operatorname{relu}\left(\frac{S}{T^2}-\frac1r\right)\right]^2.
+\]
+
+首轮取 \(r_{\rm cap}=4\) 是工程起点，不宣称它足以恢复 \(d=256\) 的语义秩。\(r<2\)、\(T\le\epsilon_T\)、非有限值或 \(Q_R\) 为空时精确零旁路且 `valid=False`；不能用伪特征值或 epsI 填满短文本的零空间。对 PSD \(\Sigma_w\)，C5/MPR 的有限谱代数给出 \(L_{PR}=0\iff\mathrm{PR}\ge r\)（\(r>0,T>0\)），但不证明矩阵到特征值接口、动态 \(r\) 的 autograd、实际非零方向数或参数梯度。组内秩上界沿用 `RankDeficiencyMemory.lean` 的 \(W\) 秩结论；达到 \(r\) 只是相对集中达标，不是满秩或语义正确。
+
+**C8.4 detach 的绝对能量门。** 在与 PR 相同的 \(Q_R\) 上计算 token 加权的 \(E_z=\sum_gN_gE_g(z)/N_R\)（没有合格序列时 \(E_z=0\)），定义
+
+\[
+\gamma=\operatorname{clip}_{[0,1]}
+\frac{E_z-E_{\rm low}}{E_{\rm high}-E_{\rm low}},
+\qquad E_{\rm low}=0.01,\quad E_{\rm high}=0.03, \tag{C8.5}
+\]
+
+并令 \(L_{PRG}=\gamma L_{PR}\)。\(E_{\rm high}>E_{\rm low}>0\)；\(E_z\le E_{\rm low}\) 时 \(\gamma=0\)，\(E_z\ge E_{\rm high}\) 时 \(\gamma=1\)，中间线性。\(E_z\) 和 \(\gamma\) 均 detach，只作为 PR 的乘性门，不让门控本身对在线表示反传。因此低能量阶段 PR 不施压，C8 的直接逃逸来自 C8.2；能量恢复后 PR 才逐步加入。\(E_z\) 是平均居中平方能量，不等于 std 中位数或 dead 比例，验收仍须分别报告后两者。若 \(\gamma=0\)，\(L_{PRG}=0\) 不表示 PR 健康；只有 \(\gamma>0\) 且 \(L_{PR}=0\) 才能按 C8.3 解释为相对秩达标。截至 2026-12-06，`CenteredAnchorEnergyGate.lean` 已通过 `lake env lean LeanMath/Encoder/CenteredAnchorEnergyGate.lean` 及全根 `lake build LeanMath`：覆盖归一化非负/零集/空旁路、常数在线 \(L_{CN}=1\)、方向导数与常数在线锚切向 \(-2\)、能量门三段性质、门控 PR 的零值解释、动态秩 cap 算术，并复用 MPR 的 \(PR\ge r\) 零集；未覆盖真实矩阵秩、动态 r 的完整 autograd、参数梯度、DDP、收敛或实验收益。
+
+**C8.5 小 batch、DDP、恢复和成本。** C8 不使用跨 step 的 M̄ window/EMA 或跨样本负样本。严格 B=1,g=1 时，只要当前序列 \(N_g\ge2\)，C7-N 与 PR 都可计算；\(N_g=1\) 时二者均无局部几何。g>1 时各 microbatch 独立计算并由训练循环平均，不等于全 g 的 token 全局加权。DDP 的 rank 等权归约也不自动实现全局 token 加权；首轮单卡验证，若启用 DDP 必须显式记录是否沿用现有 `world`/`escale` 约定，不能宣称已完成全局归一化。无新增可训练参数、优化器状态或 checkpoint 统计；新配置字段仍需旧 cfg 过滤与恢复测试。C7-N 为 \(O(BLd)\)，PR 的 \(C_w\) 与 Frobenius 项为 \(O(BLd^2)\)，不需要 eigvalsh；若只记录 PR 而不反传，可在诊断步用 fp32 特征分解。必须实测 step time/显存，不能沿用“无 eigh 所以零成本”的说法。
+
+**C8.6 实验拆分与联合验收。** 为避免单位协方差/高阶目标与 \(E_a≈0.05\) 的尺度互相冲突，E1/E2 显式关闭 `token_spectral`、`escape`、`higher_order`、C6、MPR、within、corr、pos、paired contrast/HSIC；保持 `recon=1.0`、`cross=0.5`、`jepa=1.0`、Gram=0.1、PAC、共享 lr 和其他默认项。该开关组合与 anchor30 不同，故历史 anchor30 不是严格单因子对照；若资源允许，应增加同开关组合但 C8 两项均关的 E0，或至少把 E1 仅视为与预注册阈值比较的筛选实验。
+
+- **E1：C7-N 单因子**，建议 `w_C=0.1`，PR 关，0.3B/B=1/g=4/30 步/seed42。先检查 \(E_z\)、std、dead、任务瞬态和实际梯度；若能量继续恶化或后期 JEPA/cross_pred 异常加剧，停止，不进入 E2。
+- **E2：C7-N + 门控 PR**，`w_PR=0.1`、`r_cap=4`，其余与 E1 相同。只有 E1 未出现能量或稳定性否决时才运行；E2−E1 才估计 PR 的增量效果。
+
+固定 32 个 held-out 样本，能量与秩必须同时报告：图像 std 中位数目标 ≥0.06、dead≤5%，文本 std≥0.10、dead≤2%，且相对 anchor30 对应 std 降幅不超过 10%、dead 不得增加超过 5 个百分点；图像聚合 PR≥2.0、rank99≥16，文本 PR≥1.5、rank99≥8。PR 阈值不是理论最优值，必须同时报告逐序列 PR/rank99、实际 \(r\)、\(Q_C/Q_R\) 覆盖率、\(\gamma\)、PR 有效率与 \(E_z\)，不能用聚合 PR 掩盖单序列低能量或短文本秩上界。稳定性要求无 NaN/Inf、无持续后期 JEPA/cross_pred 异常，并记录最大 grad norm 和 step time。配对/候选/source/pooled 仅作次级验收；若几何改善而配对无改善，只能称为表示健康改善。
+
+单 seed/30 步达到阈值只允许进入 seed43 与必要的 100 步复核，不直接转默认。若 PR 在 \(\gamma>0\) 后引发能量下降或任务瞬态，应停止该 PR 权重/阈值组合，不以增大 batch、关闭能量验收或继续调权绕过。
 
 **3. 条件 Flow 的目标与条件映射。** 沿用直线概率路径：
 
