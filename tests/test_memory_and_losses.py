@@ -17,6 +17,7 @@ from model.cumulative_memory import (
     chan_merge_higher,
     higher_order_from_moments,
     higher_order_target,
+    minimum_pr_spectral_from_moments,
     correlation_spectral_from_moments,
     rank_adaptive_spectral_from_moments,
     spectral_from_moments,
@@ -223,6 +224,52 @@ class MemoryTests(unittest.TestCase):
         expected_grad = torch.autograd.grad(expected, C, retain_graph=True)[0]
         self.assertAlmostEqual(loss.item(), expected.item(), places=10)
         self.assertTrue(torch.allclose(grad, expected_grad, atol=1e-10, rtol=1e-8))
+
+    def test_lower_spectral_zero_set_and_high_energy_unpenalized(self):
+        n = torch.tensor(4.0)
+        # C/n = diag(0, 0.5, 1, 4)：前两个方向有惩罚，>=1 的方向为零。
+        C = torch.diag(torch.tensor([0.0, 2.0, 4.0, 16.0]))
+        loss = spectral_from_moments(n, C, "lower")
+        expected = torch.tensor([1.0, 0.25, 0.0, 0.0]).mean()
+        self.assertAlmostEqual(loss.item(), expected.item(), places=6)
+        high = spectral_from_moments(n, 8.0 * torch.eye(4), "lower")
+        self.assertEqual(high.item(), 0.0)
+        identity = spectral_from_moments(n, 4.0 * torch.eye(4), "lower")
+        self.assertEqual(identity.item(), 0.0)
+        # 高能 C 不意味着 gauss 为零，明确两种目标的零集不同。
+        self.assertGreater(spectral_from_moments(n, 8.0 * torch.eye(4), "gauss").item(), 0.0)
+
+    def test_lower_spectral_grad_only_below_one(self):
+        n = torch.tensor(4.0)
+        C = torch.diag(torch.tensor([0.5, 8.0])).requires_grad_(True)
+        loss = spectral_from_moments(n, C, "lower")
+        loss.backward()
+        self.assertIsNotNone(C.grad)
+        self.assertLess(float(C.grad[0, 0]), 0.0)
+        self.assertEqual(float(C.grad[1, 1]), 0.0)
+
+    def test_minimum_pr_hinge_scale_invariant_zero_set_and_bypass(self):
+        n = torch.tensor(8.0)  # r=min(d=3,n-1=7,r_cap=2)=2
+        C = torch.diag(torch.tensor([4.0, 1.0, 0.0]))
+        loss, info = minimum_pr_spectral_from_moments(n, C, r_cap=2)
+        # Σ=diag(.5,.125,0), T=.625, S=.265625, C_ratio=.68, 1/r=.5。
+        expected = torch.tensor((0.68 - 0.5) ** 2)
+        self.assertAlmostEqual(loss.item(), expected.item(), places=6)
+        self.assertTrue(info["valid"])
+        scaled, _ = minimum_pr_spectral_from_moments(n, 3.0 * C, r_cap=2)
+        self.assertAlmostEqual(scaled.item(), loss.item(), places=6)
+        # 两个相等正方向的 PR=2=r，铰链为零；不要求 Σ=I。
+        good, good_info = minimum_pr_spectral_from_moments(
+            n, torch.diag(torch.tensor([2.0, 2.0, 0.0])), r_cap=2)
+        self.assertEqual(good.item(), 0.0)
+        self.assertGreaterEqual(good_info["pr"], 1.99)
+        zero, zero_info = minimum_pr_spectral_from_moments(n, torch.zeros(3, 3))
+        self.assertEqual(zero.item(), 0.0)
+        self.assertFalse(zero_info["valid"])
+        small, small_info = minimum_pr_spectral_from_moments(
+            torch.tensor(2.0), torch.eye(3), r_cap=2)
+        self.assertEqual(small.item(), 0.0)
+        self.assertFalse(small_info["valid"])
 
     def test_spectral_single_sample_bypasses(self):
         C = torch.zeros(2, 2)
@@ -1408,6 +1455,7 @@ class LossContributionTests(unittest.TestCase):
             paired_contrast_weight=0.05, paired_contrast_warmup_steps=0,
             token_pos_spectral_weight=0.05,
             token_trace_norm_weight=0.05,
+            token_mpr_weight=0.05, token_mpr_r_cap=8,
             token_corr_weight=0.05,
             cross_pred_center_weight=0.05,
             curriculum_enabled=True, curriculum_s1_end=0.0,
@@ -1429,6 +1477,7 @@ class LossContributionTests(unittest.TestCase):
         self.assertIn("loss_contrib_psi_gen", contrib)
         self.assertIn("loss_contrib_token_spectral", contrib)
         self.assertIn("loss_contrib_token_trace_norm", contrib)
+        self.assertIn("loss_contrib_token_mpr", contrib)
         self.assertIn("loss_contrib_token_corr", contrib)
         self.assertIn("loss_contrib_cross_center", contrib)
 
@@ -1444,6 +1493,7 @@ class TraceNormWindowTrainTests(unittest.TestCase):
             escape_loss_weight=0.0, higher_order_weight=0.0,
             gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
             token_trace_norm_weight=0.05, token_corr_weight=0.05,
+            token_mpr_weight=0.05, token_mpr_r_cap=8,
             cross_pred_center_weight=0.05,
         )
         model = MultimodalJEPA(cfg, 32)
@@ -1459,6 +1509,8 @@ class TraceNormWindowTrainTests(unittest.TestCase):
               writer=writer, max_grad_norm=1.0, grad_accum=4,
               diag_every=1, schedule_steps=1)
         self.assertEqual(writer.scalars[("train/token_trace_norm_valid_img", 1)], 1.0)
+        self.assertEqual(writer.scalars[("train/token_mpr_valid_img", 1)], 1.0)
+        self.assertGreater(writer.scalars[("train/token_mpr_r_img", 1)], 0.0)
         self.assertGreater(writer.scalars[("train/token_corr_m_img", 1)], 0.0)
         self.assertEqual(writer.scalars[("train/token_corr_valid_txt", 1)], 1.0)
         # 诊断 stats 目前保留窗口最后一个 microbatch；该 tiny 配置最后一块可能

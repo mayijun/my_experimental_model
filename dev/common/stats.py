@@ -4,6 +4,7 @@
 行为不变。纯 torch 依赖，不 import model/training，便于在任何 dev 脚本中引用。
 """
 import torch
+import torch.nn.functional as F
 
 
 def std0(x):

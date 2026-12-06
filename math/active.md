@@ -1455,7 +1455,7 @@ L_{\mathrm{score}}=\mathbb E\|z+(1+\sigma^2)s_\psi(z,\sigma)\|^2.
 \]
 理想 score 下非零高斯样本的零点为 \(c=1\)，不再是 \(c+\sigma^2=1\)。它不证明近似 score 网络收敛，也不排除 \(z=0\) 或共同均值 delta 塌缩。
 
-**8. 小 batch/GPU 与后续边界。** 矩阵量沿用 fp32、matmul 和现有 \(d\times d\) 矩，不做逐样本 Python 循环的默认损失；IPR/零向量检查主要位于诊断路径。`B=1,g=1` 时 pooled/序列均值跨样本项不可估计，token within 可有序列内信号，between 不可用。v3 已有 W/G schema 和完整度标记，但只有显式传入完整序列分组才能得到精确分解；不能从现有 total \(C\) 反推。实际训练收益、最优权重、远程 GPU 效率及是否用秩自适应替代 full，仍需小/中/大档实验，不在本节约束内宣称。
+**8. 小 batch/GPU 与后续边界。** 矩阵量沿用 fp32、matmul 和现有 \(d\times d\) 矩，不做逐样本 Python 循环的默认损失；IPR/零向量检查主要位于诊断路径。`B=1,g=1` 时 pooled/序列均值跨样本项不可估计，token within 可有序列内信号，between 不可用。v3 已有 W/G schema 和完整度标记，但只有显式传入完整序列分组才能得到精确分解；不能从现有 total \(C\) 反推。实际训练收益、最优权重、远程 GPU 效率及是否用秩自适应替代 full，仍需小/中/大档实验，不在本节约束内宣称。2026-12-06 的 0.3B/B=1/g=4/30 步单 seed 实验以 `token_within_weight=0.3` 替换全局 gauss：大幅梯度尖峰未复现，JEPA/cross_pred 平滑降至约 0.011，但图像/文本 held-out PR≈1.35/1.75、32 候选 context top-1=0/32、source 与 pooled 无正确 own 优势；因此默认仍为 0，不能把稳定性改善写成有效秩或对齐成功。该实验只用当前 microbatch 的 \(C_w\)，不是完整 window，也不是 C5 最小 PR 铰链，详见 [实验报告](../experiments/2026-12-06_within-sequence/README.md)。
 
 <a id="sec-2.2.17"></a>
 #### 2.2.17 W3/W3b/W4 的共同 Z 接口：结构命题及其解释边界（主要路径已实施）

@@ -50,6 +50,7 @@ for k in ["preset", "dim", "hidden_dim", "depth", "attn_layers", "heads", "image
           "patch_size", "share_trunk", "anchor_modality",
           "escape_loss_weight", "escape_loss_tau",
           "spectral_reg", "token_spectral_weight", "token_trace_norm_weight",
+          "token_mpr_weight", "token_mpr_r_cap", "token_mpr_eps",
           "token_corr_weight", "token_corr_var_eps", "higher_order_weight",
           "recon_weight", "cross_weight", "jepa_weight", "pac_z_lr_scale",
           "batch_size", "grad_accum", "optim"]:

@@ -384,14 +384,25 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         return out
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
+    layer_trace = None
+    if rank == 0 and os.environ.get("JEPA_LAYER_TRACE"):
+        from dev.layer_trace import install_layer_trace
+        trace_steps = os.environ.get("JEPA_LAYER_TRACE_STEPS", "15,18")
+        layer_trace = install_layer_trace(
+            model, os.environ["JEPA_LAYER_TRACE"],
+            [s for s in trace_steps.split(",") if s.strip()])
     source_tags = {}
     for step in range(start_step + 1, steps + 1):
         t_step_wall = time.time()
         t0 = time.time()
+        if layer_trace is not None:
+            layer_trace.begin_step(step)
         optimizer.zero_grad()
         agg_loss = torch.zeros((), device=device)
         samples_this_step = 0
         micro_count = 0
+        micro_sources = []
+        grad_trace_records = []
         parts, stats = {}, {}
         stats_window = {}
         contrib_sum = {}
@@ -403,6 +414,8 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         text_positions = 0
         text_samples = 0
         parts_sum = {}
+        micro_max = {}
+        micro_max_arg = {}
         # 每个 optimizer step 重建 M̄ window，并清空仅用于只读诊断的 token 缓冲。
         raw._reset_ac_buffer()
         # §3.4.2 指标门控用 one-step-lag drift（本步门控看 <t 的历史，避免自指）。
@@ -429,6 +442,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             # real_batch_fn 将可选来源放在副作用属性中，batch 本身始终保持二元，
             # 因此训练后的健康检查/评估可安全复用同一个 batch_fn。
             sources = getattr(batch_fn, "last_sources", None)
+            micro_sources.append(tuple(str(x) for x in sources) if sources else ())
             if sources:
                 for source in sources:
                     source_counts[source] = source_counts.get(source, 0) + 1
@@ -463,6 +477,8 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                     contrib_sum[k] = contrib_sum.get(k, 0.0) + v
             else:
                 micro_loss, parts, stats = micro_outputs
+            if "grad_trace" in stats:
+                grad_trace_records.append({"micro": micro_count, "losses": stats["grad_trace"]})
             micro_count += 1
             # 用本步目标质心更新平稳性追踪器（detach，不影响反传），供下一步门控。
             if tracker is not None:
@@ -477,6 +493,12 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                 if torch.is_tensor(v):
                     v = v.detach()
                 parts_sum[k] = parts_sum.get(k, 0.0) + v
+                if (k.startswith("token_local_center_energy_")
+                        or k.startswith("token_local_absmax_")
+                        or k.startswith("token_spectral_window_")):
+                    if v.numel() == 1:
+                        # 设备端比较；step 末写 TensorBoard 时才统一取回标量。
+                        micro_max.setdefault(k, []).append(v.reshape(()))
             stats_window.update(stats)
         stats = stats_window
         loss = agg_loss / micro_count
@@ -499,6 +521,8 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         apply_pac_schedule(optimizer, step, schedule_total, cfg)
         update_target(raw, cfg.ema_decay)
         step_time = time.time() - t0
+        if layer_trace is not None:
+            layer_trace.end_step(step)
         t_log = time.time()
 
         if writer is not None:
@@ -511,7 +535,33 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                 writer.add_scalar(f"train/{k}", v, step)
             # 诊断统计：z_std / cross_cos_sim / txt_acc / M̄ 等（重项按 diag_every 采集）。
             for k, v in stats_cpu.items():
+                if isinstance(v, dict):
+                    continue  # grad_trace 等结构化诊断只写 JSONL
                 writer.add_scalar(f"train/{k}", v, step)
+            micro_max_cpu = {}
+            for k, values in micro_max.items():
+                stacked = torch.stack(values)
+                argmax = int(stacked.argmax().item())
+                max_value = float(stacked.max())
+                writer.add_scalar(f"train/{k}_max", max_value, step)
+                writer.add_scalar(f"train/{k}_argmax_micro", argmax, step)
+                micro_max_arg[k] = argmax
+                micro_max_cpu[k] = max_value
+            trace_path = os.environ.get("JEPA_MICRO_TRACE", "")
+            if trace_path and rank == 0:
+                import json
+                record = {"step": step, "sources": micro_sources, "max": micro_max_cpu,
+                          "argmax": micro_max_arg}
+                with open(trace_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            if grad_trace_records and rank == 0:
+                import json
+                grad_path = os.environ.get("JEPA_GRAD_TRACE")
+                if grad_path:
+                    with open(grad_path, "a", encoding="utf-8") as f:
+                        for record in grad_trace_records:
+                            f.write(json.dumps({"step": step, **record},
+                                               ensure_ascii=False) + "\n")
             # 文本长度是整个 optimizer window 的汇总/极值，覆盖最后一个 microbatch 的
             # 同名字段；nonpad_frac 用总 nonpad / 总位置重新计算，而非各批比例的均值。
             if text_nonpad is not None:
@@ -615,8 +665,10 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             if writer is None:
                 parts_cpu = _as_float_values(parts)
                 loss_value = float(loss.detach())
-            detail = " ".join(f"{k}={v:.3f}" for k, v in parts_cpu.items()
-                              if isinstance(v, (int, float)))
+            detail = " ".join(
+                f"{k}={v:.3f}" for k, v in parts_cpu.items()
+                if isinstance(v, (int, float))
+                and not k.startswith(("token_window_", "token_local_")))
             if not isinstance(loss_value, float):
                 loss_value = float(loss_value)
             extra = f" | p_anchor={pac_anchor_prob(step, schedule_total, cfg):.3f}" if cfg.pac_enabled else ""
@@ -897,11 +949,16 @@ def main():
     parser.add_argument("--block-mask", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="图像 block masking（I-JEPA 多块连续掩码；默认开启，传 0 退回逐位置 Bernoulli）")
     parser.add_argument("--block-mask-num", type=int, default=None)          # I-JEPA 式多块掩码的块数
-    parser.add_argument("--spectral-reg", type=str, default=None)            # 谱势反塌缩（math.md §2.2.10）：none|gauss|bures|logdet|logsq（默认 gauss；logsq eps=1e-4 为候选实验）
+    parser.add_argument("--spectral-reg", type=str, default=None)            # 谱势反塌缩：none|gauss|bures|lower|logdet|logsq；lower=单边低谱（DEV §2.2.11.8，默认 gauss）
     parser.add_argument("--token-spectral-weight", type=float, default=None) # 谱势→有效 token Z；默认 0.3 开启
     parser.add_argument("--token-trace-weight", type=float, default=None) # 平均谱能量 >1 的 hinge²；0=关闭
     parser.add_argument("--token-trace-norm-weight", type=float, default=None,
                         help="迹归一化相对谱集中惩罚；T<=eps 旁路，默认 0")
+    parser.add_argument("--token-mpr-weight", type=float, default=None,
+                        help="最小参与比铰链；PR>=r 后零惩罚，默认 0（DEV C5.3）")
+    parser.add_argument("--token-mpr-r-cap", type=int, default=None,
+                        help="r=min(d,n-1,r_cap)，默认 32；r<2/零迹时无效旁路")
+    parser.add_argument("--token-mpr-eps", type=float, default=None)
     parser.add_argument("--token-corr-weight", type=float, default=None,
                         help="活跃维相关矩阵非对角均方；m<2/n<2/非有限时旁路，默认 0")
     parser.add_argument("--token-corr-var-eps", type=float, default=None,
@@ -1119,6 +1176,9 @@ def main():
         token_spectral_weight=args.token_spectral_weight,
         token_trace_weight=args.token_trace_weight,
         token_trace_norm_weight=args.token_trace_norm_weight,
+        token_mpr_weight=args.token_mpr_weight,
+        token_mpr_r_cap=args.token_mpr_r_cap,
+        token_mpr_eps=args.token_mpr_eps,
         token_corr_weight=args.token_corr_weight,
         token_corr_var_eps=args.token_corr_var_eps,
         text_embedding_init=args.text_embedding_init,

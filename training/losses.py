@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 import math
+import os
 
 import torch
 import torch.nn.functional as F
@@ -24,6 +25,7 @@ from model.cumulative_memory import (
     excess_trace_energy_from_moments,
     rank_adaptive_spectral_from_moments,
     trace_normalized_spectral_from_moments,
+    minimum_pr_spectral_from_moments,
     correlation_spectral_from_moments,
     std_from_moments,
 )
@@ -1015,6 +1017,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     token_trace = torch.zeros((), device=device)
     token_trace_norm = torch.zeros((), device=device)
     tn_info = {"img_valid": False, "txt_valid": False}
+    token_mpr = torch.zeros((), device=device)
+    mpr_info = {"img_r": 0, "txt_r": 0, "img_pr": None, "txt_pr": None,
+                "img_valid": False, "txt_valid": False}
     token_corr = torch.zeros((), device=device)
     corr_info = {"img_m": 0, "txt_m": 0, "img_valid": False, "txt_valid": False}
     token_within_spectral = torch.zeros((), device=device)
@@ -1135,6 +1140,21 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         token_trace_norm = escale(_tn_i, _tn_t)
         tn_info = {"img_valid": tn_i_ok, "txt_valid": tn_t_ok}
 
+    _mpr_w = float(getattr(cfg, "token_mpr_weight", 0.0) or 0.0)
+    if _mpr_w > 0.0:
+        _r_cap = int(getattr(cfg, "token_mpr_r_cap", 32))
+        _mpr_eps = float(getattr(cfg, "token_mpr_eps", 1e-12))
+        _mpr_i, mi_info = minimum_pr_spectral_from_moments(
+            n_tok_i, C_tok_i, r_cap=_r_cap, eps=_mpr_eps)
+        _mpr_t, mt_info = minimum_pr_spectral_from_moments(
+            n_tok_t, C_tok_t, r_cap=_r_cap, eps=_mpr_eps)
+        token_mpr = escale(_mpr_i, _mpr_t)
+        mpr_info = {
+            "img_r": mi_info["r"], "txt_r": mt_info["r"],
+            "img_pr": mi_info["pr"], "txt_pr": mt_info["pr"],
+            "img_valid": mi_info["valid"], "txt_valid": mt_info["valid"],
+        }
+
     _corr_w = float(getattr(cfg, "token_corr_weight", 0.0) or 0.0)
     if _corr_w > 0.0:
         _corr_eps = float(getattr(cfg, "token_corr_var_eps", 1e-8))
@@ -1152,6 +1172,11 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         # 必须在各实验项计算后写入；否则 TB 只会记录初始化的 False/0。
         stats["token_trace_norm_valid_img"] = int(tn_info["img_valid"])
         stats["token_trace_norm_valid_txt"] = int(tn_info["txt_valid"])
+        for _mod in ("img", "txt"):
+            stats[f"token_mpr_r_{_mod}"] = mpr_info[f"{_mod}_r"]
+            stats[f"token_mpr_valid_{_mod}"] = int(mpr_info[f"{_mod}_valid"])
+            if mpr_info[f"{_mod}_pr"] is not None:
+                stats[f"token_mpr_pr_{_mod}"] = mpr_info[f"{_mod}_pr"]
         stats["token_corr_m_img"] = corr_info["img_m"]
         stats["token_corr_m_txt"] = corr_info["txt_m"]
         stats["token_corr_valid_img"] = int(corr_info["img_valid"])
@@ -1391,6 +1416,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_spectral": _token_spec_effective_w * token_spectral,
         "token_trace": _trace_w * token_trace,
         "token_trace_norm": _tn_w * token_trace_norm,
+        "token_mpr": _mpr_w * token_mpr,
         "token_corr": _corr_w * token_corr,
         "token_within": _within_w * token_within_spectral,
         "token_pos_spectral": _pos_w * token_pos_spectral,
@@ -1424,6 +1450,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             base["token_spectral"]
             + base["token_trace"]
             + base["token_trace_norm"]
+            + base["token_mpr"]
             + base["token_corr"]
             + base["token_within"]
             + base["escape_loss"]
@@ -1459,6 +1486,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_spectral": token_spectral,
         "token_trace": token_trace,
         "token_trace_norm": token_trace_norm,
+        "token_mpr": token_mpr,
         "token_corr": token_corr,
         "token_within": token_within_spectral,
         "token_pos_spectral": token_pos_spectral,
@@ -1498,28 +1526,48 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         parts[f"token_window_n_{mod}"] = n_x.detach()
         parts[f"token_window_mean_energy_{mod}"] = (
             C_x.diagonal().sum() / denom / max(1, cfg.dim)).detach()
-    # 当前 microbatch 的局部 Z 统计（不跨块），用于区分单块离群与窗口 Chan 项。
-    # 仅标量归约；不保存图像/文本内容，不参与损失。
-    for mod, z, valid in (("img", img_tokens, valid_i), ("txt", txt_tokens, valid_t)):
-        rows = valid_token_rows(z.detach(), valid)
-        if rows.numel():
-            row_f = rows.float()
-            row_mean = row_f.mean(dim=0)
-            center_energy = (row_f - row_mean).square().mean()
-            mean_energy = row_mean.square().mean()
-            parts[f"token_local_n_{mod}"] = rows.size(0)
-            parts[f"token_local_rms_{mod}"] = row_f.square().mean().sqrt()
-            parts[f"token_local_absmax_{mod}"] = row_f.abs().max()
-            parts[f"token_local_energy_{mod}"] = row_f.square().mean()
-            # total energy = within-block center_energy + mean_energy。
-            # 与跨块 window C/n 对照，可区分块内离群与 Chan 均值差项。
-            parts[f"token_local_center_energy_{mod}"] = center_energy
-            parts[f"token_local_mean_energy_{mod}"] = mean_energy
-        else:
-            zero = z.sum().detach() * 0.0
-            for suffix in ("n", "rms", "absmax", "energy",
-                           "center_energy", "mean_energy"):
-                parts[f"token_local_{suffix}_{mod}"] = zero
+    # 细粒度 W/B 与 online/context/target/anchor 局部能量只在完整诊断或显式
+    # micro-trace 时计算，避免默认每步额外 GPU→CPU 标量同步。均为只读 detach。
+    detail_diagnostics = full_diagnostics or bool(os.environ.get("JEPA_MICRO_TRACE"))
+    if detail_diagnostics:
+        # M̄ window 的序列内/组间能量分解；完整序列不跨块时成立。
+        for mod in ("image", "text"):
+            decomp = model.memory_bank.query_sequence_decomposition(mod, "token", "window")
+            if decomp is not None and decomp.get("within_valid", False):
+                n_dec = decomp["n"].clamp_min(1.0)
+                parts[f"token_window_within_energy_{mod}"] = (
+                    decomp["W"].diagonal().sum() / n_dec / max(1, cfg.dim)).detach()
+                parts[f"token_window_between_energy_{mod}"] = (
+                    decomp["B"].diagonal().sum() / n_dec / max(1, cfg.dim)).detach()
+                parts[f"token_window_sequences_{mod}"] = decomp["g"].detach()
+        # 当前 microbatch 的局部 Z 统计（不跨块），用于区分单块离群与 Chan 项。
+        local_sets = [("img", img_tokens, valid_i), ("txt", txt_tokens, valid_t),
+                      ("imgctx", img_ctx, valid_i), ("txtctx", txt_ctx, valid_t),
+                      ("imgtarget", img_tgt, img_tgt_valid),
+                      ("txttarget", txt_tgt, txt_tgt_valid)]
+        if img_anchor is not None:
+            local_sets += [("imganchor", img_anchor, valid_i),
+                           ("txtanchor", txt_anchor, valid_t)]
+        for mod, z, valid in local_sets:
+            rows = valid_token_rows(z.detach(), valid)
+            if rows.numel():
+                row_f = rows.float()
+                row_mean = row_f.mean(dim=0)
+                center_energy = (row_f - row_mean).square().mean()
+                mean_energy = row_mean.square().mean()
+                if mod in ("img", "txt"):
+                    parts[f"token_local_n_{mod}"] = rows.size(0)
+                    parts[f"token_local_rms_{mod}"] = row_f.square().mean().sqrt()
+                    parts[f"token_local_absmax_{mod}"] = row_f.abs().max()
+                    parts[f"token_local_energy_{mod}"] = row_f.square().mean()
+                parts[f"token_local_center_energy_{mod}"] = center_energy
+                if mod in ("img", "txt"):
+                    parts[f"token_local_mean_energy_{mod}"] = mean_energy
+            elif mod in ("img", "txt"):
+                zero = z.sum().detach() * 0.0
+                for suffix in ("n", "rms", "absmax", "energy",
+                               "center_energy", "mean_energy"):
+                    parts[f"token_local_{suffix}_{mod}"] = zero
 
     # —— 诊断统计（不参与反传，仅 TensorBoard 观测；验证 math.md 核心命题是否成立）——
     # 课程 gate 的实际效果已由乘 gate 的损失分项与 train/stage 覆盖。
@@ -1734,7 +1782,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             "jepa": 1.0, "recon": 1.0, "cross": 1.0,
             "cross_cf": gates["new"],
             "token_spectral": world, "token_trace": world,
-            "token_trace_norm": world, "token_corr": world,
+            "token_trace_norm": world, "token_mpr": world, "token_corr": world,
             "token_within": world, "token_pos_spectral": 1.0,
             "paired_hsic": 1.0, "paired_contrast": 1.0,
             "escape_loss": world, "align_higher": world,
@@ -1752,5 +1800,50 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             f"loss_contrib_{key}": (value * gate_factor[key]).detach()
             for key, value in base.items()
         }
+        trace_steps = os.environ.get("JEPA_GRAD_TRACE_STEPS", "")
+        if os.environ.get("JEPA_GRAD_TRACE") and step in {
+                int(s) for s in trace_steps.split(",") if s.strip()}:
+            # 只读逐损失梯度探针：复用当前图，对少量代表参数求 grad。retain_graph
+            # 保证随后 total.backward 仍可执行；不修改参数或训练梯度。
+            probe_params = []
+            for modname in ("image_online", "text_online"):
+                enc = getattr(model, modname)
+                block = enc.frontend.blocks[-1]
+                probe_params.append((f"{modname}.frontend.last", block.mlp[-1].weight))
+                core_block = enc.core.blocks[-1] if hasattr(enc.core, "blocks") else None
+                if core_block is not None:
+                    probe_params.append((f"{modname}.core.last", core_block.mlp[-1].weight))
+            if getattr(model, "shared_online", None) is not None:
+                probe_params.append(("shared.core.last",
+                                     model.shared_online.blocks[-1].mlp[-1].weight))
+            weighted_losses = {
+                "jepa": base["jepa"], "recon": base["recon"], "cross": base["cross"],
+                "token_spectral": world * base["token_spectral"],
+                "escape": world * base["escape_loss"],
+                "higher": world * base["align_higher"],
+                "gram_anchor": base["gram_anchor"],
+                "cross_pred": base["cross_pred"],
+                "psi_readout": base["psi_readout"] * gates["psi_read"],
+                "psi_var": world * gates["psi_reg"] * base["psi_var"],
+                "psi_h_var": world * gates["psi_reg"] * base["psi_h_var"],
+                "psi_h_cov": world * gates["psi_reg"] * base["psi_h_cov"],
+                "psi_stop": base["psi_stop"] * gates["psi_read"],
+                "score_dsm": base["score_dsm"],
+                "score_anchor": base["score_anchor"] * gates["score_anchor"],
+            }
+            grad_records = {}
+            for loss_name, loss_tensor in weighted_losses.items():
+                try:
+                    grads = torch.autograd.grad(
+                        loss_tensor, [p for _, p in probe_params],
+                        retain_graph=True, allow_unused=True)
+                except RuntimeError as exc:
+                    grad_records[loss_name] = {"error": str(exc)[:200]}
+                    continue
+                grad_records[loss_name] = {
+                    name: (None if g is None else float(g.detach().float().norm()))
+                    for (name, _), g in zip(probe_params, grads)
+                }
+            stats["grad_trace"] = grad_records
         return total, parts, stats, contrib
     return total, parts, stats

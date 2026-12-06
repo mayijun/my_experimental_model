@@ -749,6 +749,9 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--cross-pred-center-eps", getattr(args, "cross_pred_center_eps", None)),
         ("--spectral-reg", args.spectral_reg),
         ("--token-trace-norm-weight", getattr(args, "token_trace_norm_weight", None)),
+        ("--token-mpr-weight", getattr(args, "token_mpr_weight", None)),
+        ("--token-mpr-r-cap", getattr(args, "token_mpr_r_cap", None)),
+        ("--token-mpr-eps", getattr(args, "token_mpr_eps", None)),
         ("--token-corr-weight", getattr(args, "token_corr_weight", None)),
         ("--token-corr-var-eps", getattr(args, "token_corr_var_eps", None)),
         ("--text-embedding-init", getattr(args, "text_embedding_init", None)),
@@ -925,8 +928,9 @@ def parse_args():
     p.add_argument("--jepa-weight", type=float, default=None)
     p.add_argument("--cross-pred-center-weight", type=float, default=None)
     p.add_argument("--cross-pred-center-eps", type=float, default=None)
-    p.add_argument("--spectral-reg", type=str, default=None, choices=["none", "gauss", "bures", "logdet"],
-                   help="谱势反塌缩（默认 None→cfg 默认 gauss 开启；gauss 零集 = gauss+cov 联合零集）")
+    p.add_argument("--spectral-reg", type=str, default=None,
+                   choices=["none", "gauss", "bures", "lower", "logdet", "logsq"],
+                   help="谱势反塌缩（默认 None→cfg 默认 gauss 开启；lower=单边低谱实验，DEV §2.2.11.8）")
     # —— 方向 A 边际高阶矩（math.md §2.2.14.8，Lean a1–a4 无 sorry）：闭合二阶矩 M6 缺口 ——
     p.add_argument("--higher-order-weight", type=float, default=None,
                    help="M4 峰度残差反塌缩权重 w_higher（不传=config 默认 0.1；0=关）")
@@ -944,6 +948,9 @@ def parse_args():
                    type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     p.add_argument("--token-pos-spectral-weight", type=float, default=None)
     p.add_argument("--token-trace-norm-weight", type=float, default=None)
+    p.add_argument("--token-mpr-weight", type=float, default=None)
+    p.add_argument("--token-mpr-r-cap", type=int, default=None)
+    p.add_argument("--token-mpr-eps", type=float, default=None)
     p.add_argument("--token-corr-weight", type=float, default=None)
     p.add_argument("--token-corr-var-eps", type=float, default=None)
     p.add_argument("--text-embedding-init", choices=["random", "llada_pca"], default=None)

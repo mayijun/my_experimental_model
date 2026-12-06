@@ -109,6 +109,8 @@
 | `LeanMath/AntiCollapse/SecondOrder/TraceNormalizedSpectral.lean` | [DEV §2.2.11.6](../math/dev.md#sec-2.2.11.6)：非负谱、正迹、d>1 时迹归一化谱的尺度不变、非负、均匀谱零值、秩 1 为 1 与 d=2 闭式；一般上界/完整零集逆命题、矩阵特征值接口、导数和训练收益未证。默认关闭 |
 | `LeanMath/AntiCollapse/SecondOrder/CorrelationSpectral.lean` | [DEV §2.2.11.7](../math/dev.md#sec-2.2.11.7)：正方差坐标上相关系数的对角为 1、逐维正尺度不变、非对角平方和非负/零集，以及对称 C 的 m=2 闭式；动态活跃集、浮点协议、导数和训练收益未证。默认关闭 |
 | `LeanMath/AntiCollapse/Spectral/SpectralLogBarrier.lean` | 候选 log-square 谱势：正谱非负/单位谱零点/导数符号与近零导数比较；clamp 内部零导数。不覆盖 eigh 反向、重根、编码器梯度、训练逃逸或语义对齐；GPU 短训未显示稳定收益 |
+| `LeanMath/AntiCollapse/Spectral/LowerSpectralPotential.lean` | [DEV §2.2.11.8](../math/dev.md#sec-2.2.11.8)：单边低谱势非负、零集为所有 λ≥1、ρ(0)=1、λ≤1 与 gauss 相同、高能侧零惩罚；不证明矩阵/eigh 接口、参数梯度、小 batch 可达性、能量上界、训练稳定或语义收益 |
+| `LeanMath/AntiCollapse/Spectral/MinimumParticipationRatio.lean` | [DEV §2.2.16 C5](../math/dev.md#sec-2.2.16-c5)：非负谱的 T²≤dS、S≤T²、整体正尺度不变、最小 PR 铰链零集 PR≥r、秩 1 在 r>1 时正值、r=1 不施压；不证明动态 r/零迹旁路、矩阵特征值转换、autograd、能量保持、训练收益或 grounding |
 | `LeanMath/Encoder/SharedZBoundary.lean` | [active §2.2.17](../math/active.md#sec-2.2.17)：相同共同 Z 与控制输入下解码不依赖 Z 前前端 hidden；逐位置 predictor 长度无关；逐 token PSCO 系数在 N 步扫描中固定；有限碰撞 witness 说明 Z 投影不要求单射。不证明信息无损、语义对齐、共享正迁移、PyTorch 计算图或训练收敛 |
 | `LeanMath/Encoder/BackboneArchitecture.lean` | §2.13：$L^2d$ 与 $Ld^2$ 的交叉/preset 代数、固定线性映射不能实现指定内容交换、局部层 reach 复合与深度下界；完整主干成本、attention 唯一性和深度经验最优未证 |
 

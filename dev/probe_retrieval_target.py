@@ -26,7 +26,13 @@ from dev.common.ckpt import build_model  # noqa: E402
 
 def spectrum(z, valid=None):
     rows = z.reshape(-1, z.size(-1)) if valid is None else z[valid]
+    return spectrum_rows(rows)
+
+
+def spectrum_rows(rows):
     x = rows.float()
+    if x.ndim != 2:
+        raise ValueError(f"expected [N,d] rows, got {tuple(x.shape)}")
     x = x - x.mean(0, keepdim=True)
     n = x.size(0)
     if n < 2:
@@ -36,9 +42,11 @@ def spectrum(z, valid=None):
     total = ev.sum().clamp_min(1e-12)
     p = ev / total
     pr = total.square() / ev.square().sum().clamp_min(1e-12)
+    std = c.diagonal().clamp_min(0).sqrt()
     return {"n": int(n), "top1": float(p[0]), "pr": float(pr),
             "rank99": int((ev.cumsum(0) < 0.99 * total).sum() + 1),
-            "std_med": float(c.diagonal().clamp_min(0).sqrt().median())}
+            "std_med": float(std.median()),
+            "dead_below_0.02_fraction": float((std < 0.02).float().mean())}
 
 
 def main(argv=None):
@@ -49,6 +57,8 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=123)
     ap.add_argument("--skip", type=int, default=0)
     ap.add_argument("--shuffle-buffer", type=int, default=0)
+    ap.add_argument("--spectrum-samples", type=int, default=0,
+                    help="累积前 N 个样本的有效 token 行计算聚合谱；0=只保留旧最后一对")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
     if not torch.cuda.is_available():
@@ -67,8 +77,10 @@ def main(argv=None):
         next(gen)
     zi, zt, ti, tt, sources = [], [], [], [], []
     oi = vi = ot = vt = yi = yvi = yt = yvt = None
+    spectrum_rows_collected = {"image_online": [], "text_online": [],
+                               "image_target": [], "text_target": []}
     with torch.no_grad():
-        for _ in range(a.samples):
+        for sample_index in range(a.samples):
             img, ids, source = next(gen)
             img = img.unsqueeze(0).to(device, dtype=torch.bfloat16)
             ids = torch.as_tensor(ids).unsqueeze(0).to(device)
@@ -77,6 +89,11 @@ def main(argv=None):
             ot, vt = model.text_online(ids, pad_id=pad_id)
             yi, yvi = model.image_target(img)
             yt, yvt = model.text_target(ids, pad_id=pad_id)
+            if sample_index < a.spectrum_samples:
+                for name, z, valid_mask in (
+                        ("image_online", oi, vi), ("text_online", ot, vt),
+                        ("image_target", yi, yvi), ("text_target", yt, yvt)):
+                    spectrum_rows_collected[name].append(z[valid_mask].detach().float().cpu())
             zi.append(F.normalize(masked_token_mean(oi, vi)[0].float(), dim=0).cpu())
             zt.append(F.normalize(masked_token_mean(ot, vt)[0].float(), dim=0).cpu())
             ti.append(F.normalize(masked_token_mean(yi, yvi)[0].float(), dim=0).cpu())
@@ -102,10 +119,16 @@ def main(argv=None):
     out["spectrum_last_batch"] = {
         "image_online": spectrum(oi, vi), "text_online": spectrum(ot, vt),
         "image_target": spectrum(yi, yvi), "text_target": spectrum(yt, yvt)}
+    if a.spectrum_samples > 0:
+        out["spectrum_aggregate"] = {
+            name: spectrum_rows(torch.cat(rows, dim=0)) if rows else {"n": 0}
+            for name, rows in spectrum_rows_collected.items()}
+        out["spectrum_aggregate_samples"] = min(a.spectrum_samples, a.samples)
     out["boundary"] = (
-        "Pooled masked-mean cosine retrieval and last-pair spectrum only; "
-        "not token correspondence, mutual information, held-out aggregate "
-        "covariance, or semantic proof.")
+        "Pooled masked-mean cosine retrieval; last-pair spectrum and optional "
+        "aggregate token-row covariance are descriptive only, not token "
+        "correspondence, mutual information, independent-sample covariance, "
+        "or semantic proof.")
     Path(a.output).write_text(json.dumps(out, indent=2), encoding="utf-8")
     print(json.dumps(out, indent=2))
     return 0

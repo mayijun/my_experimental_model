@@ -219,6 +219,11 @@ def spectral_from_moments(n, C, kind="gauss", eps=1e-6):
     eigs = torch.linalg.eigvalsh(cov_f).to(in_dtype)  # 不预加 epsI，保持 C/n=I 的精确零点
     if kind == "bures":
         pen = (eigs.clamp_min(eps).sqrt() - 1.0) ** 2
+    elif kind == "lower":
+        # DEV §2.2.11.8：零集为所有 λ≥1；高能方向零惩罚，不限制能量上界。
+        # 与 bures/logdet 共用 fp32 eigvalsh；负的数值误差直接进入 relu(1-λ)，
+        # 不额外 clamp 成 eps，避免改变低谱区梯度协议。
+        pen = torch.relu(1.0 - eigs) ** 2
     elif kind == "logdet":
         pen = -eigs.clamp_min(eps).log()
     elif kind == "logsq":
@@ -229,7 +234,7 @@ def spectral_from_moments(n, C, kind="gauss", eps=1e-6):
             raise ValueError("logsq requires eps > 0")
         pen = eigs.clamp_min(log_eps).log().square()
     else:
-        raise ValueError(f"unknown spectral kind: {kind} (expected gauss|bures|logdet|logsq)")
+        raise ValueError(f"unknown spectral kind: {kind} (expected gauss|bures|lower|logdet|logsq)")
     return pen.mean()
 
 
@@ -298,6 +303,41 @@ def trace_normalized_spectral_from_moments(n, C, eps=1e-12):
     if not valid:
         return zero, False
     return loss, True
+
+
+def minimum_pr_spectral_from_moments(n, C, r_cap=32, eps=1e-12):
+    """最小参与比铰链（DEV C5.3），不是单位谱 rank-adaptive 目标。
+
+    Σ=C/n, T=trΣ>0, S=||Σ||_F², C_ratio=S/T², PR=T²/S。
+    r=min(d, max(floor(n)-1,0), r_cap)；r>=2 时
+    h=relu(C_ratio-1/r), L=h²，否则精确零且 valid=False。
+    零/非有限迹、非有限损失同样零旁路。历史 detach、当前块梯度和
+    calib⊕window 口径由调用方传入的 C/n 决定；本函数不读取 EMA。
+    """
+    d = C.size(0)
+    zero = C.sum() * 0.0 if bool(torch.isfinite(C).all()) else C.new_zeros(())
+    n_value = float(n.detach().cpu())
+    r_value = min(d, max(int(n_value) - 1, 0), int(r_cap))
+    info = {"r": r_value, "pr": None, "valid": False}
+    if d < 1 or r_value < 2 or n_value < 3.0:
+        return zero, info
+    denom = n.clamp_min(torch.tensor(1.0, device=n.device, dtype=n.dtype))
+    cov = 0.5 * (C / denom + (C / denom).t())
+    trace = cov.diagonal().sum()
+    if not bool(torch.isfinite(trace.detach()) and trace.detach() > eps):
+        return zero, info
+    frob_sq = cov.square().sum()
+    trace_sq = trace.square()
+    concentration = frob_sq / trace_sq.clamp_min(torch.finfo(trace.dtype).tiny)
+    pr = trace_sq / frob_sq.clamp_min(torch.finfo(trace.dtype).tiny)
+    info["pr"] = float(pr.detach())
+    hinge = torch.relu(concentration - 1.0 / float(r_value))
+    loss = hinge.square()
+    valid = bool(torch.isfinite(loss.detach()))
+    info["valid"] = valid
+    if not valid:
+        return zero, info
+    return loss, info
 
 
 def rank_adaptive_spectral_from_moments(n, C, r=None, eps=1e-12):

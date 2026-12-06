@@ -714,6 +714,39 @@ L_{\rm corr}=\frac{\|R_{\mathcal A}-I_m\|_F^2}{m(m-1)}
 2026-12-06 的 0.3B/B=1/g=4/100 步、w=0.05 单 seed 实验中，训练日志的 \(L_{\rm corr}\) 从约 0.23 升至 0.39；训练后 checkpoint 窗口图像 `corrTop1/corrPR` 为 62.8%/2.3（历史同结构参照约 92%/1.2），但绝对 λtop1/PR 仍为 82.3%/1.4，held-out image online PR=1.54、std median=0.095、target std=0.018。32 候选 context 平均排名为 19.13/17.31（seed 123/456），`other−own` 均为负；pooled top-1=1/32，source 扰动没有稳定正确源优势。训练后当前块的相关谱 shared/image-thin 梯度约 0.037–0.070/0.026–0.044，与 gauss/escape 同量级，未显示迹归一化式放大。故 `token_corr_weight` 保持默认 0；这只是否定该单一短程配方的明显配对/整体健康收益，不证明所有相关谱、其他权重、活跃集门控或更长训练无效。本次训练的 `m/valid` TB 曲线因记录顺序错误恒为 0，不能用于分析；代码已修正并有非零断言。详见 [实验报告](../experiments/2026-12-06_correlation-spectrum/README.md)。本项保留在 DEV。
 
 
+<a id="sec-2.2.11.8"></a>
+##### 2.2.11.8 单边低谱势：只抬升低特征值，不惩罚高能方向（2026-12-06，候选实验）
+
+**动机与非目标。** B=1/g=4 的逐损失梯度探针显示，在线表示出现中心化能量瞬态时，gauss 谱势和高阶项会产生远大于 recon/JEPA 的梯度；但同一时刻图像也可能从极低块内能量突然出现少数主导方向。双边 gauss 同时惩罚 λ<1 与 λ>1，可能把“从塌缩中分化出的大方向”再次压回。单边低谱势只保留对低谱的压力，不惩罚高能方向，用来检验“低谱反塌缩是否必须依赖向 λ=1 的双侧回拉”。它**不**以限制能量膨胀、降低协方差非对角、改善跨模态配对或训练稳定为已证目标。
+
+**定义与零集。** 对 \(\Sigma=C/n\) 的非负特征值 \(\lambda_i\)，取
+
+\[
+\rho_-(\lambda)=\bigl[\operatorname{relu}(1-\lambda)\bigr]^2,\qquad
+L_-=\frac1d\sum_{i=1}^d\rho_-(\lambda_i). \tag{L8.1}
+\]
+
+因此 \(\lambda\le1\) 时 \(\rho_-=(\lambda-1)^2\)，\(\lambda\ge1\) 时 \(\rho_-=0\)。在 \(d>0\)、有限非负谱上：
+
+\[
+L_-\ge0,\qquad L_-=0\iff \forall i,\ \lambda_i\ge1. \tag{L8.2}
+\]
+
+特别地，\(\lambda=0\) 时 \(\rho_-(0)=1\)，所以任何低谱/零谱方向仍产生正损失；但零集包含 \(\lambda_i>1\) 的高能谱，**不是** \(\Sigma=I\)，也不是各向同性。它不替代去相关、能量上限、高阶分布、score/escape 或语义对齐机制。
+
+**导数与梯度边界。** 对 \(0\le\lambda<1\)，\(\rho_-'(\lambda)=2(\lambda-1)<0\)；对 \(\lambda>1\)，导数为 0；在 \(\lambda=1\) 处左右导数均为 0，故该平方 hinge 在 1 处可微且导数为 0。该结论只是**标量谱导数**，不等于 \(dL/d\Sigma\)、\(dL/dX\) 或编码器参数梯度非零。eigh 在重根处的次梯度、fp32 转换、M̄ 历史 detach、当前块梯度局部性及编码器 Jacobian 仍需分别核对。精确常数表示在 \(X(t)=X+tV\) 下 \(C(t)=t^2C(V)\)，所以 \(dC/dt|_{t=0}=0\)，单边谱势同样不能从精确常数点独立提供一阶逃逸。
+
+**小 batch 与实现边界。** 沿用 \(n\ge2,d\ge2\) 才计算的现有协议；\(n\) 是有效 token 行数而非独立样本数，B=1/g=4 的部分窗口梯度不等于最终完整窗口联合梯度。\(n<d+1\) 时完整 \(\Sigma\succeq I\) 一般不可达，结构性正损失不能直接解释为训练失败；本候选不使用 epsI 伪造满秩。实现复用 `eigvalsh` 与 fp32 路径，不新增可学习参数、M̄ 槽位或 checkpoint 状态，成本与 Bures/logsq 同族；GPU 友善性需记录实际 step time，不能仅凭算子名称宣称无开销。
+
+**Lean 证据。** `LowerSpectralPotential.lean` 已证明非负、零集 \(\forall i,1\le\lambda_i\)、\(\rho_-(0)=1\)、\(\lambda\le1\) 时与 gauss 相等以及高能侧为零。未形式化矩阵谱接口、eigh 反向、完整参数梯度、小 batch 可达性、DDP、训练收敛或任何实验收益。
+
+**实验门禁与短程裁决。** 该项先作为 `spectral_reg="lower"` 的可选 kind，默认仍为 `gauss`。与默认 escape/higher/recon 并行时，必须同时报告总梯度、逐模态谱梯度、W/B 能量、std/dead、JEPA/cross_pred、主任务、step time 和固定 held-out 候选/source/pooled 探针。若只有谱损失下降或梯度峰值下降，而能量、预测或配对恶化，不能判为成功；若高能瞬态仍由其他损失放大，也不能声称该目标根治了尖峰。
+
+2026-12-06 的 0.3B/B=1/g=4/30 步单 seed 实验未通过该门禁：step14 仍出现 `grad_norm≈86.6` 与图像中心能量≈0.53，JEPA/cross_pred 另有大幅波动；step30 图像 window `std_med=0.0184`、dead(<0.02)=55.08%，PR≈2.0 但绝对能量很低，文本 window PR≈1.2。32 候选 context top-1=1/32、pooled top-1=1/32，source 无正确源优势。因此不延长到 100 步、不转默认；这只是否定当前配方的短程收益，不证明所有单边下界或其他权重无效。详见 [单边低谱实验报告](../experiments/2026-12-06_lower-spectral/README.md)。
+
+同日的单因子消融进一步显示：只关 higher 后最大 `grad_norm≈94.7`，只关 gauss 后仍≈59.6；前者图像 window PR≈1.2，后者虽把图像 std median 抬到≈0.429，但 PR≈1.1。故不能把尖峰或低秩单独归因于 higher/gauss 任一项，也不能把绝对能量恢复等同于有效秩恢复。详见 [放大器消融报告](../experiments/2026-12-06_amplifier-ablation/README.md)。
+
+
 <a id="math-L1518"></a>
 <a id="sec-2.2.12"></a>
 #### 2.2.12 从二阶谱到全分布：核技巧、核均值嵌入与 MMD
@@ -2644,7 +2677,9 @@ w_{k,t+1}=\operatorname{clip}(w_{k,t}+\Delta_{k,t},w_{k,\min},w_{k,\max}),
 
 它们只证明 \(C\) 不能区分这些结构，不证明所有序列都应具有相同均值、各向同性谱或最大组间分离。Lean 已覆盖：(i) 不相交完整序列的 \(W/B/C\) 合并；(ii) 单序列秩界与非零 \(qI\) 的 \(d\le n_g-1\) 必要条件；(iii) (M25.15)–(M25.18) 的双线性方向导数、组合损失链式法则、组内—组均值方向交叉和为零及常数点零导数；(iv) 自由度求和及归一化加权恒等式。跨序列矩阵秩求和、between 的 \(G-1\) 秩界及 \(V=V_2\) 已由 [§2.2.14.26](#sec-2.2.14.26) 的 `RankDeficiencyMemory.lean` 补证；完整坐标梯度的矩阵/向量整理，以及不同归一化下全部目标相容条件仍待形式化。(M25.7)–(M25.12) 若需要概率论严格形式化，应另按实际独立性假设处理，不能冒充现有 Lean 已覆盖。响应部分可先对二次目标精确验证 \(r=g^\top u+\tfrac12u^\top Hu\)，一般光滑目标只保留 (M25.22) 的局部解析边界；该响应命题本轮也未写入 Lean。
 
-推荐顺序是：**先只读保存 \(W,B,V,G,G_2,N\) 和当前块/历史块分离的证据，同时记录更新响应；确认失败确实位于哪个分量后，再选择一个有界的 \(W\) 或 \(B\) 辅助目标。** 若新项只是 \(C\) 的线性函数，或在目标失败状态下 \(A_Wx_c\)、\(A_By_g\) 与现有梯度相比没有可测的有效增益，就不增加记忆/损失。验收必须覆盖 \(B=1,g=1\)、\(B=1,g=4\)、\(B=2/4\)、变长 pad、DDP、resume、分布突变和 held-out 语义指标；不能只以 \(W/B\) 上升或总 loss 下降判定成功。三档实现应复用同一矩阵算子和配置，不新增可学习参数：当前块计算 \(W\) 与 \(C\) 同为 \(O(Nd^2)\)，每次摘要合并为 \(O(d^2)\)，基础状态为 \(O(d^2)\)，逐序列均值的临时状态为 \(O(Gd)\)。以 \(d=768\) 为例，单个 fp32 \(W\) 矩阵约 \(2.25\) MiB；若再保存 \(V\) 或多份 EMA，应按实际槽数另计。更新响应账本的主要成本是周期性固定探针的 `no_grad` 前向，而不是 \(d\times d\) 状态。CPU tiny 走相同数学，GPU 保持 fp32 累加、一次 matmul 和可选 SDPA/编译路径，不引入 \(N\times N\) 核矩阵或逐序列串行循环作为默认路径。
+推荐顺序是：**先只读保存 \(W,B,V,G,G_2,N\) 和当前块/历史块分离的证据，同时记录更新响应；确认失败确实位于哪个分量后，再选择一个有界的 \(W\) 或 \(B\) 辅助目标。** 2026-12-06 的 B=1/g=4 短训诊断已在真实尖峰中观察到 W 与 B 均可显著升高；但关闭 token 谱势和高阶项后，online 图像仍出现中心能量瞬态与 recon/cross 上升，说明二者是放大器而非已确认的唯一触发因素。因此本轮不新增 W/B 损失、不启用谱势加帽，也不把 Chan 均值差 witness 当作完整根因；详见 [尖峰归因报告](../experiments/2026-12-06_b1-spectral-spikes/README.md)。
+
+若新项只是 \(C\) 的线性函数，或在目标失败状态下 \(A_Wx_c\)、\(A_By_g\) 与现有梯度相比没有可测的有效增益，就不增加记忆/损失。验收必须覆盖 \(B=1,g=1\)、\(B=1,g=4\)、\(B=2/4\)、变长 pad、DDP、resume、分布突变和 held-out 语义指标；不能只以 \(W/B\) 上升或总 loss 下降判定成功。三档实现应复用同一矩阵算子和配置，不新增可学习参数：当前块计算 \(W\) 与 \(C\) 同为 \(O(Nd^2)\)，每次摘要合并为 \(O(d^2)\)，基础状态为 \(O(d^2)\)，逐序列均值的临时状态为 \(O(Gd)\)。以 \(d=768\) 为例，单个 fp32 \(W\) 矩阵约 \(2.25\) MiB；若再保存 \(V\) 或多份 EMA，应按实际槽数另计。更新响应账本的主要成本是周期性固定探针的 `no_grad` 前向，而不是 \(d\times d\) 状态。CPU tiny 走相同数学，GPU 保持 fp32 累加、一次 matmul 和可选 SDPA/编译路径，不引入 \(N\times N\) 核矩阵或逐序列串行循环作为默认路径。
 
 
 <a id="sec-2.2.14.26"></a>
@@ -3116,6 +3151,154 @@ Z_T=E_{\psi}^{\rm core}(E_{\psi}^{\rm front}(H^1;v)), \tag{C4.1}
 **验证与实验裁决。** 单元测试已覆盖 tokenizer 的 pad/mask/vocab、长度门禁、前向形状、冻结塔训练模式、共享对象、EMA 不更新、checkpoint 省略与恢复，以及 \(B=1,g=4\) 的更新/保存恢复。远程 0.3B/B=1/g=4/100 步三臂对照（LLaDA 随机词表、SigLIP 词表随机 embedding、SigLIP 冻结塔）已完成：两窗口 32 候选 context top-1 为 2/1、0/0、1/1（顺序同上述三臂），SigLIP 塔臂平均排名 15.03/17.22，pooled top-1 均 1/32；塔臂 source own−other CE 为 −0.00601/−0.000018，未形成稳定正确源优势。塔臂文本 EMA-slow/window PR=2.4/1.4，低于 LLaDA 臂 6.6/2.1 和同词表随机臂 4.8/1.9；三臂均有间歇梯度/谱尖峰，塔臂最大 grad norm≈234；事件贡献主要来自 `token_spectral` 并伴随高阶项上升，但历史记录未拆分模态，不能据此归因于 SigLIP、近零特征值或某一数据 batch。故默认仍为 `patch`，不把预训练塔或 256k 词表转为默认，也不宣称小 batch 稳定性改善。完整数值见 [实验报告](../experiments/2026-12-06_siglip-text-frontend/README.md)。
 
 若只有 recon/cross CE 下降而候选 own−other、source 扰动或检索不改善，只能说明语言建模/平均条件先验改善，不能宣称跨模态对齐成功；若文本谱或图像谱恶化，也不能以预训练先验为由忽略反塌缩目标。当前结果支持“更强语言先验并未自动建立样本级对应，且文本谱更集中”这一限定结论；它不是对所有预训练语言前端、解冻、长训练或其他接入方式的一般否定。尖峰来源尚未归因，不能直接归咎于 SigLIP 或某一损失项。
+
+<a id="sec-2.2.16-c5"></a>
+**C5. 能量—秩解耦与教师稠密 grounding 的联合优化（方案 A，仅 DEV 设计，尚未实现）。** 现有实验中，recon 降权最明显地恢复了图像能量，但候选排名优势在 200 步消失；迹归一化谱提高了相对 PR，却伴随 std 下降；相关谱降低 corrTop1，却没有改善绝对 PR；SigLIP 文本塔没有改善配对，且文本谱更集中。因此 C5 的假设不是“再叠加一个更强正则”，而是：**用独立的幅度下限防止零能量，用尺度不变的有界谱铰链改善相对秩，再用 token—region 软对应和 reader 偏置提供样本特异的跨模态路径。** 这仍是待验证的联合假设；下列恒等式不保证能量、秩、reader 使用率、真实 grounding 或训练收敛同时改善。
+
+**C5.1 对象、单位与非目标。** 首轮只使用 LLaDA 词表、随机 patch 图像前端和 \(L_T=64\)，避免同时改变文本 id 协议。令在线干净编码为 \(Z^I\in\mathbb R^{B\times N_I\times d}\)、\(Z^T\in\mathbb R^{B\times L_T\times d}\)，有效位为 \(v^I,v^T\)；reader 的文本 query 必须来自既有**掩码上下文** \(\widetilde Q\)，不能为了 CE 捷径改用干净文本。图像 token 数 \(N_I\) 与教师 patch 数 \(N_J\) 可以不同，用确定性区域映射 \(j(k)\) 把学生 patch \(k\) 池化/对应到教师网格；例如学生 patch16 网格上的一个教师 cell 可对应 \(2\times2\) 个学生 patch。所有统计分别报告图像与文本，\(n_m\) 是有效 token 行数而非独立图像数。M̄ 历史按现有规则 detach，只有当前块保留梯度；严格 \(B=1,g=1\) 时 token 行统计通常仍非零，但这不等于有足够多的独立语义样本。
+
+**C5.2 能量项与秩项分离。** 能量继续使用现有 escape，而不是新造一个只约束总迹的标量：
+
+\[
+\sigma_{m,j}=\sqrt{(C_m)_{jj}/n_m+\epsilon_{\rm std}},\qquad
+L_E^m=\frac1d\sum_{j=1}^d\operatorname{relu}(\tau_E-\sigma_{m,j}),
+\quad \tau_E=1. \tag{C5.1}
+\]
+
+\(n_m<2\) 或无有效行时沿用现有零/INVALID 协议。它逐维约束绝对幅度，防止“少数方向贡献很大迹、其余维度死亡”被平均迹掩盖；但不保证每个样本或每个语义方向都不塌缩。
+
+对 \(m\in\{I,T\}\)，令 \(\Sigma_m=C_m/n_m\)、\(T_m=\operatorname{tr}\Sigma_m\)、\(S_m=\operatorname{tr}\Sigma_m^2=\|\Sigma_m\|_F^2\)，定义
+
+\[
+\mathcal C_m=\frac{S_m}{T_m^2},\qquad
+\operatorname{PR}_m=\frac{T_m^2}{S_m}=\frac1{\mathcal C_m},
+\qquad
+r_m=\min\{d,\,n_m-1,\,r_{\rm cap}\}, \tag{C5.2}
+\]
+
+其中 \(2\le r_m\le r_{\rm cap}\le d\) 才启用；首轮可预注册 \(r_{\rm cap}=32\)，避免要求短文本在 \(d=256\) 上强制满秩。**C5.3 只使用每 optimizer step 重置的精确 window 矩**：不相交 microbatch/有效 token 行的 Chan 合并满足中心化秩至多 \(n-1\)。EMA 的 \(n_\alpha\) 是分数计数且混合不同编码器版本，不能据此声称同样的有限并集秩界；若以后对 EMA 谱使用 \(r=n_\alpha-1\)，只能作为启发式并单独验证。候选秩损失为
+
+\[
+h_m=\operatorname{relu}(\mathcal C_m-1/r_m),\qquad
+L_R^m=h_m^2. \tag{C5.3}
+\]
+
+当 \(n_m<3\)、\(r_m<2\)、\(T_m\le\epsilon_T\) 或矩非有限时，返回连接当前 \(C_m\) 的精确零并标记 invalid，不伪造满秩。总秩项按现有 token 模态缩放接口组合为 \(L_R=\omega_I L_R^I+\omega_T L_R^T\)；首轮单卡、adapt 关闭，\(\omega_m\) 明确取实际 PAC 静态权重，DDP world-size 倍率另行核对，不能直接沿用“位置谱不乘 world size”的口径。
+
+对 PSD \(\Sigma_m\)，特征值 \(\lambda_j\ge0\)、\(T=\sum_j\lambda_j\)，有
+
+\[
+T^2\le dS,\qquad S\le T^2
+\quad\Longrightarrow\quad
+1/d\le\mathcal C\le1,\quad 1\le\operatorname{PR}\le d. \tag{C5.4}
+\]
+
+对 \(c>0\)，\(\Sigma\mapsto c\Sigma\) 给出 \(T\mapsto cT\)、\(S\mapsto c^2S\)，故
+
+\[
+\mathcal C(c\Sigma)=\mathcal C(\Sigma),\qquad
+\operatorname{PR}(c\Sigma)=\operatorname{PR}(\Sigma). \tag{C5.5}
+\]
+
+在 \(T>0\)、\(2\le r\le d\) 时，
+
+\[
+L_R=0\iff \mathcal C\le1/r\iff \operatorname{PR}\ge r. \tag{C5.6}
+\]
+
+秩 1 时 \(\mathcal C=1\)，若 \(r>1\) 则 \(L_R=(1-1/r)^2>0\)。因此 C5.3 是**最小参与比铰链**：达到 \(r\) 后不再施压，不要求所有特征值等于 1。\(r=d\) 时零点退化为 \(\mathcal C=1/d\)，由 Cauchy 等号条件对应均匀谱；\(r<d\) 时零点只要求 PR 至少为 \(r\)，并不唯一指定谱形。\(r=1\) 时任何非零谱都满足 PR≥1，故不能作为有效秩目标。
+
+C5.5 只说明前向值对整体缩放不变，**不说明训练动态中能量与秩不再冲突**：二者共享编码器和优化器，梯度、Adam、裁剪与数据窗口仍可相互作用。\(L_R\le(1-1/r)^2<1\) 也只给出前向值有界；当 \(T\to0^+\) 时导数仍含 \(1/T\) 因子，不保证梯度有界。\(T=0\) 的精确常数谱使 C5.2/C5.3 无定义并旁路，不能承担逃逸；必须由 C5.1 或其他机制提供幅度信号。实现时须用 fp32 特征/矩阵计算、明确的 \(T\) 门限、全局梯度裁剪和峰值记录，不能把“有界 loss”写成“不会出现 step 15/18 式尖峰”。其矩阵微分为
+
+\[
+\frac{\partial\mathcal C}{\partial\Sigma}
+=\frac{2\Sigma}{T^2}-\frac{2S}{T^3}I,\qquad
+\frac{\partial L_R}{\partial\Sigma}
+=4h\left(\frac{\Sigma}{T^2}-\frac{S}{T^3}I\right)
+\quad(h>0), \tag{C5.7}
+\]
+
+其中第二项正是尺度不变目标避免“单纯缩小全部特征值”的关键；但合并历史、当前块残差和编码器 Jacobian 后是否产生非零参数梯度，仍需单独测量，不能由 C5.7 推出。
+
+**C5.3 教师 token—region 软分布。** 教师只提供 detached 软目标，不进入学生 Z，也不替代 decoder。候选教师可以是 SigLIP-2，但其 pooled 对比投影并不自动保证逐 token/逐 patch 的 hidden 处于同一稠密语义空间；若使用 `text_projection`/`visual_projection` 处理每个 token/region，必须把这一点当作**待验证前提**，不能由 get_text_features/get_image_features 的 pooled 检索成功推出。实现前先做无训练教师体检：检查短语 top region 是否过度集中于固定网格位置，以及遮挡/打乱 top region 是否显著降低对应分数；体检失败则更换教师或放弃该伪标签，不强行蒸馏。
+
+对 caption 原文中的学生内容 token \(\ell\)，先通过教师与学生 tokenizer 的 offset 或确定性的字符区间重叠得到教师位置集合 \(A_\ell\)；无法对齐、\(A_\ell\) 为空、任一侧被截断、BOS/EOS/pad/mask 与无有效图像区域的 token 不进入蒸馏。若 \(|A_\ell|>1\)，先分别计算教师分布，再做确定性平均 \(\bar p^T_{\ell j}=|A_\ell|^{-1}\sum_{u\in A_\ell}p^T_{uj}\)，其和仍为 1；不能只取同序号子词。数据契约必须保留原始 caption 与字符区间，不能只在 id 序列上猜测。**禁止用“第 \(\ell\) 个 token 对第 \(\ell\) 个 patch”或不同 tokenizer 的同序号直接监督。** 教师在图像网格 \(j=1,\ldots,N_J\) 上产生相似度 \(s^T_{uj}\)，经温度 \(\tau_T\) 的 softmax 得
+
+\[
+p^T_{uj}=\frac{\exp(s^T_{uj}/\tau_T)}
+{\sum_{k\in\mathcal J}\exp(s^T_{uk}/\tau_T)},\qquad
+\Delta^T_\ell=\bar p^T_{(\ell,1)}-\bar p^T_{(\ell,2)}. \tag{C5.8}
+\]
+
+首轮只保留 \(\Delta^T_\ell\ge\delta_0\) 的高 margin token，\(\delta_0\) 必须仅由训练集上的教师分布预先标定，并同时报告覆盖率 \(n_G/L_T\)。该门控排除部分平坦/歧义教师分布，但**高 margin 不等于定位正确**；教师也可能自信地给出错误区域。教师看到的图像必须与学生经过相同增强和几何变换；若使用离线缓存，水平翻转、resize 和 patch 网格变化必须同步映射，否则标签位置错位。无法保证这一点时，应在线对同一增强图像计算教师，或首轮对所有对照臂关闭随机翻转，而不是静默使用未同步的旧区域标签。
+
+**C5.4 轻量学生对应头与稠密蒸馏。** 设 \(P^I_{bj}\) 是 \(Z^I\) 在教师网格上的确定性区域池化，\(H^T_{b\ell}\) 是干净文本 \(Z^T\) 的内容位置。新增仅用于该目标的低维投影
+
+\[
+u_{b\ell}=W_QH^T_{b\ell},\qquad
+v_{bj}=W_KP^I_{bj},\qquad
+s^S_{b\ell j}=\frac{\langle u_{b\ell},v_{bj}\rangle}{\tau_S}, \tag{C5.9}
+\]
+
+宽度 \(d_g\ll d\)（例如 64），不引入 codebook、离散 argmax 或新的 Transformer 主干。\(H^T\) 直接复用现有文本自重建已经算出的**干净** `txt_tokens`，\(P^I\) 复用干净 `img_tokens`，因此 C5.10 本身不增加编码器前向；教师前向和新增投影仍有成本。学生分布 \(p^S_{\ell\cdot}=\operatorname{softmax}_j(s^S_{\ell j})\)。对通过对齐与置信门控的集合 \(\mathcal G\)，定义交叉熵蒸馏
+
+\[
+L_G=
+\frac{\sum_{b,\ell\in\mathcal G_b}w_{b\ell}
+\left[-\sum_jp^T_{b\ell j}\log p^S_{b\ell j}\right]}
+{\sum_{b,\ell\in\mathcal G_b}w_{b\ell}}, \tag{C5.10}
+\]
+
+其中 \(w_{b\ell}\in\{0,1\}\) 是上述门控；\(\mathcal G\) 为空时返回连接对应头/编码器的精确零并记录 `ground_valid=False, n_G=0`，不能用均匀分布伪装有监督。\(p^T\) 恒 stop-gradient。该损失沿干净文本与图像区域路径回传，训练对应头和两侧编码器；它不是条件 CE 的答案泄漏路径，因为它不把干净文本送入跨模态 decoder query。
+
+**C5.5 零初始化 reader 软偏置与无答案旁路。** 仅有辅助对应头不能保证现有 reader 使用它。CE reader 的偏置只能由**掩码上下文 query** \(\widetilde Q\) 和图像源计算：为与 C5.4 的干净文本蒸馏头区分，记上下文投影为 \(\widetilde u_{b\ell}=W_Q^R\widetilde H^T_{b\ell}\)、\(\widetilde s^S_{b\ell j}=\langle\widetilde u_{b\ell},v_{bj}\rangle/\tau_R\)，并令 \(b_{b\ell k}=\widetilde s^S_{b\ell j(k)}\)。不得把 C5.4 的干净文本分数直接加到 CE attention；即使 stop-gradient，它也会把被预测 token 的干净身份经偏置传入 decoder，构成前向答案泄漏。干净文本 \(Z^T\) 只用于 C5.10 的辅助蒸馏，不进入 CE query、reader value 或 decoder 的其他输入。
+
+在 attention logits 的 softmax 前加入
+
+\[
+a_{\ell kj}=\operatorname{softmax}_j\left(
+\frac{q_{\ell}^{\top}k_j}{\sqrt{d_h}}
++g_h\,\operatorname{sg}(b_{\ell j})+M_{\ell j}\right), \tag{C5.11}
+\]
+
+其中 \(M\) 是 source/pad mask，\(g_h\) 是零初始化可学习标量（或每头一个标量），`sg` 表示首轮把对应分数对 CE 路径 detach。这样初始 \(g_h=0\) 时 reader 与原路径严格相同；训练后 reader/CE 梯度可以更新 \(g_h\)、q/k 和主干，但不必通过偏置反向干扰对应头。上下文投影是否与蒸馏头共享参数需要显式选择：若共享 \(W_Q\)，必须核对其输入是 \(\widetilde H\) 而非干净 \(H\)；首轮建议使用独立的 \(W_Q^R\)，避免同一投影在两种文本分布上的语义混淆。蒸馏损失仍独立训练 C5.4 头。`sg` 是工程解耦选择，不是唯一方案；不 detach 的联合反传属于另一个未验证变体。偏置是连续、稠密的，不强制 top-1 区域，也不阻断其他 patch。推理保留同一上下文对应头与偏置；教师在推理时不需要。若以后删除该头，必须单独验证 reader 行为变化，不能声称可无损移除。
+
+可选的 other-source 间隔只作为后续消融：对同一文本和教师区域分布，比较 own 与 detached other 图像的期望对应分数，定义 \(\operatorname{softplus}(m+r_{\rm other}-r_{\rm own})\)。严格 \(B=1,g=1\) 无历史时精确旁路；other 可能是近似重复或语义负样本，因此不能保证它是真正负例。首轮建议 \(\lambda_M=0\)，先单独检验 C5.10/C5.11 是否改善 own-source token CE；若只提高教师拟合而没有正确源间隔，再单独研究该项，不把它当作隐藏的充分条件。
+
+**C5.6 总目标与实验顺序。** 首轮起点为 `recon_weight=0.1`，这是利用 C2 能量恢复信号的实验选择，**不是新默认**。总目标抽象为
+
+\[
+\mathcal L=\mathcal L_{\rm task}(c_{\rm rec}=0.1)
++\lambda_E\mathcal L_E+\lambda_R\mathcal L_R+\lambda_G\mathcal L_G, \tag{C5.12}
+\]
+
+其中 \(\mathcal L_{\rm task}\) 仍含 JEPA、cross、higher、PSI、score 等既有项；C5 不声称这些项已被解决。建议顺序为：
+
+1. **A0 能量对照**：recon=0.1，保留现有 full gauss、escape、higher；
+2. **A1 秩替换**：关闭 full gauss（`token_spectral_weight=0`），启用 C5.3 的 \(L_R\)，其余与 A0 相同。这样比较的是“无界 full gauss → 有界相对秩铰链”，不是叠加两个谱项；建议从 \(\lambda_R=0.3\) 开始，但该数值只是实验起点，不与旧 gauss 等效应；
+3. **A2 稠密联合**：在 A1 上加入 C5.10/C5.11，先保持 \(\lambda_M=0\)。若 A1 已压低能量或制造尖峰，不进入 A2，也不靠增大 batch 绕过。
+
+三臂均为 0.3B、B=1/g=4、100 步、同数据原始流与相同 \(L_T\)；首轮 seed42，只有出现正向且跨两个 eval 窗口一致的信号才追加 seed43 和必要的 200 步验证。默认配置不变；任何启用字段、头、门控和 checkpoint 新键都必须经过独立配置/恢复测试。对应头与 \(g_h\) 是在线可训练状态，必须进入 optimizer、state_dict 和 resume；教师模型由配置重建且不保存。M̄ 仍按现有 window/EMA 规则保存，C5 的 \(r_m,n_m,T_m\) 是当前统计量，不新增未持久化的跨 step 队列。
+
+**C5.7 小 batch、算力与三档边界。** C5.2 不要求跨样本 pooled 负样本，图像 token 行使 B=1 时通常仍可计算；文本 \(n_T\) 很小时由 \(r_T\) 降低目标或旁路，不能把 \(r<d\) 的秩目标与 \(d=256\) 的 full PR 直接比较。梯度累积仍对各 microbatch 损失等权平均，不等于按全部有效 token 数加权；窗口历史 detach、当前块梯度和 resume 语义与现有 M̄ 相同。C5.10 需要至少一个有效图像区域和一个通过门控的文本 token，空集合精确零。
+
+学生对应头成本为 \(O(BL_TN_Jd_g)\)，相对现有 decoder 大词表 CE 较小；C5.11 在已有 reader attention 上增加 \(O(BH L_qN_I)\) 的偏置项，不增加序列长度或 Transformer 层。但完整加性 \([B,L_q,N_I]\) bias 可能使 SDPA 无法走最快 FlashAttention 路径，必须记录中位 step time、峰值显存和实际 kernel；不能宣称“几乎零成本”。若性能不可接受，可只在一个 grounding head 使用显式分数、保留其他头的原 SDPA，或把偏置限制到低秩/区域级；这些是新的实现变体，需重新核对数学与验证。CPU tiny/small 用小 \(d_g,r_{\rm cap}\) 验证代数、空集合、梯度和保存恢复；0.3B/1B 使用同一配置字段和 SDPA/bf16；7B 不改变公式，只按 token 数核算 attention bias 显存。教师在线前向是额外成本，离线缓存则增加数据一致性约束，二者必须在报告中明确区分。
+
+**C5.8 Lean 证据状态。** `MinimumParticipationRatio.lean` 已证明：在 \(d>0\) 上 \(T^2\le dS\)；非负谱上 \(S\le T^2\)；\(c>0\) 时 concentration/loss 整体尺度不变；\(r>0,T>0\) 时 \(L_R=0\iff r\le\mathrm{PR}\)；秩 1、\(r>1\) 时 \(L_R>0\)；以及 \(r=1\) 时任意正迹非负谱零损失。未形式化动态 \(r=\min(d,n-1,r_{\rm cap})\)、零迹/非有限旁路、PSD 矩阵到特征值的转换、浮点协议、矩阵或编码器参数梯度、DDP、训练收敛、能量保持、教师定位或任何实验收益。证明通过不授权直接启用 C5；实现前仍需明确 window-only \(n\)、有效序列计数、实际 PAC/world 缩放和 CPU B=1/g=4 回归。
+
+**C5.9 替代构造与不可推出的结论。** 只使用 recon 降权（方案 B）改动更小，但没有直接稠密对应目标；无教师 Sinkhorn/区域对比（方案 C）不需要伪标签，却在 B=1、近均匀 attention 下更易退化为均匀匹配或少数 patch 垄断。C5 选择教师软标签是为了先降低搜索难度，不是证明教师对应为真。相对秩铰链也不是唯一选择：相关谱只处理非对角相关，迹归一化谱已显示压能量风险；C5.3 的区别是最小秩目标与 \(r_{\rm cap}\)，但仍需实验检验。
+
+C5.4–C5.6 的有限非负谱代数现已由 C5.8 覆盖；其余空有效集合的零归一化、masked softmax 的非负/归一性，以及 \(g_h=0\) 时 reader 零门控偏置退化为原 attention **尚未形式化**。即使全部通过，也只覆盖有限代数、归一化和零门控，不证明 PSD 矩阵到特征值的全部数值协议、真实 autograd、教师定位正确性、当前编码器梯度非零、own/other 间隔、跨模态语义、收敛或训练收益。字符区间对齐、增强同步、kernel、checkpoint 与 B=1 更新由 Python/真机测试覆盖，不能由 Lean 替代。
+
+**C5.10 A1 短程实验裁决（2026-12-06）。** 已按上述定义接入默认关闭的 `token_mpr_weight`、`token_mpr_r_cap=32` 与 `token_mpr_eps`，使用 `calib⊕window` 联合矩；CPU 新增零集/尺度不变/旁路、贡献对账和 B=1/g=4 测试。0.3B/B=1/g=4/30 步、w=0.3、关闭 full gauss、recon 保持 1.0 的单 seed 实验未通过：32 个 held-out 样本的图像 online 聚合谱为 `n=32768, std_med=0.00902, dead<0.02=99.22%, PR=3.93, rank99=156`，文本 PR≈1.26；checkpoint window 图像 std=0.0091、dead=98.44%、PR≈3.4。后期 step30 JEPA/cross_pred≈1.30/1.35。context 候选平均排名 13.375、other−own≈+0.000279，source other−own≈+0.000502，但 all-mask 为负、top-1=1/32、pooled top-1=1/32，不能据此宣称配对改善。因此 **A1 否决，不进入 A2 教师联合，不转默认，不继续调同一权重**。这只否定当前 30 步配方，不证明所有 r_cap/权重/能量门控或更长训练无效；但“PR 上升而绝对能量近零”已足以否定把该相对秩改善称为反塌缩成功。详见 [实验报告](../experiments/2026-12-06_min-pr-hinge/README.md)。
+
+**C5.11 预注册验收与否决条件。** 为避免再次只挑有利指标，能量、秩和对应必须同时报告：
+
+- **能量**：固定 32 个 held-out 样本的聚合有效 token \(\sigma\) 中位数、`dead<0.02` 比例、online/target 分开；不能只看训练窗最后一块。相对 A0，A1/A2 的 std 中位数下降超过 10% 或 dead 比例上升，不称为能量改善；
+- **秩**：在相同样本集合、相近 \(n_m\) 下报告 PR、top1、rank99 与实际 \(r_m\)，并使用聚合协方差而非最后一对 token。PR 上升同时 std 明显下降，只能记为“相对谱重分配”，不算成功；
+- **稠密对应**：报告被门控 token 的教师覆盖率、学生对教师分布的 KL/top1、reader 在教师 top-k 区域的注意力质量，以及**逐目标 token 的 own−other 图像 CE 间隔**和 own 更优比例。注意力质量不是因果证据，必须配合换图/去偏置消融；pooled 32 候选与检索作为次级指标，不再代替 token 级主验收；
+- **稳定性**：全程 NaN/Inf、最大 grad norm、谱损失峰值、step time 与显存。单次尖峰后恢复不能写成“稳定”；
+- **裁决**：若 A1 在能量不下降时仍无 held-out PR/rank99 改善，则停止 C5.3 的调权；若 A2 降低教师 KL 却没有改善 own−other token CE，则只能声称拟合了教师伪标签，不能声称建立了真实跨模态对应。若两个 eval 窗口方向不一致或仅单 seed 有效，不转默认、不扩大 B。若没有独立人工/框标注，最终结论必须限定为“教师一致性与源条件使用改善”，不是人类意义上的 grounding 已验证。
 
 **3. 条件 Flow 的目标与条件映射。** 沿用直线概率路径：
 

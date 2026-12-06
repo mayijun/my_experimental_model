@@ -98,9 +98,12 @@ class MJEPAConfig:
     # token_spectral（token_spectral_weight）作用有效 token Z；经 M̄ observe 复用 C
     # （M2 梯度局部性）。n 是有效 token 行数，不是独立图像样本数。
     # escape_loss 保留作 onset 放大器（用户决策）；spectral_reg="none" 关闭谱势（退回仅 escape+higher+score）。
-    spectral_reg: str = "gauss"      # none | gauss | bures | logdet | logsq（候选实验）
+    spectral_reg: str = "gauss"      # none | gauss | bures | lower | logdet | logsq；lower=单边低谱候选（DEV §2.2.11.8，非默认）
     token_spectral_weight: float = 0.3  # 有效 token Z 的谱势权重；不再观察 align/pooled 空间。
     token_trace_norm_weight: float = 0.0  # 迹归一化相对谱集中惩罚；默认关闭，与幅度项并行。
+    token_mpr_weight: float = 0.0         # 最小参与比铰链；PR>=r_cap 后零惩罚，DEV C5.3。
+    token_mpr_r_cap: int = 32             # r=min(d,n-1,r_cap)；r<2 或零迹时 valid=0 且零旁路。
+    token_mpr_eps: float = 1e-12
     token_corr_weight: float = 0.0       # 活跃维相关矩阵非对角均方；不处理死维/绝对方差。
     token_corr_var_eps: float = 1e-8      # 仅排除数值不可靠的零方差维，不是健康 std 阈值。
     token_trace_weight: float = 0.0     # 平均谱能量 >1 时的 hinge²；候选防膨胀项，默认关闭。
