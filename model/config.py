@@ -66,6 +66,18 @@ class MJEPAConfig:
     cross_cf_weight: float = 0.0
     cross_cf_margin: float = 0.1
     cross_cf_other_detach: bool = True
+    # C25：own CE 相对 detached zero-attention 基线的 source utility margin。
+    # 不需要跨 batch 负源，B=1/g=1 有定义；不证明样本特异性或 grounding。
+    cross_zero_util_weight: float = 0.0
+    cross_zero_util_margin: float = 0.1
+    # C28/DEV §2.14：文本 query 读取图像 source 的 reader 基元。
+    # attention=原 SDPA reader；relation_field=低秩多通道乘性门控消息。
+    # 仅替换 txt_from_img，不改 img_from_txt；默认保持旧路径与 checkpoint 行为。
+    cross_txt_reader: str = "attention"
+    relation_field_k: int = 4
+    relation_field_rank: int = 16
+    relation_field_lambda: float = 1.0
+    relation_field_eta: float = 1.0
     # 配对集合 HSIC：在当前 optimizer window 的 paired masked-mean 上估计
     # 跨模态统计依赖；总损失为 -w*HSIC（最大化依赖）。G<min_pairs 或任一侧
     # 无变异时为 0；不是单独反塌缩或语义证明。

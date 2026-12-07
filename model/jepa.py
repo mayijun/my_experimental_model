@@ -8,7 +8,7 @@ import torch.nn as nn
 from .config import MJEPAConfig
 from .decoder import ImageDecoder, TextDecoder
 from .encoder import ImageEncoder, TextEncoder, build_backbone
-from .representation import CrossModalReader, LatentPredictor
+from .representation import CrossModalReader, LatentPredictor, RelationFieldReader
 from .operator import PsiLayer
 from .flow import VelocityField, conditional_flow_loss, flow_loss
 from .cumulative_memory import CumulativeMemoryBank
@@ -201,8 +201,19 @@ class MultimodalJEPA(nn.Module):
         dec_heads = _decoder_heads(cfg.dim)
         self.img_from_txt = CrossModalReader(
             cfg.dim, dec_heads, cfg.mlp_ratio, cfg.grad_checkpoint)
-        self.txt_from_img = CrossModalReader(
-            cfg.dim, dec_heads, cfg.mlp_ratio, cfg.grad_checkpoint)
+        _txt_reader = str(getattr(cfg, "cross_txt_reader", "attention"))
+        if _txt_reader == "relation_field":
+            self.txt_from_img = RelationFieldReader(
+                cfg.dim, dec_heads, cfg.mlp_ratio, cfg.grad_checkpoint,
+                relation_k=cfg.relation_field_k,
+                relation_rank=cfg.relation_field_rank,
+                relation_lambda=cfg.relation_field_lambda,
+                relation_eta=cfg.relation_field_eta)
+        elif _txt_reader == "attention":
+            self.txt_from_img = CrossModalReader(
+                cfg.dim, dec_heads, cfg.mlp_ratio, cfg.grad_checkpoint)
+        else:
+            raise ValueError("cross_txt_reader 只支持 attention|relation_field")
 
         # —— 解码（共享，双向可还原）——
         dec_heads = _decoder_heads(cfg.dim)

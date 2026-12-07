@@ -46,7 +46,7 @@
 | <a id="sec-2.2.11.6"></a>[§2.2.11.6](dev.md#sec-2.2.11.6) | 　　　迹归一化谱势：相对能量集中、零迹旁路、梯度尺度与并行幅度约束（默认关闭实验；核心代数已证） | DEV / 混合 |
 | <a id="sec-2.2.11.7"></a>[§2.2.11.7](dev.md#sec-2.2.11.7) | 　　　活跃维相关谱：逐维尺度不变、非对角零集、动态活跃集与小 batch 边界（默认关闭实验；CR1–CR4 已证） | DEV |
 | <a id="sec-2.2.11.8"></a>[§2.2.11.8](dev.md#sec-2.2.11.8) | 　　　单边低谱势：零集为所有 λ≥1、不惩罚高能方向；L8 核心代数已证，30 步未改善尖峰/能量/配对，保持默认 gauss | DEV / 短程否定 |
-| <a id="sec-2.2.11.9"></a>[§2.2.11.9](dev.md#sec-2.2.11.9) | 　　　分组残差谱形：within-W / 位置 q 的固定目标 PR 铰链、可选逐维能量与覆盖门、秩容量、Chan 当前块梯度、零梯度 witness、小 batch/DDP/checkpoint 边界 | DEV / 默认 0 已接线；G9–G11、三维 rank1 witness、G13 已 Lean；一般 rank1、G2 恒等式等待证，无 GPU 收益证据 |
+| <a id="sec-2.2.11.9"></a>[§2.2.11.9](dev.md#sec-2.2.11.9) | 　　　分组残差谱形：within-W / 位置 q 的固定目标 PR 铰链、可选逐维能量与覆盖门、秩容量、Chan 当前块梯度、一般 rank1/均匀谱零收缩、小 batch/DDP/checkpoint 边界 | DEV / 默认 0 已接线；G9–G11、一般 rank1 左右零收缩、满维均匀 H=0、G13 已 Lean；G2 恒等式等待证，无 GPU 收益证据 |
 | <a id="math-L1518"></a><a id="sec-2.2.12"></a>[§2.2.12](dev.md#sec-2.2.12) | 　　从二阶谱到全分布：核技巧、核均值嵌入与 MMD | DEV |
 | <a id="math-L1524"></a><a id="sec-2.2.12.1"></a>[§2.2.12.1](dev.md#sec-2.2.12.1) | 　　　为什么协方差只到二阶：它是线性特征图的 Gram | DEV |
 | <a id="math-L1538"></a><a id="sec-2.2.12.2"></a>[§2.2.12.2](dev.md#sec-2.2.12.2) | 　　　推广到全分布：核技巧与核均值嵌入 | DEV |
@@ -131,7 +131,14 @@
 | <a id="math-L2677"></a><a id="sec-2.2.15.8"></a>[§2.2.15.8](dev.md#sec-2.2.15.8) | 　　　与跨模态对齐的关系：项目已有「广义逆动力学」barrier | DEV |
 | <a id="math-L2686"></a><a id="sec-2.2.15.9"></a>[§2.2.15.9](dev.md#sec-2.2.15.9) | 　　　诚实边界 | DEV |
 | <a id="math-L2692"></a><a id="sec-2.2.15.10"></a>[§2.2.15.10](dev.md#sec-2.2.15.10) | 　　　落地门禁（按 AGENTS.md 规则 3，缺一不可） | DEV |
-| <a id="sec-2.2.16"></a>[§2.2.16](dev.md#sec-2.2.16) | 　　非对称共享 Z：共享预测器梯度、跨模态无泄漏读取、dense CE 候选、Flow 条件一致性、端点可解码性、分类边界与预训练文本塔 C4 | DEV / 混合（dense CE、中心 cross-pred、SigLIP 文本前端默认关，核心集合/空集合/前端代数已证） |
+| <a id="sec-2.2.16"></a>[§2.2.16](dev.md#sec-2.2.16) | 　　非对称共享 Z：共享预测器梯度、跨模态无泄漏读取、dense CE 候选、Flow 条件一致性、端点可解码性、分类边界与预训练文本塔 C4 | DEV / 混合（dense CE、中心 cross-pred、SigLIP 文本前端默认关，核心集合/空集合/前端代数已证；原生 32/32 参照受未 mask 固定 pad/末尾 pooler 限制，不是 valid-only JEPA 的公平基线） |
+| <a id="sec-2.2.16-c28"></a>[§2.2.16 C28](dev.md#sec-2.2.16-c28) | 　　只替换图像→文本 reader 的低秩多通道乘性门控关系场；λ=0 源值门控与 λ=1 完整乘积两臂，含空 source/MLP 边界、非等参数对照和成本口径 | DEV / 默认 attention；K=4/r=16；数学核心复用 §2.14 Lean；CPU 小 batch/合成检查通过，100 步真实数据结果待补；不预设配对收益 |
+| <a id="sec-2.2.16-c27"></a>[§2.2.16 C27](dev.md#sec-2.2.16-c27) | 　　全 mask query 下复用 detached other-source CE margin；other 分支补齐 q_valid/pad_id，区分 single-other 方向、候选 CE、pooled 检索与一般 zero-source 效用 | DEV / 默认 0；100 步；all-mask source16 other−own=+0.00190、10/16，但候选两窗口均负、top1≤2/32、pooled 随机、zero−own=−0.0435；不转默认/不扫参/不延长，不证明配对或 grounding |
+| <a id="sec-2.2.16-c26"></a>[§2.2.16 C26](dev.md#sec-2.2.16-c26) | 　　全 mask query 两臂对照：C25 zero-utility 对 held-out zero−own、other−own、top1/rank99/pooled 的分别影响，区分一般源效用与样本特异性 | DEV / 默认 0；100 步；zero−own −0.0129→+0.0693、13/16 zero 更差，但 other−own=−0.00407、top1/pooled 随机；不转默认/不扫参/不延长，不证明正确配对或 grounding |
+| <a id="sec-2.2.16-c25"></a>[§2.2.16 C25](dev.md#sec-2.2.16-c25) | 　　own-vs-zero-attention source utility margin：detached 无 attention 基线保留 query 残差/MLP/q_valid，B=1/g=1 无需负源，空 source 行旁路；复用 C1 排序代数与独立有限 Lean witness | DEV / 默认 0；Lean 与 B=1 回归通过；100 步 rank99=159/60，context Δ两窗口小正但 top1=3/32、1/32，source16 other−own=−0.00685、zero−own=+0.00117，pooled 随机；不转默认/不扫参/不延长，不证明普遍无效或 grounding |
+| <a id="sec-2.2.16-c24"></a>[§2.2.16 C24](dev.md#sec-2.2.16-c24) | 　　高秩 Z 的只读 token 集合 top-k/Chamfer 检索：raw、序列内与全局去共模、pooled 零向量边界 | DEV / 无新损失或 Lean；32 样本最好仅 2/32，去共模无稳定改善，不实现/不扫参；不排除学习式或其他层对应 |
+| <a id="sec-2.2.16-c22"></a>[§2.2.16 C22](dev.md#sec-2.2.16-c22) | 　　reader/decoder 与 head/core 短程交替优化：冻结参数不切断经模块回传、恢复 Adam 历史的选择性更新、同一 replay 窗口与未固定 mask RNG 的短窗噪声边界、共享 core 别名审计及固定探针门禁 | DEV / 诊断脚本与有限 Lean；25 步 A/B/joint 均未通过稳定配对门禁，重复 B 的 main32 context 异号；不延长/不扫参/不转默认；不证明交替收敛、普遍无效或配对收益 |
+| <a id="sec-2.2.16-c21"></a>[§2.2.16 C21](dev.md#sec-2.2.16-c21) | 　　C20 高秩背景上的 detach own/other CE margin：首窗口弱正、skip32 未复现、单负源不一致与 eval seed/skip 边界 | DEV / 默认 0；100 步；不转默认/不扫参；不证明普遍有效或无效 |
 | <a id="sec-2.2.16-c20"></a>[§2.2.16 C20](dev.md#sec-2.2.16-c20) | 　　冻结预训练 SigLIP 图像前端的高秩组合消融：复用既有前端与冻结边界，检验预训练视觉特征在高秩下是否改善 held-out 配对与 reader 源优势 | DEV / 实验候选；无新损失或 Lean 命题，不预判配对收益 |
 | <a id="sec-2.2.16-c19"></a>[§2.2.16 C19](dev.md#sec-2.2.16-c19) | 　　高秩双臂冻结背景上复用既有对称 pooled PC：小 G 局部窗口、共同余弦上升、秩保持与配对泛化边界 | DEV / 默认 0；Lean 复用 PC2；100 步 rank99=49/50 但检索 1/32、0/32、CE 无稳定间隔，不扫权/温度/扩大 B；不排除 token 级对应 |
 | <a id="sec-2.2.16-c18"></a>[§2.2.16 C18](dev.md#sec-2.2.16-c18) | 　　冻结在线模态前端的定位性消融：参数不更新≠前端对输入恒定，前端可分≠最终 Z 可分；冻结协议、优化器/EMA/checkpoint 边界、逐层几何与配对门禁 | DEV / 已实现、默认 0；Lean 与 B=1 回归通过；文本单冻 100 步 rank99=52、PR=6.60、dead=0；双臂 rank99=48/51、dead=0，但检索/CE/ridge 无配对优势，不转默认；冻结只作定位开关，高秩不等于对齐 |
@@ -194,6 +201,16 @@
 | <a id="math-L3669"></a><a id="sec-2.13.4"></a>[§2.13.4](dev.md#sec-2.13.4) | 　命题 B 与深度：局部混合的 reach 展宽下界（Lean 已证）+ 对当前全局主干的诚实区分 | DEV |
 | <a id="math-L3686"></a><a id="sec-2.13.5"></a>[§2.13.5](dev.md#sec-2.13.5) | 　Hybrid 的条件最优性 + 可行性结论 | DEV |
 | <a id="math-L3695"></a><a id="sec-2.13.6"></a>[§2.13.6](dev.md#sec-2.13.6) | 　Lean 门禁表 | DEV |
+| <a id="sec-2.14"></a>[§2.14](dev.md#sec-2.14) | 动态关系场：低秩乘性门控关系算子的置换 / mask、幅度与条件收缩、复杂度、Lean 边界和实验否决条件（未接入生产） | DEV |
+| <a id="sec-2.14.1"></a>[§2.14.1](dev.md#sec-2.14.1) | 　问题、非目标与最小对象 | DEV |
+| <a id="sec-2.14.2"></a>[§2.14.2](dev.md#sec-2.14.2) | 　置换、有效位与空集合契约 | DEV |
+| <a id="sec-2.14.3"></a>[§2.14.3](dev.md#sec-2.14.3) | 　幅度界与源扰动界 | DEV |
+| <a id="sec-2.14.4"></a>[§2.14.4](dev.md#sec-2.14.4) | 　阻尼迭代的收缩边界 | DEV |
+| <a id="sec-2.14.5"></a>[§2.14.5](dev.md#sec-2.14.5) | 　非单射与梯度可达性边界 | DEV |
+| <a id="sec-2.14.6"></a>[§2.14.6](dev.md#sec-2.14.6) | 　复杂度、参数与 GPU 路径 | DEV |
+| <a id="sec-2.14.7"></a>[§2.14.7](dev.md#sec-2.14.7) | 　与更简单构造的比较 | DEV |
+| <a id="sec-2.14.8"></a>[§2.14.8](dev.md#sec-2.14.8) | 　Lean 证据与未形式化部分 | DEV |
+| <a id="sec-2.14.9"></a>[§2.14.9](dev.md#sec-2.14.9) | 　最小验证与否决条件 | DEV |
 | <a id="math-L3708"></a><a id="sec-3"></a>[§3](dev.md#sec-3) | 阶段二 · 对齐与推理：表征空间的统一与计算 | 混合 |
 | <a id="math-L3710"></a><a id="sec-3.1"></a>[§3.1](active.md#sec-3.1) | 　从共享性假设到硬对齐 | 现行 |
 | <a id="math-L3714"></a><a id="sec-3.2"></a>[§3.2](active.md#sec-3.2) | 　编译器/解释器与交叉掩码（plan P6） | 现行 |

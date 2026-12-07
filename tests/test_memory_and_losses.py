@@ -1232,6 +1232,34 @@ class CounterfactualRankingTests(unittest.TestCase):
         self.assertIsNotNone(query.grad)
         self.assertTrue(torch.isfinite(query.grad).all())
 
+    def test_other_uses_same_query_valid_and_pad_id(self):
+        from training.losses import counterfactual_source_ranking_loss
+        query = torch.randn(1, 3, 4)
+        other_z = torch.randn(1, 2, 4)
+        target = torch.tensor([[7, 8, 9]])
+        ce_valid = torch.tensor([[True, True, False]])
+        query_valid = torch.tensor([[True, True, False]])
+        own = torch.tensor(2.0)
+        calls = []
+
+        def reader(q, z, **kwargs):
+            calls.append(kwargs)
+            return q + z[:, :1].expand_as(q)
+
+        captured = {}
+
+        def fake_ce(_decoder, read, _target, pad_id=0, **kwargs):
+            captured["pad_id"] = pad_id
+            return read.square().mean(), read, ce_valid
+
+        with mock.patch("training.losses.text_reconstruction_loss", side_effect=fake_ce):
+            _loss, info = counterfactual_source_ranking_loss(
+                reader, object(), query, target, ce_valid, own, other_z, None,
+                0.1, other_detach=True, pad_id=77, query_valid=query_valid)
+        self.assertTrue(info["valid"])
+        self.assertEqual(calls[-1]["q_valid"].tolist(), query_valid.tolist())
+        self.assertEqual(captured["pad_id"], 77)
+
     def test_g1_bypass_and_B2_rotation(self):
         cfg = build_config(
             "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
@@ -1525,6 +1553,7 @@ class LossContributionTests(unittest.TestCase):
             token_center_pr_weight=0.1, token_center_pr_r_cap=4,
             token_corr_weight=0.05,
             cross_pred_center_weight=0.05,
+            cross_zero_util_weight=0.05,
             curriculum_enabled=True, curriculum_s1_end=0.0,
             curriculum_s3_start=0.0,
         )
@@ -1550,6 +1579,7 @@ class LossContributionTests(unittest.TestCase):
         self.assertIn("loss_contrib_token_center_pr", contrib)
         self.assertIn("loss_contrib_token_corr", contrib)
         self.assertIn("loss_contrib_cross_center", contrib)
+        self.assertIn("loss_contrib_cross_zero_util", contrib)
 
 
 class AnchorSpectralInterpolationTests(unittest.TestCase):

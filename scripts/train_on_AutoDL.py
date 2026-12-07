@@ -804,6 +804,13 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--cross-cf-weight", getattr(args, "cross_cf_weight", None)),
         ("--cross-cf-margin", getattr(args, "cross_cf_margin", None)),
         ("--cross-cf-other-detach", getattr(args, "cross_cf_other_detach", None)),
+        ("--cross-zero-util-weight", getattr(args, "cross_zero_util_weight", None)),
+        ("--cross-zero-util-margin", getattr(args, "cross_zero_util_margin", None)),
+        ("--cross-txt-reader", getattr(args, "cross_txt_reader", None)),
+        ("--relation-field-k", getattr(args, "relation_field_k", None)),
+        ("--relation-field-rank", getattr(args, "relation_field_rank", None)),
+        ("--relation-field-lambda", getattr(args, "relation_field_lambda", None)),
+        ("--relation-field-eta", getattr(args, "relation_field_eta", None)),
         ("--token-pos-spectral-weight", getattr(args, "token_pos_spectral_weight", None)),
         ("--paired-hsic-weight", getattr(args, "paired_hsic_weight", None)),
         ("--paired-hsic-sigma", getattr(args, "paired_hsic_sigma", None)),
@@ -988,6 +995,13 @@ def parse_args():
     p.add_argument("--cross-cf-margin", type=float, default=None)
     p.add_argument("--cross-cf-other-detach",
                    type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
+    p.add_argument("--cross-zero-util-weight", type=float, default=None)
+    p.add_argument("--cross-zero-util-margin", type=float, default=None)
+    p.add_argument("--cross-txt-reader", choices=["attention", "relation_field"], default=None)
+    p.add_argument("--relation-field-k", type=int, default=None)
+    p.add_argument("--relation-field-rank", type=int, default=None)
+    p.add_argument("--relation-field-lambda", type=float, default=None)
+    p.add_argument("--relation-field-eta", type=float, default=None)
     p.add_argument("--token-pos-spectral-weight", type=float, default=None)
     p.add_argument("--token-trace-norm-weight", type=float, default=None)
     p.add_argument("--token-mpr-weight", type=float, default=None)

@@ -38,6 +38,8 @@ def main(argv=None):
                    help="诊断时把所有有效文本位置替换为 mask")
     p.add_argument("--all-valid-targets", action="store_true",
                    help="CE 评估全部有效文本位置，而非固定奇数内容位置")
+    p.add_argument("--source-kind", choices=["image", "text"], default="image",
+                   help="image=正常图像源；text=干净文本 Z 的 oracle 通路上限，不是可训练跨模态方案")
     p.add_argument("--seed", type=int, default=123)
     p.add_argument("--skip", type=int, default=0,
                    help="按固定数据流顺序先跳过的样本数；用于不同 eval 窗口")
@@ -69,11 +71,13 @@ def main(argv=None):
     with torch.no_grad():
         for i in range(args.samples):
             img, ids, source = next(gen)
-            other_img, _, other_source = next(gen)
+            other_img, other_ids, other_source = next(gen)
             img = img.unsqueeze(0).to(device=device, dtype=input_dtype)
             other_img = other_img.unsqueeze(0).to(device=device, dtype=input_dtype)
             ids = torch.as_tensor(ids, dtype=torch.long).unsqueeze(0).to(device)
+            other_ids = torch.as_tensor(other_ids, dtype=torch.long).unsqueeze(0).to(device)
             valid_t = ids != pad_id
+            other_valid_t = other_ids != pad_id
             content_t = text_content_mask(ids, tokenizer, pad_id)
             q = content_t.to(torch.long).cumsum(dim=1) - 1
             # 稀疏模式固定选择奇数内容序号，且至少 4 个非特殊 token；不随机变化。
@@ -88,6 +92,14 @@ def main(argv=None):
             if args.all_mask_query:
                 txt_masked[valid_t] = mask_id
             img_z, valid_i = model.image_online(img)
+            own_source_z, own_source_valid = img_z, valid_i
+            other_z, other_valid = model.image_online(other_img)
+            if args.source_kind == "text":
+                # Oracle only: clean text states include the answer tokens. This
+                # measures whether the existing reader/decoder can exploit a
+                # sample-specific source; it is not a trainable image pathway.
+                own_source_z, own_source_valid = model.text_online(ids, pad_id=pad_id)
+                other_z, other_valid = model.text_online(other_ids, pad_id=pad_id)
             txt_ctx, _ = model.text_online(txt_masked, pad_id=pad_id)
 
             def conditional(image_z, image_valid, zero_attention=False):
@@ -106,18 +118,29 @@ def main(argv=None):
                 loss = F.cross_entropy(logits.float(), ids[ce_valid])
                 return loss, z, logits, int(ce_valid.sum())
 
-            other_z, other_valid = model.image_online(other_img)
-            own_loss, own_read, own_logits, n_ce = conditional(img_z, valid_i)
+            own_loss, own_read, own_logits, n_ce = conditional(own_source_z, own_source_valid)
             other_loss, other_read, other_logits, _ = conditional(other_z, other_valid)
-            zero_loss, zero_read, zero_logits, _ = conditional(img_z, valid_i, zero_attention=True)
+            zero_loss, zero_read, zero_logits, _ = conditional(
+                own_source_z, own_source_valid, zero_attention=True)
             own_loss, other_loss, zero_loss = map(
                 lambda x: float(x), (own_loss, other_loss, zero_loss))
+            if args.source_kind == "image":
+                source_z_diff = float((other_z - own_source_z).abs().mean())
+            else:
+                def _pooled(z, valid):
+                    mask = valid.to(z.dtype).unsqueeze(-1)
+                    return (z * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1.0)
+                source_z_diff = float(
+                    (_pooled(other_z, other_valid) - _pooled(own_source_z, own_source_valid))
+                    .abs().mean())
             records.append({
                 "index": i, "source": source, "other_source": other_source,
                 "same_source_type": source == other_source,
+                "source_kind": args.source_kind,
                 "n_ce": n_ce, "n_text": int(valid_t.sum()),
-                "image_input_absdiff_other_vs_own": float((other_img - img).abs().mean()),
-                "source_z_absdiff_other_vs_own": float((other_z - img_z).abs().mean()),
+                "image_input_absdiff_other_vs_own": (
+                    float((other_img - img).abs().mean()) if args.source_kind == "image" else None),
+                "source_z_absdiff_other_vs_own": source_z_diff,
                 "reader_z_absdiff_other_vs_own": float((other_read - own_read).abs().mean()),
                 "reader_z_absdiff_zeroattn_vs_own": float((zero_read - own_read).abs().mean()),
                 "logits_other_absdiff": float((other_logits.float() - own_logits.float()).abs().mean()),
@@ -136,7 +159,8 @@ def main(argv=None):
 
     n = max(len(records), 1)
     def mean(key):
-        return sum(r[key] for r in records) / n
+        values = [r[key] for r in records if r.get(key) is not None]
+        return sum(values) / len(values) if values else None
 
     numeric_keys = [
         "n_ce", "own", "other", "zero_attention",
@@ -152,7 +176,11 @@ def main(argv=None):
             return {"n": 0}
         return {
             "n": len(rows),
-            **{f"mean_{k}": sum(r[k] for r in rows) / len(rows) for k in numeric_keys},
+            **{f"mean_{k}": (
+                sum(r[k] for r in rows if r.get(k) is not None)
+                / max(sum(r.get(k) is not None for r in rows), 1)
+                if any(r.get(k) is not None for r in rows) else None)
+               for k in numeric_keys},
             "other_worse_count": sum(r["delta_other_minus_own"] > 0 for r in rows),
             "zeroattn_worse_count": sum(r["delta_zeroattn_minus_own"] > 0 for r in rows),
             "target_logit_other_higher_count": sum(
@@ -171,7 +199,8 @@ def main(argv=None):
         "ckpt": args.ckpt, "samples_requested": args.samples,
         "samples_used": len(records), "skipped_no_replaced_tokens": skipped,
         "all_mask_query": bool(args.all_mask_query),
-        "all_valid_targets": bool(args.all_valid_targets), "seed": args.seed,
+        "all_valid_targets": bool(args.all_valid_targets),
+        "source_kind": args.source_kind, "seed": args.seed,
         "skip": args.skip, "shuffle_buffer": args.shuffle_buffer,
         "target_rule": ("all_valid" if args.all_valid_targets
                         else "non_special_content_odd_index"),
@@ -197,7 +226,10 @@ def main(argv=None):
         "target_logit_other_higher_count": sum(
             r["target_logit_other_minus_own"] > 0 for r in records),
         "by_source": by_source,
-        "boundary": "Only source sensitivity at this checkpoint/sample/mask; "
+        "boundary": ("ORACLE clean-text source, including answer tokens; only an upper-bound "
+                     "pathway diagnostic, never a trainable image alignment result. "
+                     if args.source_kind == "text" else "") +
+                    "Only source sensitivity at this checkpoint/sample/mask; "
                     "not retrieval, pairing accuracy, semantic alignment or convergence.",
         "records": records,
     }

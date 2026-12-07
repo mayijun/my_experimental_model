@@ -95,6 +95,7 @@
 | §2.10 非线性块表达力 / 「同参更深」泛化 / DEQ 数值稳定 / 墙钟访存 | — | ⚠️ 设计分析，非 Lean 可形式化，见 §2.10.7 与 README |
 | §2.12 命题 D（理想联合 MSE）：`splitJointMse=0 < sharedOnlyJointMse=vS` 且 `< mixedJointMse=r_mix>0`；另保留误差分量定理 | `Encoder/SharedPrivateSplit.lean` : `split_joint_mse_strictly_dominates_both_extremes` / `split_dominates_both_extremes` / `sharedOnly_jointMse_eq` / `mixed_jointMse_eq` / `split_jointMse_eq` | ✅ 已证（精确恢复 S、等权 MSE 的理想模型） |
 | §2.13 命题 C/N/B：单项式交叉与 preset、固定线性映射不能实现内容交换、局部 reach 复合/深度下界 | `Encoder/BackboneArchitecture.lean` : `crossover_attn_eq_ssm_iff` / `crossover_presets` / `no_linear_map_matches_content_swap` / `reach_comp` / `reach_pow` / `local_depth_lower_bound` | ✅ 代数核心已证；完整成本、attention 必要性和最优 depth 经验结论未证 |
+| §2.14 动态关系场（DEV）：门控界、源/query 置换与空集、标量幅度/收缩、计数及非单射 witness | `Encoder/RelationField.lean` : `gate_lipschitz_quarter` / `message_perm` / `avgMessage_perm` / `query_perm_equivariant` / `avgMessage_empty` / `avgMessage_abs_le` / `damp_nonexpansive` / `pairScalars_le_LqLsD` / `avgMessage_not_injective` | ✅ 有限标量核心已证；完整向量范数、真实 kernel、梯度非零、语义对应和训练收益未证，不属于现行机制 |
 | 命题 11（重建 $L_0$ vs 生成 $L_{\ge1}$） | `Reasoning/Semigroup.lean` : `generation_iff_not_reconstruction` / `generation_iff_moves_some_point` | ✅ 已证 |
 | 命题 7 / 8 / 9（设计 / 诊断断言） | — | ⚠️ 非可形式化定理，见 §1.0 的设计断言说明 |
 | 命题 6（交叉掩码防坍缩，§3.2） | — | ⚠️ 设计断言：训练动力学断言（梯度拽回非平凡），非可形式化定理，同命题 7/8/9，见 §1.0 的设计断言说明 |

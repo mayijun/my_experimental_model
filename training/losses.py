@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 import math
 import os
+from unittest import mock
 
 import torch
 import torch.nn.functional as F
@@ -1604,7 +1605,7 @@ def paired_contrastive_loss(rows_i, rows_t, current_count, temperature=0.07):
 
 def counterfactual_source_ranking_loss(reader, decoder, query_z, target_ids, ce_valid,
                                        own_ce, other_z, other_valid, margin,
-                                       other_detach=True):
+                                       other_detach=True, pad_id=0, query_valid=None):
     """other-source 反事实排序；默认 other 分支 no_grad/detach。
 
     ``other_detach=False`` 时保留 other reader/decoder/query 的共享参数梯度，
@@ -1623,9 +1624,12 @@ def counterfactual_source_ranking_loss(reader, decoder, query_z, target_ids, ce_
     def _other_ce():
         other_query = query_z.detach() if other_detach else query_z
         other_read = reader(other_query, other_z,
-                            q_valid=None, source_valid=other_valid)
+                            q_valid=query_valid, source_valid=other_valid)
+        if query_valid is not None:
+            other_read = other_read * query_valid.to(
+                dtype=other_read.dtype).unsqueeze(-1)
         return text_reconstruction_loss(
-            decoder, other_read, target_ids, pad_id=0,
+            decoder, other_read, target_ids, pad_id=pad_id,
             source_is_text=False, loss_valid=ce_valid)
 
     if other_detach:
@@ -1642,6 +1646,57 @@ def counterfactual_source_ranking_loss(reader, decoder, query_z, target_ids, ce_
     info.update(valid=True, own_ce=float(own_ce.detach()),
                 other_ce=float(other_ce.detach()),
                 x=float((float(margin) + own_ce.detach() - other_ce.detach())))
+    return loss, info
+
+
+def zero_attention_source_utility_loss(reader, decoder, query_z, target_ids, ce_valid,
+                                       own_ce, source_z, source_valid, margin, pad_id=0,
+                                       query_valid=None):
+    """C25: own CE should beat a detached zero-attention source baseline.
+
+    The baseline patches only ``reader._attend`` to return zeros. It therefore
+    retains query residual, norm1(0), MLP, query validity and decoder, unlike
+    passing an empty source mask (which zeroes the whole reader output). The
+    baseline is computed under no_grad and detached; source_z itself is not
+    needed for the zero attention result but is passed to preserve the reader
+    call signature. No cross-batch negative source is required.
+
+    This rewards source attention being useful for the current CE; it does not
+    prove image specificity, correct pairing, grounding or generalization.
+    """
+    zero = query_z.sum() * 0.0
+    info = {"valid": False, "own_ce": None, "zero_ce": None, "x": None}
+    if int(ce_valid.sum().detach().cpu()) == 0:
+        return zero, info
+    if source_valid is not None:
+        valid_source = source_valid.to(device=query_z.device, dtype=torch.bool)
+        if not bool(valid_source.any(dim=1).all()):
+            # Empty-source rows suppress the entire reader state in forward();
+            # they are not the zero-attention-with-residual baseline.
+            return zero, info
+
+    def _zero_attend(_q, source, _source_valid):
+        # Keep dtype/device and a differentiable connection to query_z only in
+        # the own path; baseline itself runs under no_grad below.
+        return source.new_zeros((source.size(0), _q.size(1), reader.dim))
+
+    with torch.no_grad(), mock.patch.object(reader, "_attend", side_effect=_zero_attend):
+        zero_read = reader(query_z, source_z, q_valid=query_valid,
+                           source_valid=source_valid)
+        # The real reader multiplies q_valid after its residual/MLP. Keep the
+        # same invariant even if a test double omits that final masking.
+        if query_valid is not None:
+            zero_read = zero_read * query_valid.to(dtype=zero_read.dtype).unsqueeze(-1)
+        zero_ce, _, zero_mask = text_reconstruction_loss(
+            decoder, zero_read, target_ids, pad_id=pad_id,
+            source_is_text=False, loss_valid=ce_valid)
+    if int(zero_mask.sum()) == 0:
+        return zero, info
+    zero_ce = zero_ce.detach()
+    x = float(margin) + own_ce - zero_ce
+    loss = F.softplus(x)
+    info.update(valid=True, own_ce=float(own_ce.detach()),
+                zero_ce=float(zero_ce), x=float(x))
     return loss, info
 
 
@@ -1895,6 +1950,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     )
     cross_cf_loss = torch.zeros((), device=device)
     cf_info = {"valid": False, "own_ce": None, "other_ce": None, "x": None}
+    zero_util_loss = torch.zeros((), device=device)
+    zero_util_info = {"valid": False, "own_ce": None, "zero_ce": None, "x": None}
+    _zero_util_w = float(getattr(cfg, "cross_zero_util_weight", 0.0) or 0.0)
     _cf_w = float(getattr(cfg, "cross_cf_weight", 0.0) or 0.0)
     if _cf_w > 0.0 and model.training:
         prev = getattr(model, "_cross_cf_prev_image", None)
@@ -1910,9 +1968,16 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 model.txt_from_img, model.text_decoder, txt_cross_ctx, txt,
                 cross_ce_valid, recon_txt_cross, other_z, other_valid,
                 float(getattr(cfg, "cross_cf_margin", 0.1)),
-                other_detach=bool(getattr(cfg, "cross_cf_other_detach", True)))
+                other_detach=bool(getattr(cfg, "cross_cf_other_detach", True)),
+                pad_id=pad_id, query_valid=valid_t)
         # 只保存 detach 图像 Z；下一个 B=1 microbatch 使用，step 开始时清空。
         model._cross_cf_prev_image = (img_tokens.detach(), valid_i.detach())
+    if _zero_util_w > 0.0 and model.training:
+        zero_util_loss, zero_util_info = zero_attention_source_utility_loss(
+            model.txt_from_img, model.text_decoder, txt_cross_ctx, txt,
+            cross_ce_valid, recon_txt_cross, img_tokens, valid_i,
+            float(getattr(cfg, "cross_zero_util_margin", 0.1)), pad_id=pad_id,
+            query_valid=valid_t)
 
     _within_w = float(getattr(cfg, "token_within_weight", 0.0) or 0.0)
     _within_pr_w = float(getattr(cfg, "token_within_pr_weight", 0.0) or 0.0)
@@ -2097,6 +2162,11 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             stats["cross_cf_own_ce"] = cf_info["own_ce"]
             stats["cross_cf_other_ce"] = cf_info["other_ce"]
             stats["cross_cf_violation"] = cf_info["x"]
+        stats["cross_zero_util_valid"] = int(zero_util_info["valid"])
+        if zero_util_info["valid"]:
+            stats["cross_zero_util_own_ce"] = zero_util_info["own_ce"]
+            stats["cross_zero_util_zero_ce"] = zero_util_info["zero_ce"]
+            stats["cross_zero_util_violation"] = zero_util_info["x"]
     _esc_w = float(getattr(cfg, "escape_loss_weight", 0.0) or 0.0)
     _higher_w = float(getattr(cfg, "higher_order_weight", 0.0) or 0.0)
     _spec_kind = str(getattr(cfg, "spectral_reg", "none") or "none")
@@ -2544,6 +2614,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "recon": cfg.recon_weight * mscale(recon_img_self, recon_txt_self),
         "cross": cfg.cross_weight * mscale(recon_img_cross, recon_txt_cross),
         "cross_cf": _cf_w * gates["new"] * cross_cf_loss,
+        "cross_zero_util": _zero_util_w * zero_util_loss,
         "token_spectral": _token_spec_effective_w * token_spectral,
         "token_trace": _trace_w * token_trace,
         "token_trace_norm": _tn_w * token_trace_norm,
@@ -2630,6 +2701,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["cross_pred"]
         + base["cross_center"]
         + base["cross_cf"]
+        + gates["new"] * base["cross_zero_util"]
         + base["paired_hsic"]  # rank-local 配对统计，不乘 DDP world size
         + base["paired_contrast"]  # 同为 rank-local 窗口配对，不跨 rank 归并
         + base["psi_readout"] * gates["psi_read"]
@@ -2652,6 +2724,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "recon_img": recon_img_self, "recon_txt": recon_txt_self,
         "cross_img": recon_img_cross, "cross_txt": recon_txt_cross,
         "cross_cf": cross_cf_loss,
+        "cross_zero_util": zero_util_loss,
         "token_spectral": token_spectral,
         "token_trace": token_trace,
         "token_trace_norm": token_trace_norm,
@@ -3131,6 +3204,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         gate_factor = {
             "jepa": 1.0, "recon": 1.0, "cross": 1.0,
             "cross_cf": gates["new"],
+            "cross_zero_util": gates["new"],
             "token_spectral": world, "token_trace": world,
             "token_trace_norm": world, "token_mpr": world, "token_corr": world,
             "token_within": world, "token_pos_spectral": 1.0,

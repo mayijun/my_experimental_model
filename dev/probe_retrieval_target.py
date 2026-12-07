@@ -29,6 +29,70 @@ def spectrum(z, valid=None):
     return spectrum_rows(rows)
 
 
+def pooled_cosine_retrieval(imgs, txts):
+    """Mean-pooled, normalized cosine retrieval for matched sample lists."""
+    if len(imgs) != len(txts) or len(imgs) < 2:
+        return {"n": len(imgs), "top1": None}
+    si = torch.stack(imgs).float()
+    st = torch.stack(txts).float()
+    si = F.normalize(si, dim=1)
+    st = F.normalize(st, dim=1)
+    sim = si @ st.t()
+    labels = torch.arange(len(si))
+    own = sim.diag()
+    other = (sim.sum(1) - own) / (len(si) - 1)
+    return {
+        "n": len(si),
+        "i2t_top1": float((sim.argmax(1) == labels).float().mean()),
+        "t2i_top1": float((sim.argmax(0) == labels).float().mean()),
+        "own_cos_mean": float(own.mean()),
+        "other_cos_mean": float(other.mean()),
+        "own_minus_other": float((own - other).mean()),
+        "own_rank_mean": float((sim > own[:, None]).sum(1).float().mean()),
+    }
+
+
+def capture_encoder_layers(encoder, enabled=True):
+    """Capture frontend/head/core outputs for one encoder forward.
+
+    Hooks must be installed separately for image and text. With a shared trunk,
+    registering both modalities at once would invoke both closures for either
+    forward; a shared output could then be filed under the wrong modality.
+    """
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _capture():
+        store = {}
+        handles = []
+        if enabled:
+            def save_hook(name):
+                def hook(_module, _inputs, output):
+                    store[name] = output
+                return hook
+            handles.append(encoder.frontend.norm.register_forward_hook(
+                save_hook("frontend_norm")))
+            handles.append(encoder.head.register_forward_hook(save_hook("head")))
+            for block_index, block in enumerate(encoder.core.blocks):
+                handles.append(block.register_forward_hook(
+                    save_hook(f"core_block{block_index}")))
+            handles.append(encoder.core.norm.register_forward_hook(save_hook("z")))
+        try:
+            yield store
+        finally:
+            for handle in handles:
+                handle.remove()
+
+    return _capture()
+
+
+def append_layer_pools(layer_pools, mod_name, store, valid):
+    for layer_name, value in store.items():
+        pooled = masked_token_mean(value, valid)[0]
+        layer_pools.setdefault(f"{mod_name}:{layer_name}", []).append(
+            F.normalize(pooled.float(), dim=0).cpu())
+
+
 def spectrum_rows(rows):
     x = rows.float()
     if x.ndim != 2:
@@ -54,13 +118,18 @@ def main(argv=None):
     ap.add_argument("ckpt")
     ap.add_argument("manifest")
     ap.add_argument("--samples", type=int, default=32)
-    ap.add_argument("--seed", type=int, default=123)
+    ap.add_argument("--seed", type=int, default=123,
+                    help="仅影响部分数据流；shuffle_buffer=0 的 eval 顺序可能不变，独立窗口请用 --skip")
+    ap.add_argument("--split", choices=["eval", "train"], default="eval",
+                    help="评测数据流；train 仅作拟合诊断，不得当作 held-out 泛化")
     ap.add_argument("--skip", type=int, default=0)
     ap.add_argument("--shuffle-buffer", type=int, default=0)
     ap.add_argument("--spectrum-samples", type=int, default=0,
                     help="累积前 N 个样本的有效 token 行计算聚合谱；0=只保留旧最后一对")
     ap.add_argument("--include-anchor-spectrum", action="store_true",
                     help="同时测量冻结 anchor 的同输入干净 token 谱；无 anchor 时记录 unavailable")
+    ap.add_argument("--layer-retrieval", action="store_true",
+                    help="额外捕获 online frontend.norm/head/每个 core block/Z 的同批 pooled 检索；仅描述共同 d 维接口")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
     if not torch.cuda.is_available():
@@ -72,12 +141,13 @@ def main(argv=None):
     model.to(dtype=torch.bfloat16)
     pad_id = tok.pad_id
     man = json.loads(Path(a.manifest).read_text(encoding="utf-8"))
-    gen = mixture_iterator(man["eval"], tok, pad_id, cfg.text_len, cfg.image_size,
+    gen = mixture_iterator(man[a.split], tok, pad_id, cfg.text_len, cfg.image_size,
                           seed=a.seed, shuffle_buffer=a.shuffle_buffer,
                           include_source=True, augment=False)
     for _ in range(a.skip):
         next(gen)
     zi, zt, ti, tt, sources = [], [], [], [], []
+    layer_pools = {}
     oi = vi = ot = vt = yi = yvi = yt = yvt = None
     spectrum_rows_collected = {"image_online": [], "text_online": [],
                                "image_target": [], "text_target": [],
@@ -87,9 +157,14 @@ def main(argv=None):
             img, ids, source = next(gen)
             img = img.unsqueeze(0).to(device, dtype=torch.bfloat16)
             ids = torch.as_tensor(ids).unsqueeze(0).to(device)
-            valid = ids != pad_id
-            oi, vi = model.image_online(img)
-            ot, vt = model.text_online(ids, pad_id=pad_id)
+            with capture_encoder_layers(model.image_online, a.layer_retrieval) as image_store:
+                oi, vi = model.image_online(img)
+            if a.layer_retrieval:
+                append_layer_pools(layer_pools, "image", image_store, vi)
+            with capture_encoder_layers(model.text_online, a.layer_retrieval) as text_store:
+                ot, vt = model.text_online(ids, pad_id=pad_id)
+            if a.layer_retrieval:
+                append_layer_pools(layer_pools, "text", text_store, vt)
             yi, yvi = model.image_target(img)
             yt, yvt = model.text_target(ids, pad_id=pad_id)
             ai = ati = av = atv = None
@@ -109,7 +184,7 @@ def main(argv=None):
             ti.append(F.normalize(masked_token_mean(yi, yvi)[0].float(), dim=0).cpu())
             tt.append(F.normalize(masked_token_mean(yt, yvt)[0].float(), dim=0).cpu())
             sources.append(source)
-    out = {"ckpt": a.ckpt, "samples": len(zi), "seed": a.seed,
+    out = {"ckpt": a.ckpt, "samples": len(zi), "seed": a.seed, "split": a.split,
            "skip": a.skip, "shuffle_buffer": a.shuffle_buffer,
            "augment": False, "sources": sorted(set(sources))}
     for name, imgs, txts in (("online", zi, zt), ("target", ti, tt)):
@@ -126,6 +201,14 @@ def main(argv=None):
                      "other_cos_mean": float(other.mean()),
                      "own_minus_other": float((own - other).mean()),
                      "own_rank_mean": float((sim > own[:, None]).sum(1).float().mean())}
+    if a.layer_retrieval:
+        image_layers = {k.split(":", 1)[1]: v for k, v in layer_pools.items()
+                        if k.startswith("image:")}
+        text_layers = {k.split(":", 1)[1]: v for k, v in layer_pools.items()
+                        if k.startswith("text:")}
+        out["layer_pooled_retrieval"] = {
+            name: pooled_cosine_retrieval(image_layers[name], text_layers[name])
+            for name in image_layers if name in text_layers}
     out["spectrum_last_batch"] = {
         "image_online": spectrum(oi, vi), "text_online": spectrum(ot, vt),
         "image_target": spectrum(yi, yvi), "text_target": spectrum(yt, yvt)}
@@ -137,7 +220,9 @@ def main(argv=None):
         if a.include_anchor_spectrum and ai is None:
             out["anchor_spectrum_status"] = "unavailable: no frozen anchor in checkpoint/model"
     out["boundary"] = (
-        "Pooled masked-mean cosine retrieval; last-pair spectrum and optional "
+        "Pooled masked-mean cosine retrieval; optional layer pools use each "
+        "layer's own valid-token masked mean and the same image/text sample indices; "
+        "last-pair spectrum and optional "
         "aggregate token-row covariance are descriptive only, not token "
         "correspondence, mutual information, independent-sample covariance, "
         "or semantic proof.")

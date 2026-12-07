@@ -31,11 +31,18 @@ def main(argv=None):
     ap.add_argument("ckpt")
     ap.add_argument("manifest")
     ap.add_argument("--candidates", type=int, default=8)
-    ap.add_argument("--seed", type=int, default=123)
+    ap.add_argument("--seed", type=int, default=123,
+                    help="仅影响部分数据流；shuffle_buffer=0 的 eval 顺序可能不变，独立窗口请用 --skip")
+    ap.add_argument("--split", choices=["eval", "train"], default="eval",
+                    help="候选数据流；train 仅作拟合诊断，不得当作 held-out 泛化")
     ap.add_argument("--skip", type=int, default=0,
                     help="按固定 eval 顺序先跳过的样本数；shuffle_buffer=0 时用于构造不同窗口")
     ap.add_argument("--shuffle-buffer", type=int, default=0)
     ap.add_argument("--candidate-batch", type=int, default=8)
+    ap.add_argument("--all-mask-query", action="store_true",
+                    help="额外评估统一全 mask query 模式；目标 ids/位置不变，pad 不变")
+    ap.add_argument("--source-kind", choices=["image", "text"], default="image",
+                    help="image=候选图像源；text=候选干净文本 Z 的 oracle 通路上限，不是检索方案")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
     if not torch.cuda.is_available():
@@ -45,13 +52,13 @@ def main(argv=None):
     model.eval()
     pad_id, mask_id = tok.pad_id, tok.mask_id
     man = json.loads(Path(a.manifest).read_text(encoding="utf-8"))
-    gen = mixture_iterator(man["eval"], tok, pad_id, cfg.text_len, cfg.image_size,
+    gen = mixture_iterator(man[a.split], tok, pad_id, cfg.text_len, cfg.image_size,
                           seed=a.seed, shuffle_buffer=a.shuffle_buffer,
                           include_source=True, augment=False)
     for _ in range(a.skip):
         next(gen)
     dtype = next(model.image_online.parameters()).dtype
-    images, ids, valid, targets, sources = [], [], [], [], []
+    images, ids, valid, targets, sources, source_z = [], [], [], [], [], []
     with torch.no_grad():
         while len(images) < a.candidates:
             img, text_ids, source = next(gen)
@@ -70,26 +77,34 @@ def main(argv=None):
             valid.append(v)
             targets.append(target)
             sources.append(source)
-        image_z = [model.image_online(im) for im in images]
+        if a.source_kind == "text":
+            # Oracle only: each candidate source contains its clean answer.
+            source_z = [model.text_online(t, pad_id=pad_id) for t in ids]
+        else:
+            source_z = [model.image_online(im) for im in images]
 
     records = []
     with torch.no_grad():
         for i in range(len(images)):
             row = {"index": i, "source": sources[i], "modes": {}}
-            for mode in ("context", "allmask"):
+            modes = ("context", "allmask", "uniform_allmask") if a.all_mask_query else ("context", "allmask")
+            for mode in modes:
                 masked = ids[i].clone()
                 masked[targets[i]] = mask_id
-                if mode == "allmask":
+                if mode in ("allmask", "uniform_allmask"):
                     masked[valid[i]] = mask_id
                 q, _ = model.text_online(masked, pad_id=pad_id)
                 ces = []
-                for start in range(0, len(images), a.candidate_batch):
-                    stop = min(start + a.candidate_batch, len(images))
+                # Text oracle sources have variable lengths; score one at a
+                # time unless padded/bucketed by a future generic batcher.
+                batch_size = 1 if a.source_kind == "text" else a.candidate_batch
+                for start in range(0, len(images), batch_size):
+                    stop = min(start + batch_size, len(images))
                     count = stop - start
                     qb = q.expand(count, -1, -1)
                     vb = valid[i].expand(count, -1)
-                    zb = torch.cat([image_z[j][0] for j in range(start, stop)], dim=0)
-                    zvb = torch.cat([image_z[j][1] for j in range(start, stop)], dim=0)
+                    zb = torch.cat([source_z[j][0] for j in range(start, stop)], dim=0)
+                    zvb = torch.cat([source_z[j][1] for j in range(start, stop)], dim=0)
                     read = model.txt_from_img(qb, zb, q_valid=vb, source_valid=zvb)
                     h = model.text_decoder(read, return_logits=False, valid=vb)
                     hh = h[targets[i].expand(count, -1)].reshape(count, -1, cfg.dim)
@@ -113,11 +128,12 @@ def main(argv=None):
                 }
             records.append(row)
     n = len(records)
-    summary = {"ckpt": a.ckpt, "candidates": n, "seed": a.seed,
+    summary = {"ckpt": a.ckpt, "candidates": n, "seed": a.seed, "split": a.split,
                "skip": a.skip, "shuffle_buffer": a.shuffle_buffer,
                "augment": False, "target_rule": "non_special_content_odd_index",
-               "modes": {}}
-    for mode in ("context", "allmask"):
+               "uniform_allmask_requested": bool(a.all_mask_query),
+               "source_kind": a.source_kind, "modes": {}}
+    for mode in row["modes"]:
         rows = [r["modes"][mode] for r in records]
         summary["modes"][mode] = {
             "top1": sum(r["top1"] for r in rows) / n,
@@ -132,6 +148,8 @@ def main(argv=None):
         }
     summary["records"] = records
     summary["boundary"] = (
+        ("ORACLE clean-text candidates contain the answer and cannot be interpreted "
+         "as retrieval or trainable cross-modal alignment. " if a.source_kind == "text" else "") +
         "Cross-encoder CE ranking over a fixed small candidate set; not a full "
         "retrieval benchmark, semantic proof or causal image-necessity test. "
         "Visible non-target text can provide language context; CE is computed "

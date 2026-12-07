@@ -31,7 +31,7 @@
 | 严格 B=1 输入锚 / 时间差分与 noisy score 否定边界 | [§2.2.14.24](math/dev.md#sec-2.2.14.24)、[§2.2.14.24-N](math/archive.md#sec-2.2.14.24-n) |
 | 共享 / 私有分解、“厚模态接口 + 统一 Z 上的共享核心”与默认去池化候选（DEV） | [§2.12.5–§2.12.7](math/dev.md#sec-2.12.7) |
 | 非对称共享 Z：无泄漏跨模态读取、Flow 条件与解码边界 | [§2.2.16](math/dev.md#sec-2.2.16)、[§2.2.17](math/active.md#sec-2.2.17) |
-| 逐 token / 序列内居中冻结锚、能量门控 PR、锚谱插值、弱方向、中间层余弦、SSM 共模插值、context→target 直接余弦、masked-context 重建、图文居中 anchor 余弦、白化 anchor 残差、前端冻结消融与高秩 pooled PC 复验（C6/C9–C19 未转默认；C7/C8 DEV） | [§2.2.16 C6](math/dev.md#sec-2.2.16-c6)、[C7](math/dev.md#sec-2.2.16-c7)、[C8](math/dev.md#sec-2.2.16-c8)、[C9](math/dev.md#sec-2.2.16-c9)、[C10](math/dev.md#sec-2.2.16-c10)、[C11](math/dev.md#sec-2.2.16-c11)、[C12](math/dev.md#sec-2.2.16-c12)、[C13](math/dev.md#sec-2.2.16-c13)、[C14](math/dev.md#sec-2.2.16-c14)、[C15](math/dev.md#sec-2.2.16-c15)、[C16](math/dev.md#sec-2.2.16-c16)、[C17](math/dev.md#sec-2.2.16-c17)、[C18](math/dev.md#sec-2.2.16-c18)、[C19](math/dev.md#sec-2.2.16-c19) |
+| 逐 token / 序列内居中冻结锚、能量门控 PR、锚谱插值、弱方向、中间层余弦、SSM 共模插值、context→target 直接余弦、masked-context 重建、图文居中 anchor 余弦、白化 anchor 残差、前端冻结、高秩 pooled PC、SigLIP 高秩组合、CE margin、短程交替、token-set 与 zero-utility 诊断（C6/C9–C22/C24–C28 未转默认；C7/C8 DEV；C23 未启用） | [§2.2.16 C6](math/dev.md#sec-2.2.16-c6)、[C7](math/dev.md#sec-2.2.16-c7)、[C8](math/dev.md#sec-2.2.16-c8)、[C9](math/dev.md#sec-2.2.16-c9)、[C10](math/dev.md#sec-2.2.16-c10)、[C11](math/dev.md#sec-2.2.16-c11)、[C12](math/dev.md#sec-2.2.16-c12)、[C13](math/dev.md#sec-2.2.16-c13)、[C14](math/dev.md#sec-2.2.16-c14)、[C15](math/dev.md#sec-2.2.16-c15)、[C16](math/dev.md#sec-2.2.16-c16)、[C17](math/dev.md#sec-2.2.16-c17)、[C18](math/dev.md#sec-2.2.16-c18)、[C19](math/dev.md#sec-2.2.16-c19)、[C20](math/dev.md#sec-2.2.16-c20)、[C21](math/dev.md#sec-2.2.16-c21)、[C22](math/dev.md#sec-2.2.16-c22)、[C24](math/dev.md#sec-2.2.16-c24)、[C25](math/dev.md#sec-2.2.16-c25)、[C26](math/dev.md#sec-2.2.16-c26)、[C27](math/dev.md#sec-2.2.16-c27)、[C28](math/dev.md#sec-2.2.16-c28) |
 | 可选 pooled/CLS readout 与共模修复（已退出默认主路径） | [§2.2.8.1.1–.4](math/dev.md#sec-2.2.8.1.2) |
 | 分组 within-W / 内容位置 q 的 PR 谱形与可选能量覆盖门（DEV，默认 0 已接线，无训练收益证据） | [§2.2.11.9](math/dev.md#sec-2.2.11.9) |
 | ρ 压缩、私有 M、统计调制、旧 codec 与跨模态 ρ 选材（已归档） | [§2.6](math/archive.md#sec-2.6)、[§2.11](math/archive.md#sec-2.11)、[§3.3](math/archive.md#sec-3.3)、[§8](math/archive.md#sec-8) |
@@ -49,6 +49,7 @@
 | 自反馈概念闭环（未完整实现） | [§5](math/dev.md#sec-5) |
 | 核谱势 / GSP / MMD 等开放反塌缩方向 | [§2.2.11](math/dev.md#sec-2.2.11)–[§2.2.13](math/dev.md#sec-2.2.13) |
 | CARO / Looped / 时间分层 / 液态等候选结构 | [§2.9](math/dev.md#sec-2.9)、[§2.10](math/dev.md#sec-2.10)、[§3.11](math/dev.md#sec-3.11)、[§3.16](math/dev.md#sec-3.16) |
+| 动态关系场 / 乘性门控关系神经元：置换与 mask、条件收缩、复杂度及 Lean 边界（DEV，未接入） | [§2.14](math/dev.md#sec-2.14) |
 
 ## 细粒度定位
 

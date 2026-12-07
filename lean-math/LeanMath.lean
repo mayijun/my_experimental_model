@@ -75,6 +75,7 @@ import LeanMath.Encoder.ModalityAlignment
 import LeanMath.Encoder.InferenceCompress
 import LeanMath.Encoder.SharedPrivateSplit
 import LeanMath.Encoder.BackboneArchitecture
+import LeanMath.Encoder.RelationField
 import LeanMath.Encoder.EncoderPaddingInvariance
 import LeanMath.Encoder.SharedZBoundary
 import LeanMath.Encoder.MaskedJepaLoss
@@ -89,6 +90,8 @@ import LeanMath.Encoder.CenteredFrozenAnchor
 import LeanMath.Encoder.CenteredCosineAnchor
 import LeanMath.Encoder.WhitenedAnchorProjection
 import LeanMath.Encoder.FrozenFrontendAblation
+import LeanMath.Encoder.AlternatingFreeze
+import LeanMath.Encoder.ZeroAttentionUtility
 import LeanMath.Encoder.CenteredAnchorEnergyGate
 import LeanMath.Encoder.AnchorSpectralInterpolation
 import LeanMath.Encoder.IntermediateCosineAnchor

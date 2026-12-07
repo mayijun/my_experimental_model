@@ -29,6 +29,81 @@ class LatentPredictor(nn.Module):
         return self.net(context)  # [B,L,d] -> [B,L,d]
 
 
+class RelationFieldReader(nn.Module):
+    """DEV §2.14：低秩多通道 query–source 门控关系读取。
+
+    每个 query 对有效 source 做平均聚合；``lambda=0`` 只保留源值通路，
+    ``lambda>0`` 加入 ``c(q) * d(s)`` 乘性项。消息为空时为零并保留 query
+    残差，这与旧 CrossModalReader 的整行置零语义不同。
+    """
+
+    def __init__(self, dim, heads, mlp_ratio=4.0, grad_checkpoint=False,
+                 depth=1, relation_k=4, relation_rank=16,
+                 relation_lambda=1.0, relation_eta=1.0):
+        super().__init__()
+        if relation_k <= 0 or relation_rank <= 0:
+            raise ValueError("relation_field_k/rank 必须为正")
+        self.dim = dim
+        self.relation_k = int(relation_k)
+        self.rank = int(relation_rank)
+        self.relation_lambda = float(relation_lambda)
+        self.relation_eta = float(relation_eta)
+        self.a = nn.ModuleList(nn.Linear(dim, self.rank, bias=False)
+                               for _ in range(self.relation_k))
+        self.b = nn.ModuleList(nn.Linear(dim, self.rank, bias=False)
+                               for _ in range(self.relation_k))
+        self.c = nn.ModuleList(nn.Linear(dim, self.rank, bias=False)
+                               for _ in range(self.relation_k))
+        self.d = nn.ModuleList(nn.Linear(dim, self.rank, bias=False)
+                               for _ in range(self.relation_k))
+        self.v = nn.ModuleList(nn.Linear(dim, self.rank, bias=False)
+                               for _ in range(self.relation_k))
+        self.o = nn.ModuleList(nn.Linear(self.rank, dim, bias=False)
+                               for _ in range(self.relation_k))
+        self.beta = nn.Parameter(torch.zeros(self.relation_k))
+        self.norm2 = nn.LayerNorm(dim)
+        hidden = int(dim * mlp_ratio)
+        self.mlp = nn.Sequential(
+            nn.Linear(dim, hidden), nn.GELU(), nn.Linear(hidden, dim))
+        self.grad_checkpoint = grad_checkpoint
+
+    def _attend(self, q, source, source_valid):
+        B, Lq, _ = q.shape
+        Ls = source.size(1)
+        if source_valid is None:
+            valid = torch.ones(B, Ls, dtype=torch.bool, device=q.device)
+        else:
+            valid = source_valid.to(device=q.device, dtype=torch.bool)
+        valid_f = valid.to(q.dtype)
+        count = valid_f.sum(dim=1).clamp_min(1.0)
+        msg = q.new_zeros(B, Lq, self.dim)
+        scale = self.rank ** -0.5
+        for k in range(self.relation_k):
+            aq = self.a[k](q)
+            bs = self.b[k](source)
+            cq = self.c[k](q)
+            ds = self.d[k](source)
+            vs = self.v[k](source)
+            score = torch.einsum("bqr,bsr->bqs", aq, bs) * scale + self.beta[k]
+            gate = torch.sigmoid(score) * valid_f.unsqueeze(1)
+            # w = v(s) + lambda*c(q)*d(s)); gate 对 j 求和后按有效 N 平均。
+            value = vs.unsqueeze(1) + self.relation_lambda * cq.unsqueeze(2) * ds.unsqueeze(1)
+            weighted = gate.unsqueeze(-1) * value
+            aggregated = weighted.sum(dim=2) / count.view(B, 1, 1)
+            msg = msg + self.o[k](aggregated)
+        has_source = valid.any(dim=1).view(B, 1, 1).to(msg.dtype)
+        return msg * has_source
+
+    def forward(self, q, source, q_valid=None, source_valid=None):
+        msg = _ckpt(self._attend, q, source, source_valid,
+                    enabled=self.grad_checkpoint, training=self.training)
+        x = q + self.relation_eta * msg
+        x = x + self.mlp(self.norm2(x))
+        if q_valid is not None:
+            x = x * q_valid.to(device=q.device, dtype=x.dtype).unsqueeze(-1)
+        return x
+
+
 class CrossModalReader(nn.Module):
     """共同 Z 内的 target-query → source-token cross-attention。
 

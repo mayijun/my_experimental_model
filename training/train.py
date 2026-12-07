@@ -316,7 +316,13 @@ def _grad_norms_by_param_group(optimizer):
     for index, group in enumerate(optimizer.param_groups):
         name = str(group.get("name") or f"group{index}")
         grads = [p.grad for p in group["params"] if p.grad is not None]
-        norms[name] = torch.nn.utils.get_total_norm(grads, norm_type=2.0)
+        if grads:
+            norms[name] = torch.nn.utils.get_total_norm(grads, norm_type=2.0)
+        else:
+            # 冻结整个参数组时 get_total_norm([]) 返回 CPU 零；与其他 CUDA 组
+            # 在 _as_float_values 中 stack 会设备混用。放到模型参数所在设备。
+            device = next((p.device for p in group["params"]), None)
+            norms[name] = torch.zeros((), device=device) if device is not None else 0.0
     return norms
 
 
@@ -465,7 +471,10 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         tensor_keys = [k for k in keys if torch.is_tensor(mapping[k])]
         if not tensor_keys:
             return {k: mapping[k] for k in keys}
-        stacked = torch.stack([mapping[k].detach().float().reshape(()) for k in tensor_keys])
+        # 诊断字典可能同时含 get_total_norm([]) 的 CPU 零与 CUDA 标量；日志归约
+        # 本来就要同步回主机，统一在 CPU stack，避免不必要的设备一致性假设。
+        stacked = torch.stack([
+            mapping[k].detach().float().reshape(()).cpu() for k in tensor_keys])
         values = stacked.tolist()
         out = {k: mapping[k] for k in keys if k not in tensor_keys}
         out.update({k: v for k, v in zip(tensor_keys, values)})
@@ -1085,6 +1094,15 @@ def main():
     parser.add_argument("--cross-cf-other-detach",
                         type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="1=other 分支 stop-gradient（默认）；0=保留完整 own-other 差分梯度")
+    parser.add_argument("--cross-zero-util-weight", type=float, default=None,
+                        help="C25：own CE 相对 detached zero-attention 基线的 utility 权重，默认 0")
+    parser.add_argument("--cross-zero-util-margin", type=float, default=None)
+    parser.add_argument("--cross-txt-reader", choices=["attention", "relation_field"], default=None,
+                        help="C28：文本 query 的图像源读取基元，默认 attention")
+    parser.add_argument("--relation-field-k", type=int, default=None)
+    parser.add_argument("--relation-field-rank", type=int, default=None)
+    parser.add_argument("--relation-field-lambda", type=float, default=None)
+    parser.add_argument("--relation-field-eta", type=float, default=None)
     parser.add_argument("--pac-new-lr-scale", type=float, default=None,
                         help="覆盖新模态前端/解码器参数组 lr 倍率（默认 None→3.0）")
     parser.add_argument("--pac-z-lr-scale", type=float, default=None,
@@ -1480,6 +1498,13 @@ def main():
         cross_cf_weight=args.cross_cf_weight,
         cross_cf_margin=args.cross_cf_margin,
         cross_cf_other_detach=args.cross_cf_other_detach,
+        cross_zero_util_weight=args.cross_zero_util_weight,
+        cross_zero_util_margin=args.cross_zero_util_margin,
+        cross_txt_reader=args.cross_txt_reader,
+        relation_field_k=args.relation_field_k,
+        relation_field_rank=args.relation_field_rank,
+        relation_field_lambda=args.relation_field_lambda,
+        relation_field_eta=args.relation_field_eta,
         pac_new_lr_scale=args.pac_new_lr_scale,
         pac_z_lr_scale=args.pac_z_lr_scale,
         recon_weight=args.recon_weight,

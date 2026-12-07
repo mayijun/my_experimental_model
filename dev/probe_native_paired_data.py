@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Validate paired image/text streams with a frozen native SigLIP model.
+
+This is a data diagnostic, not a JEPA alignment metric and not proof that a
+student can learn the correspondence. It compares matched image/caption cosine
+against all other captions in the same candidate window, using the same image
+preprocessing and tokenizer adapter as training/probes. The manifest must use
+the matching SigLIP text tokenizer; this is not a LLaDA/Char-tokenizer probe.
+
+Usage:
+  python dev/probe_native_paired_data.py MANIFEST --split eval --samples 32 \
+      --model google/siglip2-base-patch16-224 --output native.json
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from data_prepare.hf_datasets import SigLIPTokenizer, mixture_iterator  # noqa: E402
+
+
+def summarize(sim):
+    n = sim.size(0)
+    if n < 2:
+        return {"n": n}
+    labels = torch.arange(n, device=sim.device)
+    own = sim.diag()
+    other = (sim.sum(1) - own) / (n - 1)
+    return {
+        "n": n,
+        "i2t_top1": float((sim.argmax(1) == labels).float().mean()),
+        "t2i_top1": float((sim.argmax(0) == labels).float().mean()),
+        "own_cos_mean": float(own.mean()),
+        "other_cos_mean": float(other.mean()),
+        "own_minus_other": float((own - other).mean()),
+        "own_rank_mean_zero_best": float((sim > own[:, None]).sum(1).float().mean()),
+        "own_better_than_other_count": int((own > other).sum()),
+    }
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("manifest")
+    ap.add_argument("--split", choices=["eval", "train"], default="eval")
+    ap.add_argument("--samples", type=int, default=32)
+    ap.add_argument("--skip", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=123)
+    ap.add_argument("--shuffle-buffer", type=int, default=0)
+    ap.add_argument("--image-size", type=int, default=256)
+    ap.add_argument("--text-len", type=int, default=64)
+    ap.add_argument("--model", default="google/siglip2-base-patch16-224",
+                    help="必须同时匹配 manifest 的 SigLIP 文本 tokenizer；LLaDA/Char 流不适用")
+    ap.add_argument("--candidate-batch", type=int, default=8)
+    ap.add_argument("--output", required=True)
+    a = ap.parse_args(argv)
+    if not torch.cuda.is_available():
+        raise SystemExit("需要 CUDA；该探针加载 SigLIP 图像/文本塔")
+    if a.samples < 2:
+        raise SystemExit("samples 至少为 2")
+    device = torch.device("cuda")
+    from transformers import AutoModel
+    full = AutoModel.from_pretrained(a.model).to(device).eval()
+    vision = full.vision_model
+    text_model = full.text_model
+    tokenizer = SigLIPTokenizer(a.model)
+    manifest = json.loads(Path(a.manifest).read_text(encoding="utf-8"))
+    gen = mixture_iterator(manifest[a.split], tokenizer, tokenizer.pad_id,
+                           a.text_len, a.image_size, seed=a.seed,
+                           shuffle_buffer=a.shuffle_buffer,
+                           include_source=True, augment=False)
+    for _ in range(a.skip):
+        next(gen)
+    images, ids, sources = [], [], []
+    for _ in range(a.samples):
+        img, text_ids, source = next(gen)
+        images.append(img)
+        ids.append(torch.as_tensor(text_ids, dtype=torch.long))
+        sources.append(source)
+
+    image_feats, text_feats = [], []
+    image_pooled, text_pooled = [], []
+    with torch.no_grad():
+        for start in range(0, a.samples, a.candidate_batch):
+            stop = min(a.samples, start + a.candidate_batch)
+            # Match model.encoder.SigLIP2Frontend: [0,1] -> [-1,1].
+            pixels = (torch.stack(images[start:stop]).to(device) - 0.5) / 0.5
+            tokens = torch.stack(ids[start:stop]).to(device)
+            mask = (tokens != tokenizer.pad_id).long()
+            iv = vision(pixel_values=pixels, interpolate_pos_encoding=True)
+            tv = text_model(input_ids=tokens, attention_mask=mask)
+            # SigLIP's native contrastive head may include learned scale/bias;
+            # normalized pooler embeddings here test geometry, not exact logits.
+            image_pooled.append(iv.pooler_output.float())
+            text_pooled.append(tv.pooler_output.float())
+            if hasattr(full, "visual_projection") and hasattr(full, "text_projection"):
+                image_feats.append(full.visual_projection(iv.pooler_output).float().cpu())
+                text_feats.append(full.text_projection(tv.pooler_output).float().cpu())
+            else:
+                image_feats.append(iv.pooler_output.float().cpu())
+                text_feats.append(tv.pooler_output.float().cpu())
+    image_feats = F.normalize(torch.cat(image_feats), dim=-1)
+    text_feats = F.normalize(torch.cat(text_feats), dim=-1)
+    sim = image_feats @ text_feats.t()
+    pooled_image = F.normalize(torch.cat(image_pooled).cpu(), dim=-1)
+    pooled_text = F.normalize(torch.cat(text_pooled).cpu(), dim=-1)
+    pooled_sim = pooled_image @ pooled_text.t()
+    records = []
+    for i, source in enumerate(sources):
+        records.append({"index": i, "source": source,
+                        "caption": tokenizer.decode(ids[i].tolist()),
+                        "own_cos": float(sim[i, i]),
+                        "other_cos_mean": float((sim[i].sum() - sim[i, i]) / (a.samples - 1)),
+                        "rank_zero_best": int((sim[i] > sim[i, i]).sum())})
+    out = {
+        "model": a.model, "split": a.split, "samples": a.samples, "skip": a.skip,
+        "seed": a.seed, "shuffle_buffer": a.shuffle_buffer, "augment": False,
+        "native_projected_cosine": summarize(sim),
+        "native_pooler_cosine": summarize(pooled_sim),
+        "sources": sorted(set(sources)), "records": records,
+        "boundary": ("Native frozen SigLIP projection/pooler geometry on the same paired stream; "
+                     "cosine ranking is unchanged by learned logit scale/bias, but this is not "
+                     "JEPA student performance or a semantic-negative audit. Duplicate captions/"
+                     "images can be false negatives."),
+    }
+    Path(a.output).write_text(json.dumps(out, indent=2), encoding="utf-8")
+    print(json.dumps({k: v for k, v in out.items() if k != "records"},
+                     ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

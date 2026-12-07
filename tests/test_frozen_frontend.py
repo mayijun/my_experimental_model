@@ -64,6 +64,28 @@ class FrozenFrontendAblationTests(unittest.TestCase):
         # anchor remains the same frozen initial copy and is independently frozen.
         self.assertTrue(all(not p.requires_grad for p in model.anchor_text.parameters()))
 
+    def test_alternating_head_core_scope_includes_shared_trunk(self):
+        from dev.probe_alternating_stages import select_parameters
+        for share_trunk in (True, False):
+            cfg = self._cfg(share_trunk=share_trunk, core_depth=2,
+                            core_attn_layers=1)
+            model = MultimodalJEPA(cfg, 32)
+            params, names = select_parameters(model, "head_core")
+            selected = {id(p) for p in params}
+            self.assertEqual(
+                selected, {id(p) for p in model.parameters() if p.requires_grad})
+            if share_trunk:
+                self.assertIs(model.text_online.core, model.image_online.core)
+                self.assertIs(model.text_online.core, model.shared_online)
+                self.assertIn("shared_online", names)
+                self.assertTrue({id(p) for p in model.shared_online.parameters()} <= selected)
+            else:
+                self.assertNotIn("shared_online", names)
+                self.assertTrue({id(p) for p in model.text_online.core.parameters()} <= selected)
+                self.assertTrue({id(p) for p in model.image_online.core.parameters()} <= selected)
+            reader_ids = {id(p) for p in model.txt_from_img.parameters()}
+            self.assertFalse(reader_ids & selected)
+
     def test_pac_groups_exclude_frozen_frontend_and_B1_g1_g4_update(self):
         import tempfile
         from pathlib import Path

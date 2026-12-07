@@ -7,10 +7,11 @@ import LeanMath.AntiCollapse.Spectral.MinimumParticipationRatio
 `W D : Fin d → Fin d → ℝ` 上的标量统计量及其沿 `W+tD` 的方向导数，
 以及固定目标容量的自然数算术和显式有限 witness。
 
-不证明完整 Fréchet 矩阵分析、PSD 到特征值转换、一般秩定理或一般
-秩 1 外积定理、PyTorch autograd、真实 token/编码器参数的完整梯度、
-Chan 历史合并、DDP、checkpoint、收敛或训练收益。下面的 token 结论
-仅是显式三维 witness 的直接代数收缩。容量通过不等于实际 PR 可达；
+另证一般秩 1 外积 `u uᵀ` 的 `H u=uᵀH=0`、满维 `wI` 的 `H=0`，
+以及对称幂等正交投影支撑上的左右零收缩。不证明完整 Fréchet 矩阵分析、
+PSD 到特征值转换、一般秩定理、一般谱分解到投影的转换、
+PyTorch autograd、真实 token/编码器参数的完整梯度、Chan 历史合并、
+DDP、checkpoint、收敛或训练收益。容量通过不等于实际 PR 可达；
 `rgoal` 的自然数条件只是容量上界的比较。
 -/
 
@@ -496,6 +497,343 @@ theorem rankOneW3_token_gradient_zero (a : ℝ) :
     exact rankOneW3_H_mulVec_e0
   rw [Matrix.smul_vecMul, hrow]
   simp
+
+/-- 一般秩 1 外积 `W=u uᵀ`，不归一化 `u`。 -/
+def rankOneOuter {d : ℕ} (u : Fin d → ℝ) : Fin d → Fin d → ℝ :=
+  fun j k => u j * u k
+
+private theorem sum_sq_pos_of_vec_ne_zero {d : ℕ} (u : Fin d → ℝ) (hu : u ≠ 0) :
+    0 < ∑ j, u j ^ 2 := by
+  have hex : ∃ j, u j ≠ 0 := by
+    by_contra hno
+    apply hu
+    funext j
+    by_contra hj
+    exact hno ⟨j, hj⟩
+  obtain ⟨j, hj⟩ := hex
+  exact Finset.sum_pos' (fun i _ => sq_nonneg (u i))
+    ⟨j, Finset.mem_univ j, sq_pos_of_ne_zero hj⟩
+
+private theorem trW_rankOneOuter {d : ℕ} (u : Fin d → ℝ) :
+    trW (rankOneOuter u) = ∑ j, u j ^ 2 := by
+  unfold trW rankOneOuter
+  exact Finset.sum_congr rfl (fun j _ => by ring)
+
+private theorem frobW_rankOneOuter {d : ℕ} (u : Fin d → ℝ) :
+    frobW (rankOneOuter u) = (∑ j, u j ^ 2) ^ 2 := by
+  unfold frobW rankOneOuter
+  calc
+    ∑ j, ∑ k, (u j * u k) ^ 2 = ∑ j, ∑ k, u j ^ 2 * u k ^ 2 := by
+      exact Finset.sum_congr rfl (fun j _ =>
+        Finset.sum_congr rfl (fun k _ => by ring))
+    _ = (∑ j, u j ^ 2) * ∑ k, u k ^ 2 := by
+      exact (Finset.sum_mul_sum Finset.univ Finset.univ
+        (fun j => u j ^ 2) (fun k => u k ^ 2)).symm
+    _ = (∑ j, u j ^ 2) ^ 2 := by ring
+
+private theorem SdivT_rankOneOuter {d N : ℕ}
+    (u : Fin d → ℝ) (hN : 0 < N) (hQ : ∑ j, u j ^ 2 ≠ 0) :
+    Sstat N (rankOneOuter u) / Tstat N (rankOneOuter u) =
+      (∑ j, u j ^ 2) / N := by
+  have hN0 : (N : ℝ) ≠ 0 := by exact_mod_cast (ne_of_gt hN)
+  rw [Sstat, Tstat, frobW_rankOneOuter, trW_rankOneOuter]
+  field_simp [hN0, hQ]
+
+private theorem rankOneOuter_row_sum {d N : ℕ} (u : Fin d → ℝ) (j : Fin d) :
+    ∑ k, (u j * u k / (N : ℝ) -
+      ((∑ i, u i ^ 2) / (N : ℝ)) * (if j = k then (1 : ℝ) else 0)) * u k = 0 := by
+  simp only [sub_mul]
+  rw [Finset.sum_sub_distrib]
+  have hleft : ∑ k, (u j * u k / (N : ℝ)) * u k =
+      (u j / (N : ℝ)) * ∑ k, u k ^ 2 := by
+    calc
+      ∑ k, (u j * u k / (N : ℝ)) * u k =
+          ∑ k, (u j / (N : ℝ)) * u k ^ 2 :=
+        Finset.sum_congr rfl (fun k _ => by ring)
+      _ = (u j / (N : ℝ)) * ∑ k, u k ^ 2 :=
+        (Finset.mul_sum Finset.univ (fun k => u k ^ 2) (u j / (N : ℝ))).symm
+  have hright : ∑ k, (((∑ i, u i ^ 2) / (N : ℝ)) *
+        (if j = k then (1 : ℝ) else 0)) * u k =
+      ((∑ i, u i ^ 2) / (N : ℝ)) * u j := by
+    calc
+      ∑ k, (((∑ i, u i ^ 2) / (N : ℝ)) *
+          (if j = k then (1 : ℝ) else 0)) * u k =
+          ∑ k, if j = k then ((∑ i, u i ^ 2) / (N : ℝ)) * u k else 0 := by
+        apply Finset.sum_congr rfl
+        intro k _
+        by_cases hjk : j = k
+        · simp [hjk]
+        · simp [hjk]
+      _ = ((∑ i, u i ^ 2) / (N : ℝ)) * u j := by
+        rw [Finset.sum_ite_eq Finset.univ j
+          (fun k => ((∑ i, u i ^ 2) / (N : ℝ)) * u k)]
+        simp
+  rw [hleft, hright]
+  ring
+
+/-- 一般秩 1 外积的 PR 矩阵零空间：`H_PR u=0`。
+只要 `N>0,u≠0`，对任意实数目标 `r` 均成立；不要求铰链活跃。 -/
+theorem Hpr_mulVec_rankOneOuter_eq_zero {d N : ℕ} (r : ℝ)
+    (u : Fin d → ℝ) (hN : 0 < N) (hu : u ≠ 0) :
+    Hpr N r (rankOneOuter u) *ᵥ u = 0 := by
+  have hQ : ∑ j, u j ^ 2 ≠ 0 := ne_of_gt (sum_sq_pos_of_vec_ne_zero u hu)
+  have hb := SdivT_rankOneOuter (N := N) u hN hQ
+  ext j
+  simp only [Matrix.mulVec, dotProduct, Pi.zero_apply]
+  let a : ℝ := 4 * hstat N r (rankOneOuter u) / Tstat N (rankOneOuter u) ^ 2
+  calc
+    ∑ k, Hpr N r (rankOneOuter u) j k * u k =
+        ∑ k, a * ((u j * u k / (N : ℝ) -
+          ((∑ i, u i ^ 2) / (N : ℝ)) * (if j = k then (1 : ℝ) else 0)) * u k) := by
+      apply Finset.sum_congr rfl
+      intro k _
+      rw [Hpr_apply, hb]
+      dsimp only [a, rankOneOuter]
+      ring
+    _ = a * ∑ k, (u j * u k / (N : ℝ) -
+          ((∑ i, u i ^ 2) / (N : ℝ)) * (if j = k then (1 : ℝ) else 0)) * u k := by
+      rw [Finset.mul_sum]
+    _ = 0 := by rw [rankOneOuter_row_sum (N := N) u j]; ring
+
+/-- 任意数乘 `a•u` 的 PR 矩阵收缩均为零，覆盖秩 1 中心化残差的任意标量系数。 -/
+theorem Hpr_mulVec_smul_rankOneOuter_eq_zero {d N : ℕ} (r : ℝ)
+    (u : Fin d → ℝ) (hN : 0 < N) (hu : u ≠ 0) (a : ℝ) :
+    Hpr N r (rankOneOuter u) *ᵥ (a • u) = 0 := by
+  rw [Matrix.mulVec_smul, Hpr_mulVec_rankOneOuter_eq_zero r u hN hu]
+  simp
+
+private theorem Hpr_transpose_of_symm {d : ℕ} {N r : ℝ}
+    (W : Fin d → Fin d → ℝ) (hW : ∀ j k, W j k = W k j) :
+    (Hpr N r W)ᵀ = Hpr N r W := by
+  ext j k
+  simp only [Matrix.transpose_apply, Hpr_apply]
+  have hif : (if k = j then (1 : ℝ) else 0) =
+      (if j = k then (1 : ℝ) else 0) := by
+    by_cases hjk : j = k
+    · subst k
+      simp
+    · simp [hjk, Ne.symm hjk]
+  rw [hW k j, hif]
+
+/-- 一般秩 1 外积的左行收缩 `uᵀH=0`。 -/
+theorem Hpr_vecMul_rankOneOuter_eq_zero {d N : ℕ} (r : ℝ)
+    (u : Fin d → ℝ) (hN : 0 < N) (hu : u ≠ 0) :
+    u ᵥ* Hpr N r (rankOneOuter u) = 0 := by
+  have hW : ∀ j k, rankOneOuter u j k = rankOneOuter u k j := by
+    intro j k
+    unfold rankOneOuter
+    ring
+  have hsymm := Hpr_transpose_of_symm (N := (N : ℝ)) (r := r)
+    (rankOneOuter u) hW
+  rw [show u ᵥ* Hpr N r (rankOneOuter u) =
+      (Hpr N r (rankOneOuter u))ᵀ *ᵥ u by
+    rw [← Matrix.vecMul_transpose]
+    simp]
+  rw [hsymm]
+  exact Hpr_mulVec_rankOneOuter_eq_zero r u hN hu
+
+/-- 任意标量秩 1 残差的左行 PR 梯度为零。 -/
+theorem Hpr_vecMul_smul_rankOneOuter_eq_zero {d N : ℕ} (r : ℝ)
+    (u : Fin d → ℝ) (hN : 0 < N) (hu : u ≠ 0) (a : ℝ) :
+    (a • u) ᵥ* Hpr N r (rankOneOuter u) = 0 := by
+  rw [Matrix.smul_vecMul, Hpr_vecMul_rankOneOuter_eq_zero r u hN hu]
+  simp
+
+/-- 满维均匀谱 `W=wI`。 -/
+def isotropicW {d : ℕ} (w : ℝ) : Fin d → Fin d → ℝ :=
+  fun j k => if j = k then w else 0
+
+private theorem trW_isotropicW {d : ℕ} (w : ℝ) :
+    trW (isotropicW (d := d) w) = (d : ℝ) * w := by
+  simp [trW, isotropicW, Finset.sum_const]
+
+private theorem frobW_isotropicW {d : ℕ} (w : ℝ) :
+    frobW (isotropicW (d := d) w) = (d : ℝ) * w ^ 2 := by
+  unfold frobW isotropicW
+  have hrow : ∀ j : Fin d, ∑ k : Fin d, (if j = k then w else 0) ^ 2 = w ^ 2 := by
+    intro j
+    calc
+      ∑ k, (if j = k then w else 0) ^ 2 =
+          ∑ k, if j = k then w ^ 2 else 0 := by
+        apply Finset.sum_congr rfl
+        intro k _
+        by_cases hjk : j = k <;> simp [hjk]
+      _ = w ^ 2 := by
+        rw [Finset.sum_ite_eq Finset.univ j (fun _ => w ^ 2)]
+        simp
+  calc
+    ∑ j, ∑ k, (if j = k then w else 0) ^ 2 = ∑ j, w ^ 2 :=
+      Finset.sum_congr rfl (fun j _ => hrow j)
+    _ = (d : ℝ) * w ^ 2 := by simp [Finset.sum_const]
+
+private theorem SdivT_isotropicW {d N : ℕ} (w : ℝ)
+    (hd : 0 < d) (hN : 0 < N) (hw : w ≠ 0) :
+    Sstat N (isotropicW (d := d) w) / Tstat N (isotropicW (d := d) w) =
+      w / N := by
+  have hd0 : (d : ℝ) ≠ 0 := by exact_mod_cast (ne_of_gt hd)
+  have hN0 : (N : ℝ) ≠ 0 := by exact_mod_cast (ne_of_gt hN)
+  rw [Sstat, Tstat, frobW_isotropicW, trW_isotropicW]
+  field_simp [hd0, hN0, hw]
+
+/-- 满维均匀非零谱的 PR 矩阵恒为零；不要求铰链处于活跃段。 -/
+theorem Hpr_isotropicW_eq_zero {d N : ℕ} (r : ℝ) (w : ℝ)
+    (hd : 0 < d) (hN : 0 < N) (hw : w ≠ 0) :
+    Hpr N r (isotropicW (d := d) w) = 0 := by
+  have hb := SdivT_isotropicW (N := N) w hd hN hw
+  ext j k
+  rw [Hpr_apply, hb]
+  by_cases hjk : j = k
+  · subst k
+    simp [isotropicW]
+  · simp [isotropicW, hjk]
+
+private theorem trW_smul {d : ℕ} (w : ℝ) (P : Fin d → Fin d → ℝ) :
+    trW (fun j k => w * P j k) = w * trW P := by
+  unfold trW
+  exact (Finset.mul_sum Finset.univ (fun j => P j j) w).symm
+
+private theorem frobW_smul {d : ℕ} (w : ℝ) (P : Fin d → Fin d → ℝ) :
+    frobW (fun j k => w * P j k) = w ^ 2 * frobW P := by
+  unfold frobW
+  simp_rw [mul_pow]
+  simp only [Finset.mul_sum]
+
+/-- 任意均匀缩放投影 `W=wP` 的迹线性公式。投影几何由调用方提供，
+这里只需要 `frobW P=trW P`、`trW P≠0` 与 `P*ᵥu=u`。 -/
+theorem Hpr_mulVec_uniformProjector_eq_zero {d N : ℕ} (r : ℝ)
+    (P : Fin d → Fin d → ℝ) (w : ℝ) (u : Fin d → ℝ)
+    (hN : 0 < N) (hw : w ≠ 0) (htrP : trW P ≠ 0)
+    (hfrobP : frobW P = trW P) (hPu : P *ᵥ u = u) :
+    Hpr N r (fun j k => w * P j k) *ᵥ u = 0 := by
+  have hN0 : (N : ℝ) ≠ 0 := by exact_mod_cast (ne_of_gt hN)
+  have htrW := trW_smul w P
+  have hfrobW := frobW_smul w P
+  have hb : Sstat N (fun j k => w * P j k) /
+      Tstat N (fun j k => w * P j k) = w / N := by
+    rw [Sstat, Tstat, hfrobW, htrW, hfrobP]
+    field_simp [hN0, hw, htrP]
+  let a : ℝ := 4 * hstat N r (fun j k => w * P j k) /
+    Tstat N (fun j k => w * P j k) ^ 2
+  have hentry : ∀ j k, Hpr N r (fun j k => w * P j k) j k =
+      a * ((w / (N : ℝ)) * P j k -
+        (w / (N : ℝ)) * (if j = k then (1 : ℝ) else 0)) := by
+    intro j k
+    rw [Hpr_apply, hb]
+    dsimp only [a]
+    ring
+  ext j
+  simp only [Matrix.mulVec, dotProduct, Pi.zero_apply]
+  calc
+    ∑ k, Hpr N r (fun j k => w * P j k) j k * u k =
+        a * (w / (N : ℝ)) * ((∑ k, P j k * u k) - u j) := by
+      simp_rw [hentry]
+      have hexpand : ∑ k, a * (w / (N : ℝ) * P j k -
+            (w / (N : ℝ)) * (if j = k then (1 : ℝ) else 0)) * u k =
+          ∑ k, (a * (w / (N : ℝ)) * P j k * u k -
+            a * ((w / (N : ℝ)) * (if j = k then (1 : ℝ) else 0)) * u k) := by
+        apply Finset.sum_congr rfl
+        intro k _
+        ring
+      rw [hexpand, Finset.sum_sub_distrib]
+      have hP : ∑ k, a * (w / (N : ℝ)) * P j k * u k =
+          a * (w / (N : ℝ)) * ∑ k, P j k * u k := by
+        rw [Finset.mul_sum]
+        apply Finset.sum_congr rfl
+        intro k _
+        ring
+      have hI : ∑ k, a * ((w / (N : ℝ)) *
+            (if j = k then (1 : ℝ) else 0)) * u k =
+          a * (w / (N : ℝ)) * u j := by
+        calc
+          ∑ k, a * ((w / (N : ℝ)) *
+              (if j = k then (1 : ℝ) else 0)) * u k =
+              ∑ k, if j = k then a * (w / (N : ℝ)) * u k else 0 := by
+            apply Finset.sum_congr rfl
+            intro k _
+            by_cases hjk : j = k <;> simp [hjk]
+          _ = a * (w / (N : ℝ)) * u j := by
+            rw [Finset.sum_ite_eq Finset.univ j
+              (fun k => a * (w / (N : ℝ)) * u k)]
+            simp
+      rw [hP, hI]
+      ring
+    _ = 0 := by
+      have hProw : ∑ k, P j k * u k = u j := congrFun hPu j
+      rw [hProw]
+      ring
+
+/-- 对称幂等矩阵的 Frobenius 平方等于迹；这是正交投影的代数性质，
+不需要先调用谱定理或选择特征基。 -/
+theorem frobW_eq_trW_of_symm_idem {d : ℕ} (P : Matrix (Fin d) (Fin d) ℝ)
+    (hsymm : ∀ j k, P j k = P k j) (hidem : P * P = P) :
+    frobW P = trW P := by
+  have htrace : trW (P * P) = ∑ j, ∑ k, P j k * P k j := by
+    unfold trW
+    apply Finset.sum_congr rfl
+    intro j _
+    exact Matrix.mul_apply (M := P) (N := P) (i := j) (k := j)
+  calc
+    frobW P = ∑ j, ∑ k, P j k * P k j := by
+      unfold frobW
+      apply Finset.sum_congr rfl
+      intro j _
+      apply Finset.sum_congr rfl
+      intro k _
+      rw [hsymm k j]
+      ring
+    _ = trW (P * P) := htrace.symm
+    _ = trW P := by rw [hidem]
+
+/-- 一般正交投影支撑上的均匀谱：`Pᵀ=P,P²=P,Pu=u,u≠0` 时 `H u=0`。
+这里覆盖任意秩的支撑方向，但不声称 `H` 在正交补方向为零。 -/
+theorem Hpr_mulVec_orthogonalProjection_eq_zero {d N : ℕ} (r : ℝ)
+    (P : Matrix (Fin d) (Fin d) ℝ) (w : ℝ) (u : Fin d → ℝ)
+    (hN : 0 < N) (hw : w ≠ 0) (hu : u ≠ 0)
+    (hsymm : ∀ j k, P j k = P k j) (hidem : P * P = P)
+    (hPu : P *ᵥ u = u) :
+    Hpr N r (fun j k => w * P j k) *ᵥ u = 0 := by
+  have hfrobP := frobW_eq_trW_of_symm_idem P hsymm hidem
+  have hPne : P ≠ 0 := by
+    intro hP0
+    have hzero : P *ᵥ u = 0 := by rw [hP0]; exact Matrix.zero_mulVec u
+    have hu0 : u = 0 := by rw [← hPu, hzero]
+    exact hu hu0
+  have hex : ∃ j k, P j k ≠ 0 := by
+    by_contra hno
+    apply hPne
+    funext j k
+    by_contra hjk
+    exact hno ⟨j, k, hjk⟩
+  obtain ⟨j, k, hjk⟩ := hex
+  have hfrobpos : 0 < frobW P := by
+    unfold frobW
+    exact Finset.sum_pos' (fun i _ => Finset.sum_nonneg (fun k _ => sq_nonneg _))
+      ⟨j, Finset.mem_univ j, by
+        exact Finset.sum_pos' (fun i _ => sq_nonneg _)
+          ⟨k, Finset.mem_univ k, sq_pos_of_ne_zero hjk⟩⟩
+  have htrP : trW P ≠ 0 := by
+    rw [← hfrobP]
+    exact ne_of_gt hfrobpos
+  exact Hpr_mulVec_uniformProjector_eq_zero r P w u hN hw htrP hfrobP hPu
+
+/-- 正交投影均匀谱的左行 token 收缩 `uᵀH=0`。 -/
+theorem Hpr_vecMul_orthogonalProjection_eq_zero {d N : ℕ} (r : ℝ)
+    (P : Matrix (Fin d) (Fin d) ℝ) (w : ℝ) (u : Fin d → ℝ)
+    (hN : 0 < N) (hw : w ≠ 0) (hu : u ≠ 0)
+    (hsymm : ∀ j k, P j k = P k j) (hidem : P * P = P)
+    (hPu : P *ᵥ u = u) :
+    u ᵥ* Hpr N r (fun j k => w * P j k) = 0 := by
+  have hW : ∀ j k, w * P j k = w * P k j := by
+    intro j k
+    rw [hsymm j k]
+  have hHsymm := Hpr_transpose_of_symm (N := (N : ℝ)) (r := r)
+    (fun j k => w * P j k) hW
+  rw [show u ᵥ* Hpr N r (fun j k => w * P j k) =
+      (Hpr N r (fun j k => w * P j k))ᵀ *ᵥ u by
+    rw [← Matrix.vecMul_transpose]
+    simp]
+  rw [hHsymm]
+  exact Hpr_mulVec_orthogonalProjection_eq_zero r P w u hN hw hu hsymm hidem hPu
 
 /-- G11：在 `x>0` 的活跃内部坐标，未平方能量铰链的单坐标导数。
 只在 `x` 的正邻域成立；`sqrt(x/N+eps)<τ` 排除了 τ 折点。 -/
