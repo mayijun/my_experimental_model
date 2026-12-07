@@ -57,6 +57,8 @@ def main(argv=None):
                     help="必须同时匹配 manifest 的 SigLIP 文本 tokenizer；LLaDA/Char 流不适用")
     ap.add_argument("--candidate-batch", type=int, default=8)
     ap.add_argument("--output", required=True)
+    ap.add_argument("--features-output", default=None,
+                    help="可选：把归一化前的 image/text pooled 与投影特征保存为 .pt，供离线几何变换复验")
     a = ap.parse_args(argv)
     if not torch.cuda.is_available():
         raise SystemExit("需要 CUDA；该探针加载 SigLIP 图像/文本塔")
@@ -84,6 +86,8 @@ def main(argv=None):
 
     image_feats, text_feats = [], []
     image_pooled, text_pooled = [], []
+    raw_image_feats, raw_text_feats = [], []
+    raw_image_projected, raw_text_projected = [], []
     with torch.no_grad():
         for start in range(0, a.samples, a.candidate_batch):
             stop = min(a.samples, start + a.candidate_batch)
@@ -97,12 +101,20 @@ def main(argv=None):
             # normalized pooler embeddings here test geometry, not exact logits.
             image_pooled.append(iv.pooler_output.float())
             text_pooled.append(tv.pooler_output.float())
+            raw_image_feats.append(iv.pooler_output.float().cpu())
+            raw_text_feats.append(tv.pooler_output.float().cpu())
             if hasattr(full, "visual_projection") and hasattr(full, "text_projection"):
-                image_feats.append(full.visual_projection(iv.pooler_output).float().cpu())
-                text_feats.append(full.text_projection(tv.pooler_output).float().cpu())
+                image_proj = full.visual_projection(iv.pooler_output).float()
+                text_proj = full.text_projection(tv.pooler_output).float()
+                image_feats.append(image_proj.cpu())
+                text_feats.append(text_proj.cpu())
             else:
-                image_feats.append(iv.pooler_output.float().cpu())
-                text_feats.append(tv.pooler_output.float().cpu())
+                image_proj = iv.pooler_output.float()
+                text_proj = tv.pooler_output.float()
+                image_feats.append(image_proj.cpu())
+                text_feats.append(text_proj.cpu())
+            raw_image_projected.append(image_proj.cpu())
+            raw_text_projected.append(text_proj.cpu())
     image_feats = F.normalize(torch.cat(image_feats), dim=-1)
     text_feats = F.normalize(torch.cat(text_feats), dim=-1)
     sim = image_feats @ text_feats.t()
@@ -127,6 +139,19 @@ def main(argv=None):
                      "JEPA student performance or a semantic-negative audit. Duplicate captions/"
                      "images can be false negatives."),
     }
+    if a.features_output:
+        torch.save({
+            "image_pooled": torch.cat(raw_image_feats),
+            "text_pooled": torch.cat(raw_text_feats),
+            "image_projected": torch.cat(raw_image_projected),
+            "text_projected": torch.cat(raw_text_projected),
+            "ids": torch.stack(ids),
+            "sources": sources,
+            "model": a.model, "split": a.split, "skip": a.skip,
+            "seed": a.seed, "shuffle_buffer": a.shuffle_buffer,
+            "attention_mask": "valid_ids_ne_pad",
+            "boundary": "未归一化特征；仅对应本文件记录的单一样本窗口，不是训练集或跨窗口统计。",
+        }, a.features_output)
     Path(a.output).write_text(json.dumps(out, indent=2), encoding="utf-8")
     print(json.dumps({k: v for k, v in out.items() if k != "records"},
                      ensure_ascii=False, indent=2))

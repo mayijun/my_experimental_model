@@ -4185,6 +4185,26 @@ H(x_1)\ne H(x_2)\ \not\Rightarrow\ G(H(x_1))\ne G(H(x_2)).
 
 首轮不调 margin/权重、不扩大 B。训练窗口 `cross_cf` 下降只表示当前 own CE 相对 detached other 基线改善，不证明图像特异性或泛化。主验收为固定 held-out32 的 other−own CE、正值样本数、候选 CE top-1/排名、pooled 检索与能量—秩；若固定探针仍无稳定正间隔，不延长、不转默认、不追加 full-detach 扫参。若间隔改善但 pooled 检索不改善，只能宣称 reader 的源条件间隔改善，不能宣称完整跨模态检索或语义对齐。
 
+<a id="sec-2.2.16-c42"></a>
+**C42. 原生 SigLIP pooler 的逐对余弦保持（DEV；已实现、默认 0；100 步未通过配对验收）。** C40/C41 的只读证据是：冻结塔 token 均值经 train128→eval 的线性 ridge 后，skip32 joint Δ≈+0.00520、rank11.34，优于最终 Z ridge 的 +0.00119、rank14.38；而原生视觉 attention-pooler 与文本最后位置/head-pooler 同时使用时两窗口 top1=6–8/32、Δ≈+0.018、rank6.97–9.62，任一换成 token 均值即基本消失。这里的文本 pooler 是固定序列最后位置经原生 head，右侧 pad 协议下通常不是有效 EOS；C41 的 `teos` 存档键实际也是同一最后位置的 head 前 hidden，不是真实 EOS。上述现象与“随机 768→3072→1024 前端投影、后续 core/head 和 masked-mean 没有保留原生 pooler 坐标”相容，但不证明信息论丢失，也不证明 pooled 目标足以建立 token 级对应。
+
+令 \(p^I_n,p^T_n\in\mathbb R^{768}\) 为同一冻结塔在干净图像/文本前向中的原生 pooler（文本为固定序列最后位置经原生 head，右侧 pad 协议下通常不是有效 EOS；图像为原生 attention pooling head），\(T^I=\mathrm{sg}(p^I)\)、\(T^T=\mathrm{sg}(p^T)\)。学生侧仍取共同 Z 的有效 token masked mean \(z^I_n,z^T_n\in\mathbb R^{256}\)，仅为教师读出增加可训练线性 \(P_m:\mathbb R^{256}\to\mathbb R^{768}\)（m∈{I,T}）。实际实现把学生 pooled 和教师输出转为 fp32 后计算余弦；同一 microbatch 两侧都有有效位置时才启用，否则旁路。候选损失为
+
+\[
+L_{\mathrm{NP}}=\frac1{2N}\sum_{n,m}\left[1-\cos(P_m z^m_n,T^m_n)\right],
+\qquad \cos(u,v)=\frac{\langle u,v\rangle}{\max(\|u\|_2\|v\|_2,\varepsilon)} .
+\]
+
+它是**逐样本、逐模态**的方向保持，不使用 batch 内 other，故 B=1、g=1 与梯度累积下均有定义；不估计互信息、协方差、负样本数或跨样本均匀性。教师只来自当前样本，COCO 同图多 caption 不构成“other 推远”的假负例；但同一图像的多个 caption 各自作为自己的文本目标，不要求跨 caption 唯一性。\(P_m\) 是辅助教师坐标，不是共同 Z 的语义证明；共同 Z 仍连续，不引入量化或新 pooled 瓶颈，且诊断必须同时报告原 Z 检索和 \(P_mZ\) 检索。
+
+有限命题仅限：在抽象余弦值 \(c\in[-1,1]\) 的前提下，每项 \(1-c\in[0,2]\)，\(c=1\) 时为 0，且零损失蕴含 \(c=1\)；有限 \(N>0\) 的均值保持同一上下界。该 Lean 文件没有证明欧氏 Cauchy–Schwarz、非零向量同向等价于 \(c=1\) 或固定教师下的完整向量极小化，也没有证明范数不受该项约束之外的优化性质。实现只检查两侧有效 token 集合非空，**不检查 pooled 学生或教师向量是否非零**；fp32 与 eps 只避免除零/数值溢出，不把零向量或近零方向标记为无效，也不保证其方向稳定。**不证明**教师方向可由当前 Z 线性表示、优化在非凸 core 中可达、保持教师余弦会改善原 Z 检索/CE/区域对应、泛化或反塌缩。教师自身在 Flickr eval 仅约 6–8/32 top1，不是完美语义真值；原生文本 pooler 依赖固定长度、最后位置和 pad/mask 协议，也不能据此宣称 pad、长度或 EOS 不变量。
+
+实现时在现有 no_grad target 干净前向中捕获 pooler，避免第三次塔前向；hook 只读取 tower 输出，教师随后显式 detach，损失不穿过冻结塔。默认权重 0 时不创建 P、不注册 hook、不改变旧 checkpoint/PAC 参数组。启用时从 C20 同初始化新训 100 步（不 resume 旧 optimizer，以免新增参数组状态漂移），B=1/g=4。实际 C42 同时使用 all-mask query、CF=0、zero=0，因此不是相对 C20 的严格单因子对照，也不是 C27 的完全同背景复验；weight=0.05 单臂，不扫 λ/lr。
+
+**100 步结果（2026-12-07）。** 总参数 1121.21M、可训练 123.29M；step1/25/50/75/100 total loss≈6.9998/6.5459/8.0134/7.4531/6.6192，未加权 NP≈1.016/0.633/0.491/0.416/0.333，训练 image/text cos 末步≈0.509/0.755。step2–100 中位 step≈4.80 s、峰值日志显存≈5.99 GB，未见 NaN/OOM。held-out image/text rank99=161/61、PR=37.10/6.99、dead=0；原 Z pooled i2t/t2i=1/32、1/32，own−other≈+0.000202、rank15.75，投影后=2/32、1/32，own−other≈+0.000135、rank15.59。main32 context/all-mask other−own≈+0.003515/+0.002734（17/18 of 32 为正，top1=1/1），skip32 context/all-mask≈−0.000917/+0.001567（15/17 为正，top1=0/2）；这里的 allmask 与 uniform_allmask 是同一输出，不是独立窗口。source16 all-mask other−own≈−0.001910（9/16），zero−own≈+0.01363（10/16）。故 **不转默认、不扫 λ/eps、不延长、不扩大 B**。NP 下降只证明训练窗口内的教师方向拟合，不是 held-out 教师 cos、原生检索或语义保持；CE 平均间隔 3/4 窗口为正但 top1≤2/32，且 single-other 方向仍负，不能称配对、grounding 或检索恢复。该结果不排除非线性读出、区域—短语/局部对应、其他教师层、更多唯一数据或更长训练。详见 [C42 报告](../experiments/2026-12-07_c42-native-pool/README.md) 与 [C41 报告](../experiments/2026-12-07_c41-native-pooling/README.md)。
+
+恢复边界：同配置 NP>0 checkpoint 可普通 resume；普通 resume 以 ckpt cfg 为准且当前不允许 CLI 覆盖 NP 权重。旧权重经 `--init-from` 加载到 NP>0 新结构时，两个新投影前缀不在通用 allowed-missing 中，会显式报错；本实验从初始化新训，不触发该路径。默认 NP=0 不创建模块，旧 ckpt 行为不变。
+
 <a id="sec-2.2.16-c36"></a>
 **C36. C27 简单续训至 step300（DEV；一次预算对照，未通过配对验收）。** 为检验 C33/C35 留下的“100 步/数据暴露不足”假设，从 C27 完整 checkpoint 恢复模型、优化器、RNG、M̄，以 `steps=300,schedule_steps=100` 续训 200 步；B=1/g=4、数据配方不变。流式 shuffle 游标不能精确恢复，故不是逐样本连续续流。step300 loss≈6.86、`cross_cf` 仍≈0.560、grad≈1.72，rank99=164/55、dead=0；pooled 仍 1/32、1/32。main32 context/all-mask other−own≈−0.000537/−0.000792、top1=1/32，skip32≈−0.000252/+0.000607、top1=0/2（/32）。source16 all-mask other−own≈+0.000117（7/16），zero−own 却从 C27 的 −0.0435 经 C32 reader-only +0.1386 进一步升至 **+0.2691（14/16）**。故不再简单延长或扫参；该预算只增强一般源必要性，未建立正确样本方向。结论不排除更长/更多唯一数据/其他课程，但不支持“当前配方到 300 步即恢复”的预期。详见 [C36 报告](../experiments/2026-12-07_c36-resume300/README.md)。
 

@@ -1526,6 +1526,40 @@ def _rbf_median_bandwidth(x, explicit_sigma=0.0):
         return float(sigma2.clamp_min(1e-6))
 
 
+def native_pool_cosine_loss(z_i, valid_i, z_t, valid_t, teacher_i, teacher_t,
+                            projector_i, projector_t, eps=1e-12):
+    """C42：逐样本、逐模态的原生 pooler 方向保持（DEV §2.2.16-c42）。
+
+    学生输入为共同 Z 的有效 token masked mean；教师已 stop-gradient。B=1 有定义，
+    不使用 batch other、协方差或跨样本统计。返回未乘权重的图像/文本均值之和的一半。
+    """
+    if projector_i is None or projector_t is None:
+        zero = z_i.sum() * 0.0
+        return zero, {"valid": False, "image_cos": None, "text_cos": None}
+    pool_i = masked_token_mean(z_i, valid_i)
+    pool_t = masked_token_mean(z_t, valid_t)
+    pred_i = projector_i(pool_i.float())
+    pred_t = projector_t(pool_t.float())
+    teacher_i = teacher_i.detach().float()
+    teacher_t = teacher_t.detach().float()
+    cos_i = F.cosine_similarity(pred_i, teacher_i, dim=-1, eps=eps)
+    cos_t = F.cosine_similarity(pred_t, teacher_t, dim=-1, eps=eps)
+    valid = valid_i.any(dim=1) & valid_t.any(dim=1)
+    if bool(valid.any()):
+        loss_i = (1.0 - cos_i[valid]).mean()
+        loss_t = (1.0 - cos_t[valid]).mean()
+        loss = 0.5 * (loss_i + loss_t)
+        info = {
+            "valid": True,
+            "image_cos": float(cos_i[valid].mean().detach()),
+            "text_cos": float(cos_t[valid].mean().detach()),
+        }
+    else:
+        loss = (pred_i.sum() + pred_t.sum()) * 0.0
+        info = {"valid": False, "image_cos": None, "text_cos": None}
+    return loss, info
+
+
 def paired_hsic_loss(rows_i, rows_t, explicit_sigma=0.0, min_pairs=3):
     """配对样本的经验 HSIC（有偏 V-statistic，非无偏估计）。
 
@@ -1812,9 +1846,26 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     txt_ctx, _ = model.text_online(txt_masked, pad_id=pad_id)
 
     # —— 目标（EMA、无梯度）——
+    _np_w = float(getattr(cfg, "native_pool_distill_weight", 0.0) or 0.0)
+    if _np_w > 0.0:
+        native_teachers = {}
+
+        def _capture_native_pool(mod, args, output, key):
+            native_teachers[key] = output.pooler_output.detach()
+
+        h_i = model.image_target.patch_embed.vision.register_forward_hook(
+            lambda m, i, o: _capture_native_pool(m, i, o, "image"))
+        h_t = model.text_target.patch_embed.text.register_forward_hook(
+            lambda m, i, o: _capture_native_pool(m, i, o, "text"))
     with torch.no_grad():
         img_tgt, img_tgt_valid = model.image_target(img)
         txt_tgt, txt_tgt_valid = model.text_target(txt, pad_id=pad_id)
+        if _np_w > 0.0:
+            h_i.remove()
+            h_t.remove()
+            if set(native_teachers) != {"image", "text"}:
+                raise RuntimeError("native pooler hook 未捕获 image/text 教师输出")
+            model._native_pool_teachers = native_teachers
         # 课程漂移使用明确的逐样本有效 token 均值，再对 batch 求均值；
         # 该质心只用于调度，不是训练主路径的 pooled 表征瓶颈。全 pad 行由
         # masked_token_mean 返回零向量。
@@ -2110,12 +2161,27 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 grouped_info["pos_i"]["pr_raw"] + grouped_info["pos_t"]["pr_raw"])
             token_pos_energy_raw = 0.5 * (
                 grouped_info["pos_i"]["energy_raw"] + grouped_info["pos_t"]["energy_raw"])
+    native_pool_loss = torch.zeros((), device=device)
+    native_pool_info = {"valid": False, "image_cos": None, "text_cos": None}
+    if _np_w > 0.0:
+        teachers = getattr(model, "_native_pool_teachers", None) or {}
+        native_pool_loss, native_pool_info = native_pool_cosine_loss(
+            img_tokens, valid_i, txt_tokens, valid_t,
+            teachers["image"], teachers["text"],
+            model.native_pool_image, model.native_pool_text,
+            eps=float(getattr(cfg, "native_pool_distill_eps", 1e-12)))
+    native_pool_diag = dict(native_pool_info)
     paired_hsic = torch.zeros((), device=device)  # 实际加入 total 的 -HSIC
     hsic_info = {"g": 0, "valid": False}
     paired_contrast = torch.zeros((), device=device)
     pc_info = {"g": 0, "current_g": 0, "valid": False,
                "own_cos": None, "other_cos": None}
     stats = {}
+    if _np_w > 0.0 and full_diagnostics:
+        stats["native_pool_valid"] = int(native_pool_diag["valid"])
+        if native_pool_diag["image_cos"] is not None:
+            stats["native_pool_img_cos"] = native_pool_diag["image_cos"]
+            stats["native_pool_txt_cos"] = native_pool_diag["text_cos"]
     _pc_w = float(getattr(cfg, "paired_contrast_weight", 0.0) or 0.0)
     if _pc_w > 0.0 and model.training:
         # 与 HSIC 相同的 paired masked-mean 行，但单独保存：HSIC 可能跳过无变异
@@ -2615,6 +2681,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "cross": cfg.cross_weight * mscale(recon_img_cross, recon_txt_cross),
         "cross_cf": _cf_w * gates["new"] * cross_cf_loss,
         "cross_zero_util": _zero_util_w * zero_util_loss,
+        "native_pool": _np_w * native_pool_loss,
         "token_spectral": _token_spec_effective_w * token_spectral,
         "token_trace": _trace_w * token_trace,
         "token_trace_norm": _tn_w * token_trace_norm,
@@ -2702,6 +2769,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["cross_center"]
         + base["cross_cf"]
         + gates["new"] * base["cross_zero_util"]
+        + base["native_pool"]
         + base["paired_hsic"]  # rank-local 配对统计，不乘 DDP world size
         + base["paired_contrast"]  # 同为 rank-local 窗口配对，不跨 rank 归并
         + base["psi_readout"] * gates["psi_read"]
@@ -2725,6 +2793,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "cross_img": recon_img_cross, "cross_txt": recon_txt_cross,
         "cross_cf": cross_cf_loss,
         "cross_zero_util": zero_util_loss,
+        "native_pool": native_pool_loss,
         "token_spectral": token_spectral,
         "token_trace": token_trace,
         "token_trace_norm": token_trace_norm,
@@ -3205,6 +3274,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             "jepa": 1.0, "recon": 1.0, "cross": 1.0,
             "cross_cf": gates["new"],
             "cross_zero_util": gates["new"],
+            "native_pool": 1.0,
             "token_spectral": world, "token_trace": world,
             "token_trace_norm": world, "token_mpr": world, "token_corr": world,
             "token_within": world, "token_pos_spectral": 1.0,

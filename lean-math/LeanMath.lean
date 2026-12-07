@@ -92,6 +92,7 @@ import LeanMath.Encoder.WhitenedAnchorProjection
 import LeanMath.Encoder.FrozenFrontendAblation
 import LeanMath.Encoder.AlternatingFreeze
 import LeanMath.Encoder.ZeroAttentionUtility
+import LeanMath.Encoder.NativePoolerDistill
 import LeanMath.Encoder.CenteredAnchorEnergyGate
 import LeanMath.Encoder.AnchorSpectralInterpolation
 import LeanMath.Encoder.IntermediateCosineAnchor

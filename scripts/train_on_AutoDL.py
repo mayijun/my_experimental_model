@@ -811,6 +811,8 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--relation-field-rank", getattr(args, "relation_field_rank", None)),
         ("--relation-field-lambda", getattr(args, "relation_field_lambda", None)),
         ("--relation-field-eta", getattr(args, "relation_field_eta", None)),
+        ("--native-pool-distill-weight", getattr(args, "native_pool_distill_weight", None)),
+        ("--native-pool-distill-eps", getattr(args, "native_pool_distill_eps", None)),
         ("--token-pos-spectral-weight", getattr(args, "token_pos_spectral_weight", None)),
         ("--paired-hsic-weight", getattr(args, "paired_hsic_weight", None)),
         ("--paired-hsic-sigma", getattr(args, "paired_hsic_sigma", None)),
@@ -1002,6 +1004,8 @@ def parse_args():
     p.add_argument("--relation-field-rank", type=int, default=None)
     p.add_argument("--relation-field-lambda", type=float, default=None)
     p.add_argument("--relation-field-eta", type=float, default=None)
+    p.add_argument("--native-pool-distill-weight", type=float, default=None)
+    p.add_argument("--native-pool-distill-eps", type=float, default=None)
     p.add_argument("--token-pos-spectral-weight", type=float, default=None)
     p.add_argument("--token-trace-norm-weight", type=float, default=None)
     p.add_argument("--token-mpr-weight", type=float, default=None)

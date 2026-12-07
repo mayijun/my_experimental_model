@@ -260,6 +260,22 @@ class MultimodalJEPA(nn.Module):
         self._paired_contrast_rows = []
         # other-source 反事实排序的上一 microbatch 图像 Z/valid；每步清空。
         self._cross_cf_prev_image = None
+        self._native_pool_teachers = None
+        self.native_pool_image = None
+        self.native_pool_text = None
+        if float(getattr(cfg, "native_pool_distill_weight", 0.0) or 0.0) > 0.0:
+            from model.encoder import SigLIP2Frontend, SigLIPTextFrontend
+            if not isinstance(self.image_online.patch_embed, SigLIP2Frontend):
+                raise ValueError("native pool distill 当前要求 image_frontend=siglip2")
+            if not isinstance(self.text_online.patch_embed, SigLIPTextFrontend):
+                raise ValueError("native pool distill 当前要求 text_frontend=siglip2_text")
+            if not cfg.freeze_vision or not cfg.freeze_text_tower:
+                raise ValueError("native pool distill 要求冻结 SigLIP 塔以共享教师")
+            teacher_dim = int(self.image_online.patch_embed.vision.config.hidden_size)
+            if teacher_dim != int(self.text_online.patch_embed.text.config.hidden_size):
+                raise ValueError("image/text native pooler 维度必须一致")
+            self.native_pool_image = nn.Linear(cfg.dim, teacher_dim, bias=False)
+            self.native_pool_text = nn.Linear(cfg.dim, teacher_dim, bias=False)
 
     def _reset_ac_buffer(self):
         """清空本 optimizer step 的 M̄ window 与只读诊断缓冲。
@@ -274,6 +290,7 @@ class MultimodalJEPA(nn.Module):
         self._paired_hsic_rows = []
         self._paired_contrast_rows = []
         self._cross_cf_prev_image = None
+        self._native_pool_teachers = None
 
     def forward(self, img, txt, pad_id=None, mask_id=None, step=None, total_steps=None,
                 mode="pretrain", drift=None, mbar_delta=None, diagnostics=True,

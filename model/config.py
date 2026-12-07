@@ -78,6 +78,9 @@ class MJEPAConfig:
     relation_field_rank: int = 16
     relation_field_lambda: float = 1.0
     relation_field_eta: float = 1.0
+    # C42/DEV §2.2.16-c42：原生 SigLIP pooler 的逐样本方向保持；默认关闭。
+    native_pool_distill_weight: float = 0.0
+    native_pool_distill_eps: float = 1e-12
     # 配对集合 HSIC：在当前 optimizer window 的 paired masked-mean 上估计
     # 跨模态统计依赖；总损失为 -w*HSIC（最大化依赖）。G<min_pairs 或任一侧
     # 无变异时为 0；不是单独反塌缩或语义证明。

@@ -131,6 +131,8 @@ def main(argv=None):
     ap.add_argument("--layer-retrieval", action="store_true",
                     help="额外捕获 online frontend.norm/head/每个 core block/Z 的同批 pooled 检索；仅描述共同 d 维接口")
     ap.add_argument("--output", required=True)
+    ap.add_argument("--features-output", default=None,
+                    help="可选保存未归一化 online/target pooled 与 NP 投影特征，供离线中心化/子空间诊断")
     a = ap.parse_args(argv)
     if not torch.cuda.is_available():
         raise SystemExit("需要 CUDA；该探针按 bf16 加载 checkpoint")
@@ -147,6 +149,16 @@ def main(argv=None):
     for _ in range(a.skip):
         next(gen)
     zi, zt, ti, tt, sources = [], [], [], [], []
+    npi, npt, nati, natt = [], [], [], []
+    raw_features = {"online_image": [], "online_text": [],
+                    "target_image": [], "target_text": [],
+                    "native_projected_image": [], "native_projected_text": []}
+    native_teachers_available = (
+        getattr(model, "native_pool_image", None) is not None
+        and getattr(model, "native_pool_text", None) is not None)
+    if native_teachers_available:
+        model.native_pool_image.float()
+        model.native_pool_text.float()
     layer_pools = {}
     oi = vi = ot = vt = yi = yvi = yt = yvt = None
     spectrum_rows_collected = {"image_online": [], "text_online": [],
@@ -179,10 +191,25 @@ def main(argv=None):
                     pairs.extend([("image_anchor", ai, av), ("text_anchor", ati, atv)])
                 for name, z, valid_mask in pairs:
                     spectrum_rows_collected[name].append(z[valid_mask].detach().float().cpu())
-            zi.append(F.normalize(masked_token_mean(oi, vi)[0].float(), dim=0).cpu())
-            zt.append(F.normalize(masked_token_mean(ot, vt)[0].float(), dim=0).cpu())
-            ti.append(F.normalize(masked_token_mean(yi, yvi)[0].float(), dim=0).cpu())
-            tt.append(F.normalize(masked_token_mean(yt, yvt)[0].float(), dim=0).cpu())
+            pool_i = masked_token_mean(oi, vi)
+            pool_t = masked_token_mean(ot, vt)
+            raw_features["online_image"].append(pool_i[0].float().cpu())
+            raw_features["online_text"].append(pool_t[0].float().cpu())
+            zi.append(F.normalize(pool_i[0].float(), dim=0).cpu())
+            zt.append(F.normalize(pool_t[0].float(), dim=0).cpu())
+            if native_teachers_available:
+                proj_i = model.native_pool_image(pool_i.float())[0]
+                proj_t = model.native_pool_text(pool_t.float())[0]
+                raw_features["native_projected_image"].append(proj_i.float().cpu())
+                raw_features["native_projected_text"].append(proj_t.float().cpu())
+                npi.append(F.normalize(proj_i, dim=0).cpu())
+                npt.append(F.normalize(proj_t, dim=0).cpu())
+            target_pool_i = masked_token_mean(yi, yvi)
+            target_pool_t = masked_token_mean(yt, yvt)
+            raw_features["target_image"].append(target_pool_i[0].float().cpu())
+            raw_features["target_text"].append(target_pool_t[0].float().cpu())
+            ti.append(F.normalize(target_pool_i[0].float(), dim=0).cpu())
+            tt.append(F.normalize(target_pool_t[0].float(), dim=0).cpu())
             sources.append(source)
     out = {"ckpt": a.ckpt, "samples": len(zi), "seed": a.seed, "split": a.split,
            "skip": a.skip, "shuffle_buffer": a.shuffle_buffer,
@@ -201,6 +228,8 @@ def main(argv=None):
                      "other_cos_mean": float(other.mean()),
                      "own_minus_other": float((own - other).mean()),
                      "own_rank_mean": float((sim > own[:, None]).sum(1).float().mean())}
+    if native_teachers_available:
+        out["native_pool_projected_online"] = pooled_cosine_retrieval(npi, npt)
     if a.layer_retrieval:
         image_layers = {k.split(":", 1)[1]: v for k, v in layer_pools.items()
                         if k.startswith("image:")}
@@ -226,6 +255,13 @@ def main(argv=None):
         "aggregate token-row covariance are descriptive only, not token "
         "correspondence, mutual information, independent-sample covariance, "
         "or semantic proof.")
+    if a.features_output:
+        torch.save({k: torch.stack(v) if v else torch.empty(0)
+                    for k, v in raw_features.items()} | {
+            "ckpt": a.ckpt, "split": a.split, "skip": a.skip,
+            "seed": a.seed, "shuffle_buffer": a.shuffle_buffer,
+            "boundary": "未归一化 pooled 特征；仅本窗口，中心化/子空间结论需独立参考集。",
+        }, a.features_output)
     Path(a.output).write_text(json.dumps(out, indent=2), encoding="utf-8")
     print(json.dumps(out, indent=2))
     return 0

@@ -100,6 +100,7 @@
 | `LeanMath/Encoder/PairedHSIC.lean` | [DEV §2.2.14.19](../math/dev.md#sec-2.2.14.19)：\(G=2\) 配对 HSIC 闭式、非负、单侧常数零集与置换反例；不覆盖一般 \(G\)、无偏估计、RBF 正定性、语义配对最优性、参数梯度或收敛 |
 | `LeanMath/Encoder/DenseCrossModalCE.lean` | [DEV §2.2.16](../math/dev.md#sec-2.2.16) D1：稀疏替换目标集是有效位置子集；非负逐位置损失的部分和不超过 dense 总和，全部替换时相等；空有效位置均值为零；全 mask 标签无关性复用 `SharedZAlgebra`。不证明 CE 单调、梯度非零、源被使用、语义对应或训练收益 |
 | `LeanMath/Encoder/CounterfactualSourceRanking.lean` | [DEV §2.2.16](../math/dev.md#sec-2.2.16) C1：softplus 正值、正违反大于 \(\log2\)、own/other 标量导数及等 CE 零边际时 ±1/2。当前实现只使用 other stop-gradient 后的 own 导数；不证明 other 是语义负样本、参数梯度非零、样本特异性改善或训练收敛 |
+| `LeanMath/Encoder/NativePoolerDistill.lean` | [DEV §2.2.16 C42](../math/dev.md#sec-2.2.16-c42)：在抽象余弦 \(c\in[-1,1]\) 前提下证明 \(1-c\in[0,2]\)、\(c=1\) 时零损失、零损失蕴含 \(c=1\) 及有限 \(N>0\) 均值界；不证明欧氏 Cauchy–Schwarz、完整向量极小化、真实零向量/eps、可表示性、优化可达、检索泛化或反塌缩 |
 | `LeanMath/Encoder/ZeroAttentionUtility.lean` | [DEV §2.2.16 C25](../math/dev.md#sec-2.2.16-c25)：复用 C1 排序代数，证明零 attention 保留 query 残差的标量模型、与全空 source 抑制整个 reader 的区别 witness、margin 前提及等 CE 时 own 导数；不证明真实 reader/decoder、参数梯度非零、样本特异性、收敛或检索收益 |
 | `LeanMath/Encoder/LossWeightScaling.lean` | [DEV §2.2.16](../math/dev.md#sec-2.2.16) C2：损失乘标量后的一维导数缩放、总导数线性分解与非负标量的欧氏范数齐次性；不覆盖 Adam/裁剪/更新方向、多步收敛或训练收益 |
 | `LeanMath/Encoder/CenteredPrediction.lean` | [DEV §2.2.16 C3](../math/dev.md#sec-2.2.16)：非空有限有效集合上中心化求和为零、常数输入中心化为零；不证明余弦门控、空集合协议、参数梯度非零、语义对应或训练收益 |

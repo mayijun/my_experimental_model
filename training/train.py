@@ -1103,6 +1103,8 @@ def main():
     parser.add_argument("--relation-field-rank", type=int, default=None)
     parser.add_argument("--relation-field-lambda", type=float, default=None)
     parser.add_argument("--relation-field-eta", type=float, default=None)
+    parser.add_argument("--native-pool-distill-weight", type=float, default=None)
+    parser.add_argument("--native-pool-distill-eps", type=float, default=None)
     parser.add_argument("--pac-new-lr-scale", type=float, default=None,
                         help="覆盖新模态前端/解码器参数组 lr 倍率（默认 None→3.0）")
     parser.add_argument("--pac-z-lr-scale", type=float, default=None,
@@ -1505,6 +1507,8 @@ def main():
         relation_field_rank=args.relation_field_rank,
         relation_field_lambda=args.relation_field_lambda,
         relation_field_eta=args.relation_field_eta,
+        native_pool_distill_weight=args.native_pool_distill_weight,
+        native_pool_distill_eps=args.native_pool_distill_eps,
         pac_new_lr_scale=args.pac_new_lr_scale,
         pac_z_lr_scale=args.pac_z_lr_scale,
         recon_weight=args.recon_weight,
