@@ -676,6 +676,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             if max_grad_norm > 0 or writer is not None else None
         )
         optimizer.step()
+        raw.commit_native_pool_means()
         if response_after is not None and rank == 0:
             import json
             response_record = {"step": step, "before": response_before,
@@ -952,13 +953,20 @@ def save_checkpoint(path, model, cfg, vocab_size, tokenizer_meta=None, save_dtyp
     # 统一落盘 dtype：save_dtype="bf16" 时，model 权重与 optimizer moments 降到 bf16；
     # step 保持 fp32（Adafactor bias correction 依赖整数步数精度）；rng 的 uint8 非浮点原样保留。
     state = model.state_dict_for_save()
+    # C43 的 pooled EMA 是统计量而非可训练权重：bf16 存档也保留 fp32。
     # 增量记忆 M̄ 的矩以 fp32 单独落盘（不参与 _cast_floating，统计量需精度），resume 时恢复。
     memory_bank_state = model.memory_bank.state_dict() if hasattr(model, "memory_bank") else None
     optimizer_state = optimizer.state_dict() if optimizer is not None else None
     flow_optimizer_state = flow_optimizer.state_dict() if flow_optimizer is not None else None
     if save_dtype == "bf16":
         # 逐张量转到 CPU 再降精度，避免在 GPU 上额外驻留一份权重。
-        state = _cast_floating(state, torch.bfloat16)
+        native_mean_state = {
+            k: (v.float() if v.is_floating_point() else v)
+            for k, v in state.items() if k.startswith("np_")}
+        state = _cast_floating(
+            {k: v for k, v in state.items() if k not in native_mean_state},
+            torch.bfloat16)
+        state.update(native_mean_state)
         if optimizer_state is not None:
             # moments（row_var/col_var）降 bf16，load_state_dict 会按 param dtype 自动 cast 回 fp32；
             # step 保持 fp32，避免步数 >256 后 bf16 无法精确表示整数导致的精度损失。
@@ -1105,6 +1113,8 @@ def main():
     parser.add_argument("--relation-field-eta", type=float, default=None)
     parser.add_argument("--native-pool-distill-weight", type=float, default=None)
     parser.add_argument("--native-pool-distill-eps", type=float, default=None)
+    parser.add_argument("--native-pool-residual-weight", type=float, default=None)
+    parser.add_argument("--native-pool-residual-alpha", type=float, default=None)
     parser.add_argument("--pac-new-lr-scale", type=float, default=None,
                         help="覆盖新模态前端/解码器参数组 lr 倍率（默认 None→3.0）")
     parser.add_argument("--pac-z-lr-scale", type=float, default=None,
@@ -1509,6 +1519,8 @@ def main():
         relation_field_eta=args.relation_field_eta,
         native_pool_distill_weight=args.native_pool_distill_weight,
         native_pool_distill_eps=args.native_pool_distill_eps,
+        native_pool_residual_weight=args.native_pool_residual_weight,
+        native_pool_residual_alpha=args.native_pool_residual_alpha,
         pac_new_lr_scale=args.pac_new_lr_scale,
         pac_z_lr_scale=args.pac_z_lr_scale,
         recon_weight=args.recon_weight,

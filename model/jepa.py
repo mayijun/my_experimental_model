@@ -263,7 +263,10 @@ class MultimodalJEPA(nn.Module):
         self._native_pool_teachers = None
         self.native_pool_image = None
         self.native_pool_text = None
-        if float(getattr(cfg, "native_pool_distill_weight", 0.0) or 0.0) > 0.0:
+        _np_w = float(getattr(cfg, "native_pool_distill_weight", 0.0) or 0.0)
+        _np_rw = float(getattr(cfg, "native_pool_residual_weight", 0.0) or 0.0)
+        self._native_pool_pending = {} if _np_rw > 0.0 else None
+        if _np_w > 0.0 or _np_rw > 0.0:
             from model.encoder import SigLIP2Frontend, SigLIPTextFrontend
             if not isinstance(self.image_online.patch_embed, SigLIP2Frontend):
                 raise ValueError("native pool distill 当前要求 image_frontend=siglip2")
@@ -276,6 +279,15 @@ class MultimodalJEPA(nn.Module):
                 raise ValueError("image/text native pooler 维度必须一致")
             self.native_pool_image = nn.Linear(cfg.dim, teacher_dim, bias=False)
             self.native_pool_text = nn.Linear(cfg.dim, teacher_dim, bias=False)
+            if _np_rw > 0.0:
+                if not 0.0 < float(getattr(cfg, "native_pool_residual_alpha", 0.1)) <= 1.0:
+                    raise ValueError("native_pool_residual_alpha 必须在 (0,1]")
+                for mod in ("image", "text"):
+                    self.register_buffer(f"np_z_mean_{mod}", torch.zeros(cfg.dim))
+                    self.register_buffer(f"np_proj_mean_{mod}", torch.zeros(teacher_dim))
+                    self.register_buffer(f"np_teacher_mean_{mod}", torch.zeros(teacher_dim))
+                    self.register_buffer(
+                        f"np_mean_initialized_{mod}", torch.zeros((), dtype=torch.bool))
 
     def _reset_ac_buffer(self):
         """清空本 optimizer step 的 M̄ window 与只读诊断缓冲。
@@ -291,6 +303,40 @@ class MultimodalJEPA(nn.Module):
         self._paired_contrast_rows = []
         self._cross_cf_prev_image = None
         self._native_pool_teachers = None
+        if self._native_pool_pending is not None:
+            self._native_pool_pending = {}
+
+    def commit_native_pool_means(self):
+        """optimizer step 后提交本 step 的 pooled 均值（C43，DEV §2.2.16-c43）。
+
+        pending 只保存 detach 的逐模态 sum/count；DDP 先归约再更新 fp32 buffer。
+        首步直接赋值，之后按 cfg.native_pool_residual_alpha 做 EMA。未提交的步内
+        pending 不入 checkpoint，resume 从上次已提交均值继续，不伪造精确窗口。
+        """
+        if not self._native_pool_pending:
+            return
+        import torch.distributed as dist
+        keys = sorted(self._native_pool_pending)
+        if dist.is_available() and dist.is_initialized():
+            for key in keys:
+                for tensor in self._native_pool_pending[key]:
+                    dist.all_reduce(tensor)
+        alpha = float(getattr(self.cfg, "native_pool_residual_alpha", 0.1))
+        for key in keys:
+            sum_z, sum_proj, sum_teacher, count = self._native_pool_pending[key]
+            if float(count) <= 0:
+                continue
+            values = (sum_z / count, sum_proj / count, sum_teacher / count)
+            initialized = getattr(self, f"np_mean_initialized_{key}")
+            for kind, value in zip(("z", "proj", "teacher"), values):
+                buffer = getattr(self, f"np_{kind}_mean_{key}")
+                value = value.to(device=buffer.device, dtype=torch.float32)
+                if bool(initialized.item()):
+                    buffer.mul_(1.0 - alpha).add_(value, alpha=alpha)
+                else:
+                    buffer.copy_(value)
+            initialized.fill_(True)
+        self._native_pool_pending = {}
 
     def forward(self, img, txt, pad_id=None, mask_id=None, step=None, total_steps=None,
                 mode="pretrain", drift=None, mbar_delta=None, diagnostics=True,

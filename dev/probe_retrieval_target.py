@@ -159,6 +159,9 @@ def main(argv=None):
     if native_teachers_available:
         model.native_pool_image.float()
         model.native_pool_text.float()
+    for name, buffer in model.named_buffers():
+        if name.startswith("np_") and buffer.is_floating_point():
+            buffer.float()
     layer_pools = {}
     oi = vi = ot = vt = yi = yvi = yt = yvt = None
     spectrum_rows_collected = {"image_online": [], "text_online": [],
@@ -230,6 +233,32 @@ def main(argv=None):
                      "own_rank_mean": float((sim > own[:, None]).sum(1).float().mean())}
     if native_teachers_available:
         out["native_pool_projected_online"] = pooled_cosine_retrieval(npi, npt)
+        residual_metrics = {}
+        for mod in ("image", "text"):
+            if not bool(getattr(model, f"np_mean_initialized_{mod}").item()):
+                continue
+            z_rows = torch.stack(raw_features["online_" + mod])
+            p_rows = torch.stack(raw_features["native_projected_" + mod])
+            z_mean = getattr(model, f"np_z_mean_{mod}").cpu()
+            p_mean = getattr(model, f"np_proj_mean_{mod}").cpu()
+            residual_metrics[mod] = {
+                "z_residual_rms": float((z_rows - z_mean).square().mean().sqrt()),
+                "proj_residual_rms": float((p_rows - p_mean).square().mean().sqrt()),
+            }
+        if len(residual_metrics) == 2:
+            zi_r = F.normalize(torch.stack(raw_features["online_image"])
+                               - model.np_z_mean_image.cpu(), dim=1)
+            zt_r = F.normalize(torch.stack(raw_features["online_text"])
+                               - model.np_z_mean_text.cpu(), dim=1)
+            pi_r = F.normalize(torch.stack(raw_features["native_projected_image"])
+                               - model.np_proj_mean_image.cpu(), dim=1)
+            pt_r = F.normalize(torch.stack(raw_features["native_projected_text"])
+                               - model.np_proj_mean_text.cpu(), dim=1)
+            out["checkpoint_mean_residual_online_z"] = pooled_cosine_retrieval(
+                list(zi_r), list(zt_r))
+            out["checkpoint_mean_residual_projected"] = pooled_cosine_retrieval(
+                list(pi_r), list(pt_r))
+            out["checkpoint_mean_residual_rms"] = residual_metrics
     if a.layer_retrieval:
         image_layers = {k.split(":", 1)[1]: v for k, v in layer_pools.items()
                         if k.startswith("image:")}

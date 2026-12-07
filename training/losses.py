@@ -1560,6 +1560,24 @@ def native_pool_cosine_loss(z_i, valid_i, z_t, valid_t, teacher_i, teacher_t,
     return loss, info
 
 
+def native_pool_residual_term(projected, teacher, proj_mean, teacher_mean,
+                              initialized, eps=1e-12):
+    """C43：给定上一 step detach 均值的单模态残差余弦。
+
+    只使用历史 reference，不使用当前 batch 均值；未初始化时精确旁路。
+    返回 (loss, info)，info 的 cos 为 detach float 或 None。
+    """
+    zero = projected.sum() * 0.0
+    if not bool(initialized.detach().item()):
+        return zero, {"valid": False, "cos": None, "raw": zero.detach()}
+    rp = projected - proj_mean.detach()
+    rt = teacher.detach() - teacher_mean.detach()
+    cos = F.cosine_similarity(rp, rt, dim=-1, eps=eps)
+    loss = (1.0 - cos).mean()
+    return loss, {"valid": True, "cos": float(cos.mean().detach()),
+                  "raw": loss.detach()}
+
+
 def paired_hsic_loss(rows_i, rows_t, explicit_sigma=0.0, min_pairs=3):
     """配对样本的经验 HSIC（有偏 V-statistic，非无偏估计）。
 
@@ -1847,7 +1865,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
 
     # —— 目标（EMA、无梯度）——
     _np_w = float(getattr(cfg, "native_pool_distill_weight", 0.0) or 0.0)
-    if _np_w > 0.0:
+    _np_rw = float(getattr(cfg, "native_pool_residual_weight", 0.0) or 0.0)
+    if _np_w > 0.0 or _np_rw > 0.0:
         native_teachers = {}
 
         def _capture_native_pool(mod, args, output, key):
@@ -1860,7 +1879,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     with torch.no_grad():
         img_tgt, img_tgt_valid = model.image_target(img)
         txt_tgt, txt_tgt_valid = model.text_target(txt, pad_id=pad_id)
-        if _np_w > 0.0:
+        if _np_w > 0.0 or _np_rw > 0.0:
             h_i.remove()
             h_t.remove()
             if set(native_teachers) != {"image", "text"}:
@@ -2163,13 +2182,59 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 grouped_info["pos_i"]["energy_raw"] + grouped_info["pos_t"]["energy_raw"])
     native_pool_loss = torch.zeros((), device=device)
     native_pool_info = {"valid": False, "image_cos": None, "text_cos": None}
-    if _np_w > 0.0:
+    np_pairs = {}
+    if _np_w > 0.0 or _np_rw > 0.0:
         teachers = getattr(model, "_native_pool_teachers", None) or {}
+        pool_i = masked_token_mean(img_tokens, valid_i)
+        pool_t = masked_token_mean(txt_tokens, valid_t)
+        proj_i = model.native_pool_image(pool_i.float())
+        proj_t = model.native_pool_text(pool_t.float())
+        paired_active = valid_i.any(dim=1) & valid_t.any(dim=1)
+        np_pairs = {
+            "image": (pool_i, proj_i, teachers["image"].detach().float(),
+                      paired_active),
+            "text": (pool_t, proj_t, teachers["text"].detach().float(),
+                     paired_active),
+        }
+    if _np_w > 0.0:
         native_pool_loss, native_pool_info = native_pool_cosine_loss(
             img_tokens, valid_i, txt_tokens, valid_t,
             teachers["image"], teachers["text"],
             model.native_pool_image, model.native_pool_text,
             eps=float(getattr(cfg, "native_pool_distill_eps", 1e-12)))
+    native_pool_residual_loss = torch.zeros((), device=device)
+    np_residual_info = {}
+    if _np_rw > 0.0:
+        eps = float(getattr(cfg, "native_pool_distill_eps", 1e-12))
+        terms = []
+        for mod, (pooled, projected, teacher, row_valid) in np_pairs.items():
+            active = row_valid
+            if bool(active.any()):
+                term, info = native_pool_residual_term(
+                    projected[active], teacher[active],
+                    getattr(model, f"np_proj_mean_{mod}"),
+                    getattr(model, f"np_teacher_mean_{mod}"),
+                    getattr(model, f"np_mean_initialized_{mod}"), eps=eps)
+            else:
+                term = projected.sum() * 0.0
+                info = {"valid": False, "cos": None, "raw": term.detach()}
+            terms.append(term)
+            np_residual_info[mod] = info
+            if model.training:
+                # pending 在每个 optimizer step 开始清空；这里累积的是 detach
+                # 当前 microbatch 的 sum/count，step 末才做一次 EMA 提交。
+                z_sum = pooled.detach().float()[active].sum(dim=0)
+                p_sum = projected.detach().float()[active].sum(dim=0)
+                t_sum = teacher.detach().float()[active].sum(dim=0)
+                count = active.sum().float().reshape(())
+                pending = model._native_pool_pending
+                if mod in pending:
+                    old = pending[mod]
+                    pending[mod] = tuple(a + b for a, b in zip(
+                        old, (z_sum, p_sum, t_sum, count)))
+                else:
+                    pending[mod] = (z_sum, p_sum, t_sum, count)
+        native_pool_residual_loss = 0.5 * sum(terms)
     native_pool_diag = dict(native_pool_info)
     paired_hsic = torch.zeros((), device=device)  # 实际加入 total 的 -HSIC
     hsic_info = {"g": 0, "valid": False}
@@ -2177,11 +2242,16 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     pc_info = {"g": 0, "current_g": 0, "valid": False,
                "own_cos": None, "other_cos": None}
     stats = {}
-    if _np_w > 0.0 and full_diagnostics:
+    if (_np_w > 0.0 or _np_rw > 0.0) and full_diagnostics:
         stats["native_pool_valid"] = int(native_pool_diag["valid"])
         if native_pool_diag["image_cos"] is not None:
             stats["native_pool_img_cos"] = native_pool_diag["image_cos"]
             stats["native_pool_txt_cos"] = native_pool_diag["text_cos"]
+        for mod, info in np_residual_info.items():
+            stats[f"native_residual_valid_{mod}"] = int(bool(info["valid"]))
+            stats[f"native_residual_raw_{mod}"] = float(info["raw"])
+            if info["cos"] is not None:
+                stats[f"native_residual_cos_{mod}"] = info["cos"]
     _pc_w = float(getattr(cfg, "paired_contrast_weight", 0.0) or 0.0)
     if _pc_w > 0.0 and model.training:
         # 与 HSIC 相同的 paired masked-mean 行，但单独保存：HSIC 可能跳过无变异
@@ -2682,6 +2752,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "cross_cf": _cf_w * gates["new"] * cross_cf_loss,
         "cross_zero_util": _zero_util_w * zero_util_loss,
         "native_pool": _np_w * native_pool_loss,
+        "native_pool_residual": _np_rw * native_pool_residual_loss,
         "token_spectral": _token_spec_effective_w * token_spectral,
         "token_trace": _trace_w * token_trace,
         "token_trace_norm": _tn_w * token_trace_norm,
@@ -2770,6 +2841,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["cross_cf"]
         + gates["new"] * base["cross_zero_util"]
         + base["native_pool"]
+        + base["native_pool_residual"]
         + base["paired_hsic"]  # rank-local 配对统计，不乘 DDP world size
         + base["paired_contrast"]  # 同为 rank-local 窗口配对，不跨 rank 归并
         + base["psi_readout"] * gates["psi_read"]
@@ -2794,6 +2866,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "cross_cf": cross_cf_loss,
         "cross_zero_util": zero_util_loss,
         "native_pool": native_pool_loss,
+        "native_pool_residual": native_pool_residual_loss,
         "token_spectral": token_spectral,
         "token_trace": token_trace,
         "token_trace_norm": token_trace_norm,
@@ -3275,6 +3348,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             "cross_cf": gates["new"],
             "cross_zero_util": gates["new"],
             "native_pool": 1.0,
+            "native_pool_residual": 1.0,
             "token_spectral": world, "token_trace": world,
             "token_trace_norm": world, "token_mpr": world, "token_corr": world,
             "token_within": world, "token_pos_spectral": 1.0,

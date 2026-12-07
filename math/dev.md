@@ -4185,6 +4185,29 @@ H(x_1)\ne H(x_2)\ \not\Rightarrow\ G(H(x_1))\ne G(H(x_2)).
 
 首轮不调 margin/权重、不扩大 B。训练窗口 `cross_cf` 下降只表示当前 own CE 相对 detached other 基线改善，不证明图像特异性或泛化。主验收为固定 held-out32 的 other−own CE、正值样本数、候选 CE top-1/排名、pooled 检索与能量—秩；若固定探针仍无稳定正间隔，不延长、不转默认、不追加 full-detach 扫参。若间隔改善但 pooled 检索不改善，只能宣称 reader 的源条件间隔改善，不能宣称完整跨模态检索或语义对齐。
 
+<a id="sec-2.2.16-c43"></a>
+**C43. 历史均值残差化的原生 pooler 方向保持（DEV；已实现、默认 0；100 步仅有限残余拟合，未恢复配对）。** C42 后新增的只读诊断显示：在 C42 checkpoint 上，held-out 教师原始 cos 约 0.49/0.81，但用 train128 均值分别中心化后仅约 0.016/0.039；因此原始余弦的大部分来自共同分量。与此同时，原生教师自身用 train128 均值中心化后，Flickr eval 两窗口 top1 提升至 12/10 与 7/11（i2t/t2i，/32），own−other≈+0.063/+0.074、平均 rank≈6.28/4.25；这说明教师残差含更强的候选区分信号，而不是证明学生已经学到该残差。固定 C42 Z/投影的 train128 中心化 ridge 在 λ=0.1–100 下仍只有 top1≤2/4（/32）、rank≈12.9–15.2，只否定该固定表示上的线性读出，不否定端到端编码器训练。
+
+令 \(z^m_n\) 为共同 Z 的有效 token masked mean，\(P_m\) 为 C42 的线性教师投影，\(p^m_n=P_mz^m_n\)，\(t^m_n\) 为 detach 原生 pooler。第 \(k\) 个 optimizer step 使用**上一 step 已提交**的 fp32 EMA 均值 \(\bar p^m_{k-1},\bar t^m_{k-1}\)，定义：
+
+\[
+r^P_{m,n}=p^m_n-\operatorname{sg}(\bar p^m_{k-1}),\qquad
+r^T_{m,n}=t^m_n-\operatorname{sg}(\bar t^m_{k-1}),
+\]
+\[
+L_{\mathrm{RP}}=\frac1{2N}\sum_{n,m}\left[1-\cos(r^P_{m,n},r^T_{m,n})\right].
+\]
+
+代码同时保存 \(\bar z^m\) 供原 Z 诊断，但损失直接使用 \(p^m-\bar p^m\)；由于 \(P_m\) 无 bias，\(P_m(z^m-\bar z^m)=p^m-P_m\bar z^m\)，而 \(\bar p^m\) 是历史 pooled 投影的 EMA，二者在同一批历史均值下对应，但不同时刻的 EMA 不保证严格相等，不能把 \(\bar z^m\) 代入后声称逐位等价。
+
+首步或任一对应均值尚未建立时，该模态项旁路；图像和文本分别判断，不用当前 microbatch 或当前 optimizer window 的均值，因此 B=1/g=1 不会出现“当前样本减自身均值恒为零”。每 step 把各 microbatch 的 detach 当前 \(p,t\) 按样本数汇总，在 optimizer 更新后做一次 EMA：\(\bar x_k=(1-\alpha)\bar x_{k-1}+\alpha x_k\)，首个非空 step 直接赋值；\(\alpha\) 预定为 0.1，不扫参。该均值状态是** mean-only 记忆**，不是现有 token 行/二阶 M̄：pooled 样本均值与 token 行加权均值一般不同，不能复用 `memory_bank` 的 `token_mu` 冒充。它随模型 state_dict 保存/恢复，DDP 在提交前对 detach 的 sum/count 做全局归约；不保存 pending 半 step 累计，因此 resume 不承诺恢复步内未提交的临时量。
+
+有限代数仅证明：共同平移 \(c\) 在 \((x+c)-(m+c)=x-m\) 中抵消；两样本残差差满足 \((x-m_x)-(y-m_y)=(x-y)-(m_x-m_y)\)；有限非空集合的算术均值满足 \(\sum_i(x_i-\bar x)=0\)。余弦界与零损失条件复用 C42 的抽象 \(c\in[-1,1]\) 命题。**不证明** EMA 均值等于当前数据均值、分布平稳、去均值保持余弦相似度或最近邻排序、残差非零、优化可达、跨模态配对、反塌缩或泛化。特别地，分别减去两个模态的历史均值不是 rigid translation，一般不保持 \(\cos(p_i,t_i)\)，也不保证改善检索；零残差向量在 eps 下没有定义良好的方向，实现不把它当作正确配对。
+
+实验只在 C42 同初始化、同数据和其余损失背景上新增 `native_pool_residual_weight=0.05`，从初始化新训 100 步，不与 C42 resume；不扫 \(\alpha/\lambda/\mathrm{eps}\)。主验收为：train/held-out 原始与历史均值残差 cos、**使用 ckpt 内训练均值**的原 Z/投影检索、CE32 两窗口、source16、rank99/dead 和稳定性。若只有训练残差 cos 上升而 held-out 检索/CE 无实质跨窗口改善，不转默认、不延长、不扫参。离线 train128 中心化仅作诊断，不能替代 ckpt 历史均值的独立评测，也不能把 eval 自身均值用于主指标。
+
+**C43a 100 步结果与实现更正（2026-12-07）。** 首次实现把每个模态项重复 append，实际 residual 为 \(L_I+L_T\)，而非上述 \((L_I+L_T)/2\)，故 C43a 是名义权重的 2× 尺度，不是预注册等权平均单臂。最终 diff 审查发现后已修复，并增加逐模态 raw 对账与 bf16 恢复测试；C43b 同配方重跑，结果另补。以下 C43a 数值只代表该 2× 实现：residual raw 从 step2≈1.986 到 step100≈1.893，训练 image/text residual cos 末步≈0.045/0.122；NP raw 末步≈0.572（raw cos≈0.269/0.528）。step2–100 中位≈4.87 s、峰值日志显存≈5.99 GB，无 NaN/OOM。held-out rank99=160/62、dead=0；原 Z/投影 raw pooled top1=1/1 与 2/1（/32），使用 ckpt EMA 均值残差后均为 1/1、Δ≈+0.00586/+0.00448、rank≈15.09/13.94。CE main32 context/all-mask Δ≈+0.000498/+0.001051（top1=1/2），skip32≈−0.000151/−0.000230（top1=0/1）。source16 other−own≈+0.00433（10/16，中位 +0.00243），zero−own 均值 +0.988 但中位 +0.322，且由少数 1.7–2.7 大值主导。按独立 train128 参考均值，C43 held-out 教师 centered cos≈0.054/0.164（skip0）与 0.054/0.158（skip32），高于 C42 的约 0.016/0.039，但仍不足以恢复配对。C43b 修正版（等权平均、名义 w=0.05）100 步的 residual raw≈0.993→0.948、step100 NP raw≈0.462；rank99=161/58、dead=0，原 Z/投影 pooled top1=1/1 与 1/1（/32），ckpt-mean 原 Z 残差 Δ≈−0.00517、投影 Δ≈+0.00180。CE 四窗口均为弱正：main32 context/all-mask≈+0.000350/+0.001376，skip32≈+0.001181/+0.000434，但 top1≤2/32；source16 other−own≈+0.00297（11/16），zero−own≈+0.0359（中位 +0.0388）。held-out train128-centered 教师 cos≈0.037/0.126（skip0）与 0.036/0.117（skip32），低于 C43a。两版均 **不转默认、不扫 α/权重、不延长、不扩大 B**；C43b 只支持“CE/single-other 平均方向可维持弱正”，不支持正确选择、检索恢复、学生残差拟合改善或 token 级 grounding。教师残差几何较强不等于学生可学习或可泛化。详见 [C43 报告](../experiments/2026-12-07_c43-mean-residual/README.md)。
+
 <a id="sec-2.2.16-c42"></a>
 **C42. 原生 SigLIP pooler 的逐对余弦保持（DEV；已实现、默认 0；100 步未通过配对验收）。** C40/C41 的只读证据是：冻结塔 token 均值经 train128→eval 的线性 ridge 后，skip32 joint Δ≈+0.00520、rank11.34，优于最终 Z ridge 的 +0.00119、rank14.38；而原生视觉 attention-pooler 与文本最后位置/head-pooler 同时使用时两窗口 top1=6–8/32、Δ≈+0.018、rank6.97–9.62，任一换成 token 均值即基本消失。这里的文本 pooler 是固定序列最后位置经原生 head，右侧 pad 协议下通常不是有效 EOS；C41 的 `teos` 存档键实际也是同一最后位置的 head 前 hidden，不是真实 EOS。上述现象与“随机 768→3072→1024 前端投影、后续 core/head 和 masked-mean 没有保留原生 pooler 坐标”相容，但不证明信息论丢失，也不证明 pooled 目标足以建立 token 级对应。
 

@@ -81,6 +81,10 @@ class MJEPAConfig:
     # C42/DEV §2.2.16-c42：原生 SigLIP pooler 的逐样本方向保持；默认关闭。
     native_pool_distill_weight: float = 0.0
     native_pool_distill_eps: float = 1e-12
+    # C43/DEV §2.2.16-c43：用上一 optimizer step 的 detach EMA 均值残差化
+    # 学生 Z/投影与教师 pooler；不是当前 batch 中心化，B=1 有定义。
+    native_pool_residual_weight: float = 0.0
+    native_pool_residual_alpha: float = 0.1
     # 配对集合 HSIC：在当前 optimizer window 的 paired masked-mean 上估计
     # 跨模态统计依赖；总损失为 -w*HSIC（最大化依赖）。G<min_pairs 或任一侧
     # 无变异时为 0；不是单独反塌缩或语义证明。
