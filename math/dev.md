@@ -1005,8 +1005,9 @@ GPU 短程实验至少覆盖固定数据顺序与相同全局 batch 的对照，
 1. **已证**：`GroupedSpectralShape.lean` 覆盖固定 \(N>0,r>0\) 的活跃/非活跃 PR 方向导数、\(H_{\rm PR}:(D/N)\) 收缩、容量算术与能量坐标导数；三维秩 1 witness 给出 \(L=1/4\)、\(H e_0=0\) 与 token 零梯度。`ChanCurrentGradient.lean` 覆盖 (G13) 的任意 `nA,nB,d`、固定历史和对称 D；(G12) 另有 V6/`vnl_jointW_eq_mergedW` 可复用。
 2. **仍待证**：一般秩 1 外积的 \(H_{\rm PR}u=0\)、均匀非零谱 \(H=0\)、\(c=1/r\) 折点、G2 整数恒等式，以及目标门优先级/零迹旁路的完整定理。已有 Python 整数计数检查和 float64 数值 witness 不冒充 Lean。
 3. **已测 Torch**：尺度不变、均匀谱零集、固定目标不降级、零迹/非有限/样本不足/不可达状态、rank-1 token 梯度、PR 有限差分、能量活跃段导数、q Chan 当前块有限差分、变长/缺失 q 与空 pad；真实 tiny 模型的 B=1 反向、严格 g=1、q 窗口累积/reset、旧位置谱共享同一次 Chan 合并、贡献对账、配置覆盖及 q 窗口不入 `state_dict`。远程 GPU 环境运行，非 CPU 本机。
-4. **未测**：多 rank 空 rank、真实 DDP 梯度同步、梯度累积后 optimizer step/save–restore、bf16 数值稳定性与完整 checkpoint resume（首阶段无新增持久状态，已验证配置兼容和 q 窗口不入模型权重）。这些应在首个多卡/长程实验前补齐；未完成前不得宣称 DDP 或恢复协议已验证。
-5. **训练前只读预检**：仍应先用现有参数化探针在保留 checkpoint 上比较全局/W/q 的 \(T,q_\sigma,\mathrm{PR},r_{\max}\) 与实际 \(Z/\theta\) 梯度，优先选择“有非均匀弱谱且当前残差非零”的对象。本轮没有运行新的 GPU 训练，也没有 checkpoint 效果结论。
+4. **已测小 batch 更新/恢复**：tiny 模型 B=1、g=4 四次微批反向后执行梯度裁剪和一次 AdamW 更新，参数实际变化，梯度有限；q 窗口在 step 边界清空。临时 checkpoint 的模型权重、优化器状态与四个新权重配置已保存并恢复；严格 g=1 也执行了实际 SGD 更新。首阶段没有新增跨 step 持久状态，q 窗口不入 `state_dict`，因此这里验证的是现有模型/优化器恢复路径，不是“从断点继续 q 窗口”。
+5. **未测**：多 rank 空 rank、真实 DDP 梯度同步、bf16 数值稳定性，以及训练入口的端到端 resume/优化器步序/RNG 恢复。这些应在首个多卡/长程实验前补齐；未完成前不得宣称 DDP、bf16 或端到端恢复协议已验证。
+6. **训练前只读预检**：仍应先用现有参数化探针在保留 checkpoint 上比较全局/W/q 的 \(T,q_\sigma,\mathrm{PR},r_{\max}\) 与实际 \(Z/\theta\) 梯度，优先选择“有非均匀弱谱且当前残差非零”的对象。本轮没有运行新的 GPU 训练，也没有 checkpoint 效果结论。
 
 
 <a id="math-L1518"></a>
@@ -4173,6 +4174,11 @@ H(x_1)\ne H(x_2)\ \not\Rightarrow\ G(H(x_1))\ne G(H(x_2)).
 
 <a id="sec-2.2.16-c19"></a>
 **C19. 高秩双臂冻结背景上的 PC 复验（DEV；复用 PC2，100 步未通过配对验收）。** C18 后图像/文本均有较高秩，改变了此前 PC 实验的低秩前提。本臂只在 C18 双臂冻结背景上启用既有 `paired_contrast_weight=0.05`、`warmup=100`，其余不变；没有新增损失或 Lean 命题。step25/50/75/100 的窗口 own/other cos≈0.459/0.457、0.844/0.842、0.922/0.922、0.914/0.909，绝对相似度显著共同升高，但间隔很小。held-out32 图像/文本 rank99=49/50、PR=5.813/6.264、dead=0，说明秩基本保持；pooled i2t/t2i=1/32、0/32，own−other≈\(+5.6\times10^{-4}\)，CE context/all-mask top-1=2/32、0/32，other−own≈\(+5.7\times10^{-4}\)/\(-5.0\times10^{-4}\)。故 **PC 未形成可迁移的正确配对优势，不转默认、不扫权/温度、不扩大 B**。这只覆盖当前 G≤4、100 步、w=0.05 与高秩冻结背景，不排除更大 G 或 token 级对应目标，但 pooled 路径没有继续调参依据。详见 [C19 报告](../experiments/2026-12-07_c19-pc-frozen-both/README.md)。
+
+<a id="sec-2.2.16-c20"></a>
+**C20. 冻结预训练 SigLIP 图像前端的高秩组合消融（DEV；既有前端，无新损失）。** C18 证明冻结随机图像前端可恢复图像秩，但不提供配对；C19 证明高秩上的 pooled PC 仍不产生可迁移间隔。C20 把 C18 双臂冻结中的随机图像 patch Conv 前端替换为既有 `image_frontend=siglip2`、`freeze_vision=1`，同时保持 `freeze_frontend_img=1`（因此可训练图像投影/后续 frontend 也冻结）、文本塔与文本 frontend 冻结、C7-N=0.1/Gram=0.1、PC=0、其余损失和 lr 不变。它要检验的是：**在前端不漂移且 Z 保持较高秩时，预训练视觉语义是否比随机 patch 初始化提供更好的 held-out 配对与 reader 源优势**。
+
+这不是新结构或新损失，不新增 Lean 命题；复用 C4/既有 SigLIP 前端的 detach 边界与 C18 的冻结有限命题。预训练 SigLIP 的 pooled 对比能力不等于其 token 特征适合当前 JEPA 共同 Z，也不证明样本身份、区域对应或 decoder 会使用图像源。既有双侧 SigLIP 100 步实验中可训练投影/frontend 仍会漂移且最终 rank99=3/3，不能替代本组合；本臂也不是“预训练视觉前端一般无效/有效”的证明。验收仍为 held-out32 能量—秩—检索、32×32 CE、mask response 与训练稳定性；只有秩和配对同时实质改善才讨论默认或后续 token 级目标，若仅秩高而检索/CE 无稳定优势，则不扫权重、不延长、不扩大 B。
 
 **3. 条件 Flow 的目标与条件映射。** 沿用直线概率路径：
 

@@ -1502,7 +1502,9 @@ def grouped_spectral_shape_loss(
     total = pr_term + energy_term
     if not bool(torch.isfinite(total).all()):
         zero = W.new_zeros(())
-        info.update(reason="NON_FINITE", valid=False, pr_active=False)
+        info.update(reason="NON_FINITE", valid=False, pr_active=False,
+                    pr_term=zero, energy_term=zero,
+                    pr_raw=zero, energy_raw=zero)
         return zero, info
     info["pr_term"] = pr_term
     info["energy_term"] = energy_term

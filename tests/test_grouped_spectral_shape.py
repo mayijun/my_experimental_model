@@ -59,6 +59,23 @@ class GroupedSpectralShapeLossTests(unittest.TestCase):
             zero_w, n=8, a=2, d=3, nu=6, r_goal=2, eps_t=1e-12)
         self.assertEqual(float(loss), 0.0)
         self.assertEqual(info["reason"], "INVALID_ZERO_TRACE")
+        zero_w.requires_grad_(True)
+        energy_zero_w, energy_zero_info = grouped_spectral_shape_loss(
+            zero_w, n=8, a=2, d=3, nu=6, r_goal=2, eps_t=1e-12,
+            energy_weight=0.01, tau_w=1.0, std_eps=1e-6)
+        self.assertEqual(energy_zero_info["reason"], "INVALID_ZERO_TRACE")
+        self.assertEqual(float(energy_zero_info["pr_term"]), 0.0)
+        self.assertGreater(float(energy_zero_info["energy_term"].detach()), 0.0)
+        energy_zero_w.backward()
+        self.assertTrue(torch.isfinite(zero_w.grad).all())
+        zero_tokens = torch.zeros(2, 4, 3, dtype=torch.float64, requires_grad=True)
+        zero_seq = token_within_between(zero_tokens, None)
+        zero_token_loss, _ = grouped_spectral_shape_loss(
+            zero_seq["Cw"], n=8, a=2, d=3, nu=6, r_goal=2, eps_t=1e-12,
+            energy_weight=0.01, tau_w=1.0, std_eps=1e-6)
+        zero_token_loss.backward()
+        self.assertTrue(torch.equal(
+            zero_tokens.grad, torch.zeros_like(zero_tokens)))
 
         nan_w = torch.full((3, 3), float("nan"), dtype=torch.float64)
         loss, info = grouped_spectral_shape_loss(
@@ -66,6 +83,15 @@ class GroupedSpectralShapeLossTests(unittest.TestCase):
         self.assertEqual(float(loss), 0.0)
         self.assertEqual(info["reason"], "NON_FINITE")
         self.assertFalse(torch.isnan(loss))
+
+        huge_w = torch.eye(3) * 1e30
+        loss, info = grouped_spectral_shape_loss(
+            huge_w, n=8, a=2, d=3, nu=6, r_goal=2, eps_t=1e-12,
+            energy_weight=0.01)
+        self.assertEqual(float(loss), 0.0)
+        self.assertEqual(info["reason"], "NON_FINITE")
+        for key in ("pr_term", "energy_term", "pr_raw", "energy_raw"):
+            self.assertTrue(torch.isfinite(info[key]))
 
     def test_rank_one_has_positive_loss_but_zero_token_gradient(self):
         u = torch.tensor([1.0, 2.0, -0.5], dtype=torch.float64)
@@ -200,6 +226,7 @@ class GroupedSpectralModelTests(unittest.TestCase):
                             token_pos_pr_weight=0.05,
                             token_group_pr_r_goal=2)
         model.train()
+        optimizer = torch.optim.SGD(model.parameters(), lr=1e-4)
         image = torch.randn(1, 3, 16, 16)
         text = torch.randint(0, 100, (1, 5))
         valid_t = torch.ones(1, 5, dtype=torch.bool)
@@ -210,6 +237,8 @@ class GroupedSpectralModelTests(unittest.TestCase):
         losses.backward()
         self.assertTrue(any(p.grad is not None and torch.isfinite(p.grad).all()
                             for p in model.parameters()))
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
         self.assertEqual(float(parts["token_pos_pr"].detach()), 0.0)
         self.assertEqual(stats["group_pos_reason_img"], "INSUFFICIENT_DF")
         self.assertEqual(stats["group_pos_reason_txt"], "INSUFFICIENT_DF")
