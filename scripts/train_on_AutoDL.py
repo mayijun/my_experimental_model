@@ -740,6 +740,8 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--image-frontend", getattr(args, "image_frontend", None)),
         ("--siglip2-model", getattr(args, "siglip2_model", None)),
         ("--freeze-vision", getattr(args, "freeze_vision", None)),
+        ("--freeze-frontend-txt", getattr(args, "freeze_frontend_txt", None)),
+        ("--freeze-frontend-img", getattr(args, "freeze_frontend_img", None)),
         ("--depth", args.depth),
         ("--pac-new-lr-scale", getattr(args, "pac_new_lr_scale", None)),
         ("--pac-z-lr-scale", getattr(args, "pac_z_lr_scale", None)),
@@ -778,6 +780,17 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--token-c10-eps", getattr(args, "token_c10_eps", None)),
         ("--token-mid-cos-weight", getattr(args, "token_mid_cos_weight", None)),
         ("--token-mid-cos-block", getattr(args, "token_mid_cos_block", None)),
+        ("--token-direct-ctx-weight", getattr(args, "token_direct_ctx_weight", None)),
+        ("--token-ctx-recon-weight", getattr(args, "token_ctx_recon_weight", None)),
+        ("--token-center-cos-weight", getattr(args, "token_center_cos_weight", None)),
+        ("--token-center-cos-img-weight", getattr(args, "token_center_cos_img_weight", None)),
+        ("--token-frontend-center-cos-weight", getattr(args, "token_frontend_center_cos_weight", None)),
+        ("--token-frontend-center-cos-img-weight", getattr(args, "token_frontend_center_cos_img_weight", None)),
+        ("--token-c17-weight", getattr(args, "token_c17_weight", None)),
+        ("--token-c17-img-weight", getattr(args, "token_c17_img_weight", None)),
+        ("--token-c17-rho", getattr(args, "token_c17_rho", None)),
+        ("--token-c17-r-cap", getattr(args, "token_c17_r_cap", None)),
+        ("--token-c17-eps", getattr(args, "token_c17_eps", None)),
         ("--ssm-token-center", getattr(args, "ssm_token_center", None)),
         ("--text-embedding-init", getattr(args, "text_embedding_init", None)),
         ("--text-embedding-init-path", getattr(args, "text_embedding_init_path", None)),
@@ -877,6 +890,8 @@ def parse_args():
                    help="SigLIP-2 预训练权重名或本地路径（默认走 model.config）")
     p.add_argument("--freeze-vision", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                    help="是否冻结 SigLIP-2 视觉塔（不传=config 默认 True）")
+    p.add_argument("--freeze-frontend-txt", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
+    p.add_argument("--freeze-frontend-img", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     p.add_argument("--steps", type=int, default=10000)
     p.add_argument("--schedule-steps", type=int, default=None,
                    help="课程/PAC/交叉掩码归一化分母（默认=steps）；短程复现长训练课程时设为原总步数")
@@ -1002,6 +1017,17 @@ def parse_args():
     p.add_argument("--token-c10-eps", type=float, default=None)
     p.add_argument("--token-mid-cos-weight", type=float, default=None)
     p.add_argument("--token-mid-cos-block", type=int, default=None)
+    p.add_argument("--token-direct-ctx-weight", type=float, default=None)
+    p.add_argument("--token-ctx-recon-weight", type=float, default=None)
+    p.add_argument("--token-center-cos-weight", type=float, default=None)
+    p.add_argument("--token-center-cos-img-weight", type=float, default=None)
+    p.add_argument("--token-frontend-center-cos-weight", type=float, default=None)
+    p.add_argument("--token-frontend-center-cos-img-weight", type=float, default=None)
+    p.add_argument("--token-c17-weight", type=float, default=None)
+    p.add_argument("--token-c17-img-weight", type=float, default=None)
+    p.add_argument("--token-c17-rho", type=float, default=None)
+    p.add_argument("--token-c17-r-cap", type=int, default=None)
+    p.add_argument("--token-c17-eps", type=float, default=None)
     p.add_argument("--ssm-token-center", type=float, default=None)
     p.add_argument("--text-embedding-init", choices=["random", "llada_pca"], default=None)
     p.add_argument("--text-embedding-init-path", type=str, default=None)

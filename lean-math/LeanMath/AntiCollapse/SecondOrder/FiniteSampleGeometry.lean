@@ -389,6 +389,27 @@ theorem scaledScoreAnchor_nonzero_at_old_zero
 noncomputable def rankAdaptiveSpectralLoss (r : ℕ) (lam : Fin d → ℝ) : ℝ :=
   ((∑ i, lam i ^ 2) - 2 * (∑ i, lam i) + r) / (r : ℝ)
 
+/-- 均值版 full gauss：`(1/d) ∑ i (λ_i-1)²`。 -/
+noncomputable def meanGaussSpectralLoss (d : ℕ) (lam : Fin d → ℝ) : ℝ :=
+  (∑ i, (lam i - 1) ^ 2) / (d : ℝ)
+
+/-- `r<d` 时 rank-adaptive 与 full gauss 只差常数缩放/平移；不需要 PSD、
+低秩支撑或矩阵—特征值接口。常数项不影响任何非平凡可微点的梯度，因此
+该模式本身不产生新的谱方向，只把表示/参数梯度放大 `d/r`。 -/
+theorem rankAdaptiveSpectralLoss_eq_scaled_full_gauss
+    {d r : ℕ} (hd : 0 < d) (hr : 0 < r) (lam : Fin d → ℝ) :
+    rankAdaptiveSpectralLoss r lam =
+      (d : ℝ) / (r : ℝ) * meanGaussSpectralLoss d lam + 1 - (d : ℝ) / (r : ℝ) := by
+  have hd0 : (d : ℝ) ≠ 0 := by exact_mod_cast hd.ne'
+  have hr0 : (r : ℝ) ≠ 0 := by exact_mod_cast hr.ne'
+  unfold rankAdaptiveSpectralLoss meanGaussSpectralLoss
+  simp_rw [sub_sq]
+  rw [Finset.sum_add_distrib, Finset.sum_sub_distrib]
+  simp only [Finset.sum_const, Finset.card_univ, Fintype.card_fin, nsmul_eq_mul,
+    Finset.mul_sum]
+  field_simp
+  abel
+
 /-- 所有非零特征值都在 `s` 中；`s.card≤r` 是非零项至多 `r` 个的显式版本。 -/
 def SupportedOn {d : ℕ} (lam : Fin d → ℝ) (s : Finset (Fin d)) : Prop :=
   ∀ i, i ∉ s → lam i = 0

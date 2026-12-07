@@ -146,6 +146,7 @@ class AutoDLArgumentTests(unittest.TestCase):
             "siglip2_text_model": None, "freeze_text_tower": None,
             "image_frontend": "siglip2", "siglip2_model": None,
             "freeze_vision": None,
+            "freeze_frontend_txt": None, "freeze_frontend_img": None,
             "spectral_reg": None, "higher_order_weight": None,
             "token_mpr_weight": None, "token_mpr_r_cap": None,
             "token_mpr_eps": None, "token_anchor_weight": None,
@@ -161,6 +162,15 @@ class AutoDLArgumentTests(unittest.TestCase):
             "token_c10_weight": None, "token_c10_alpha": None,
             "token_c10_r_cap": None, "token_c10_eps": None,
             "token_mid_cos_weight": None, "token_mid_cos_block": None,
+            "token_direct_ctx_weight": None,
+            "token_ctx_recon_weight": None,
+            "token_center_cos_weight": None,
+            "token_center_cos_img_weight": None,
+            "token_frontend_center_cos_weight": None,
+            "token_frontend_center_cos_img_weight": None,
+            "token_c17_weight": None, "token_c17_img_weight": None,
+            "token_c17_rho": None, "token_c17_r_cap": None,
+            "token_c17_eps": None,
             "ssm_token_center": None,
             "cross_mask_weight": None,
             "pac_new_lr_scale": None,
@@ -217,7 +227,15 @@ class TrainingCLIArgumentTests(unittest.TestCase):
         for flag in ("--token-center-anchor-weight", "--token-center-pr-weight",
                       "--token-c9-weight", "--token-c9-r-cap", "--token-c9-eta",
                       "--token-c10-weight", "--token-c10-alpha",
-                      "--token-mid-cos-weight", "--token-mid-cos-block"):
+                      "--token-mid-cos-weight", "--token-mid-cos-block",
+                      "--token-direct-ctx-weight", "--token-ctx-recon-weight",
+                      "--token-center-cos-weight", "--token-center-cos-img-weight",
+                      "--token-frontend-center-cos-weight",
+                      "--token-frontend-center-cos-img-weight",
+                      "--token-c17-weight", "--token-c17-img-weight",
+                      "--token-c17-rho", "--token-c17-r-cap",
+                      "--token-c17-eps", "--freeze-frontend-txt",
+                      "--freeze-frontend-img"):
             self.assertIn(flag, help_text)
 
 

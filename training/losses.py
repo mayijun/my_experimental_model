@@ -381,6 +381,27 @@ def _sequence_centered(z, valid):
     return centered, counts, mask
 
 
+def centered_cosine_anchor_loss(z, anchor, valid, active):
+    """C15：逐序列有效位去均值后，仅在 active 位置计算余弦距离。
+
+    中心化使用完整 valid 集合；active 只决定最终平均位置。空 active 返回
+    连接 z 的精确零。返回 (loss, ctx_energy, anchor_energy)，能量为 detach
+    的有效位置均方，供识别零居中向量；不把零向量余弦当作有效方向证据。
+    """
+    rz, _counts, mask = _sequence_centered(z, valid)
+    ra, _amask, _ = _sequence_centered(anchor.detach(), valid)
+    per_pos = 1.0 - F.cosine_similarity(rz, ra, dim=-1)
+    use = active.to(device=z.device, dtype=per_pos.dtype) * mask.squeeze(-1)
+    denom = use.sum()
+    zero = z.sum() * 0.0
+    loss = torch.where(denom > 0, (per_pos * use).sum() / denom.clamp_min(1.0), zero)
+    d = int(z.size(-1))
+    n_valid = mask.sum().clamp_min(1.0)
+    ez = (rz.square().sum() / (n_valid * d)).detach()
+    ea = (ra.square().sum() / (n_valid * d)).detach()
+    return loss, ez, ea
+
+
 def centered_anchor_normalized_loss(z, anchor, valid=None, min_energy=0.01,
                                      eps=1e-12):
     """C8.1/C8.2：合格序列的居中锚损失按冻结锚 raw energy 归一化。
@@ -419,6 +440,133 @@ def centered_anchor_normalized_loss(z, anchor, valid=None, min_energy=0.01,
         "anchor_energy": float((raw_a.detach() / (nq * d)).cpu()) if nq else None,
         "online_energy": float((raw_z / (nq * d)).cpu()) if nq else None,
         "raw_anchor_energy": float(raw_a.detach().cpu()),
+    }
+    return loss, info
+
+
+def whitened_anchor_projection_loss(z, anchor, valid=None, *, rho=0.01,
+                                    r_cap=16, eps=1e-12):
+    """C17：detach anchor 特征方向上的逐方向白化完整残差。
+
+    每个序列独立居中并选择 ``lambda_i >= rho*lambda_max`` 的前 ``r_cap`` 个
+    anchor 方向。U/lambda 全部 detach；单 token/空序列/零锚迹/非有限输入旁路。
+    跨序列按有效 token 数加权，序列内部先对保留方向取平均。返回 (loss, info)。
+    """
+    if z.shape != anchor.shape:
+        raise ValueError(f"C17 shape mismatch: {tuple(z.shape)} vs {tuple(anchor.shape)}")
+    if not (math.isfinite(float(rho)) and 0.0 < float(rho) <= 1.0):
+        raise ValueError("C17 rho must be finite and in (0, 1]")
+    if int(r_cap) < 1:
+        raise ValueError("C17 r_cap must be >= 1")
+    if not (math.isfinite(float(eps)) and float(eps) >= 0.0):
+        raise ValueError("C17 eps must be finite and non-negative")
+    valid = torch.ones(z.shape[:2], dtype=torch.bool, device=z.device) if valid is None else valid
+    valid = valid.to(device=z.device, dtype=torch.bool)
+    rz, counts, _ = _sequence_centered(z, valid)
+    ra, _, _ = _sequence_centered(anchor.detach(), valid)
+    B, _, d = z.shape
+    n_cpu = counts.detach().cpu().tolist()
+    observed_tokens = int(counts.sum().detach().cpu())
+    zero = z.sum() * 0.0
+    reasons = {"empty_valid": 0, "singleton": 0, "zero_anchor_trace": 0,
+               "nonfinite": 0}
+    reason_tokens = {key: 0 for key in reasons}
+    selected = []
+    r_values = []
+    top_lambdas = []
+    last_lambdas = []
+
+    def mark(reason, n):
+        reasons[reason] += 1
+        reason_tokens[reason] += int(n)
+
+    # 选基和特征值不接入在线图；重根/阈值边界不构造 eigh 旋转导数。
+    with torch.no_grad():
+        for g in range(B):
+            n = int(n_cpu[g])
+            if n == 0:
+                mark("empty_valid", n)
+                continue
+            if n == 1:
+                mark("singleton", n)
+                continue
+            rmax = min(int(r_cap), d, n - 1)
+            ag = ra[g]
+            if (not bool(torch.isfinite(rz[g]).all().cpu())
+                    or not bool(torch.isfinite(ag).all().cpu())):
+                mark("nonfinite", n)
+                continue
+            cov_a = ag.t().matmul(ag.float()) / float(n)
+            cov_a = (0.5 * (cov_a + cov_a.t())).float()
+            evals_all, evecs_all = torch.linalg.eigh(cov_a)
+            if not bool(torch.isfinite(evals_all).all().cpu()):
+                mark("nonfinite", n)
+                continue
+            evals = evals_all.flip(0)[:rmax].clamp_min(0.0)
+            top = float(evals[0].cpu()) if evals.numel() else 0.0
+            if not math.isfinite(top) or top <= float(eps):
+                mark("zero_anchor_trace", n)
+                continue
+            keep = (evals >= float(rho) * top) & (evals >= float(eps))
+            if not bool(keep.any().cpu()):
+                mark("zero_anchor_trace", n)
+                continue
+            lam = evals[keep]
+            # eigh 升序；flip 后取前 rmax，再按 keep 选择列。
+            u = evecs_all.flip(1)[:, :rmax][:, keep]
+            selected.append((g, n, u, lam))
+            r_values.append(int(lam.numel()))
+            top_lambdas.append(float(lam[0].cpu()))
+            last_lambdas.append(float(lam[-1].cpu()))
+
+    info_base = {
+        "observed_tokens": observed_tokens,
+        "reasons": reasons,
+        "reason_tokens": reason_tokens,
+    }
+    if not selected:
+        return zero, {
+            "valid": False, "sequences": 0, "tokens": 0,
+            "r_mean": None, "r_min": None, "r_max": None,
+            "lambda_top_mean": None, "lambda_last_mean": None,
+            "online_projection_energy_mean": None,
+            "anchor_projection_energy_mean": None,
+            "raw_loss": None, **info_base,
+        }
+
+    losses = []
+    online_energies = []
+    anchor_energies = []
+    for g, n, u, lam in selected:
+        zg = rz[g]
+        residual = (zg - ra[g]) @ u
+        per_direction = residual.square().sum(dim=0) / (float(n) * lam)
+        losses.append(per_direction.mean())
+        with torch.no_grad():
+            online_proj = zg.detach() @ u
+            online_e = (online_proj.square().sum(dim=0) / (float(n) * lam)).mean()
+            anchor_proj = ra[g].detach() @ u
+            anchor_e = (anchor_proj.square().sum(dim=0) / (float(n) * lam)).mean()
+            online_energies.append(float(online_e.cpu()))
+            anchor_energies.append(float(anchor_e.cpu()))
+
+    token_weights = [n for _, n, _, _ in selected]
+    nr = sum(token_weights)
+    loss = sum(n * seq_loss for n, seq_loss in zip(token_weights, losses)) / float(nr)
+    raw_value = float(loss.detach().cpu())
+    info = {
+        "valid": True,
+        "sequences": len(selected),
+        "tokens": nr,
+        "r_mean": sum(r_values) / len(r_values),
+        "r_min": min(r_values),
+        "r_max": max(r_values),
+        "lambda_top_mean": sum(top_lambdas) / len(top_lambdas),
+        "lambda_last_mean": sum(last_lambdas) / len(last_lambdas),
+        "online_projection_energy_mean": sum(online_energies) / len(online_energies),
+        "anchor_projection_energy_mean": sum(anchor_energies) / len(anchor_energies),
+        "raw_loss": raw_value,
+        **info_base,
     }
     return loss, info
 
@@ -849,32 +997,43 @@ def weak_direction_floor_loss(z, valid=None, *, alpha=0.02, r_cap=16,
     return loss, info
 
 
-def encode_with_frontend_block(encoder, x, block_index, **kwargs):
-    """Run the unchanged encoder and also return one frontend block output.
+def encode_with_frontend_capture(encoder, x, block_index=None, **kwargs):
+    """Run unchanged encoder and capture optional block output and final norm.
 
-    The hook is removed in ``finally`` and does not alter the encoder's return
-    contract. Used only by the optional C11 intermediate anchor; no second
-    forward or hidden-state bypass is introduced for decoder/reader content.
+    C11 and C16 can share one clean forward. Hooks are removed in ``finally``;
+    captured hidden states do not create a decoder/reader content bypass.
     """
     blocks = getattr(getattr(encoder, "frontend", None), "blocks", None)
-    if blocks is None:
+    if block_index is not None and blocks is None:
         raise ValueError("C11 requires encoder.frontend.blocks")
-    k = int(block_index)
-    if k < 0 or k >= len(blocks):
+    k = int(block_index) if block_index is not None else None
+    if k is not None and (k < 0 or k >= len(blocks)):
         raise ValueError(f"C11 block {k} outside [0,{len(blocks) - 1}]")
     store = {}
 
-    def capture(_module, _inputs, output):
-        store["h"] = output
+    handles = []
+    if k is not None:
+        def capture_block(_module, _inputs, output):
+            store["block"] = output
+        handles.append(blocks[k].register_forward_hook(capture_block))
+    norm = getattr(getattr(encoder, "frontend", None), "norm", None)
+    if norm is None:
+        raise ValueError("C16 requires encoder.frontend.norm")
 
-    handle = blocks[k].register_forward_hook(capture)
+    def capture_norm(_module, _inputs, output):
+        store["norm"] = output
+
+    handles.append(norm.register_forward_hook(capture_norm))
     try:
         z, valid = encoder(x, **kwargs)
     finally:
-        handle.remove()
-    if "h" not in store:
+        for handle in handles:
+            handle.remove()
+    if "norm" not in store:
+        raise RuntimeError("C16 frontend norm did not execute")
+    if k is not None and "block" not in store:
         raise RuntimeError(f"C11 block {k} did not execute")
-    return z, valid, store["h"]
+    return z, valid, store.get("block"), store["norm"]
 
 
 def cross_mask_ratio(step, total_steps, start, end):
@@ -1114,9 +1273,9 @@ def token_within_between(tokens, valid_mask=None, eps=1e-8):
         return {"n": 0, "g": 0, "Cw": tokens.new_zeros(d, d),
                 "Cb": tokens.new_zeros(d, d), "counts": counts,
                 "means": tokens.new_zeros(0, d), "global_mean": tokens.new_zeros(d)}
-    # 与 M̄ aggregate 一致：bf16 token 先转 fp32，避免逐序列均值与 Gram
-    # 在低精度下产生不可忽略的 C≠W+B 误差。
-    xf = tokens.float()
+    # 与 M̄ aggregate 一致：bf16/fp16 token 先转 fp32，避免逐序列均值与 Gram
+    # 在低精度下产生不可忽略的 C≠W+B 误差；float64 数值测试保留精度。
+    xf = tokens if tokens.dtype == torch.float64 else tokens.float()
     mask = valid_mask.unsqueeze(-1).to(xf.dtype)
     counts_f = counts.to(xf.dtype)
     means = (xf * mask).sum(dim=1) / counts_f.clamp_min(1.0).unsqueeze(-1)
@@ -1151,7 +1310,10 @@ def position_centered_diagnostics(tokens, valid, state=None, differentiable=Fals
         valid = torch.ones(b, length, dtype=torch.bool, device=tokens.device)
     valid = valid.to(device=tokens.device, dtype=torch.bool)
     q = content_position_ids(valid)
-    xf = tokens.float() if differentiable else tokens.detach().float()
+    if tokens.dtype == torch.float64:
+        xf = tokens if differentiable else tokens.detach()
+    else:
+        xf = tokens.float() if differentiable else tokens.detach().float()
     if state is None:
         state = {}
     n_old = state.get("n")
@@ -1159,8 +1321,8 @@ def position_centered_diagnostics(tokens, valid, state=None, differentiable=Fals
     W_old = state.get("W")
     if n_old is None:
         n_old = torch.zeros(length, device=tokens.device, dtype=torch.float32)
-        mu_old = torch.zeros(length, d, device=tokens.device, dtype=torch.float32)
-        W_old = torch.zeros(d, d, device=tokens.device, dtype=torch.float32)
+        mu_old = torch.zeros(length, d, device=tokens.device, dtype=xf.dtype)
+        W_old = torch.zeros(d, d, device=tokens.device, dtype=xf.dtype)
         sum_sq_old = xf.new_zeros(())
     else:
         # 历史 microbatch 是常量；即使上一次调用来自可微损失也不保留计算图。
@@ -1173,7 +1335,7 @@ def position_centered_diagnostics(tokens, valid, state=None, differentiable=Fals
     n_new = torch.zeros(length, device=tokens.device, dtype=torch.float32)
     n_new.scatter_add_(0, q.reshape(-1), valid.reshape(-1).to(torch.float32))
     mask_f = valid.unsqueeze(-1).to(xf.dtype)
-    sums = torch.zeros(length, d, device=tokens.device, dtype=torch.float32)
+    sums = torch.zeros(length, d, device=tokens.device, dtype=xf.dtype)
     sums.index_add_(0, q.reshape(-1), (xf * mask_f).reshape(-1, d))
     mu_new = sums / n_new.clamp_min(1.0).unsqueeze(-1)
     centered = (xf - mu_new[q]) * mask_f
@@ -1231,6 +1393,122 @@ def position_centered_diagnostics(tokens, valid, state=None, differentiable=Fals
         "active_n": n_total[active],
         "mu": mu_total[active],
     }
+
+
+def grouped_spectral_shape_loss(
+        W, *, n, a, d, nu, r_goal=4, eps_t=1e-12,
+        pr_weight=1.0, energy_weight=0.0, tau_w=1.0, std_eps=1e-6,
+        use_energy_gate=False, q0=0.1, q1=0.5):
+    """DEV §2.2.11.9：分组 W/N 上的固定目标 PR 铰链与可选逐维能量。
+
+    ``W`` 是同一 rank-local 样本并集的未缩放 pooled 离差 Gram；``n,a,nu``
+    必须来自同一分组，``nu=n-a``。PR 与能量分别由 ``energy_weight`` 控制：
+    PR 始终计算（若调用方启用），能量只在 ``energy_weight>0`` 时计算。
+    返回的 ``loss`` 已包含 ``energy_weight`` 与 detach 的 PR 能量门控系数，
+    但不包含外部模态权重、PAC、Adapt-M5 或 DDP world size。
+
+    旁路优先级：NON_FINITE → INSUFFICIENT_DF(nu<2) → INVALID_ZERO_TRACE →
+    TARGET_UNREACHABLE。目标不可达时仅 PR 为零；nu>=2 的能量仍可计算。
+    精确秩 1 时 PR 值为正，但当前 token 收缩梯度为零；本函数不声称能破秩 1。
+    """
+    r_goal = int(r_goal)
+    eps_t = float(eps_t)
+    tau_w = float(tau_w)
+    std_eps = float(std_eps)
+    q0 = float(q0)
+    q1 = float(q1)
+    if r_goal < 2:
+        raise ValueError("token_group_pr_r_goal 必须 >= 2")
+    if not math.isfinite(eps_t) or eps_t < 0.0:
+        raise ValueError("token_group_pr_eps 必须有限且非负")
+    if not math.isfinite(tau_w) or tau_w <= 0.0:
+        raise ValueError("token_group_energy_tau 必须为正有限数")
+    if not math.isfinite(std_eps) or std_eps < 0.0:
+        raise ValueError("token_group_energy_std_eps 必须有限且非负")
+    if not (math.isfinite(q0) and math.isfinite(q1) and 0.0 <= q0 < q1 <= 1.0):
+        raise ValueError("能量覆盖门要求 0 <= q0 < q1 <= 1")
+    n = int(n)
+    a = int(a)
+    nu = int(nu)
+    d = int(d)
+    if tuple(W.shape) != (d, d):
+        raise ValueError(f"W 形状必须为 ({d},{d})，得到 {tuple(W.shape)}")
+    if not bool(torch.isfinite(W).all()):
+        # W 含 NaN 时不能用 W.sum()*0 构造“零”，否则仍会传播 NaN。
+        zero = W.new_zeros(())
+        info = {"reason": "NON_FINITE", "valid": False, "pr_active": False,
+                "pr": None, "t": None, "q_sigma": None, "gate": 0.0,
+                "energy": None, "r_max": min(d, max(nu, 0)), "h": None,
+                "pr_term": zero, "energy_term": zero,
+                "pr_raw": zero, "energy_raw": zero}
+        return zero, info
+    if n <= 0 or a <= 0 or nu < 2 or n - a != nu:
+        # 没有合法的当前 pooled 组内方向；能量也不制造虚假的 token 梯度。
+        zero = W.sum() * 0.0
+        info = {"reason": "INSUFFICIENT_DF", "valid": False, "pr_active": False,
+                "pr": None, "t": None, "q_sigma": None, "gate": 0.0,
+                "energy": None, "r_max": min(d, max(nu, 0)), "h": None,
+                "pr_term": zero, "energy_term": zero,
+                "pr_raw": zero, "energy_raw": zero}
+        return zero, info
+
+    # 生产 bf16/fp16 提升到 fp32；float64 数值测试保留高精度，不暗中降精度。
+    Wf = W if W.dtype == torch.float64 else W.float()
+    Sigma = Wf / float(n)
+    T = Sigma.diagonal().sum()
+    S = Sigma.square().sum()
+    r_max = min(d, nu)
+    info = {"reason": "", "valid": True, "pr_active": False,
+            "pr": None, "t": T.detach(), "q_sigma": None,
+            "gate": 1.0, "energy": None, "r_max": r_max, "h": None}
+
+    energy = Wf.new_zeros(())
+    q_sigma = None
+    if float(energy_weight) > 0.0:
+        # max 只处理浮点负对角；精确 PSD 的零对角边界没有唯一经典导数，
+        # 但对应组内残差为零。epsilon 同时给门控一个非零的数值底噪。
+        diag = Wf.diagonal() / float(n)
+        sigma = (diag.clamp_min(0.0) + std_eps).sqrt()
+        energy = (tau_w - sigma).clamp_min(0.0).mean()
+        q_sigma = (sigma / tau_w).clamp_max(1.0).mean().detach()
+        info["energy"] = energy.detach()
+        info["q_sigma"] = q_sigma
+
+    pr_loss = Wf.new_zeros(())
+    T_value = float(T.detach().cpu())
+    if T_value <= eps_t:
+        info.update(reason="INVALID_ZERO_TRACE", valid=False)
+    elif r_max < r_goal:
+        info.update(reason="TARGET_UNREACHABLE", valid=False)
+    else:
+        c = S / (T * T)
+        h = (c - 1.0 / float(r_goal)).clamp_min(0.0)
+        pr_loss = h * h
+        pr = T * T / S.clamp_min(torch.finfo(S.dtype).tiny)
+        info.update(reason="ACTIVE_CAPACITY", pr_active=True,
+                    pr=pr.detach(), h=h.detach())
+
+    gate = 1.0
+    if use_energy_gate:
+        if q_sigma is None:
+            with torch.no_grad():
+                sigma = (Wf.diagonal() / float(n)).clamp_min(0.0).add(std_eps).sqrt()
+                q_sigma = (sigma / tau_w).clamp_max(1.0).mean()
+                info["q_sigma"] = q_sigma.detach()
+        gate = ((q_sigma - q0) / (q1 - q0)).clamp(0.0, 1.0).detach()
+    info["gate"] = gate.detach() if torch.is_tensor(gate) else gate
+    pr_term = float(pr_weight) * gate * pr_loss
+    energy_term = float(energy_weight) * energy
+    total = pr_term + energy_term
+    if not bool(torch.isfinite(total).all()):
+        zero = W.new_zeros(())
+        info.update(reason="NON_FINITE", valid=False, pr_active=False)
+        return zero, info
+    info["pr_term"] = pr_term
+    info["energy_term"] = energy_term
+    info["pr_raw"] = gate * pr_loss
+    info["energy_raw"] = energy
+    return total, info
 
 
 def _rbf_median_bandwidth(x, explicit_sigma=0.0):
@@ -1365,16 +1643,17 @@ def counterfactual_source_ranking_loss(reader, decoder, query_z, target_ids, ce_
     return loss, info
 
 
-def _position_spectral_term(model, mod, tokens, valid, dim):
+def _position_spectral_term(model, mod, tokens, valid, dim, pos=None):
     """当前 optimizer window 的 pooled 位置残差谱（默认关闭的实验项）。
 
     ν=N-Q、r=min(dim,ν)、Σ=W/ν；历史块 detach。r=0 时返回连接 tokens 的精确零。
     这里不使用 DDP 全局矩，也不乘 world size；状态每步由 _reset_ac_buffer 清空。
     """
     attr = f"_pos_diag_{mod}"
-    pos = position_centered_diagnostics(
-        tokens, valid, getattr(model, attr, None), differentiable=True)
-    setattr(model, attr, pos["state"])
+    if pos is None:
+        pos = position_centered_diagnostics(
+            tokens, valid, getattr(model, attr, None), differentiable=True)
+        setattr(model, attr, pos["state"])
     r = int(pos["r_pooled"])
     if r <= 0:
         loss = tokens.sum() * 0.0
@@ -1434,6 +1713,11 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     full_diagnostics = bool(diagnostics)
     _mid_cos_w = float(getattr(cfg, "token_mid_cos_weight", 0.0) or 0.0)
     _mid_cos_block = int(getattr(cfg, "token_mid_cos_block", 5))
+    _front_center_w = float(getattr(cfg, "token_frontend_center_cos_weight", 0.0) or 0.0)
+    _front_center_img_w = float(getattr(cfg, "token_frontend_center_cos_img_weight", 0.0) or 0.0)
+    _need_front_capture = _front_center_w > 0.0 or _front_center_img_w > 0.0
+    _c17_w = float(getattr(cfg, "token_c17_weight", 0.0) or 0.0)
+    _c17_img_w = float(getattr(cfg, "token_c17_img_weight", 0.0) or 0.0)
 
     # —— Adapt-M5 自适应模态门控（math.md §2.2.14.11）：从上一步 M̄ 的双时间常数诊断算 λ_m ——
     # 读跨 step 持久的 ema（detach），与当前 batch 的 observe 解耦，避免自指循环；
@@ -1448,12 +1732,13 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     anchor_is_img = cfg.anchor_modality == "image"
 
     # —— 编码（在线，干净 + 掩码）：编码器统一返回 (逐位置 Z, valid) ——
-    mid_online_i = mid_online_t = None
-    if _mid_cos_w > 0.0:
-        img_tokens, valid_i, mid_online_i = encode_with_frontend_block(
-            model.image_online, img, _mid_cos_block)
-        txt_tokens, valid_t, mid_online_t = encode_with_frontend_block(
-            model.text_online, txt, _mid_cos_block, pad_id=pad_id)
+    mid_online_i = mid_online_t = front_online_i = front_online_t = None
+    if _mid_cos_w > 0.0 or _need_front_capture:
+        img_tokens, valid_i, mid_online_i, front_online_i = encode_with_frontend_capture(
+            model.image_online, img, _mid_cos_block if _mid_cos_w > 0.0 else None)
+        txt_tokens, valid_t, mid_online_t, front_online_t = encode_with_frontend_capture(
+            model.text_online, txt, _mid_cos_block if _mid_cos_w > 0.0 else None,
+            pad_id=pad_id)
     else:
         img_tokens, valid_i = model.image_online(img)
         txt_tokens, valid_t = model.text_online(txt, pad_id=pad_id)
@@ -1465,6 +1750,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         if cfg.block_mask else mask_patches(batch, cfg.n_patches, cfg.mask_ratio, device)
     )
     txt_masked = mask_text(txt, mask_id, cfg.mask_ratio, device, pad_id=pad_id)
+    replaced_txt = valid_t & (txt != txt_masked)
     img_ctx, _ = model.image_online(img, mask=img_mask)
     txt_ctx, _ = model.text_online(txt_masked, pad_id=pad_id)
 
@@ -1482,23 +1768,30 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         ).detach()
         # 冻结锚点服务 Gram 和可选逐 token 回归；两者都关闭时不做额外前向。
         img_anchor = txt_anchor = None
-        mid_anchor_i = mid_anchor_t = None
+        mid_anchor_i = mid_anchor_t = front_anchor_i = front_anchor_t = None
         _token_anchor_w = float(getattr(cfg, "token_anchor_weight", 0.0) or 0.0)
         _center_anchor_w = float(getattr(cfg, "token_center_anchor_weight", 0.0) or 0.0)
         _c9_w = float(getattr(cfg, "token_c9_weight", 0.0) or 0.0)
+        _center_cos_w = float(getattr(cfg, "token_center_cos_weight", 0.0) or 0.0)
+        _center_cos_img_w = float(getattr(cfg, "token_center_cos_img_weight", 0.0) or 0.0)
         _need_anchor_forward = (
             float(getattr(cfg, "gram_anchor_weight", 0.0) or 0.0) > 0.0
             or _token_anchor_w > 0.0 or _center_anchor_w > 0.0 or _c9_w > 0.0
-            or _mid_cos_w > 0.0)
+            or _mid_cos_w > 0.0 or _center_cos_w > 0.0 or _center_cos_img_w > 0.0
+            or _c17_w > 0.0 or _c17_img_w > 0.0
+            or _need_front_capture)
         if (_token_anchor_w > 0.0 or _center_anchor_w > 0.0 or _c9_w > 0.0
-                or _mid_cos_w > 0.0) and getattr(model, "anchor_image", None) is None:
-            raise ValueError("token_anchor/token_center_anchor/token_c9/token_mid_cos_weight>0 要求 anchor_frozen=True")
+                or _mid_cos_w > 0.0 or _center_cos_w > 0.0 or _center_cos_img_w > 0.0
+                or _c17_w > 0.0 or _c17_img_w > 0.0
+                or _need_front_capture) and getattr(model, "anchor_image", None) is None:
+            raise ValueError("token_anchor/C7/C9/C11/C15/C16/C17 实验项>0 要求 anchor_frozen=True")
         if _need_anchor_forward and getattr(model, "anchor_image", None) is not None:
-            if _mid_cos_w > 0.0:
-                img_anchor, _, mid_anchor_i = encode_with_frontend_block(
-                    model.anchor_image, img, _mid_cos_block)
-                txt_anchor, _, mid_anchor_t = encode_with_frontend_block(
-                    model.anchor_text, txt, _mid_cos_block, pad_id=pad_id)
+            if _mid_cos_w > 0.0 or _need_front_capture:
+                img_anchor, _, mid_anchor_i, front_anchor_i = encode_with_frontend_capture(
+                    model.anchor_image, img, _mid_cos_block if _mid_cos_w > 0.0 else None)
+                txt_anchor, _, mid_anchor_t, front_anchor_t = encode_with_frontend_capture(
+                    model.anchor_text, txt, _mid_cos_block if _mid_cos_w > 0.0 else None,
+                    pad_id=pad_id)
             else:
                 img_anchor, _ = model.anchor_image(img)
                 txt_anchor, _ = model.anchor_text(txt, pad_id=pad_id)
@@ -1532,6 +1825,16 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     txt_pred = model.predictor(txt_ctx)
     jepa_i = cosine_loss(img_pred, img_tgt)
     jepa_t = cosine_loss(txt_pred, txt_tgt, valid=valid_t)
+    # C13：直接约束被替换位置的 context 编码器输出到 stopgrad clean target。
+    # 不经过 predictor；空 active 集合由 cosine_loss 的 valid 分母精确旁路。
+    _direct_ctx_w = float(getattr(cfg, "token_direct_ctx_weight", 0.0) or 0.0)
+    direct_ctx_i = torch.zeros((), device=device)
+    direct_ctx_t = torch.zeros((), device=device)
+    if _direct_ctx_w > 0.0:
+        direct_mask_i = img_mask & valid_i
+        direct_mask_t = valid_t & (txt != txt_masked)
+        direct_ctx_i = cosine_loss(img_ctx, img_tgt, valid=direct_mask_i)
+        direct_ctx_t = cosine_loss(txt_ctx, txt_tgt, valid=direct_mask_t)
 
     # —— 解码：自重建（文本保持全部非 pad 目标）——
     img_self = model.image_decoder(img_tokens, valid=valid_i)
@@ -1540,6 +1843,25 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         model.text_decoder, txt_tokens, txt, pad_id, source_is_text=True,
         valid=valid_t,
     )
+
+    # C14：同一份 masked context 的 replaced-only 重建。原 self recon 使用干净
+    # img_tokens/txt_tokens，不直接约束这里的 context 是否保留被替换内容。
+    _ctx_recon_w = float(getattr(cfg, "token_ctx_recon_weight", 0.0) or 0.0)
+    ctx_recon_i = torch.zeros((), device=device)
+    ctx_recon_t = torch.zeros((), device=device)
+    if _ctx_recon_w > 0.0:
+        img_ctx_self = model.image_decoder(img_ctx, valid=valid_i)
+        patch = int(cfg.vision_patch)
+        pred_patches = F.unfold(
+            img_ctx_self, kernel_size=patch, stride=patch).transpose(1, 2)
+        target_patches = F.unfold(
+            img, kernel_size=patch, stride=patch).transpose(1, 2)
+        ctx_recon_i = masked_mse(
+            pred_patches, target_patches, valid=img_mask & valid_i)
+        ctx_recon_t, _, _ = text_reconstruction_loss(
+            model.text_decoder, txt_ctx, txt, pad_id,
+            source_is_text=False, valid=valid_t, loss_valid=replaced_txt,
+        )
 
     # —— 跨模态重建：目标 query + 源 token 的 CrossModalReader，再解码 ——
     # 图像目标使用全 mask query，不能靠可见图像上下文绕过文本源；位置嵌入与
@@ -1553,7 +1875,6 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     recon_img_cross = F.mse_loss(img_cross, img)
     # 文本：以文本位置为 q，读取图像 token；CE 仅监督原 token 确实被 mask 替换、
     # 且仍是非 pad 目标的位置，避免直接复制干净答案造成泄漏。
-    replaced_txt = valid_t & (txt != txt_masked)
     txt_cross_ctx = txt_ctx
     if getattr(cfg, "cross_text_all_mask_query", False):
         # 仅替换有效内容位置；pad 保持 pad。query 不再含可见文本答案，
@@ -1592,18 +1913,31 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         model._cross_cf_prev_image = (img_tokens.detach(), valid_i.detach())
 
     _within_w = float(getattr(cfg, "token_within_weight", 0.0) or 0.0)
+    _within_pr_w = float(getattr(cfg, "token_within_pr_weight", 0.0) or 0.0)
+    _pos_pr_w = float(getattr(cfg, "token_pos_pr_weight", 0.0) or 0.0)
+    _within_e_w = float(getattr(cfg, "token_within_energy_weight", 0.0) or 0.0)
+    _pos_e_w = float(getattr(cfg, "token_pos_energy_weight", 0.0) or 0.0)
+    _group_cfg = dict(
+        r_goal=int(getattr(cfg, "token_group_pr_r_goal", 4)),
+        eps_t=float(getattr(cfg, "token_group_pr_eps", 1e-12)),
+        tau_w=float(getattr(cfg, "token_group_energy_tau", 1.0)),
+        std_eps=float(getattr(cfg, "token_group_energy_std_eps", 1e-6)),
+        use_energy_gate=bool(getattr(cfg, "token_group_energy_gate", False)),
+        q0=float(getattr(cfg, "token_group_energy_q0", 0.1)),
+        q1=float(getattr(cfg, "token_group_energy_q1", 0.5)))
     _mbar_enabled = bool(getattr(getattr(model, "memory_bank", None), "enabled", False))
     # EMA W/G 要按 optimizer step 连续提交；若只在诊断步提供分组，其他步
     # 会把非空 token 槽标记为 unknown，并使 EMA 序列证据失效。关闭 M̄ 时
     # 仅局部诊断或显式 within 实验需要计算。
     _need_sequence_state = (
         full_diagnostics or _within_w > 0.0
+        or _within_pr_w > 0.0 or _within_e_w > 0.0
         or (model.training and _mbar_enabled))
     seq_i = seq_t = None
     if _need_sequence_state:
         # W/G 是只读记忆状态；仅已启用的 within 实验损失需要保留计算图。
         # 其余训练步在 no_grad 下计算，避免为诊断保留中间激活。
-        if _within_w > 0.0:
+        if _within_w > 0.0 or _within_pr_w > 0.0 or _within_e_w > 0.0:
             seq_i = token_within_between(img_tokens, valid_i)
             seq_t = token_within_between(txt_tokens, valid_t)
         else:
@@ -1635,17 +1969,80 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     corr_info = {"img_m": 0, "txt_m": 0, "img_valid": False, "txt_valid": False}
     token_within_spectral = torch.zeros((), device=device)
     token_pos_spectral = torch.zeros((), device=device)
+    token_within_pr = torch.zeros((), device=device)
+    token_pos_pr = torch.zeros((), device=device)
+    token_within_energy = torch.zeros((), device=device)
+    token_pos_energy = torch.zeros((), device=device)
+    token_within_pr_raw = torch.zeros((), device=device)
+    token_pos_pr_raw = torch.zeros((), device=device)
+    token_within_energy_raw = torch.zeros((), device=device)
+    token_pos_energy_raw = torch.zeros((), device=device)
+    grouped_info = {"within_i": None, "within_t": None, "pos_i": None, "pos_t": None}
     pos_loss_i = pos_loss_t = None
     pos_stats_i = pos_stats_t = None
     _pos_w = float(getattr(cfg, "token_pos_spectral_weight", 0.0) or 0.0)
-    if _pos_w > 0.0 and model.training:
-        # 实验项与只读诊断共享窗口，但保留当前块计算图；历史由聚合函数 detach。
-        # eval 不读不写 step 历史，严格 B=1,g=1 时由 r=0 精确旁路。
-        pos_loss_i, pos_stats_i, pos_i = _position_spectral_term(
-            model, "i", img_tokens, valid_i, cfg.dim)
-        pos_loss_t, pos_stats_t, pos_t = _position_spectral_term(
-            model, "t", txt_tokens, valid_t, cfg.dim)
-        token_pos_spectral = 0.5 * (pos_loss_i + pos_loss_t)
+    _need_within_group = model.training and (_within_pr_w > 0.0 or _within_e_w > 0.0)
+    if _need_within_group and seq_i is not None and seq_t is not None:
+        # 当前 microbatch 的完整序列组；不使用 detach 的 M̄ window_W。
+        wi, wt = seq_i["Cw"], seq_t["Cw"]
+        ni, nt = int(seq_i["n"]), int(seq_t["n"])
+        ai, at = int(seq_i["g"]), int(seq_t["g"])
+        li, grouped_info["within_i"] = grouped_spectral_shape_loss(
+            wi, n=ni, a=ai, d=cfg.dim, nu=ni-ai,
+            pr_weight=_within_pr_w, energy_weight=_within_e_w, **_group_cfg)
+        lt, grouped_info["within_t"] = grouped_spectral_shape_loss(
+            wt, n=nt, a=at, d=cfg.dim, nu=nt-at,
+            pr_weight=_within_pr_w, energy_weight=_within_e_w, **_group_cfg)
+        # pr_raw/energy_raw 未乘配置权重；pr_term/energy_term 是实际加权项。
+        token_within_pr = escale(
+            grouped_info["within_i"]["pr_term"],
+            grouped_info["within_t"]["pr_term"])
+        token_within_energy = escale(
+            grouped_info["within_i"]["energy_term"],
+            grouped_info["within_t"]["energy_term"])
+        token_within_pr_raw = escale(
+            grouped_info["within_i"]["pr_raw"],
+            grouped_info["within_t"]["pr_raw"])
+        token_within_energy_raw = escale(
+            grouped_info["within_i"]["energy_raw"],
+            grouped_info["within_t"]["energy_raw"])
+    _need_pos_group = model.training and (_pos_w > 0.0 or _pos_pr_w > 0.0 or _pos_e_w > 0.0)
+    if _need_pos_group:
+        # 实验项共享同一个 rank-local step 窗口，避免重复 Chan 合并当前块。
+        pos_stats_i = position_centered_diagnostics(
+            img_tokens, valid_i,
+            state=getattr(model, "_pos_diag_i", None), differentiable=True)
+        pos_stats_t = position_centered_diagnostics(
+            txt_tokens, valid_t,
+            state=getattr(model, "_pos_diag_t", None), differentiable=True)
+        model._pos_diag_i = pos_stats_i["state"]
+        model._pos_diag_t = pos_stats_t["state"]
+        pos_i = pos_stats_i
+        pos_t = pos_stats_t
+        if _pos_w > 0.0:
+            pos_loss_i, pos_stats_i, pos_i = _position_spectral_term(
+                model, "i", img_tokens, valid_i, cfg.dim, pos=pos_stats_i)
+            pos_loss_t, pos_stats_t, pos_t = _position_spectral_term(
+                model, "t", txt_tokens, valid_t, cfg.dim, pos=pos_stats_t)
+            token_pos_spectral = 0.5 * (pos_loss_i + pos_loss_t)
+        if _pos_pr_w > 0.0 or _pos_e_w > 0.0:
+            pli, grouped_info["pos_i"] = grouped_spectral_shape_loss(
+                pos_i["W"], n=pos_i["n"], a=pos_i["q"],
+                d=cfg.dim, nu=pos_i["nu"],
+                pr_weight=_pos_pr_w, energy_weight=_pos_e_w, **_group_cfg)
+            plt, grouped_info["pos_t"] = grouped_spectral_shape_loss(
+                pos_t["W"], n=pos_t["n"], a=pos_t["q"],
+                d=cfg.dim, nu=pos_t["nu"],
+                pr_weight=_pos_pr_w, energy_weight=_pos_e_w, **_group_cfg)
+            # q 为 rank-local 图像/文本等权平均，不乘 DDP world size。
+            token_pos_pr = 0.5 * (
+                grouped_info["pos_i"]["pr_term"] + grouped_info["pos_t"]["pr_term"])
+            token_pos_energy = 0.5 * (
+                grouped_info["pos_i"]["energy_term"] + grouped_info["pos_t"]["energy_term"])
+            token_pos_pr_raw = 0.5 * (
+                grouped_info["pos_i"]["pr_raw"] + grouped_info["pos_t"]["pr_raw"])
+            token_pos_energy_raw = 0.5 * (
+                grouped_info["pos_i"]["energy_raw"] + grouped_info["pos_t"]["energy_raw"])
     paired_hsic = torch.zeros((), device=device)  # 实际加入 total 的 -HSIC
     hsic_info = {"g": 0, "valid": False}
     paired_contrast = torch.zeros((), device=device)
@@ -1881,6 +2278,37 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         token_anchor_i = frozen_token_anchor_loss(img_tokens, img_anchor, valid_i)
         token_anchor_t = frozen_token_anchor_loss(txt_tokens, txt_anchor, valid_t)
 
+    _center_cos_w = float(getattr(cfg, "token_center_cos_weight", 0.0) or 0.0)
+    _center_cos_img_w = float(getattr(cfg, "token_center_cos_img_weight", 0.0) or 0.0)
+    center_cos_t = torch.zeros((), device=device)
+    center_cos_energy_t = torch.zeros((), device=device)
+    center_cos_anchor_energy_t = torch.zeros((), device=device)
+    center_cos_i = torch.zeros((), device=device)
+    center_cos_energy_i = torch.zeros((), device=device)
+    center_cos_anchor_energy_i = torch.zeros((), device=device)
+    if _center_cos_w > 0.0 or _center_cos_img_w > 0.0:
+        if txt_anchor is None or img_anchor is None:
+            raise ValueError("token_center_cos_*_weight>0 需要 anchor_frozen=True")
+    if _center_cos_w > 0.0:
+        center_cos_t, center_cos_energy_t, center_cos_anchor_energy_t = \
+            centered_cosine_anchor_loss(txt_ctx, txt_anchor, valid_t, replaced_txt)
+    if _center_cos_img_w > 0.0:
+        center_cos_i, center_cos_energy_i, center_cos_anchor_energy_i = \
+            centered_cosine_anchor_loss(img_ctx, img_anchor, valid_i, img_mask & valid_i)
+
+    front_cos_t = torch.zeros((), device=device)
+    front_cos_energy_t = torch.zeros((), device=device)
+    front_cos_anchor_energy_t = torch.zeros((), device=device)
+    front_cos_i = torch.zeros((), device=device)
+    front_cos_energy_i = torch.zeros((), device=device)
+    front_cos_anchor_energy_i = torch.zeros((), device=device)
+    if _front_center_w > 0.0:
+        front_cos_t, front_cos_energy_t, front_cos_anchor_energy_t = \
+            centered_cosine_anchor_loss(front_online_t, front_anchor_t, valid_t, valid_t)
+    if _front_center_img_w > 0.0:
+        front_cos_i, front_cos_energy_i, front_cos_anchor_energy_i = \
+            centered_cosine_anchor_loss(front_online_i, front_anchor_i, valid_i, valid_i)
+
     center_anchor_i = center_anchor_t = torch.zeros((), device=device)
     center_anchor_info = {"img": {}, "txt": {}}
     if _center_anchor_w > 0.0:
@@ -1891,6 +2319,23 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             img_tokens, img_anchor, valid_i, min_energy=_ca_min_e)
         center_anchor_t, center_anchor_info["txt"] = centered_anchor_normalized_loss(
             txt_tokens, txt_anchor, valid_t, min_energy=_ca_min_e)
+
+    c17_i = c17_t = torch.zeros((), device=device)
+    c17_info = {"img": {}, "txt": {}}
+    if _c17_w > 0.0 or _c17_img_w > 0.0:
+        if img_anchor is None or txt_anchor is None:
+            raise ValueError("token_c17_*_weight>0 需要有效冻结 anchor 前向")
+        c17_kwargs = dict(
+            rho=float(getattr(cfg, "token_c17_rho", 0.01)),
+            r_cap=int(getattr(cfg, "token_c17_r_cap", 16)),
+            eps=float(getattr(cfg, "token_c17_eps", 1e-12)),
+        )
+        if _c17_img_w > 0.0:
+            c17_i, c17_info["img"] = whitened_anchor_projection_loss(
+                img_tokens, img_anchor, valid_i, **c17_kwargs)
+        if _c17_w > 0.0:
+            c17_t, c17_info["txt"] = whitened_anchor_projection_loss(
+                txt_tokens, txt_anchor, valid_t, **c17_kwargs)
 
     center_pr_i = center_pr_t = torch.zeros((), device=device)
     center_pr_info = {"img": {}, "txt": {}}
@@ -2104,6 +2549,11 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_corr": _corr_w * token_corr,
         "token_within": _within_w * token_within_spectral,
         "token_pos_spectral": _pos_w * token_pos_spectral,
+        # 辅助函数已分别乘 PR/能量权重；此处只做总损失组装。
+        "token_within_pr": token_within_pr,
+        "token_pos_pr": token_pos_pr,
+        "token_within_energy": token_within_energy,
+        "token_pos_energy": token_pos_energy,
         "paired_hsic": _hsic_w * paired_hsic,
         "paired_contrast": _pc_w * _pc_ramp * paired_contrast,
         "escape_loss": _esc_w * escape_loss,
@@ -2116,6 +2566,14 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_c9": _c9_w * mscale(c9_i, c9_t),
         "token_c10": _c10_w * mscale(c10_i, c10_t),
         "token_mid_cos": _mid_cos_w * mscale(mid_cos_i, mid_cos_t),
+        "token_direct_ctx": _direct_ctx_w * mscale(direct_ctx_i, direct_ctx_t),
+        "token_ctx_recon": _ctx_recon_w * mscale(ctx_recon_i, ctx_recon_t),
+        "token_center_cos": _center_cos_w * center_cos_t,
+        "token_center_cos_img": _center_cos_img_w * center_cos_i,
+        "token_frontend_center_cos": _front_center_w * front_cos_t,
+        "token_frontend_center_cos_img": _front_center_img_w * front_cos_i,
+        "token_c17": _c17_w * c17_t,
+        "token_c17_img": _c17_img_w * c17_i,
         "cross_pred": cfg.cross_mask_weight * mscale(cross_pred_i, cross_pred_t),
         "cross_center": _center_w * mscale(cross_center_i, cross_center_t),
         "psi_readout": cfg.psi_readout_weight * mscale(psi_readout_i, psi_readout_t),
@@ -2147,6 +2605,10 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             + base["align_higher"]
         )
         + base["token_pos_spectral"]  # rank-local 位置统计，不乘 DDP world size
+        + base["token_within_pr"]      # 当前 microbatch W，rank-local，不乘 world
+        + base["token_pos_pr"]
+        + base["token_within_energy"]
+        + base["token_pos_energy"]
         + base["ssm_spec"]
         + base["gram_anchor"]
         + base["token_anchor"]
@@ -2155,6 +2617,14 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["token_c9"]             # 逐序列 rank-local token 加权，不自动做 DDP 全局计数
         + base["token_c10"]            # 同为当前 microbatch 逐序列弱方向目标
         + base["token_mid_cos"]        # 中间前端块方向锚，rank-local
+        + base["token_direct_ctx"]     # C13：被替换位置 context→target，rank-local
+        + base["token_ctx_recon"]      # C14：masked context 的 replaced-only 重建
+        + base["token_center_cos"]     # C15：文本居中 context→anchor，rank-local
+        + base["token_center_cos_img"]  # C15：图像同构项，独立开关
+        + base["token_frontend_center_cos"]  # C16：文本 frontend norm 输出
+        + base["token_frontend_center_cos_img"]  # C16：图像 frontend norm 输出
+        + base["token_c17"]                      # C17：文本 anchor 白化残差，rank-local
+        + base["token_c17_img"]                  # C17：图像独立开关
         + base["cross_pred"]
         + base["cross_center"]
         + base["cross_cf"]
@@ -2187,6 +2657,10 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_corr": token_corr,
         "token_within": token_within_spectral,
         "token_pos_spectral": token_pos_spectral,
+        "token_within_pr": token_within_pr_raw,
+        "token_pos_pr": token_pos_pr_raw,
+        "token_within_energy": token_within_energy_raw,
+        "token_pos_energy": token_pos_energy_raw,
         "paired_hsic": paired_hsic,  # -HSIC；paired_hsic_value 是原始正值
         "paired_contrast": paired_contrast,
         "escape_loss": escape_loss, "align_higher": align_higher,
@@ -2210,6 +2684,34 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_mid_cos": mid_cos_i + mid_cos_t,
         "token_mid_cos_img": mid_cos_i.detach(),
         "token_mid_cos_txt": mid_cos_t.detach(),
+        "token_direct_ctx": direct_ctx_i + direct_ctx_t,
+        "token_direct_ctx_img": direct_ctx_i.detach(),
+        "token_direct_ctx_txt": direct_ctx_t.detach(),
+        "token_direct_ctx_count_img": (img_mask & valid_i).sum().detach(),
+        "token_direct_ctx_count_txt": replaced_txt.sum().detach(),
+        "token_ctx_recon": ctx_recon_i + ctx_recon_t,
+        "token_ctx_recon_img": ctx_recon_i.detach(),
+        "token_ctx_recon_txt": ctx_recon_t.detach(),
+        "token_ctx_recon_count_img": (img_mask & valid_i).sum().detach(),
+        "token_ctx_recon_count_txt": replaced_txt.sum().detach(),
+        "token_center_cos": center_cos_t.detach(),
+        "token_center_cos_energy_txt": center_cos_energy_t,
+        "token_center_cos_anchor_energy_txt": center_cos_anchor_energy_t,
+        "token_center_cos_count_txt": replaced_txt.sum().detach(),
+        "token_center_cos_img_raw": center_cos_i.detach(),
+        "token_center_cos_energy_img": center_cos_energy_i,
+        "token_center_cos_anchor_energy_img": center_cos_anchor_energy_i,
+        "token_center_cos_count_img": (img_mask & valid_i).sum().detach(),
+        "token_frontend_center_cos": front_cos_t.detach(),
+        "token_frontend_center_cos_energy_txt": front_cos_energy_t,
+        "token_frontend_center_cos_anchor_energy_txt": front_cos_anchor_energy_t,
+        "token_frontend_center_cos_count_txt": valid_t.sum().detach(),
+        "token_frontend_center_cos_img_raw": front_cos_i.detach(),
+        "token_frontend_center_cos_energy_img": front_cos_energy_i,
+        "token_frontend_center_cos_anchor_energy_img": front_cos_anchor_energy_i,
+        "token_frontend_center_cos_count_img": valid_i.sum().detach(),
+        "token_c17": c17_t.detach(),
+        "token_c17_img_raw": c17_i.detach(),
         "cross_pred": cross_pred_i + cross_pred_t,
         "cross_pred_img": cross_pred_i.detach(),
         "cross_pred_txt": cross_pred_t.detach(),
@@ -2295,6 +2797,25 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 parts[f"token_c10_reason_{reason}_{mod}"] = int(count)
             for reason, count in info.get("reason_tokens", {}).items():
                 parts[f"token_c10_reason_tokens_{reason}_{mod}"] = int(count)
+    if _c17_w > 0.0 or _c17_img_w > 0.0:
+        for mod, enabled in (("img", _c17_img_w > 0.0), ("txt", _c17_w > 0.0)):
+            if not enabled:
+                continue
+            info = c17_info[mod]
+            for key in ("valid", "sequences", "tokens", "r_mean", "r_min", "r_max",
+                        "lambda_top_mean", "lambda_last_mean",
+                        "online_projection_energy_mean", "anchor_projection_energy_mean",
+                        "raw_loss", "observed_tokens"):
+                if info.get(key) is not None:
+                    value = info[key]
+                    if key in ("valid", "sequences", "tokens", "r_min", "r_max",
+                               "observed_tokens"):
+                        value = int(value)
+                    parts[f"token_c17_{key}_{mod}"] = value
+            for reason, count in info.get("reasons", {}).items():
+                parts[f"token_c17_reason_{reason}_{mod}"] = int(count)
+            for reason, count in info.get("reason_tokens", {}).items():
+                parts[f"token_c17_reason_tokens_{reason}_{mod}"] = int(count)
     # 细粒度 W/B 与 online/context/target/anchor 局部能量只在完整诊断或显式
     # micro-trace 时计算，避免默认每步额外 GPU→CPU 标量同步。均为只读 detach。
     detail_diagnostics = full_diagnostics or bool(os.environ.get("JEPA_MICRO_TRACE"))
@@ -2425,9 +2946,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 stats[f"{prefix}_l2"] = pos["l2"]
                 stats[f"{prefix}_rank_r"] = pos["r"]
                 stats[f"{prefix}_rank_pooled"] = pos["r_pooled"]
-                if pos_stats_i is not None and mod == "img":
+                if _pos_w > 0.0 and pos_stats_i is not None and mod == "img":
                     stats[f"{prefix}_loss_valid"] = int(pos_stats_i["valid"])
-                elif pos_stats_t is not None and mod == "txt":
+                elif _pos_w > 0.0 and pos_stats_t is not None and mod == "txt":
                     stats[f"{prefix}_loss_valid"] = int(pos_stats_t["valid"])
                 top1, pr = covariance_rank_diagnostics(
                     pos["W"].new_tensor(pos["n"]), pos["W"])
@@ -2441,6 +2962,34 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                     stats[f"{prefix}_pr_over_d"] = Evidence.unavailable(
                         "NO_POSITION_WITH_N_GE_2_OR_ZERO_WITHIN_GRAM",
                         n=int(pos["n"]))
+                ginfo = grouped_info["pos_i" if mod == "img" else "pos_t"]
+                if ginfo is not None:
+                    for key in ("reason", "r_max"):
+                        stats[f"group_pos_{key}_{mod}"] = ginfo[key]
+                    for key in ("pr", "t", "q_sigma", "gate", "energy", "h"):
+                        value = ginfo[key]
+                        if value is not None:
+                            stats[f"group_pos_{key}_{mod}"] = (
+                                float(value.detach().cpu()) if torch.is_tensor(value) else float(value))
+            for mod, key in (("img", "within_i"), ("txt", "within_t")):
+                ginfo = grouped_info[key]
+                if ginfo is not None:
+                    for stat_key in ("reason", "r_max"):
+                        stats[f"group_within_{stat_key}_{mod}"] = ginfo[stat_key]
+                    for stat_key in ("pr", "t", "q_sigma", "gate", "energy", "h"):
+                        value = ginfo[stat_key]
+                        if value is not None:
+                            stats[f"group_within_{stat_key}_{mod}"] = (
+                                float(value.detach().cpu()) if torch.is_tensor(value) else float(value))
+                seq = seq_i if mod == "img" else seq_t
+                if seq is not None:
+                    stats[f"group_within_n_{mod}"] = seq["n"]
+                    stats[f"group_within_a_{mod}"] = seq["g"]
+                    stats[f"group_within_nu_{mod}"] = seq["n"] - seq["g"]
+                else:
+                    stats[f"group_within_n_{mod}"] = 0
+                    stats[f"group_within_a_{mod}"] = 0
+                    stats[f"group_within_nu_{mod}"] = 0
             # 跨模态诊断使用各自有效 token 的 masked mean，仅用于观测，不形成训练 pooled 头。
             zi = F.normalize(masked_token_mean(img_tokens.detach(), valid_i), dim=-1)
             zt = F.normalize(masked_token_mean(txt_tokens.detach(), valid_t), dim=-1)
@@ -2583,6 +3132,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             "token_spectral": world, "token_trace": world,
             "token_trace_norm": world, "token_mpr": world, "token_corr": world,
             "token_within": world, "token_pos_spectral": 1.0,
+            "token_within_pr": 1.0, "token_pos_pr": 1.0,
+            "token_within_energy": 1.0, "token_pos_energy": 1.0,
             "paired_hsic": 1.0, "paired_contrast": 1.0,
             "escape_loss": world, "align_higher": world,
             "ssm_spec": 1.0, "gram_anchor": 1.0, "token_anchor": 1.0,
@@ -2590,6 +3141,13 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             "token_c9": 1.0,
             "token_c10": 1.0,
             "token_mid_cos": 1.0,
+            "token_direct_ctx": 1.0,
+            "token_ctx_recon": 1.0,
+            "token_center_cos": 1.0,
+            "token_center_cos_img": 1.0,
+            "token_frontend_center_cos": 1.0,
+            "token_frontend_center_cos_img": 1.0,
+            "token_c17": 1.0, "token_c17_img": 1.0,
             "cross_pred": 1.0,
             "cross_center": 1.0,
             "psi_readout": gates["psi_read"], "psi_stop": gates["psi_read"],
@@ -2627,6 +3185,10 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 "higher": world * base["align_higher"],
                 "gram_anchor": base["gram_anchor"],
                 "token_anchor": base["token_anchor"],
+                "token_within_pr": base["token_within_pr"],
+                "token_pos_pr": base["token_pos_pr"],
+                "token_within_energy": base["token_within_energy"],
+                "token_pos_energy": base["token_pos_energy"],
                 "cross_pred": base["cross_pred"],
                 "psi_readout": base["psi_readout"] * gates["psi_read"],
                 "psi_var": world * gates["psi_reg"] * base["psi_var"],

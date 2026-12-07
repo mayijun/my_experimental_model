@@ -129,6 +129,32 @@ class MultimodalJEPA(nn.Module):
         )
         self.image_target.load_state_dict(normalize_state_dict_keys(self.image_online.state_dict()))
         self.text_target.load_state_dict(normalize_state_dict_keys(self.text_online.state_dict()))
+        # C18：只冻结在线模态的输入嵌入/投影、位置表和 frontend 块；head 与
+        # shared/独立 core 仍可训练。必须在 anchor deepcopy 前执行，使锚保持同值。
+        self._frozen_online_frontends = []
+        self._c18_frozen_param_ids = set()
+        for mod_name, enabled in (("text", cfg.freeze_frontend_txt),
+                                  ("image", cfg.freeze_frontend_img)):
+            if not enabled:
+                continue
+            encoder = getattr(self, f"{mod_name}_online")
+            modules = [encoder.frontend]
+            if getattr(encoder, "patch_embed", None) is not None:
+                modules.append(encoder.patch_embed)
+            if getattr(encoder, "embedding", None) is not None:
+                modules.append(encoder.embedding)
+            if getattr(encoder, "pos_embed", None) is not None:
+                encoder.pos_embed.requires_grad_(False)
+            if mod_name == "text" and getattr(encoder, "embed_proj", None) is not None:
+                modules.append(encoder.embed_proj)
+            for module in modules:
+                for p in module.parameters():
+                    p.requires_grad_(False)
+                    self._c18_frozen_param_ids.add(id(p))
+            if getattr(encoder, "pos_embed", None) is not None:
+                self._c18_frozen_param_ids.add(id(encoder.pos_embed))
+            self._frozen_online_frontends.append(mod_name)
+
         # 目标编码器（含 share_trunk 时的共享目标主干）全部冻结：只被 EMA 更新、仅在
         # no_grad 下前向。冻结 shared_target 还避免 DDP 因「requires_grad 但无梯度」报错。
         target_modules = [self.image_target, self.text_target]

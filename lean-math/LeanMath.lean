@@ -41,6 +41,7 @@ import LeanMath.AntiCollapse.SecondOrder.CorrelationSpectral
 import LeanMath.AntiCollapse.SecondOrder.GroupedDispersion
 import LeanMath.AntiCollapse.SecondOrder.PositionPooledSpectral
 import LeanMath.AntiCollapse.SecondOrder.RankDeficiencyMemory
+import LeanMath.AntiCollapse.SecondOrder.ChanCurrentGradient
 import LeanMath.AntiCollapse.SecondOrder.RFFMeanMemory
 import LeanMath.AntiCollapse.SecondOrder.DirectionPrototypeMemory
 
@@ -50,6 +51,7 @@ import LeanMath.AntiCollapse.Spectral.GeneralizedSpectralAntiCollapse
 import LeanMath.AntiCollapse.Spectral.SpectralLogBarrier
 import LeanMath.AntiCollapse.Spectral.LowerSpectralPotential
 import LeanMath.AntiCollapse.Spectral.MinimumParticipationRatio
+import LeanMath.AntiCollapse.Spectral.GroupedSpectralShape
 import LeanMath.AntiCollapse.Spectral.WeakDirectionFloor
 
 -- 反塌缩：核 / 全分布推广
@@ -84,9 +86,14 @@ import LeanMath.Encoder.LossWeightScaling
 import LeanMath.Encoder.EmbeddingLowRankInit
 import LeanMath.Encoder.FrozenTokenAnchor
 import LeanMath.Encoder.CenteredFrozenAnchor
+import LeanMath.Encoder.CenteredCosineAnchor
+import LeanMath.Encoder.WhitenedAnchorProjection
+import LeanMath.Encoder.FrozenFrontendAblation
 import LeanMath.Encoder.CenteredAnchorEnergyGate
 import LeanMath.Encoder.AnchorSpectralInterpolation
 import LeanMath.Encoder.IntermediateCosineAnchor
+import LeanMath.Encoder.DirectContextTarget
+import LeanMath.Encoder.ContextReconstruction
 import LeanMath.Encoder.SSMTokenCentering
 import LeanMath.Encoder.CenteredPrediction
 import LeanMath.Encoder.TextTowerFrontend

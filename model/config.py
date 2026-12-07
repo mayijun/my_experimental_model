@@ -45,6 +45,9 @@ class MJEPAConfig:
     image_frontend: str = "patch"
     siglip2_model: str = "google/siglip2-base-patch16-224"
     freeze_vision: bool = True  # 冻结 SigLIP-2 视觉编码器（LLaDA-V 默认冻结，只训 MLP 投影 + 主干）。
+    # C18：消融性冻结在线模态输入嵌入/位置/frontend（到 head 前），默认关闭。
+    freeze_frontend_txt: bool = False
+    freeze_frontend_img: bool = False
     ema_decay: float = 0.99    # 目标编码器的 EMA 系数 μ。
     mask_ratio: float = 0.5    # JEPA 掩码比例。
     # 损失权重
@@ -112,6 +115,20 @@ class MJEPAConfig:
     # 按内容位置 q 跨 microbatch 中心化的 pooled 谱（dev §2.2.14.18 P8–P11）。
     # 使用 W/ν、ν=N-Q 与 r=min(d,ν)；rank-local、不入 M̄ checkpoint，默认 0。
     token_pos_spectral_weight: float = 0.0
+    # DEV §2.2.11.9：统一 W/N 的固定目标 PR 铰链与可选逐维能量。
+    # 两个分组可独立做单变量实验；nu<2 时 PR/能量均无当前组内梯度，精确旁路。
+    token_within_pr_weight: float = 0.0
+    token_pos_pr_weight: float = 0.0
+    token_group_pr_r_goal: int = 4
+    token_group_pr_eps: float = 1e-12
+    token_within_energy_weight: float = 0.0
+    token_pos_energy_weight: float = 0.0
+    token_group_energy_tau: float = 1.0
+    token_group_energy_std_eps: float = 1e-6
+    # False：固定 g_sigma=1；True：以 detach 的 q_sigma 在 q0,q1 间线性软门控 PR。
+    token_group_energy_gate: bool = False
+    token_group_energy_q0: float = 0.1
+    token_group_energy_q1: float = 0.5
     # full：保留完整 d×d gauss（n<d+1 时零集不可达，结构性正损失不是纯训练失败）。
     # rank_adaptive：实验性 L_r=(||Σ||_F²-2trΣ+r)/r，r=min(n-1,d)，只约束可估计方向。
     spectral_smallbatch_mode: str = "full"
@@ -195,6 +212,22 @@ class MJEPAConfig:
     # C11：指定 frontend block 输出到冻结初始锚的逐 token 余弦，默认关闭。
     token_mid_cos_weight: float = 0.0
     token_mid_cos_block: int = 5
+    # C13：被替换位置的 context Z 直接对齐 stopgrad clean target（绕过 predictor）。
+    token_direct_ctx_weight: float = 0.0
+    # C14： masked context 经现有 decoder 重建被替换原始像素/token，默认关闭。
+    token_ctx_recon_weight: float = 0.0
+    # C15：context Z 与冻结 anchor Z 逐序列去均值后的 replaced 余弦。
+    token_center_cos_weight: float = 0.0
+    token_center_cos_img_weight: float = 0.0
+    # C16：frontend 最终 norm 输出（head 前）的逐序列居中 anchor 余弦，默认关闭。
+    token_frontend_center_cos_weight: float = 0.0
+    token_frontend_center_cos_img_weight: float = 0.0
+    # C17：detach anchor 特征基上的白化完整残差；默认关闭。
+    token_c17_weight: float = 0.0
+    token_c17_img_weight: float = 0.0
+    token_c17_rho: float = 0.01
+    token_c17_r_cap: int = 16
+    token_c17_eps: float = 1e-12
     # Gram 矩阵为 O(N²)（N=token 数）。3B/7B 档 N=4096，峰值显存 = 4·B·N²·2B（gs+gg+diff+grad，bf16）。
     # 按 A800 80GB 等比例（Gram 项占 1% ≈ 819MB）：batch≤8 时完整 Gram ≤1GB，覆盖最大 N=4096 无需采样；
     # 仅 batch≥16 才需下调（K=⌊√(819MB/(8·B))⌋：B=16→2590、B=32→1831）。默认 4096 覆盖全部档。

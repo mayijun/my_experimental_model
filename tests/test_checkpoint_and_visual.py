@@ -227,6 +227,91 @@ class CheckpointTests(unittest.TestCase):
             build_config("tiny", ssm_token_center=1.5)
 
 
+    def test_c13_config_roundtrip_and_old_defaults_off(self):
+        raw = dataclasses.asdict(build_config(
+            "tiny", token_direct_ctx_weight=0.1))
+        cfg = config_from_checkpoint(raw)
+        self.assertEqual(cfg.token_direct_ctx_weight, 0.1)
+        old = dataclasses.asdict(build_config("tiny"))
+        del old["token_direct_ctx_weight"]
+        restored = config_from_checkpoint(old)
+        self.assertEqual(restored.token_direct_ctx_weight, 0.0)
+
+
+    def test_c14_config_roundtrip_and_old_defaults_off(self):
+        raw = dataclasses.asdict(build_config(
+            "tiny", token_ctx_recon_weight=0.1))
+        cfg = config_from_checkpoint(raw)
+        self.assertEqual(cfg.token_ctx_recon_weight, 0.1)
+        old = dataclasses.asdict(build_config("tiny"))
+        del old["token_ctx_recon_weight"]
+        restored = config_from_checkpoint(old)
+        self.assertEqual(restored.token_ctx_recon_weight, 0.0)
+
+
+    def test_c15_config_roundtrip_and_old_defaults_off(self):
+        raw = dataclasses.asdict(build_config(
+            "tiny", token_center_cos_weight=0.1,
+            token_center_cos_img_weight=0.2))
+        cfg = config_from_checkpoint(raw)
+        self.assertEqual(cfg.token_center_cos_weight, 0.1)
+        self.assertEqual(cfg.token_center_cos_img_weight, 0.2)
+        old = dataclasses.asdict(build_config("tiny"))
+        del old["token_center_cos_weight"]
+        del old["token_center_cos_img_weight"]
+        restored = config_from_checkpoint(old)
+        self.assertEqual(restored.token_center_cos_weight, 0.0)
+        self.assertEqual(restored.token_center_cos_img_weight, 0.0)
+
+    def test_c16_config_roundtrip_and_old_defaults_off(self):
+        raw = dataclasses.asdict(build_config(
+            "tiny", token_frontend_center_cos_weight=0.1,
+            token_frontend_center_cos_img_weight=0.2))
+        cfg = config_from_checkpoint(raw)
+        self.assertEqual(cfg.token_frontend_center_cos_weight, 0.1)
+        self.assertEqual(cfg.token_frontend_center_cos_img_weight, 0.2)
+        old = dataclasses.asdict(build_config("tiny"))
+        del old["token_frontend_center_cos_weight"]
+        del old["token_frontend_center_cos_img_weight"]
+        restored = config_from_checkpoint(old)
+        self.assertEqual(restored.token_frontend_center_cos_weight, 0.0)
+        self.assertEqual(restored.token_frontend_center_cos_img_weight, 0.0)
+
+    def test_c17_config_roundtrip_and_old_defaults_off(self):
+        raw = dataclasses.asdict(build_config(
+            "tiny", token_c17_weight=0.05, token_c17_img_weight=0.02,
+            token_c17_rho=0.03, token_c17_r_cap=8, token_c17_eps=1e-10))
+        cfg = config_from_checkpoint(raw)
+        self.assertEqual(cfg.token_c17_weight, 0.05)
+        self.assertEqual(cfg.token_c17_img_weight, 0.02)
+        self.assertEqual(cfg.token_c17_rho, 0.03)
+        self.assertEqual(cfg.token_c17_r_cap, 8)
+        self.assertEqual(cfg.token_c17_eps, 1e-10)
+        old = dataclasses.asdict(build_config("tiny"))
+        for key in ("token_c17_weight", "token_c17_img_weight",
+                    "token_c17_rho", "token_c17_r_cap", "token_c17_eps"):
+            del old[key]
+        restored = config_from_checkpoint(old)
+        self.assertEqual(restored.token_c17_weight, 0.0)
+        self.assertEqual(restored.token_c17_img_weight, 0.0)
+        self.assertEqual(restored.token_c17_rho, 0.01)
+        self.assertEqual(restored.token_c17_r_cap, 16)
+
+
+    def test_c18_freeze_frontend_config_roundtrip_and_old_defaults_off(self):
+        raw = dataclasses.asdict(build_config(
+            "tiny", freeze_frontend_txt=True, freeze_frontend_img=False))
+        cfg = config_from_checkpoint(raw)
+        self.assertTrue(cfg.freeze_frontend_txt)
+        self.assertFalse(cfg.freeze_frontend_img)
+        old = dataclasses.asdict(build_config("tiny"))
+        del old["freeze_frontend_txt"]
+        del old["freeze_frontend_img"]
+        restored = config_from_checkpoint(old)
+        self.assertFalse(restored.freeze_frontend_txt)
+        self.assertFalse(restored.freeze_frontend_img)
+
+
 class VisualGridTests(unittest.TestCase):
     def test_siglip_config_uses_16px_decoder_grid(self):
         # 构造时拦截 from_pretrained，避免任何公网请求；只验证网格契约。

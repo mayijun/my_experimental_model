@@ -34,6 +34,8 @@ from training.losses import (
     cross_prediction_observations,
     frozen_token_anchor_loss,
     centered_anchor_normalized_loss,
+    centered_cosine_anchor_loss,
+    whitened_anchor_projection_loss,
     sequence_energy_gated_pr_loss,
     anchor_spectral_interpolation_loss,
     weak_direction_floor_loss,
@@ -1918,6 +1920,612 @@ class IntermediateCosineAnchorTests(unittest.TestCase):
             torch.randn(1, 3, 16, 16), torch.tensor([[1, 2, 3, 4]]),
             pad_id=0, mask_id=10, diagnostics=False)
         self.assertTrue(torch.isfinite(loss))
+
+
+class DirectContextTargetTests(unittest.TestCase):
+    @staticmethod
+    def _cfg(**overrides):
+        options = dict(
+            dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
+            patch_size=8, text_max_len=6, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False,
+            token_spectral_weight=0.0, escape_loss_weight=0.0,
+            higher_order_weight=0.0, gram_anchor_weight=0.0,
+            curriculum_enabled=False, pac_enabled=False,
+            token_corr_weight=0.0, token_anchor_weight=0.0,
+            token_center_anchor_weight=0.0, token_center_pr_weight=0.0,
+            token_c9_weight=0.0, token_c10_weight=0.0,
+            token_mid_cos_weight=0.0, token_direct_ctx_weight=0.1,
+            block_mask=False,
+        )
+        options.update(overrides)
+        return build_config("tiny", **options)
+
+    @staticmethod
+    def _masks():
+        image_mask = torch.tensor([[True, False, True, False]])
+        masked_text = torch.tensor([[1, 10, 3, 10, 0, 0]])
+        return image_mask, masked_text
+
+    def test_active_counts_contribution_and_direct_gradients(self):
+        torch.manual_seed(19)
+        model = MultimodalJEPA(self._cfg(), 32)
+        img = torch.randn(1, 3, 16, 16)
+        txt = torch.tensor([[1, 2, 3, 4, 0, 0]])
+        image_mask, masked_text = self._masks()
+        with mock.patch("training.losses.mask_patches", return_value=image_mask), \
+                mock.patch("training.losses.mask_text", return_value=masked_text):
+            total, parts, _stats, contrib, weighted = model(
+                img, txt, pad_id=0, mask_id=10, diagnostics=False,
+                return_contrib=True, return_weighted=True)
+
+        self.assertEqual(int(parts["token_direct_ctx_count_img"]), 2)
+        self.assertEqual(int(parts["token_direct_ctx_count_txt"]), 2)
+        self.assertTrue(torch.isfinite(parts["token_direct_ctx"]))
+        expected = 0.1 * parts["token_direct_ctx"].detach()
+        torch.testing.assert_close(
+            contrib["loss_contrib_token_direct_ctx"], expected)
+        torch.testing.assert_close(
+            sum(contrib.values()), total.detach(), atol=2e-5, rtol=2e-5)
+
+        weighted["token_direct_ctx"].backward()
+        for encoder in (model.image_online, model.text_online):
+            grads = [p.grad for p in encoder.parameters()
+                     if p.requires_grad and p.grad is not None]
+            self.assertTrue(grads)
+            self.assertTrue(all(torch.isfinite(g).all() for g in grads))
+            self.assertTrue(any(g.abs().sum().item() > 0.0 for g in grads))
+
+    def test_off_and_empty_active_set_are_exact_zero(self):
+        img = torch.randn(1, 3, 16, 16)
+        txt = torch.tensor([[1, 2, 3, 4, 0, 0]])
+        image_mask, masked_text = self._masks()
+
+        off = MultimodalJEPA(self._cfg(token_direct_ctx_weight=0.0), 32)
+        with mock.patch("training.losses.mask_patches", return_value=image_mask), \
+                mock.patch("training.losses.mask_text", return_value=masked_text):
+            _loss, parts, _stats, contrib = off(
+                img, txt, pad_id=0, mask_id=10, diagnostics=False,
+                return_contrib=True)
+        self.assertEqual(parts["token_direct_ctx"].item(), 0.0)
+        self.assertEqual(parts["token_direct_ctx_img"].item(), 0.0)
+        self.assertEqual(parts["token_direct_ctx_txt"].item(), 0.0)
+        self.assertEqual(contrib["loss_contrib_token_direct_ctx"].item(), 0.0)
+        # active count 是只读观测；关闭损失不改变实际 mask 或日志计数。
+        self.assertEqual(int(parts["token_direct_ctx_count_img"]), 2)
+        self.assertEqual(int(parts["token_direct_ctx_count_txt"]), 2)
+
+        empty = MultimodalJEPA(self._cfg(), 32)
+        no_image_mask = torch.zeros_like(image_mask)
+        unchanged_text = txt.clone()
+        with mock.patch("training.losses.mask_patches", return_value=no_image_mask), \
+                mock.patch("training.losses.mask_text", return_value=unchanged_text):
+            loss, parts, _stats = empty(
+                img, txt, pad_id=0, mask_id=10, diagnostics=False)
+        self.assertEqual(int(parts["token_direct_ctx_count_img"]), 0)
+        self.assertEqual(int(parts["token_direct_ctx_count_txt"]), 0)
+        self.assertEqual(parts["token_direct_ctx_img"].item(), 0.0)
+        self.assertEqual(parts["token_direct_ctx_txt"].item(), 0.0)
+        self.assertTrue(torch.isfinite(loss))
+
+    def test_B1_g1_and_g4_train_updates_and_checkpoint_roundtrip(self):
+        import tempfile
+        from pathlib import Path
+        from training.train import save_checkpoint, train
+        from model.config import config_from_checkpoint
+
+        cfg = self._cfg(token_direct_ctx_weight=0.05)
+        torch.manual_seed(23)
+        model = MultimodalJEPA(cfg, 32)
+        sample = (torch.randn(1, 3, 16, 16),
+                  torch.tensor([[1, 2, 3, 4, 0, 0]]))
+        update_param = next(p for p in model.text_online.core.parameters()
+                            if p.ndim == 2 and p.requires_grad)
+        before = update_param.detach().clone()
+        image_mask, masked_text = self._masks()
+        writer = RecordingWriter()
+        with mock.patch("training.losses.mask_patches", return_value=image_mask), \
+                mock.patch("training.losses.mask_text", return_value=masked_text):
+            for accum in (1, 4):
+                train(model, lambda: sample, pad_id=0, mask_id=10,
+                      device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+                      writer=writer, max_grad_norm=1.0, grad_accum=accum,
+                      diag_every=1, schedule_steps=1)
+                self.assertIn(("train/loss_contrib_token_direct_ctx", 1), writer.scalars)
+                self.assertEqual(writer.scalars[("train/token_direct_ctx_count_img", 1)], 2.0)
+                self.assertEqual(writer.scalars[("train/token_direct_ctx_count_txt", 1)], 2.0)
+                self.assertTrue(torch.isfinite(update_param.detach()).all())
+        self.assertFalse(torch.equal(before, update_param.detach()))
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "c13.pt"
+            save_checkpoint(path, model, cfg, 32, step=1,
+                            tokenizer_meta={"type": "char"}, save_dtype="fp32")
+            blob = torch.load(path, map_location="cpu", weights_only=False)
+            restored = config_from_checkpoint(blob["cfg"])
+            self.assertEqual(restored.token_direct_ctx_weight, 0.05)
+            self.assertEqual(int(blob["step"]), 1)
+
+
+class ContextReconstructionTests(unittest.TestCase):
+    @staticmethod
+    def _cfg(**overrides):
+        options = dict(
+            dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
+            patch_size=8, text_max_len=6, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False,
+            token_spectral_weight=0.0, escape_loss_weight=0.0,
+            higher_order_weight=0.0, gram_anchor_weight=0.0,
+            curriculum_enabled=False, pac_enabled=False,
+            token_corr_weight=0.0, token_anchor_weight=0.0,
+            token_center_anchor_weight=0.0, token_center_pr_weight=0.0,
+            token_c9_weight=0.0, token_c10_weight=0.0,
+            token_mid_cos_weight=0.0, token_direct_ctx_weight=0.0,
+            token_ctx_recon_weight=0.1, block_mask=False,
+        )
+        options.update(overrides)
+        return build_config("tiny", **options)
+
+    @staticmethod
+    def _masks():
+        return (torch.tensor([[True, False, True, False]]),
+                torch.tensor([[1, 10, 3, 10, 0, 0]]))
+
+    def test_active_counts_contribution_and_gradients(self):
+        torch.manual_seed(29)
+        model = MultimodalJEPA(self._cfg(), 32)
+        img = torch.randn(1, 3, 16, 16)
+        txt = torch.tensor([[1, 2, 3, 4, 0, 0]])
+        image_mask, masked_text = self._masks()
+        with mock.patch("training.losses.mask_patches", return_value=image_mask), \
+                mock.patch("training.losses.mask_text", return_value=masked_text):
+            total, parts, _stats, contrib, weighted = model(
+                img, txt, pad_id=0, mask_id=10, diagnostics=False,
+                return_contrib=True, return_weighted=True)
+        self.assertEqual(int(parts["token_ctx_recon_count_img"]), 2)
+        self.assertEqual(int(parts["token_ctx_recon_count_txt"]), 2)
+        self.assertTrue(torch.isfinite(parts["token_ctx_recon"]))
+        expected = 0.1 * parts["token_ctx_recon"].detach()
+        torch.testing.assert_close(
+            contrib["loss_contrib_token_ctx_recon"], expected)
+        torch.testing.assert_close(
+            sum(contrib.values()), total.detach(), atol=2e-5, rtol=2e-5)
+        weighted["token_ctx_recon"].backward()
+        for module in (model.image_online, model.text_online,
+                       model.image_decoder, model.text_decoder):
+            grads = [p.grad for p in module.parameters()
+                     if p.requires_grad and p.grad is not None]
+            self.assertTrue(grads)
+            self.assertTrue(all(torch.isfinite(g).all() for g in grads))
+            self.assertTrue(any(g.abs().sum().item() > 0.0 for g in grads))
+
+    def test_image_patch_mask_matches_unfold_and_element_denominator(self):
+        torch.manual_seed(37)
+        model = MultimodalJEPA(self._cfg(), 32)
+        img = torch.randn(1, 3, 16, 16)
+        txt = torch.tensor([[1, 2, 3, 4, 0, 0]])
+        image_mask, masked_text = self._masks()
+        with mock.patch.object(model.image_decoder, "forward",
+                               return_value=torch.zeros_like(img)), \
+                mock.patch("training.losses.mask_patches", return_value=image_mask), \
+                mock.patch("training.losses.mask_text", return_value=masked_text):
+            _loss, parts, _stats = model(
+                img, txt, pad_id=0, mask_id=10, diagnostics=False)
+        pixel_mask = image_mask.view(1, 2, 2).repeat_interleave(8, dim=1) \
+            .repeat_interleave(8, dim=2).unsqueeze(1)
+        expected = (img.square() * pixel_mask).sum() / pixel_mask.sum() / 3.0
+        torch.testing.assert_close(parts["token_ctx_recon_img"], expected)
+
+    def test_off_and_empty_active_set_are_exact_zero(self):
+        img = torch.randn(1, 3, 16, 16)
+        txt = torch.tensor([[1, 2, 3, 4, 0, 0]])
+        image_mask, masked_text = self._masks()
+        off = MultimodalJEPA(self._cfg(token_ctx_recon_weight=0.0), 32)
+        with mock.patch("training.losses.mask_patches", return_value=image_mask), \
+                mock.patch("training.losses.mask_text", return_value=masked_text):
+            _loss, parts, _stats, contrib = off(
+                img, txt, pad_id=0, mask_id=10, diagnostics=False,
+                return_contrib=True)
+        self.assertEqual(parts["token_ctx_recon"].item(), 0.0)
+        self.assertEqual(parts["token_ctx_recon_img"].item(), 0.0)
+        self.assertEqual(parts["token_ctx_recon_txt"].item(), 0.0)
+        self.assertEqual(contrib["loss_contrib_token_ctx_recon"].item(), 0.0)
+
+        empty = MultimodalJEPA(self._cfg(), 32)
+        no_image_mask = torch.zeros_like(image_mask)
+        with mock.patch("training.losses.mask_patches", return_value=no_image_mask), \
+                mock.patch("training.losses.mask_text", return_value=txt.clone()):
+            loss, parts, _stats = empty(
+                img, txt, pad_id=0, mask_id=10, diagnostics=False)
+        self.assertEqual(int(parts["token_ctx_recon_count_img"]), 0)
+        self.assertEqual(int(parts["token_ctx_recon_count_txt"]), 0)
+        self.assertEqual(parts["token_ctx_recon_img"].item(), 0.0)
+        self.assertEqual(parts["token_ctx_recon_txt"].item(), 0.0)
+        self.assertTrue(torch.isfinite(loss))
+
+    def test_B1_g1_and_g4_updates_and_checkpoint_roundtrip(self):
+        import tempfile
+        from pathlib import Path
+        from training.train import save_checkpoint, train
+        from model.config import config_from_checkpoint
+
+        cfg = self._cfg(token_ctx_recon_weight=0.05)
+        torch.manual_seed(31)
+        model = MultimodalJEPA(cfg, 32)
+        sample = (torch.randn(1, 3, 16, 16),
+                  torch.tensor([[1, 2, 3, 4, 0, 0]]))
+        update_param = next(p for p in model.text_online.core.parameters()
+                            if p.ndim == 2 and p.requires_grad)
+        before = update_param.detach().clone()
+        image_mask, masked_text = self._masks()
+        writer = RecordingWriter()
+        with mock.patch("training.losses.mask_patches", return_value=image_mask), \
+                mock.patch("training.losses.mask_text", return_value=masked_text):
+            for accum in (1, 4):
+                train(model, lambda: sample, pad_id=0, mask_id=10,
+                      device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+                      writer=writer, max_grad_norm=1.0, grad_accum=accum,
+                      diag_every=1, schedule_steps=1)
+                self.assertIn(("train/loss_contrib_token_ctx_recon", 1), writer.scalars)
+                self.assertEqual(writer.scalars[("train/token_ctx_recon_count_img", 1)], 2.0)
+                self.assertEqual(writer.scalars[("train/token_ctx_recon_count_txt", 1)], 2.0)
+                self.assertTrue(torch.isfinite(update_param.detach()).all())
+        self.assertFalse(torch.equal(before, update_param.detach()))
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "c14.pt"
+            save_checkpoint(path, model, cfg, 32, step=1,
+                            tokenizer_meta={"type": "char"}, save_dtype="fp32")
+            blob = torch.load(path, map_location="cpu", weights_only=False)
+            restored = config_from_checkpoint(blob["cfg"])
+            self.assertEqual(restored.token_ctx_recon_weight, 0.05)
+            self.assertEqual(int(blob["step"]), 1)
+
+
+class CenteredCosineAnchorTests(unittest.TestCase):
+    def test_center_translation_constant_and_empty_active(self):
+        z = torch.tensor([[[1.0, 2.0], [3.0, 6.0], [9.0, 9.0]]],
+                         requires_grad=True)
+        a = torch.tensor([[[0.5, -1.0], [2.0, 3.0], [7.0, 8.0]]])
+        valid = torch.tensor([[True, True, False]])
+        active = torch.tensor([[False, True, False]])
+        loss, ez, ea = centered_cosine_anchor_loss(z, a, valid, active)
+        self.assertTrue(torch.isfinite(loss))
+        self.assertGreater(ez, 0.0)
+        self.assertGreater(ea, 0.0)
+        translation = torch.tensor([[[100.0, -50.0], [100.0, -50.0], [0.0, 0.0]]])
+        loss2, _, _ = centered_cosine_anchor_loss(z + translation, a, valid, active)
+        torch.testing.assert_close(loss, loss2)
+        empty, _, _ = centered_cosine_anchor_loss(
+            z, a, valid, torch.zeros_like(active))
+        self.assertEqual(empty.item(), 0.0)
+        empty.backward()
+        self.assertEqual(z.grad.abs().sum().item(), 0.0)
+        constant = torch.full((1, 3, 2), 0.75, requires_grad=True)
+        zero, ez0, _ = centered_cosine_anchor_loss(
+            constant, a, valid, active)
+        # 零居中向量没有有效方向；Torch eps 下 cos=0，因此距离为 1。
+        # 不能把这种情况当成“同向零损失”；energy=0 用于识别它。
+        self.assertEqual(zero.item(), 1.0)
+        self.assertEqual(ez0.item(), 0.0)
+
+    def test_B1_g1_g4_update_contribution_and_checkpoint(self):
+        import tempfile
+        from pathlib import Path
+        from training.train import save_checkpoint, train
+        from model.config import config_from_checkpoint
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
+            patch_size=8, text_max_len=6, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=True, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            token_corr_weight=0.0, token_anchor_weight=0.0,
+            token_center_anchor_weight=0.0, token_center_pr_weight=0.0,
+            token_c9_weight=0.0, token_c10_weight=0.0,
+            token_mid_cos_weight=0.0, token_direct_ctx_weight=0.0,
+            token_ctx_recon_weight=0.0, token_center_cos_weight=0.1,
+            token_center_cos_img_weight=0.1, block_mask=False)
+        torch.manual_seed(41)
+        model = MultimodalJEPA(cfg, 32)
+        sample = (torch.randn(1, 3, 16, 16),
+                  torch.tensor([[1, 2, 3, 4, 0, 0]]))
+        image_mask = torch.tensor([[True, False, True, False]])
+        masked_text = torch.tensor([[1, 10, 3, 10, 0, 0]])
+        param = next(p for p in model.text_online.core.parameters()
+                     if p.ndim == 2 and p.requires_grad)
+        before = param.detach().clone()
+        writer = RecordingWriter()
+        with mock.patch("training.losses.mask_patches", return_value=image_mask), \
+                mock.patch("training.losses.mask_text", return_value=masked_text):
+            for accum in (1, 4):
+                train(model, lambda: sample, pad_id=0, mask_id=10,
+                      device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+                      writer=writer, max_grad_norm=1.0, grad_accum=accum,
+                      diag_every=1, schedule_steps=1)
+                self.assertIn(("train/loss_contrib_token_center_cos", 1), writer.scalars)
+                self.assertIn(("train/loss_contrib_token_center_cos_img", 1), writer.scalars)
+                self.assertEqual(writer.scalars[("train/token_center_cos_count_txt", 1)], 2.0)
+                self.assertEqual(writer.scalars[("train/token_center_cos_count_img", 1)], 2.0)
+                self.assertTrue(torch.isfinite(param.detach()).all())
+        self.assertFalse(torch.equal(before, param.detach()))
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "c15.pt"
+            save_checkpoint(path, model, cfg, 32, step=1,
+                            tokenizer_meta={"type": "char"}, save_dtype="fp32")
+            blob = torch.load(path, map_location="cpu", weights_only=False)
+            restored = config_from_checkpoint(blob["cfg"])
+            self.assertEqual(restored.token_center_cos_weight, 0.1)
+
+
+class FrontendCenterCosTests(unittest.TestCase):
+    def _cfg(self, **overrides):
+        values = dict(
+            dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
+            patch_size=8, text_max_len=6, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=True, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            token_corr_weight=0.0, token_anchor_weight=0.0,
+            token_center_anchor_weight=0.0, token_center_pr_weight=0.0,
+            token_c9_weight=0.0, token_c10_weight=0.0,
+            token_mid_cos_weight=0.0, token_direct_ctx_weight=0.0,
+            token_ctx_recon_weight=0.0, token_center_cos_weight=0.0,
+            token_center_cos_img_weight=0.0,
+            token_frontend_center_cos_weight=0.1,
+            token_frontend_center_cos_img_weight=0.1, block_mask=False)
+        values.update(overrides)
+        return build_config("tiny", **values)
+
+    def test_contribution_off_zero_and_c11_shared_capture(self):
+        torch.manual_seed(51)
+        cfg = self._cfg(token_mid_cos_weight=0.1, token_mid_cos_block=0)
+        model = MultimodalJEPA(cfg, 32)
+        img = torch.randn(1, 3, 16, 16)
+        txt = torch.tensor([[1, 2, 3, 4, 0, 0]])
+        loss, parts, stats, contrib = model(
+            img, txt, pad_id=0, mask_id=10, diagnostics=False, return_contrib=True)
+        self.assertEqual(parts["token_frontend_center_cos_count_txt"].item(), 4.0)
+        self.assertEqual(parts["token_frontend_center_cos_count_img"].item(), 4.0)
+        expected_t = 0.1 * parts["token_frontend_center_cos"].item()
+        expected_i = 0.1 * parts["token_frontend_center_cos_img_raw"].item()
+        self.assertAlmostEqual(contrib["loss_contrib_token_frontend_center_cos"], expected_t, places=5)
+        self.assertAlmostEqual(contrib["loss_contrib_token_frontend_center_cos_img"], expected_i, places=5)
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        text_grad = model.text_online.frontend.norm.weight.grad
+        image_grad = model.image_online.frontend.norm.weight.grad
+        self.assertIsNotNone(text_grad)
+        self.assertIsNotNone(image_grad)
+        self.assertTrue(torch.isfinite(text_grad).all())
+        self.assertTrue(torch.isfinite(image_grad).all())
+
+        off = MultimodalJEPA(self._cfg(
+            token_frontend_center_cos_weight=0.0,
+            token_frontend_center_cos_img_weight=0.0), 32)
+        with mock.patch("training.losses.encode_with_frontend_capture",
+                        wraps=__import__("training.losses", fromlist=["encode_with_frontend_capture"]).encode_with_frontend_capture) as capture:
+            _loss, off_parts, _ = off(img, txt, pad_id=0, mask_id=10, diagnostics=False)
+            capture.assert_not_called()
+        self.assertEqual(off_parts["token_frontend_center_cos"].item(), 0.0)
+        self.assertEqual(off_parts["token_frontend_center_cos_img_raw"].item(), 0.0)
+
+    def test_B1_g1_g4_update_and_checkpoint(self):
+        import tempfile
+        from pathlib import Path
+        from training.train import save_checkpoint, train
+        from model.config import config_from_checkpoint
+        cfg = self._cfg()
+        torch.manual_seed(52)
+        model = MultimodalJEPA(cfg, 32)
+        sample = (torch.randn(1, 3, 16, 16),
+                  torch.tensor([[1, 2, 3, 4, 0, 0]]))
+        param = model.text_online.frontend.norm.weight
+        before = param.detach().clone()
+        writer = RecordingWriter()
+        for accum in (1, 4):
+            train(model, lambda: sample, pad_id=0, mask_id=10,
+                  device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+                  writer=writer, max_grad_norm=1.0, grad_accum=accum,
+                  diag_every=1, schedule_steps=1)
+            self.assertIn(("train/loss_contrib_token_frontend_center_cos", 1), writer.scalars)
+            self.assertIn(("train/loss_contrib_token_frontend_center_cos_img", 1), writer.scalars)
+            self.assertEqual(writer.scalars[("train/token_frontend_center_cos_count_txt", 1)], 4.0)
+            self.assertTrue(torch.isfinite(param.detach()).all())
+        self.assertFalse(torch.equal(before, param.detach()))
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "c16.pt"
+            save_checkpoint(path, model, cfg, 32, step=1,
+                            tokenizer_meta={"type": "char"}, save_dtype="fp32")
+            blob = torch.load(path, map_location="cpu", weights_only=False)
+            restored = config_from_checkpoint(blob["cfg"])
+            self.assertEqual(restored.token_frontend_center_cos_weight, 0.1)
+            self.assertEqual(restored.token_frontend_center_cos_img_weight, 0.1)
+
+
+class WhitenedAnchorProjectionTests(unittest.TestCase):
+    def test_whitening_zero_set_translation_and_singleton_bypass(self):
+        torch.manual_seed(71)
+        anchor = torch.randn(1, 7, 4)
+        valid = torch.tensor([[True, True, True, True, True, False, False]])
+        z = anchor.clone().requires_grad_(True)
+        loss, info = whitened_anchor_projection_loss(z, anchor, valid, rho=0.01)
+        self.assertEqual(loss.item(), 0.0)
+        self.assertTrue(info["valid"])
+        loss.backward()
+        self.assertEqual(z.grad.abs().sum().item(), 0.0)
+
+        shifted = anchor + torch.tensor([[[5.0, -3.0, 2.0, 0.5]]])
+        loss_shift, _ = whitened_anchor_projection_loss(shifted, anchor, valid)
+        self.assertAlmostEqual(loss_shift.item(), 0.0, places=5)
+
+        residual = torch.randn_like(anchor, requires_grad=True)
+        loss_pos, info_pos = whitened_anchor_projection_loss(residual, anchor, valid)
+        self.assertGreater(loss_pos.item(), 0.0)
+        self.assertGreaterEqual(info_pos["r_min"], 1)
+        loss_pos.backward()
+        self.assertIsNotNone(residual.grad)
+        self.assertTrue(torch.isfinite(residual.grad).all())
+
+        single = torch.randn(1, 3, 4, requires_grad=True)
+        single_anchor = torch.randn(1, 3, 4)
+        valid_one = torch.tensor([[True, False, False]])
+        zero, info_zero = whitened_anchor_projection_loss(
+            single, single_anchor, valid_one)
+        self.assertEqual(zero.item(), 0.0)
+        self.assertFalse(info_zero["valid"])
+        self.assertEqual(info_zero["reasons"]["singleton"], 1)
+        zero.backward()
+        self.assertEqual(single.grad.abs().sum().item(), 0.0)
+
+        empty_valid = torch.zeros(1, 7, dtype=torch.bool)
+        empty, info_empty = whitened_anchor_projection_loss(
+            anchor, anchor, empty_valid)
+        self.assertEqual(empty.item(), 0.0)
+        self.assertFalse(info_empty["valid"])
+
+        nonfinite = anchor.clone()
+        nonfinite[0, 0, 0] = float("nan")
+        safe_z = torch.randn_like(anchor, requires_grad=True)
+        nan_loss, nan_info = whitened_anchor_projection_loss(
+            safe_z, nonfinite, valid)
+        self.assertEqual(nan_loss.item(), 0.0)
+        self.assertEqual(nan_info["reasons"]["nonfinite"], 1)
+        nan_loss.backward()
+        self.assertEqual(safe_z.grad.abs().sum().item(), 0.0)
+
+        tiny_anchor = torch.tensor([
+            [[1.0, 0.0], [-1.0, 0.0], [0.0, 0.0]],
+        ])
+        tiny_z = torch.randn_like(tiny_anchor, requires_grad=True)
+        tiny_valid = torch.ones(1, 3, dtype=torch.bool)
+        tiny_loss, tiny_info = whitened_anchor_projection_loss(
+            tiny_z, tiny_anchor, tiny_valid, rho=0.01, eps=1e-3)
+        self.assertGreater(tiny_loss.item(), 0.0)
+        self.assertEqual(tiny_info["r_max"], 1)
+        self.assertTrue(tiny_info["valid"])
+        # 把唯一正方向也排除后才是精确零；eps 不应误杀 λ=2/3 的主方向。
+        blocked, blocked_info = whitened_anchor_projection_loss(
+            tiny_z, tiny_anchor, tiny_valid, rho=0.01, eps=1.0)
+        self.assertEqual(blocked.item(), 0.0)
+        self.assertFalse(blocked_info["valid"])
+
+    def test_multi_sequence_token_weighting_and_detached_basis(self):
+        torch.manual_seed(72)
+        anchor = torch.randn(2, 6, 4)
+        z = (anchor + 0.1 * torch.randn_like(anchor)).requires_grad_(True)
+        valid = torch.tensor([
+            [True, True, True, False, False, False],
+            [True, True, True, True, True, True],
+        ])
+        loss, info = whitened_anchor_projection_loss(z, anchor, valid)
+        self.assertTrue(info["valid"])
+        self.assertEqual(info["tokens"], 9)
+        self.assertEqual(info["sequences"], 2)
+        loss_short, _ = whitened_anchor_projection_loss(
+            z[:1, :3], anchor[:1, :3])
+        loss_long, _ = whitened_anchor_projection_loss(
+            z[1:], anchor[1:])
+        expected = (3.0 * loss_short + 6.0 * loss_long) / 9.0
+        self.assertAlmostEqual(loss.item(), expected.item(), places=5)
+        # anchor 即使误设 requires_grad，也不能通过 U/lambda 回传二阶梯度。
+        anchor_grad = anchor.clone().requires_grad_(True)
+        loss2, _ = whitened_anchor_projection_loss(z, anchor_grad, valid)
+        loss2.backward()
+        self.assertIsNone(anchor_grad.grad)
+
+    def _cfg(self, **overrides):
+        values = dict(
+            dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
+            patch_size=8, text_max_len=8, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=True, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            token_corr_weight=0.0, token_anchor_weight=0.0,
+            token_center_anchor_weight=0.0, token_center_pr_weight=0.0,
+            token_c9_weight=0.0, token_c10_weight=0.0,
+            token_mid_cos_weight=0.0, token_direct_ctx_weight=0.0,
+            token_ctx_recon_weight=0.0, token_center_cos_weight=0.0,
+            token_center_cos_img_weight=0.0,
+            token_frontend_center_cos_weight=0.0,
+            token_frontend_center_cos_img_weight=0.0,
+            token_c17_weight=0.05, token_c17_img_weight=0.05,
+            block_mask=False)
+        values.update(overrides)
+        return build_config("tiny", **values)
+
+    def test_contribution_off_and_anchor_requirement(self):
+        torch.manual_seed(73)
+        cfg = self._cfg()
+        model = MultimodalJEPA(cfg, 32)
+        img = torch.randn(1, 3, 16, 16)
+        txt = torch.tensor([[1, 2, 3, 4, 5, 6, 0, 0]])
+        loss, parts, _stats, contrib = model(
+            img, txt, pad_id=0, mask_id=10, diagnostics=False,
+            return_contrib=True)
+        self.assertTrue(torch.isfinite(loss))
+        expected_t = 0.05 * parts["token_c17"].item()
+        expected_i = 0.05 * parts["token_c17_img_raw"].item()
+        self.assertAlmostEqual(contrib["loss_contrib_token_c17"], expected_t, places=5)
+        self.assertAlmostEqual(
+            contrib["loss_contrib_token_c17_img"], expected_i, places=5)
+        loss.backward()
+        for enc in (model.text_online, model.image_online):
+            param = next(p for p in enc.core.parameters()
+                         if p.ndim == 2 and p.requires_grad)
+            self.assertIsNotNone(param.grad)
+            self.assertTrue(torch.isfinite(param.grad).all())
+
+        off = MultimodalJEPA(self._cfg(
+            token_c17_weight=0.0, token_c17_img_weight=0.0), 32)
+        _loss, off_parts, _ = off(img, txt, pad_id=0, mask_id=10, diagnostics=False)
+        self.assertEqual(off_parts["token_c17"].item(), 0.0)
+        self.assertEqual(off_parts["token_c17_img_raw"].item(), 0.0)
+
+        no_anchor = MultimodalJEPA(self._cfg(
+            anchor_frozen=False, token_c17_weight=0.05,
+            token_c17_img_weight=0.0), 32)
+        with self.assertRaisesRegex(ValueError, "C17"):
+            no_anchor(img, txt, pad_id=0, mask_id=10)
+
+    def test_B1_g1_g4_update_and_checkpoint(self):
+        import tempfile
+        from pathlib import Path
+        from training.train import save_checkpoint, train
+        from model.config import config_from_checkpoint
+        cfg = self._cfg()
+        torch.manual_seed(74)
+        model = MultimodalJEPA(cfg, 32)
+        sample = (torch.randn(1, 3, 16, 16),
+                  torch.tensor([[1, 2, 3, 4, 5, 6, 0, 0]]))
+        param = next(p for p in model.text_online.core.parameters()
+                     if p.ndim == 2 and p.requires_grad)
+        before = param.detach().clone()
+        writer = RecordingWriter()
+        for accum in (1, 4):
+            train(model, lambda: sample, pad_id=0, mask_id=10,
+                  device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+                  writer=writer, max_grad_norm=1.0, grad_accum=accum,
+                  diag_every=1, schedule_steps=1)
+            self.assertIn(("train/loss_contrib_token_c17", 1), writer.scalars)
+            self.assertIn(("train/loss_contrib_token_c17_img", 1), writer.scalars)
+            self.assertIn(("train/token_c17_r_mean_txt", 1), writer.scalars)
+            self.assertTrue(torch.isfinite(param.detach()).all())
+        self.assertFalse(torch.equal(before, param.detach()))
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "c17.pt"
+            save_checkpoint(path, model, cfg, 32, step=1,
+                            tokenizer_meta={"type": "char"}, save_dtype="fp32")
+            blob = torch.load(path, map_location="cpu", weights_only=False)
+            restored = config_from_checkpoint(blob["cfg"])
+            self.assertEqual(restored.token_c17_weight, 0.05)
+            self.assertEqual(restored.token_c17_img_weight, 0.05)
+            self.assertEqual(restored.token_c17_rho, 0.01)
+            self.assertEqual(restored.token_c17_r_cap, 16)
 
 
 class SSMTokenCenteringTests(unittest.TestCase):

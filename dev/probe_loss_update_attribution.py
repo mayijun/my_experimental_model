@@ -133,7 +133,8 @@ def main(argv=None):
             "jepa", "recon", "cross", "cross_pred", "token_spectral",
             "escape_loss", "align_higher", "token_trace_norm", "token_mpr",
             "token_within", "token_center_anchor",
-            "token_center_pr", "token_c9", "token_c10", "gram_anchor", "psi_readout",
+            "token_center_pr", "token_c9", "token_c10", "token_c17",
+            "token_c17_img", "gram_anchor", "psi_readout",
             "psi_var", "psi_h_var", "psi_h_cov", "score_dsm", "score_anchor"}]
         grads = {}
         errors = {}
@@ -233,6 +234,9 @@ def main(argv=None):
             "c10": {key: (float(value.detach().cpu()) if torch.is_tensor(value)
                           else value)
                     for key, value in parts.items() if key.startswith("token_c10_")},
+            "c17": {key: (float(value.detach().cpu()) if torch.is_tensor(value)
+                          else value)
+                    for key, value in parts.items() if key.startswith("token_c17_")},
         }
         samples.append(sample)
         print(json.dumps({"sample": sample_index, "loss": sample["total_loss"],

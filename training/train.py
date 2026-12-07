@@ -131,15 +131,21 @@ def build_param_groups(model, lr):
     shared_ids = set()
     if model.shared_online is not None:
         shared_ids = {id(p) for p in model.shared_online.parameters()}
-    anchor_params = [p for p in anchor_enc.parameters() if id(p) not in shared_ids]
-    new_params = [p for p in new_enc.parameters() if id(p) not in shared_ids]
+    # 仅排除 C18 明确冻结的在线前端；既有冻结塔保留原参数组顺序，避免旧
+    # optimizer state_dict 恢复时发生位置漂移。
+    c18_frozen_ids = getattr(model, "_c18_frozen_param_ids", set())
+    anchor_params = [p for p in anchor_enc.parameters()
+                     if id(p) not in shared_ids and id(p) not in c18_frozen_ids]
+    new_params = [p for p in new_enc.parameters()
+                  if id(p) not in shared_ids and id(p) not in c18_frozen_ids]
     new_dec_params = list(new_dec.parameters())
     anchor_ids = {id(p) for p in anchor_params}
     new_ids = {id(p) for p in new_params}
     new_dec_ids = {id(p) for p in new_dec_params}
     rest = [
         p for p in model.parameters()
-        if id(p) not in anchor_ids and id(p) not in new_ids
+        if id(p) not in c18_frozen_ids
+        and id(p) not in anchor_ids and id(p) not in new_ids
         and id(p) not in new_dec_ids
     ]
     groups = [
@@ -499,6 +505,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         parts_sum = {}
         c8_energy_obs = {}
         c9_obs = {}
+        c17_obs = {}
         micro_max = {}
         micro_max_arg = {}
         # 每个 optimizer step 重建 M̄ window，并清空仅用于只读诊断的 token 缓冲。
@@ -596,6 +603,11 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                             "_raw_loss_d_", "_gate_", "_energy_",
                             "_r99_lt_2_top1_fraction_")):
                     c9_obs[k] = c9_obs.get(k, 0) + 1
+                if k.startswith("token_c17_") and any(token in k for token in (
+                        "_r_mean_", "_r_min_", "_r_max_", "_lambda_top_mean_",
+                        "_lambda_last_mean_", "_online_projection_energy_mean_",
+                        "_anchor_projection_energy_mean_", "_raw_loss_")):
+                    c17_obs[k] = c17_obs.get(k, 0) + 1
                 if (k.startswith("token_local_center_energy_")
                         or k.startswith("token_local_absmax_")
                         or k.startswith("token_spectral_window_")):
@@ -638,6 +650,9 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             parts[name] = eligible
             excluded_name = f"token_c9_excluded_fraction_{mod}"
             parts[excluded_name] = 1.0 - eligible
+        for name, observations in c17_obs.items():
+            if observations:
+                parts[name] = parts_sum[name] / observations
         contrib = {k: v / micro_count for k, v in contrib_sum.items()}
         # 梯度范数 + 可选裁剪：max_grad_norm<=0 时不裁剪；有 writer 时仍记录范数，
         # 用于诊断 bf16 下梯度爆炸/消失或某分支梯度为 0（多分支加权损失下 loss 曲线看不出）。
@@ -1041,6 +1056,10 @@ def main():
     parser.add_argument("--image-frontend", choices=["patch", "siglip2"], default=None)
     parser.add_argument("--siglip2-model", type=str, default=None)
     parser.add_argument("--freeze-vision", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
+    parser.add_argument("--freeze-frontend-txt", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="C18：冻结文本输入嵌入/位置/frontend（head 前）；默认 0")
+    parser.add_argument("--freeze-frontend-img", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="C18：冻结图像 patch 嵌入/位置/frontend（head 前）；默认 0")
     # 训练编排默认值集中在 model/config.py（单一事实源；training/train_config.py 为兼容 re-export）；以下一律 default=None，
     # parse 后由 DEFAULTS 回填。不要在这里写死数值，避免与入口脚本漂移。
     parser.add_argument("--steps", type=int, default=None)
@@ -1117,6 +1136,24 @@ def main():
     parser.add_argument("--token-within-weight", type=float, default=None) # 序列内 rank-adaptive 谱势；0=关闭
     parser.add_argument("--token-pos-spectral-weight", type=float, default=None,
                         help="按内容位置跨 microbatch 中心化的 pooled 谱；ν=N-Q，默认 0")
+    parser.add_argument("--token-within-pr-weight", type=float, default=None,
+                        help="DEV §2.2.11.9：当前 microbatch 序列 W/N 的固定目标 PR 铰链，默认 0")
+    parser.add_argument("--token-pos-pr-weight", type=float, default=None,
+                        help="DEV §2.2.11.9：rank-local 位置 q 窗口 W/N 的 PR 铰链，默认 0")
+    parser.add_argument("--token-group-pr-r-goal", type=int, default=None,
+                        help="分组 PR 固定目标；必须 >=2 且 <=min(d,ν)，否则精确旁路，默认 4")
+    parser.add_argument("--token-group-pr-eps", type=float, default=None)
+    parser.add_argument("--token-within-energy-weight", type=float, default=None,
+                        help="序列 W/N 的逐坐标未平方 energy hinge；默认 0")
+    parser.add_argument("--token-pos-energy-weight", type=float, default=None,
+                        help="位置 q W/N 的逐坐标未平方 energy hinge；默认 0")
+    parser.add_argument("--token-group-energy-tau", type=float, default=None)
+    parser.add_argument("--token-group-energy-std-eps", type=float, default=None)
+    parser.add_argument("--token-group-energy-gate",
+                        type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="是否以 detach q_sigma 在 q0,q1 间门控 PR；默认 0=固定 gate=1")
+    parser.add_argument("--token-group-energy-q0", type=float, default=None)
+    parser.add_argument("--token-group-energy-q1", type=float, default=None)
     parser.add_argument("--paired-hsic-weight", type=float, default=None,
                         help="当前 step 配对 masked-mean 的 RBF HSIC；G<min-pairs 为 0（默认 0）")
     parser.add_argument("--paired-hsic-sigma", type=float, default=None,
@@ -1158,6 +1195,25 @@ def main():
     parser.add_argument("--token-mid-cos-weight", type=float, default=None,
                         help="C11：指定 frontend block 到冻结锚的逐 token 余弦；默认 0")
     parser.add_argument("--token-mid-cos-block", type=int, default=None)
+    parser.add_argument("--token-direct-ctx-weight", type=float, default=None,
+                        help="C13：被替换位置 context Z→EMA target 直接余弦；默认 0")
+    parser.add_argument("--token-ctx-recon-weight", type=float, default=None,
+                        help="C14：masked context 仅在 replaced 位置做同模态重建；默认 0")
+    parser.add_argument("--token-center-cos-weight", type=float, default=None,
+                        help="C15：文本逐序列居中 context→frozen anchor 余弦；默认 0")
+    parser.add_argument("--token-center-cos-img-weight", type=float, default=None,
+                        help="C15：图像逐序列居中 context→frozen anchor 余弦；默认 0")
+    parser.add_argument("--token-frontend-center-cos-weight", type=float, default=None,
+                        help="C16：文本 frontend 最终 norm 输出的居中 anchor 余弦；默认 0")
+    parser.add_argument("--token-frontend-center-cos-img-weight", type=float, default=None,
+                        help="C16：图像 frontend 最终 norm 输出的居中 anchor 余弦；默认 0")
+    parser.add_argument("--token-c17-weight", type=float, default=None,
+                        help="C17：文本 anchor 特征方向白化残差；默认 0（DEV）")
+    parser.add_argument("--token-c17-img-weight", type=float, default=None,
+                        help="C17：图像同构项；默认 0（DEV）")
+    parser.add_argument("--token-c17-rho", type=float, default=None)
+    parser.add_argument("--token-c17-r-cap", type=int, default=None)
+    parser.add_argument("--token-c17-eps", type=float, default=None)
     parser.add_argument("--gram-max-tokens", type=int, default=None)         # Gram 采样上限（0=不采样；默认 4096 覆盖最大 N）
     # PSCO 状态依赖收缩算子（§3.7.3）
     parser.add_argument("--psi", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
@@ -1344,6 +1400,8 @@ def main():
         image_frontend=args.image_frontend,
         siglip2_model=args.siglip2_model,
         freeze_vision=args.freeze_vision,
+        freeze_frontend_txt=args.freeze_frontend_txt,
+        freeze_frontend_img=args.freeze_frontend_img,
         anchor_frozen=args.anchor_frozen,
         block_mask=args.block_mask,
         block_mask_num=args.block_mask_num,
@@ -1361,6 +1419,17 @@ def main():
         text_embedding_projection=args.text_embedding_projection,
         token_within_weight=args.token_within_weight,
         token_pos_spectral_weight=args.token_pos_spectral_weight,
+        token_within_pr_weight=args.token_within_pr_weight,
+        token_pos_pr_weight=args.token_pos_pr_weight,
+        token_group_pr_r_goal=args.token_group_pr_r_goal,
+        token_group_pr_eps=args.token_group_pr_eps,
+        token_within_energy_weight=args.token_within_energy_weight,
+        token_pos_energy_weight=args.token_pos_energy_weight,
+        token_group_energy_tau=args.token_group_energy_tau,
+        token_group_energy_std_eps=args.token_group_energy_std_eps,
+        token_group_energy_gate=args.token_group_energy_gate,
+        token_group_energy_q0=args.token_group_energy_q0,
+        token_group_energy_q1=args.token_group_energy_q1,
         paired_hsic_weight=args.paired_hsic_weight,
         paired_hsic_sigma=args.paired_hsic_sigma,
         paired_hsic_min_pairs=args.paired_hsic_min_pairs,
@@ -1391,6 +1460,17 @@ def main():
         token_c10_eps=args.token_c10_eps,
         token_mid_cos_weight=args.token_mid_cos_weight,
         token_mid_cos_block=args.token_mid_cos_block,
+        token_direct_ctx_weight=args.token_direct_ctx_weight,
+        token_ctx_recon_weight=args.token_ctx_recon_weight,
+        token_center_cos_weight=args.token_center_cos_weight,
+        token_center_cos_img_weight=args.token_center_cos_img_weight,
+        token_frontend_center_cos_weight=args.token_frontend_center_cos_weight,
+        token_frontend_center_cos_img_weight=args.token_frontend_center_cos_img_weight,
+        token_c17_weight=args.token_c17_weight,
+        token_c17_img_weight=args.token_c17_img_weight,
+        token_c17_rho=args.token_c17_rho,
+        token_c17_r_cap=args.token_c17_r_cap,
+        token_c17_eps=args.token_c17_eps,
         ssm_token_center=args.ssm_token_center,
         gram_max_tokens=args.gram_max_tokens,
         cross_mask=args.cross_mask,
