@@ -106,7 +106,10 @@ def main(argv=None):
                           seed=a.seed, shuffle_buffer=0, include_source=True, augment=False)
     pmap = _param_map(raw)
     pnames = list(pmap)
-    params = [pmap[k] for k in pnames]
+    # C18 frozen frontend blocks intentionally have requires_grad=False. Keep
+    # their names in the report, but autograd.grad must only request trainable
+    # representative tensors; frozen entries will be recorded as None.
+    params = [pmap[k] if pmap[k].requires_grad else None for k in pnames]
     trainable = [p for p in raw.parameters() if p.requires_grad]
     optimizer = make_optimizer(raw, 2e-4, a.optim)
     if blob.get("optimizer"):
@@ -140,11 +143,14 @@ def main(argv=None):
         errors = {}
         for key in keys:
             try:
-                gs = torch.autograd.grad(weighted[key], params, retain_graph=True,
-                                         allow_unused=True)
+                active = [(i, p) for i, p in enumerate(params) if p is not None]
+                gs = torch.autograd.grad(weighted[key], [p for _, p in active],
+                                         retain_graph=True, allow_unused=True)
+                by_index = {i: g for (i, _), g in zip(active, gs)}
                 grads[key] = {
-                    name: (None if g is None else g.detach().float().reshape(-1).cpu())
-                    for (name, _), g in zip(pmap.items(), gs)}
+                    name: (None if by_index.get(i) is None else
+                           by_index[i].detach().float().reshape(-1).cpu())
+                    for i, (name, _) in enumerate(pmap.items())}
             except RuntimeError as exc:
                 errors[key] = str(exc)[:300]
 
@@ -160,10 +166,13 @@ def main(argv=None):
 
         # Total gradient on representative parameters, independent of the many
         # per-loss graphs; retain graph until this final backward is complete.
-        total_grads = torch.autograd.grad(total, params, retain_graph=False,
-                                          allow_unused=True)
-        total_flat = {name: (None if g is None else g.detach().float().reshape(-1).cpu())
-                      for (name, _), g in zip(pmap.items(), total_grads)}
+        active_total = [(i, p) for i, p in enumerate(params) if p is not None]
+        total_grads = torch.autograd.grad(total, [p for _, p in active_total],
+                                          retain_graph=False, allow_unused=True)
+        total_by_index = {i: g for (i, _), g in zip(active_total, total_grads)}
+        total_flat = {name: (None if total_by_index.get(i) is None else
+                             total_by_index[i].detach().float().reshape(-1).cpu())
+                      for i, (name, _) in enumerate(pmap.items())}
 
         # Local counterfactual Adafactor updates on shared.core.last only. Clone
         # second-moment state so the real optimizer/checkpoint stays untouched.
