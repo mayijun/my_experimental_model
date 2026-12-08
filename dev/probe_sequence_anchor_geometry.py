@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from data_prepare.hf_datasets import mixture_iterator  # noqa: E402
 from dev.common.ckpt import build_model, cfg_dict, load_blob, step_of  # noqa: E402
+from training.losses import encode_with_frontend_capture  # noqa: E402
 
 
 def _finite_float(value):
@@ -228,6 +229,8 @@ def main(argv=None):
     ap.add_argument("--low-energy-thresholds", default="0.001,0.005,0.01")
     ap.add_argument("--no-spectrum", action="store_true",
                     help="只算 N/能量/距离，跳过逐序列 d×d 协方差特征分解")
+    ap.add_argument("--space", choices=("z", "frontend"), default="z",
+                    help="z=最终共同 Z（旧默认）；frontend=head 前 frontend.norm 输出")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
     if not torch.cuda.is_available():
@@ -264,10 +267,19 @@ def main(argv=None):
             ids = torch.as_tensor(ids).unsqueeze(0).to(device)
             sources[source] = sources.get(source, 0) + 1
 
-            zi, vi = model.image_online(img)
-            zt, vt = model.text_online(ids, pad_id=pad_id)
-            ai, avi = model.anchor_image(img)
-            at, atv = model.anchor_text(ids, pad_id=pad_id)
+            if a.space == "frontend":
+                zi, vi, _mi, fi = encode_with_frontend_capture(model.image_online, img)
+                zt, vt, _mt, ft = encode_with_frontend_capture(
+                    model.text_online, ids, pad_id=pad_id)
+                ai, avi, _mai, fai = encode_with_frontend_capture(model.anchor_image, img)
+                at, atv, _mat, fat = encode_with_frontend_capture(
+                    model.anchor_text, ids, pad_id=pad_id)
+                zi, zt, ai, at = fi, ft, fai, fat
+            else:
+                zi, vi = model.image_online(img)
+                zt, vt = model.text_online(ids, pad_id=pad_id)
+                ai, avi = model.anchor_image(img)
+                at, atv = model.anchor_text(ids, pad_id=pad_id)
             for modality, z, valid_z, anchor, valid_a in (
                     ("image", zi, vi, ai, avi),
                     ("text", zt, vt, at, atv)):
@@ -283,6 +295,8 @@ def main(argv=None):
     cfgd = cfg_dict(blob) or {}
     out = {
         "schema": "sequence_anchor_geometry_v1",
+        "space": a.space,
+        "feature": "frontend.norm before head/core" if a.space == "frontend" else "final shared Z",
         "ckpt": a.ckpt,
         "checkpoint_step": step_of(blob),
         "samples": a.samples,

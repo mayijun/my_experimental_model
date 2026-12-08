@@ -751,6 +751,12 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--jepa-weight", getattr(args, "jepa_weight", None)),
         ("--cross-pred-query-mode", getattr(args, "cross_pred_query_mode", None)),
         ("--cross-pred-loss", getattr(args, "cross_pred_loss", None)),
+        ("--stat-pred-weight", getattr(args, "stat_pred_weight", None)),
+        ("--stat-pred-img-weight", getattr(args, "stat_pred_img_weight", None)),
+        ("--stat-pred-rank", getattr(args, "stat_pred_rank", None)),
+        ("--stat-pred-hidden-ratio", getattr(args, "stat_pred_hidden_ratio", None)),
+        ("--stat-pred-seed", getattr(args, "stat_pred_seed", None)),
+        ("--stat-pred-hidden-dim", getattr(args, "stat_pred_hidden_dim", None)),
         ("--cross-pred-center-weight", getattr(args, "cross_pred_center_weight", None)),
         ("--cross-pred-center-eps", getattr(args, "cross_pred_center_eps", None)),
         ("--spectral-reg", args.spectral_reg),
@@ -1001,6 +1007,12 @@ def parse_args():
     p.add_argument("--jepa-weight", type=float, default=None)
     p.add_argument("--cross-pred-query-mode", choices=["legacy", "ctx", "alternate"], default=None)
     p.add_argument("--cross-pred-loss", choices=["cosine", "l1"], default=None)
+    p.add_argument("--stat-pred-weight", type=float, default=None)
+    p.add_argument("--stat-pred-img-weight", type=float, default=None)
+    p.add_argument("--stat-pred-rank", type=int, default=None)
+    p.add_argument("--stat-pred-hidden-ratio", type=float, default=None)
+    p.add_argument("--stat-pred-seed", type=int, default=None)
+    p.add_argument("--stat-pred-hidden-dim", type=int, default=None)
     p.add_argument("--cross-pred-center-weight", type=float, default=None)
     p.add_argument("--cross-pred-center-eps", type=float, default=None)
     p.add_argument("--spectral-reg", type=str, default=None,

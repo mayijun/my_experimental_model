@@ -899,6 +899,9 @@ class TrainLoopDiagnosticsTests(unittest.TestCase):
         self.assertIn(("train/lr_shared", 1), writer.scalars)
         self.assertGreater(value("train/p_anchor"), 0.9)
         self.assertEqual(value("train/stage"), 1.0)
+        self.assertGreaterEqual(value("train/batch_fn_time_ms"), 0.0)
+        self.assertLessEqual(value("train/batch_fn_time_ms"),
+                             value("train/step_time_ms") + 1000.0)
         with self.assertRaises(ValueError):
             train(model, batch_fn, pad_id=0, mask_id=10,
                   device=torch.device("cpu"), steps=1, lr=1e-4,

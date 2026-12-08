@@ -283,6 +283,27 @@ class MultimodalJEPA(nn.Module):
         # other-source 反事实排序的上一 microbatch 图像 Z/valid；每步清空。
         self._cross_cf_prev_image = None
         self._native_pool_teachers = None
+        self.stat_predictors = None
+        _sp_w = float(getattr(cfg, "stat_pred_weight", 0.0) or 0.0)
+        _sp_iw = float(getattr(cfg, "stat_pred_img_weight", 0.0) or 0.0)
+        if _sp_w > 0.0 or _sp_iw > 0.0:
+            from model.stat_prediction import StatBlockPredictor
+            rank = int(getattr(cfg, "stat_pred_rank", 8))
+            seed = int(getattr(cfg, "stat_pred_seed", 7901))
+            hidden_dim = int(getattr(cfg, "stat_pred_hidden_dim", 0) or 0) or None
+            predictors = {}
+            if _sp_w > 0.0:
+                predictors["text"] = StatBlockPredictor(rank, hidden_dim)
+            if _sp_iw > 0.0:
+                predictors["image"] = StatBlockPredictor(rank, hidden_dim)
+            self.stat_predictors = nn.ModuleDict(predictors)
+            # Fixed random orthogonal basis; never updated by optimizer/EMA.
+            # CPU generation keeps initialization independent of GPU RNG.
+            for mod in predictors:
+                gen = torch.Generator(device="cpu").manual_seed(seed + (0 if mod == "text" else 1))
+                q, _ = torch.linalg.qr(torch.randn(
+                    cfg.dim, rank, generator=gen, dtype=torch.float64))
+                self.register_buffer(f"stat_q_{mod}", q.float(), persistent=True)
         self.native_pool_image = None
         self.native_pool_text = None
         _np_w = float(getattr(cfg, "native_pool_distill_weight", 0.0) or 0.0)
@@ -446,6 +467,10 @@ class MultimodalJEPA(nn.Module):
         result = self.load_state_dict(normalized, strict=False)
         allowed_missing = ("image_target.", "text_target.", "shared_target.",
                            "anchor_image.", "anchor_text.")
+        # C79 新模块只在权重>0时创建；旧 ckpt 缺少这些键时使用当前固定初始化。
+        if (float(getattr(self.cfg, "stat_pred_weight", 0.0) or 0.0) > 0.0
+                or float(getattr(self.cfg, "stat_pred_img_weight", 0.0) or 0.0) > 0.0):
+            allowed_missing += ("stat_predictors.", "stat_q_text", "stat_q_image")
         if self.cfg.image_frontend == "siglip2" and self.cfg.freeze_vision:
             # 固定视觉塔由 from_pretrained 恢复，不写入实验 checkpoint。
             allowed_missing += ("image_online.patch_embed.vision.",

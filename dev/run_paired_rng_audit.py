@@ -90,27 +90,28 @@ def _install_optimizer_hook():
 
 
 def _install_batch_hook():
-    original = train.real_batch_fn
+    def audited_factory(original):
+        def make_audited(*args, **kwargs):
+            batch_fn = original(*args, **kwargs)
 
-    def audited_real_batch_fn(*args, **kwargs):
-        batch_fn = original(*args, **kwargs)
+            def audited_batch_fn():
+                img, txt = batch_fn()
+                index = _COUNTS["batches"]
+                _COUNTS["batches"] += 1
+                _emit({
+                    "event": "batch", "index": index,
+                    "rng_before_forward_sha256": _rng_state_hash(),
+                    "img_sha256": _sha_tensor(img),
+                    "txt_sha256": _sha_tensor(txt),
+                    "img_shape": list(img.shape), "txt_shape": list(txt.shape),
+                })
+                return img, txt
 
-        def audited_batch_fn():
-            img, txt = batch_fn()
-            index = _COUNTS["batches"]
-            _COUNTS["batches"] += 1
-            _emit({
-                "event": "batch", "index": index,
-                "rng_before_forward_sha256": _rng_state_hash(),
-                "img_sha256": _sha_tensor(img),
-                "txt_sha256": _sha_tensor(txt),
-                "img_shape": list(img.shape), "txt_shape": list(txt.shape),
-            })
-            return img, txt
+            return audited_batch_fn
+        return make_audited
 
-        return audited_batch_fn
-
-    train.real_batch_fn = audited_real_batch_fn
+    train.real_batch_fn = audited_factory(train.real_batch_fn)
+    train.synthetic_batch_fn = audited_factory(train.synthetic_batch_fn)
 
 
 def _install_mask_hooks():

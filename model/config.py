@@ -272,6 +272,13 @@ class MJEPAConfig:
     # 复用 token_center_anchor_min_energy；与 C16 的尺度不变余弦相互独立。
     token_frontend_center_anchor_weight: float = 0.0
     token_frontend_center_anchor_img_weight: float = 0.0
+    # C79：固定低维投影上的掩码二阶统计预测；默认两者关闭。
+    stat_pred_weight: float = 0.0
+    stat_pred_img_weight: float = 0.0
+    stat_pred_rank: int = 8
+    stat_pred_hidden_ratio: float = 0.5
+    stat_pred_seed: int = 7901
+    stat_pred_hidden_dim: int = 0  # 0 => max(64, 2*K)
     # C17：detach anchor 特征基上的白化完整残差；默认关闭。
     token_c17_weight: float = 0.0
     token_c17_img_weight: float = 0.0
@@ -465,6 +472,19 @@ def validate_cross_modal_config(cfg, require_content_ids=True):
         raise ValueError("cross_pred_query_mode 只支持 legacy|ctx|alternate")
     if getattr(cfg, "cross_pred_loss", "cosine") not in ("cosine", "l1"):
         raise ValueError("cross_pred_loss 只支持 cosine|l1")
+    _sp_enabled = any(float(getattr(cfg, name, 0.0) or 0.0) > 0.0
+                      for name in ("stat_pred_weight", "stat_pred_img_weight"))
+    for name in ("stat_pred_weight", "stat_pred_img_weight"):
+        if float(getattr(cfg, name, 0.0) or 0.0) < 0.0:
+            raise ValueError(f"{name} 必须非负")
+    if _sp_enabled:
+        stat_rank = int(getattr(cfg, "stat_pred_rank", 8))
+        if not 1 <= stat_rank <= int(cfg.dim):
+            raise ValueError("启用 C79 时 stat_pred_rank 必须位于 [1,dim]")
+    if not 0.0 <= float(getattr(cfg, "stat_pred_hidden_ratio", 0.5)) < 1.0:
+        raise ValueError("stat_pred_hidden_ratio 必须位于 [0,1)")
+    if int(getattr(cfg, "stat_pred_hidden_dim", 0)) < 0:
+        raise ValueError("stat_pred_hidden_dim 必须非负（0=自动）")
     for mod, freeze_name in (("txt", "freeze_frontend_txt"), ("img", "freeze_frontend_img")):
         if getattr(cfg, f"train_native_connector_{mod}", False) and not getattr(cfg, freeze_name, False):
             raise ValueError(f"train_native_connector_{mod}=1 要求 {freeze_name}=1")

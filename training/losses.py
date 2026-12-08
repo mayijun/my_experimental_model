@@ -16,6 +16,11 @@ from model.flow import (
     score_anchor_loss,
 )
 from model.encoder import content_position_ids, masked_token_mean
+from model.stat_prediction import (
+    masked_stat_prediction_loss,
+    projected_covariance_stats,
+    sample_coordinate_mask,
+)
 from model.cumulative_memory import (
     var_from_moments,
     cov_from_moments,
@@ -2742,6 +2747,41 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     pred_i = pred_t = None
     cross_center_i = torch.zeros((), device=device)
     cross_center_t = torch.zeros((), device=device)
+    stat_pred_i = stat_pred_t = torch.zeros((), device=device)
+    stat_pred_raw_i = stat_pred_raw_t = torch.zeros((), device=device)
+    stat_pred_info = {"img": {}, "txt": {}}
+    _sp_w = float(getattr(cfg, "stat_pred_weight", 0.0) or 0.0)
+    _sp_iw = float(getattr(cfg, "stat_pred_img_weight", 0.0) or 0.0)
+    if _sp_w > 0.0 or _sp_iw > 0.0:
+        if getattr(model, "stat_predictors", None) is None:
+            raise ValueError("stat_pred_weight>0 requires initialized stat_predictors")
+        from model.stat_prediction import coordinate_indices
+        rank = int(cfg.stat_pred_rank)
+        num_coords = rank * (rank + 1) // 2
+        hidden_ratio = float(getattr(cfg, "stat_pred_hidden_ratio", 0.5))
+        for mod, enabled, ctx_z, ctx_valid, tgt_z, tgt_valid in (
+                ("txt", _sp_w > 0.0, txt_ctx, valid_t, txt_tgt, txt_tgt_valid),
+                ("img", _sp_iw > 0.0, img_ctx, valid_i, img_tgt, img_tgt_valid)):
+            if not enabled:
+                continue
+            q = getattr(model, f"stat_q_{'text' if mod == 'txt' else 'image'}")
+            ctx_s, ctx_mean, ctx_n = projected_covariance_stats(ctx_z, ctx_valid, q)
+            tgt_s, _tgt_mean, tgt_n = projected_covariance_stats(tgt_z, tgt_valid, q)
+            hidden = sample_coordinate_mask(ctx_s.size(0), num_coords, hidden_ratio, device)
+            valid_rows = (ctx_n >= 2) & (tgt_n >= 2)
+            predictor = model.stat_predictors["text" if mod == "txt" else "image"]
+            raw, info = masked_stat_prediction_loss(
+                predictor, ctx_s, ctx_mean, ctx_n, tgt_s, valid_rows, hidden)
+            info["mean_target_var"] = float(
+                tgt_s[:, coordinate_indices(rank, device)[0]
+                      == coordinate_indices(rank, device)[1]].mean().detach())
+            stat_pred_info[mod] = info
+            if mod == "txt":
+                stat_pred_raw_t = raw
+                stat_pred_t = _sp_w * raw
+            else:
+                stat_pred_raw_i = raw
+                stat_pred_i = _sp_iw * raw
     img_drop_query = txt_drop_query = False
     cm_target_valid_i = torch.zeros_like(valid_i, dtype=torch.bool)
     cm_target_valid_t = torch.zeros_like(valid_t, dtype=torch.bool)
@@ -2962,6 +3002,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_c17": _c17_w * c17_t,
         "token_c17_img": _c17_img_w * c17_i,
         "cross_pred": cfg.cross_mask_weight * mscale(cross_pred_i, cross_pred_t),
+        "stat_pred_img": stat_pred_i,
+        "stat_pred_txt": stat_pred_t,
         "cross_center": _center_w * mscale(cross_center_i, cross_center_t),
         "psi_readout": cfg.psi_readout_weight * mscale(psi_readout_i, psi_readout_t),
         "psi_stop": cfg.psi_stop_weight * mscale(psi_stop_i, psi_stop_t),
@@ -3015,6 +3057,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["token_c17"]                      # C17：文本 anchor 白化残差，rank-local
         + base["token_c17_img"]                  # C17：图像独立开关
         + base["cross_pred"]
+        + base["stat_pred_img"]
+        + base["stat_pred_txt"]
         + base["cross_center"]
         + base["cross_cf"]
         + text_gate * base["cross_zero_util"]
@@ -3112,6 +3156,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_c17": c17_t.detach(),
         "token_c17_img_raw": c17_i.detach(),
         "cross_pred": cross_pred_i + cross_pred_t,
+        "stat_pred": stat_pred_raw_i + stat_pred_raw_t,
+        "stat_pred_img": stat_pred_raw_i.detach(),
+        "stat_pred_txt": stat_pred_raw_t.detach(),
         "cross_pred_img": cross_pred_i.detach(),
         "cross_pred_txt": cross_pred_t.detach(),
         "cross_pred_query_img_drop": float(img_drop_query),
@@ -3167,6 +3214,12 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 if info.get(key) is not None:
                     value = int(info[key]) if key in ("valid", "sequences", "tokens") else info[key]
                     parts[f"token_frontend_center_anchor_{key}_{mod}"] = value
+    if _sp_w > 0.0 or _sp_iw > 0.0:
+        for mod, info in stat_pred_info.items():
+            for key in ("valid", "sequences", "coords", "hidden_fraction",
+                        "mean_target_var"):
+                if info.get(key) is not None:
+                    parts[f"stat_pred_{key}_{mod}"] = info[key]
     if _center_pr_w > 0.0:
         for mod in ("img", "txt"):
             info = center_pr_info[mod]
@@ -3571,6 +3624,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             "token_frontend_center_anchor_img": 1.0,
             "token_c17": 1.0, "token_c17_img": 1.0,
             "cross_pred": 1.0,
+            "stat_pred_img": 1.0, "stat_pred_txt": 1.0,
             "cross_center": 1.0,
             "psi_readout": gates["psi_read"], "psi_stop": gates["psi_read"],
             "psi_var": world * gates["psi_reg"],

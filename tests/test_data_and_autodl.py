@@ -185,6 +185,9 @@ class AutoDLArgumentTests(unittest.TestCase):
             "cross_pred_loss": "l1",
             "token_frontend_center_anchor_weight": 0.1,
             "token_frontend_center_anchor_img_weight": 0.0,
+            "stat_pred_weight": 100.0, "stat_pred_img_weight": 0.0,
+            "stat_pred_rank": 8, "stat_pred_hidden_ratio": 0.5,
+            "stat_pred_seed": 7901, "stat_pred_hidden_dim": 0,
             "pac_new_lr_scale": None,
             "spectral_smallbatch_mode": None,
             "higher_order_target_mode": None, "higher_order_joint_gate": None,
@@ -232,7 +235,11 @@ class AutoDLArgumentTests(unittest.TestCase):
                             ("--cross-txt-q-adapter-gamma", "1.0"),
                             ("--cross-pred-loss", "l1"),
                             ("--token-frontend-center-anchor-weight", "0.1"),
-                            ("--token-frontend-center-anchor-img-weight", "0.0")):
+                            ("--token-frontend-center-anchor-img-weight", "0.0"),
+                            ("--stat-pred-weight", "100.0"),
+                            ("--stat-pred-img-weight", "0.0"),
+                            ("--stat-pred-rank", "8"),
+                            ("--stat-pred-hidden-ratio", "0.5")):
             self.assertEqual(argv[argv.index(flag) + 1], value)
 
 

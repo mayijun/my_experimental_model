@@ -524,6 +524,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         c17_obs = {}
         micro_max = {}
         micro_max_arg = {}
+        batch_fn_time = 0.0
         # 每个 optimizer step 重建 M̄ window，并清空仅用于只读诊断的 token 缓冲。
         raw._reset_ac_buffer()
         # §3.4.2 指标门控用 one-step-lag drift（本步门控看 <t 的历史，避免自指）。
@@ -546,7 +547,10 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                             or step == steps)
         # 梯度累积：grad_accum 个 micro-batch 累加梯度后再 step，等效增大有效 batch。
         for micro_index in range(grad_accum):
+            # 只测主机侧取数/入队耗时；不做 CUDA 同步，避免扰动异步训练流水。
+            t_batch = time.perf_counter()
             img, txt = batch_fn()
+            batch_fn_time += time.perf_counter() - t_batch
             if (micro_index == 0 and rank == 0 and update_response_path
                     and step in update_response_steps):
                 # 复用本 step 第一个真实 batch，不额外消费数据；固定 mask/target
@@ -794,6 +798,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             writer.add_scalar("train/grad_clipped", float(clip_coef < 1.0), step)
             writer.add_scalar("train/grad_clip_coef", clip_coef, step)
             writer.add_scalar("train/step_time_ms", step_time * 1000.0, step)
+            writer.add_scalar("train/batch_fn_time_ms", batch_fn_time * 1000.0, step)
             writer.add_scalar("train/images_per_sec", samples_this_step / max(step_time, 1e-9), step)
             if device.type == "cuda":
                 writer.add_scalar("train/gpu_mem_gb", torch.cuda.max_memory_allocated() / 1e9, step)
@@ -1191,6 +1196,14 @@ def main():
                         help="跨模态重建总权重（默认 None→cfg=0.5）")
     parser.add_argument("--jepa-weight", type=float, default=None,
                         help="JEPA 总权重（默认 None→cfg=1.0）")
+    parser.add_argument("--stat-pred-weight", type=float, default=None,
+                        help="C79 文本低维二阶统计掩码预测权重，默认 0")
+    parser.add_argument("--stat-pred-img-weight", type=float, default=None,
+                        help="C79 图像低维二阶统计掩码预测权重，默认 0")
+    parser.add_argument("--stat-pred-rank", type=int, default=None)
+    parser.add_argument("--stat-pred-hidden-ratio", type=float, default=None)
+    parser.add_argument("--stat-pred-seed", type=int, default=None)
+    parser.add_argument("--stat-pred-hidden-dim", type=int, default=None)
     parser.add_argument("--cross-pred-center-weight", type=float, default=None,
                         help="序列内中心化 cross-prediction 辅助权重，默认 0")
     parser.add_argument("--cross-pred-center-eps", type=float, default=None,
@@ -1580,6 +1593,12 @@ def main():
         cross_mask_weight=args.cross_mask_weight,
         cross_pred_query_mode=args.cross_pred_query_mode,
         cross_pred_loss=args.cross_pred_loss,
+        stat_pred_weight=args.stat_pred_weight,
+        stat_pred_img_weight=args.stat_pred_img_weight,
+        stat_pred_rank=args.stat_pred_rank,
+        stat_pred_hidden_ratio=args.stat_pred_hidden_ratio,
+        stat_pred_seed=args.stat_pred_seed,
+        stat_pred_hidden_dim=args.stat_pred_hidden_dim,
         cross_text_all_mask_query=args.cross_text_all_mask_query,
         cross_text_dense_ce=args.cross_text_dense_ce,
         cross_text_content_only_ce=args.cross_text_content_only_ce,
