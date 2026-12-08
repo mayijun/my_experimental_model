@@ -1560,6 +1560,37 @@ def native_pool_cosine_loss(z_i, valid_i, z_t, valid_t, teacher_i, teacher_t,
     return loss, info
 
 
+def native_token_cosine_loss(z_i, valid_i, z_t, valid_t, teacher_i, teacher_t,
+                            projector_i, projector_t, eps=1e-12):
+    """C46：逐有效 token 的同模态原生 hidden 方向保持。
+
+    每模态先对有效行求均值，再固定做 0.5(L_I+L_T)；空模态返回连接投影的零，
+    但不重新归一化总项。教师必须已 detach，位置对应仅为同序列索引。
+    """
+    terms = []
+    infos = {}
+    for mod, z, valid, teacher, projector in (
+            ("image", z_i, valid_i, teacher_i, projector_i),
+            ("text", z_t, valid_t, teacher_t, projector_t)):
+        rows = valid.to(dtype=torch.bool)
+        if bool(rows.any()):
+            pred = projector(z.float())
+            target = teacher.detach().float()
+            if pred.shape[:2] != target.shape[:2] or pred.shape[:2] != rows.shape:
+                raise ValueError("native token teacher/student 序列形状不一致")
+            cos = F.cosine_similarity(pred, target, dim=-1, eps=eps)
+            selected = cos[rows]
+            term = (1.0 - selected).mean()
+            infos[mod] = {"valid": True, "cos": float(selected.mean().detach()),
+                          "rows": int(rows.sum())}
+        else:
+            term = projector.weight.sum() * 0.0
+            infos[mod] = {"valid": False, "cos": None, "rows": 0}
+        terms.append(term)
+    loss = 0.5 * (terms[0] + terms[1])
+    return loss, infos
+
+
 def native_pool_residual_term(projected, teacher, proj_mean, teacher_mean,
                               initialized, eps=1e-12):
     """C43：给定上一 step detach 均值的单模态残差余弦。
@@ -1657,7 +1688,8 @@ def paired_contrastive_loss(rows_i, rows_t, current_count, temperature=0.07):
 
 def counterfactual_source_ranking_loss(reader, decoder, query_z, target_ids, ce_valid,
                                        own_ce, other_z, other_valid, margin,
-                                       other_detach=True, pad_id=0, query_valid=None):
+                                       other_detach=True, pad_id=0, query_valid=None,
+                                       decoder_valid=False):
     """other-source 反事实排序；默认 other 分支 no_grad/detach。
 
     ``other_detach=False`` 时保留 other reader/decoder/query 的共享参数梯度，
@@ -1682,7 +1714,8 @@ def counterfactual_source_ranking_loss(reader, decoder, query_z, target_ids, ce_
                 dtype=other_read.dtype).unsqueeze(-1)
         return text_reconstruction_loss(
             decoder, other_read, target_ids, pad_id=pad_id,
-            source_is_text=False, loss_valid=ce_valid)
+            source_is_text=False, valid=query_valid if decoder_valid else None,
+            loss_valid=ce_valid)
 
     if other_detach:
         with torch.no_grad():
@@ -1703,7 +1736,7 @@ def counterfactual_source_ranking_loss(reader, decoder, query_z, target_ids, ce_
 
 def zero_attention_source_utility_loss(reader, decoder, query_z, target_ids, ce_valid,
                                        own_ce, source_z, source_valid, margin, pad_id=0,
-                                       query_valid=None):
+                                       query_valid=None, decoder_valid=False):
     """C25: own CE should beat a detached zero-attention source baseline.
 
     The baseline patches only ``reader._attend`` to return zeros. It therefore
@@ -1741,14 +1774,15 @@ def zero_attention_source_utility_loss(reader, decoder, query_z, target_ids, ce_
             zero_read = zero_read * query_valid.to(dtype=zero_read.dtype).unsqueeze(-1)
         zero_ce, _, zero_mask = text_reconstruction_loss(
             decoder, zero_read, target_ids, pad_id=pad_id,
-            source_is_text=False, loss_valid=ce_valid)
+            source_is_text=False, valid=query_valid if decoder_valid else None,
+            loss_valid=ce_valid)
     if int(zero_mask.sum()) == 0:
         return zero, info
     zero_ce = zero_ce.detach()
     x = float(margin) + own_ce - zero_ce
     loss = F.softplus(x)
     info.update(valid=True, own_ce=float(own_ce.detach()),
-                zero_ce=float(zero_ce), x=float(x))
+                zero_ce=float(zero_ce), x=float(x.detach()))
     return loss, info
 
 
@@ -1839,6 +1873,10 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     # curriculum_use_mbar_delta=False 时 None 被忽略）；dynamic_gating=False 时逐字等价旧行为。
     gates = curriculum_gates(step, total_steps, cfg, drift=drift, mbar_delta=mbar_delta)
     anchor_is_img = cfg.anchor_modality == "image"
+    # 按“目标模态”而不是“锚/新角色”取门控。默认图像锚定时 text_gate=new；
+    # 文本锚定时二者相反，不能把 gates["new"] 硬编码到文本 target 损失。
+    image_gate = gates["anchor"] if anchor_is_img else gates["new"]
+    text_gate = gates["new"] if anchor_is_img else gates["anchor"]
 
     # —— 编码（在线，干净 + 掩码）：编码器统一返回 (逐位置 Z, valid) ——
     mid_online_i = mid_online_t = front_online_i = front_online_t = None
@@ -1866,11 +1904,14 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     # —— 目标（EMA、无梯度）——
     _np_w = float(getattr(cfg, "native_pool_distill_weight", 0.0) or 0.0)
     _np_rw = float(getattr(cfg, "native_pool_residual_weight", 0.0) or 0.0)
-    if _np_w > 0.0 or _np_rw > 0.0:
+    _nt_w = float(getattr(cfg, "native_token_distill_weight", 0.0) or 0.0)
+    if _np_w > 0.0 or _np_rw > 0.0 or _nt_w > 0.0:
         native_teachers = {}
 
         def _capture_native_pool(mod, args, output, key):
             native_teachers[key] = output.pooler_output.detach()
+            if _nt_w > 0.0:
+                native_teachers[key + "_tokens"] = output.last_hidden_state.detach()
 
         h_i = model.image_target.patch_embed.vision.register_forward_hook(
             lambda m, i, o: _capture_native_pool(m, i, o, "image"))
@@ -1879,10 +1920,12 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     with torch.no_grad():
         img_tgt, img_tgt_valid = model.image_target(img)
         txt_tgt, txt_tgt_valid = model.text_target(txt, pad_id=pad_id)
-        if _np_w > 0.0 or _np_rw > 0.0:
+        if _np_w > 0.0 or _np_rw > 0.0 or _nt_w > 0.0:
             h_i.remove()
             h_t.remove()
-            if set(native_teachers) != {"image", "text"}:
+            required_teachers = ({"image", "text"} if _nt_w <= 0.0 else
+                                 {"image", "text", "image_tokens", "text_tokens"})
+            if not required_teachers.issubset(native_teachers):
                 raise RuntimeError("native pooler hook 未捕获 image/text 教师输出")
             model._native_pool_teachers = native_teachers
         # 课程漂移使用明确的逐样本有效 token 均值，再对 batch 求均值；
@@ -1924,10 +1967,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 txt_anchor, _ = model.anchor_text(txt, pad_id=pad_id)
 
     def mscale(img_term, txt_term):
-        """按 PAC p_anchor 缩放锚/新模态损失（损失权重门控近似单模态投喂，§3.4.2 的调度边界）。"""
-        a = gates["anchor"] if anchor_is_img else gates["new"]
-        n = gates["new"] if anchor_is_img else gates["anchor"]
-        return a * img_term + n * txt_term
+        """按目标模态应用 PAC 门控（损失权重近似单模态投喂，§3.4.2 的调度边界）。"""
+        return image_gate * img_term + text_gate * txt_term
 
     def escale(img_term, txt_term):
         """A 类矩型反塌缩逃逸项的模态缩放：PAC 静态权重 × Adapt-M5 动态 λ_m。
@@ -1937,9 +1978,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         """
         if not getattr(cfg, "adapt_gate_enabled", False):
             return mscale(img_term, txt_term)
-        a = gates["anchor"] if anchor_is_img else gates["new"]
-        n = gates["new"] if anchor_is_img else gates["anchor"]
-        return a * lam_i * img_term + n * lam_t * txt_term
+        return image_gate * lam_i * img_term + text_gate * lam_t * txt_term
 
     def adapt_avg(a, b):
         """两模态等权平均的 token 矩型反塌缩项（无 PAC 门控）；开启时乘 λ_m，关闭=0.5(a+b)。"""
@@ -2014,9 +2053,19 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         txt_cross_ctx, img_tokens, q_valid=valid_t, source_valid=valid_i)
     _dense_cross_ce = bool(getattr(cfg, "cross_text_dense_ce", False))
     cross_ce_targets = valid_t if _dense_cross_ce else replaced_txt
+    if getattr(cfg, "cross_text_content_only_ce", False):
+        special_ids = getattr(cfg, "text_special_token_ids", ()) or ()
+        if not special_ids:
+            raise ValueError("content-only cross CE 需要显式 text_special_token_ids")
+        special_ids = torch.tensor(
+            sorted({int(x) for x in special_ids}), dtype=txt.dtype, device=txt.device)
+        # 只过滤跨模态 CE 的目标位置；自重建、JEPA 与 cross_pred 的 valid 不变。
+        cross_ce_targets = cross_ce_targets & ~torch.isin(txt, special_ids)
+    _cross_decoder_valid = bool(getattr(cfg, "cross_text_decoder_valid", False))
     recon_txt_cross, _, cross_ce_valid = text_reconstruction_loss(
         model.text_decoder, txt_cross_z, txt, pad_id,
-        source_is_text=False, loss_valid=cross_ce_targets,
+        source_is_text=False, valid=valid_t if _cross_decoder_valid else None,
+        loss_valid=cross_ce_targets,
     )
     cross_cf_loss = torch.zeros((), device=device)
     cf_info = {"valid": False, "own_ce": None, "other_ce": None, "x": None}
@@ -2039,7 +2088,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 cross_ce_valid, recon_txt_cross, other_z, other_valid,
                 float(getattr(cfg, "cross_cf_margin", 0.1)),
                 other_detach=bool(getattr(cfg, "cross_cf_other_detach", True)),
-                pad_id=pad_id, query_valid=valid_t)
+                pad_id=pad_id, query_valid=valid_t,
+                decoder_valid=_cross_decoder_valid)
         # 只保存 detach 图像 Z；下一个 B=1 microbatch 使用，step 开始时清空。
         model._cross_cf_prev_image = (img_tokens.detach(), valid_i.detach())
     if _zero_util_w > 0.0 and model.training:
@@ -2047,7 +2097,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             model.txt_from_img, model.text_decoder, txt_cross_ctx, txt,
             cross_ce_valid, recon_txt_cross, img_tokens, valid_i,
             float(getattr(cfg, "cross_zero_util_margin", 0.1)), pad_id=pad_id,
-            query_valid=valid_t)
+            query_valid=valid_t, decoder_valid=_cross_decoder_valid)
 
     _within_w = float(getattr(cfg, "token_within_weight", 0.0) or 0.0)
     _within_pr_w = float(getattr(cfg, "token_within_pr_weight", 0.0) or 0.0)
@@ -2202,6 +2252,15 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             teachers["image"], teachers["text"],
             model.native_pool_image, model.native_pool_text,
             eps=float(getattr(cfg, "native_pool_distill_eps", 1e-12)))
+    native_token_loss = torch.zeros((), device=device)
+    native_token_info = {}
+    if _nt_w > 0.0:
+        teachers = getattr(model, "_native_pool_teachers", None) or {}
+        native_token_loss, native_token_info = native_token_cosine_loss(
+            img_tokens, valid_i, txt_tokens, valid_t,
+            teachers["image_tokens"], teachers["text_tokens"],
+            model.native_pool_image, model.native_pool_text,
+            eps=float(getattr(cfg, "native_pool_distill_eps", 1e-12)))
     native_pool_residual_loss = torch.zeros((), device=device)
     np_residual_info = {}
     if _np_rw > 0.0:
@@ -2242,11 +2301,17 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     pc_info = {"g": 0, "current_g": 0, "valid": False,
                "own_cos": None, "other_cos": None}
     stats = {}
-    if (_np_w > 0.0 or _np_rw > 0.0) and full_diagnostics:
-        stats["native_pool_valid"] = int(native_pool_diag["valid"])
-        if native_pool_diag["image_cos"] is not None:
-            stats["native_pool_img_cos"] = native_pool_diag["image_cos"]
-            stats["native_pool_txt_cos"] = native_pool_diag["text_cos"]
+    if (_np_w > 0.0 or _np_rw > 0.0 or _nt_w > 0.0) and full_diagnostics:
+        if _np_w > 0.0 or _np_rw > 0.0:
+            stats["native_pool_valid"] = int(native_pool_diag["valid"])
+            if native_pool_diag["image_cos"] is not None:
+                stats["native_pool_img_cos"] = native_pool_diag["image_cos"]
+                stats["native_pool_txt_cos"] = native_pool_diag["text_cos"]
+        for mod, info in native_token_info.items():
+            stats[f"native_token_valid_{mod}"] = int(bool(info["valid"]))
+            stats[f"native_token_rows_{mod}"] = info["rows"]
+            if info["cos"] is not None:
+                stats[f"native_token_cos_{mod}"] = info["cos"]
         for mod, info in np_residual_info.items():
             stats[f"native_residual_valid_{mod}"] = int(bool(info["valid"]))
             stats[f"native_residual_raw_{mod}"] = float(info["raw"])
@@ -2293,6 +2358,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         stats["cross_txt_ce_tokens_last_microbatch"] = int(
             cross_ce_valid.sum().detach().cpu())
         stats["cross_txt_dense_ce"] = int(_dense_cross_ce)
+        stats["cross_txt_content_only_ce"] = int(
+            bool(getattr(cfg, "cross_text_content_only_ce", False)))
         stats["cross_cf_valid"] = int(cf_info["valid"])
         if cf_info["valid"]:
             stats["cross_cf_own_ce"] = cf_info["own_ce"]
@@ -2625,9 +2692,12 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             # 图上累加，与两次确定性前向后分别反传等价（编码器无 dropout）。
             cm_q_i = img_cross_q
             cm_q_t = txt_cross_ctx
-        cm_read_i = model.txt_from_img(
+        # C49：reader 按“目标 query 模态→源模态”命名。预测图像 target 时
+        # 必须用 img_from_txt(image_q, text_src)，文本 target 反之；不能因
+        # 两个 reader 同构而互换，否则参数会学习相反的 query/source 角色。
+        cm_read_i = model.img_from_txt(
             cm_q_i, cm_src_t, q_valid=cm_valid_i, source_valid=cm_valid_t)
-        cm_read_t = model.img_from_txt(
+        cm_read_t = model.txt_from_img(
             cm_q_t, cm_src_i, q_valid=cm_valid_t, source_valid=cm_valid_i)
         pred_i = model.predictor(cm_read_i)
         pred_t = model.predictor(cm_read_t)
@@ -2749,10 +2819,11 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "jepa": cfg.jepa_weight * mscale(jepa_i, jepa_t),
         "recon": cfg.recon_weight * mscale(recon_img_self, recon_txt_self),
         "cross": cfg.cross_weight * mscale(recon_img_cross, recon_txt_cross),
-        "cross_cf": _cf_w * gates["new"] * cross_cf_loss,
+        "cross_cf": _cf_w * text_gate * cross_cf_loss,
         "cross_zero_util": _zero_util_w * zero_util_loss,
         "native_pool": _np_w * native_pool_loss,
         "native_pool_residual": _np_rw * native_pool_residual_loss,
+        "native_token": _nt_w * native_token_loss,
         "token_spectral": _token_spec_effective_w * token_spectral,
         "token_trace": _trace_w * token_trace,
         "token_trace_norm": _tn_w * token_trace_norm,
@@ -2839,9 +2910,10 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["cross_pred"]
         + base["cross_center"]
         + base["cross_cf"]
-        + gates["new"] * base["cross_zero_util"]
+        + text_gate * base["cross_zero_util"]
         + base["native_pool"]
         + base["native_pool_residual"]
+        + base["native_token"]
         + base["paired_hsic"]  # rank-local 配对统计，不乘 DDP world size
         + base["paired_contrast"]  # 同为 rank-local 窗口配对，不跨 rank 归并
         + base["psi_readout"] * gates["psi_read"]
@@ -2867,6 +2939,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "cross_zero_util": zero_util_loss,
         "native_pool": native_pool_loss,
         "native_pool_residual": native_pool_residual_loss,
+        "native_token": native_token_loss,
         "token_spectral": token_spectral,
         "token_trace": token_trace,
         "token_trace_norm": token_trace_norm,
@@ -3345,10 +3418,13 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         # 图像与文本，这里保留总损失的组合键，便于逐项求和与总 loss 对账。
         gate_factor = {
             "jepa": 1.0, "recon": 1.0, "cross": 1.0,
-            "cross_cf": gates["new"],
-            "cross_zero_util": gates["new"],
+            # base["cross_cf"] 已在上面乘过一次 text_gate；total 直接加
+            # base["cross_cf"]，这里不得再次门控，否则 weighted 归因变成 g_T²。
+            "cross_cf": 1.0,
+            "cross_zero_util": text_gate,
             "native_pool": 1.0,
             "native_pool_residual": 1.0,
+            "native_token": 1.0,
             "token_spectral": world, "token_trace": world,
             "token_trace_norm": world, "token_mpr": world, "token_corr": world,
             "token_within": world, "token_pos_spectral": 1.0,

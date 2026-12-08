@@ -235,7 +235,8 @@ def main(argv=None):
         out["native_pool_projected_online"] = pooled_cosine_retrieval(npi, npt)
         residual_metrics = {}
         for mod in ("image", "text"):
-            if not bool(getattr(model, f"np_mean_initialized_{mod}").item()):
+            initialized = getattr(model, f"np_mean_initialized_{mod}", None)
+            if initialized is None or not bool(initialized.item()):
                 continue
             z_rows = torch.stack(raw_features["online_" + mod])
             p_rows = torch.stack(raw_features["native_projected_" + mod])

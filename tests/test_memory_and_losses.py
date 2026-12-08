@@ -1051,6 +1051,46 @@ class CrossModalLeakageTests(unittest.TestCase):
         self.assertEqual(calls[-2].tolist(), [[10, 10, 10, 7]])
         torch.testing.assert_close(calls[-1], source_masked)
 
+    def test_cross_pred_uses_target_modality_query_and_other_modality_source(self):
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=32,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, flow_enabled=False,
+            score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            cross_text_all_mask_query=False, cross_mask=True,
+        )
+        model = MultimodalJEPA(cfg, 32).eval()
+        img = torch.randn(1, 3, 32, 32)
+        ids = torch.tensor([[1, 2, 3, 7]])
+        calls = []
+
+        class RecordingReader(torch.nn.Module):
+            def __init__(self, name):
+                super().__init__()
+                self.name = name
+
+            def forward(self, q, source, **kwargs):
+                calls.append((self.name, tuple(q.shape[:2]), tuple(source.shape[:2])))
+                return q
+
+        with mock.patch.object(model, "img_from_txt", new=RecordingReader("img_from_txt")), \
+                mock.patch.object(model, "txt_from_img", new=RecordingReader("txt_from_img")), \
+                torch.no_grad():
+            from training import losses as losses_mod
+            losses_mod.forward_losses(
+                model, img, ids, pad_id=7, mask_id=10,
+                step=100, total_steps=100, diagnostics=False)
+        # Each reader also serves CE (image/text decoder) in this forward. The
+        # final two calls are cross-prediction: image query/source lengths are
+        # 16/4, while text query/source lengths are 4/16.
+        cross_calls = calls[-2:]
+        self.assertEqual(cross_calls, [
+            ("img_from_txt", (1, 16), (1, 4)),
+            ("txt_from_img", (1, 4), (1, 16)),
+        ])
+
     def test_text_cross_ce_reaches_image_encoder_and_reader_at_init(self):
         cfg = build_config(
             "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
@@ -1146,6 +1186,51 @@ class DenseCrossModalCETests(unittest.TestCase):
             self.assertEqual(item["targets"].tolist(), expected_ids.tolist())
         # target ids 只用于 CE；改变位置 0 的标签不能改变跨模态解码器输入 Z。
         torch.testing.assert_close(captured[0]["z"], captured[1]["z"])
+
+    def test_content_only_filters_special_targets_and_keeps_self_recon(self):
+        cfg = self._cfg(cross_text_content_only_ce=True,
+                        text_special_token_ids=(1, 2))
+        model = MultimodalJEPA(cfg, 32)
+        model.eval()
+        img = torch.randn(1, 3, 8, 8)
+        ids = torch.tensor([[1, 2, 5, 6]])
+        from training import losses as losses_mod
+        real_text_loss = losses_mod.text_reconstruction_loss
+        captured = []
+
+        def capture(decoder, z, target_ids, pad_id, **kwargs):
+            result = real_text_loss(decoder, z, target_ids, pad_id, **kwargs)
+            captured.append({"source_is_text": kwargs.get("source_is_text"),
+                             "loss_valid": kwargs.get("loss_valid")})
+            return result
+
+        with mock.patch.object(losses_mod, "text_reconstruction_loss", side_effect=capture):
+            with torch.no_grad():
+                _loss, parts, stats = model(
+                    img, ids, pad_id=7, mask_id=10, diagnostics=True)
+        cross_calls = [x for x in captured if x["source_is_text"] is False]
+        self.assertEqual(len(cross_calls), 1)
+        # pad=7 无效，id=1/2 是 special；只有两个普通内容位置进入跨模态 CE。
+        self.assertEqual(cross_calls[0]["loss_valid"].tolist(),
+                         [[False, False, True, True]])
+        self.assertEqual(int(stats["cross_txt_ce_tokens_last_microbatch"]), 2)
+        # 自重建仍使用全部非 pad 位置，不因跨模态 special 过滤而减少。
+        self.assertGreater(float(parts["recon_txt"]), 0.0)
+        self.assertGreater(float(parts["cross_txt"]), 0.0)
+
+    def test_content_only_empty_content_is_connected_zero(self):
+        cfg = self._cfg(cross_text_content_only_ce=True,
+                        text_special_token_ids=(1, 2, 7))
+        model = MultimodalJEPA(cfg, 32)
+        model.eval()
+        img = torch.randn(1, 3, 8, 8)
+        ids = torch.tensor([[1, 2, 7, 7]])
+        # 全部位置都是 special，有效 query 存在但内容目标为空。
+        with torch.no_grad():
+            loss, parts, _ = model(
+                img, ids, pad_id=0, mask_id=10, diagnostics=False)
+        self.assertEqual(float(parts["cross_txt"]), 0.0)
+        self.assertTrue(torch.isfinite(loss))
 
     def test_empty_text_has_zero_cross_ce_and_no_nan(self):
         cfg = self._cfg()
@@ -1537,49 +1622,88 @@ class PairedContrastiveTests(unittest.TestCase):
 
 class LossContributionTests(unittest.TestCase):
     def test_detached_weighted_contributions_reconcile_with_total(self):
-        cfg = build_config(
-            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
-            patch_size=8, text_max_len=7, flow_heads=2, flow_depth=1, psi_enabled=True,
-            anchor_frozen=True, cross_mask=True, flow_enabled=False,
-            score_enabled=False, token_spectral_weight=0.3,
-            escape_loss_weight=0.5, higher_order_weight=0.1,
-            paired_hsic_weight=0.05, paired_hsic_min_pairs=1,
-            paired_contrast_weight=0.05, paired_contrast_warmup_steps=0,
-            token_pos_spectral_weight=0.05,
-            token_trace_norm_weight=0.05,
-            token_mpr_weight=0.05, token_mpr_r_cap=8,
-            token_anchor_weight=0.05,
-            token_center_anchor_weight=0.1,
-            token_center_pr_weight=0.1, token_center_pr_r_cap=4,
-            token_corr_weight=0.05,
-            cross_pred_center_weight=0.05,
-            cross_zero_util_weight=0.05,
-            curriculum_enabled=True, curriculum_s1_end=0.0,
-            curriculum_s3_start=0.0,
-        )
-        model = MultimodalJEPA(cfg, 11)
-        model.train()
-        img = torch.randn(1, 3, 16, 16)
-        txt = torch.tensor([[1, 4, 5, 2, 0, 0, 0]])
-        total, _parts, _stats, contrib = model(
-            img, txt, pad_id=0, mask_id=10, step=10, total_steps=10,
-            return_contrib=True,
-        )
-        self.assertTrue(contrib)
-        self.assertTrue(all(not v.requires_grad for v in contrib.values()))
-        torch.testing.assert_close(
-            sum(contrib.values()), total.detach(), atol=2e-5, rtol=2e-5)
-        # 课程已到 S3，psi_gen 的贡献必须包含实际 gate 与权重，而非原始值。
-        self.assertIn("loss_contrib_psi_gen", contrib)
-        self.assertIn("loss_contrib_token_spectral", contrib)
-        self.assertIn("loss_contrib_token_trace_norm", contrib)
-        self.assertIn("loss_contrib_token_mpr", contrib)
-        self.assertIn("loss_contrib_token_anchor", contrib)
-        self.assertIn("loss_contrib_token_center_anchor", contrib)
-        self.assertIn("loss_contrib_token_center_pr", contrib)
-        self.assertIn("loss_contrib_token_corr", contrib)
-        self.assertIn("loss_contrib_cross_center", contrib)
-        self.assertIn("loss_contrib_cross_zero_util", contrib)
+        from training.losses import pac_anchor_prob
+        for anchor_modality in ("image", "text"):
+            with self.subTest(anchor_modality=anchor_modality):
+                cfg = build_config(
+                    "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
+                    patch_size=8, text_max_len=7, flow_heads=2, flow_depth=1, psi_enabled=True,
+                    anchor_frozen=True, cross_mask=True, flow_enabled=False,
+                    score_enabled=False, token_spectral_weight=0.3,
+                    escape_loss_weight=0.5, higher_order_weight=0.1,
+                    paired_hsic_weight=0.05, paired_hsic_min_pairs=1,
+                    paired_contrast_weight=0.05, paired_contrast_warmup_steps=0,
+                    token_pos_spectral_weight=0.05,
+                    token_trace_norm_weight=0.05,
+                    token_mpr_weight=0.05, token_mpr_r_cap=8,
+                    token_anchor_weight=0.05,
+                    token_center_anchor_weight=0.1,
+                    token_center_pr_weight=0.1, token_center_pr_r_cap=4,
+                    token_corr_weight=0.05,
+                    cross_pred_center_weight=0.05,
+                    cross_zero_util_weight=0.05,
+                    cross_cf_weight=0.05,
+                    cross_text_all_mask_query=True,
+                    cross_text_dense_ce=True,
+                    anchor_modality=anchor_modality,
+                    curriculum_enabled=True, curriculum_s1_end=0.0,
+                    curriculum_s3_start=0.0,
+                )
+                model = MultimodalJEPA(cfg, 11)
+                model.train()
+                img = torch.randn(1, 3, 16, 16)
+                txt = torch.tensor([[1, 4, 5, 2, 0, 0, 0]])
+                # B=1 的首个 microbatch 没有上一块图像源，CF 精确旁路；第二次
+                # 前向才真正激活 CF，避免用零损失给出“通过”的假回归。
+                model(img, txt, pad_id=0, mask_id=10, step=1, total_steps=10,
+                      diagnostics=True, return_contrib=True)
+                total, _parts, _stats, contrib = model(
+                    img, txt, pad_id=0, mask_id=10, step=1, total_steps=10,
+                    diagnostics=True, return_contrib=True,
+                )
+                self.assertEqual(int(_stats["cross_cf_valid"]), 1)
+                self.assertEqual(int(_stats["cross_zero_util_valid"]), 1)
+                self.assertGreater(float(_parts["cross_cf"].detach()), 0.0)
+                self.assertGreater(float(_parts["cross_zero_util"].detach()), 0.0)
+                self.assertTrue(contrib)
+                self.assertTrue(all(not v.requires_grad for v in contrib.values()))
+                torch.testing.assert_close(
+                    sum(contrib.values()), total.detach(), atol=2e-5, rtol=2e-5)
+                # 课程已到 S3，psi_gen 的贡献必须包含实际 gate 与权重，而非原始值。
+                self.assertIn("loss_contrib_psi_gen", contrib)
+                self.assertIn("loss_contrib_token_spectral", contrib)
+                self.assertIn("loss_contrib_token_trace_norm", contrib)
+                self.assertIn("loss_contrib_token_mpr", contrib)
+                self.assertIn("loss_contrib_token_anchor", contrib)
+                self.assertIn("loss_contrib_token_center_anchor", contrib)
+                self.assertIn("loss_contrib_token_center_pr", contrib)
+                self.assertIn("loss_contrib_token_corr", contrib)
+                self.assertIn("loss_contrib_cross_center", contrib)
+                self.assertIn("loss_contrib_cross_zero_util", contrib)
+                self.assertIn("loss_contrib_cross_cf", contrib)
+                p_anchor = float(pac_anchor_prob(1, 10, cfg))
+                image_gate = p_anchor if anchor_modality == "image" else 1.0 - p_anchor
+                text_gate = 1.0 - p_anchor if anchor_modality == "image" else p_anchor
+                # parts 的 jepa 是未加权原始模态和；实际贡献必须分别乘 PAC 门控。
+                expected_jepa = cfg.jepa_weight * (
+                    image_gate * _parts["jepa_img"].detach()
+                    + text_gate * _parts["jepa_txt"].detach())
+                torch.testing.assert_close(
+                    contrib["loss_contrib_jepa"], expected_jepa,
+                    atol=1e-6, rtol=1e-6)
+                # CF 是文本 target 项：base 已含一次 text gate，归因不得再次门控。
+                expected_cf = 0.05 * text_gate * _parts["cross_cf"].detach()
+                torch.testing.assert_close(
+                    contrib["loss_contrib_cross_cf"], expected_cf,
+                    atol=1e-6, rtol=1e-6)
+                expected_zu = 0.05 * text_gate * _parts["cross_zero_util"].detach()
+                torch.testing.assert_close(
+                    contrib["loss_contrib_cross_zero_util"], expected_zu,
+                    atol=1e-6, rtol=1e-6)
+                total.backward()
+                self.assertTrue(all(
+                    p.grad is None or torch.isfinite(p.grad).all()
+                    for p in model.parameters()))
 
 
 class AnchorSpectralInterpolationTests(unittest.TestCase):

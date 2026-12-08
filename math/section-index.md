@@ -119,6 +119,7 @@
 | <a id="sec-2.2.14.24-n"></a>[§2.2.14.24-N](archive.md#sec-2.2.14.24-n) | 　　否定：noisy score 的对称噪声平均不能保证原点确定逃逸；不作为主通道实施 | 归档 |
 | <a id="sec-2.2.14.25"></a>[§2.2.14.25](dev.md#sec-2.2.14.25) | 　　分组离差与更新响应：跨块合并、自由度、当前块方向导数/正交性/常数点零梯度、单序列秩界与有限 witness（核心代数已 Lean；window/EMA 只读 W/G/B 诊断已实现；跨组秩求和已由 §2.2.14.26 补证，概率期望、响应控制及收益未证） | DEV / 部分已证 + 只读诊断 |
 | <a id="sec-2.2.14.26"></a>[§2.2.14.26](dev.md#sec-2.2.14.26) | 　　秩亏目标与新增记忆结构：**rank-adaptive 与 full gauss 的 \(d/r\) 重标定恒等式（已 Lean）**、完整零集、跨序列 W/B 秩界、序列等权 V=V₂、EMA 分数计数反例、RFF 均值与方向原型命题包（新记忆结构未实施；只覆盖有限代数与条件性梯度） | DEV / 最小代数已证 |
+| <a id="sec-2.2.17-c49"></a>[§2.2.17 C49](active.md#sec-2.2.17-c49) | 　　cross-prediction 的 target query→source reader 路由更正：图像走 img_from_txt、文本走 txt_from_img；旧曲线不代表新路由 | ACTIVE / 实现更正；`CrossPredictionRouting.lean` 只证路由表；100 步配对未稳定改善，shuffle 近零/zero 变差只支持一般源存在性，不证明语义或收敛 |
 | <a id="sec-2.2.17"></a>[§2.2.17](active.md#sec-2.2.17) | 　　W3/W3b/W4 共同 Z 接口：解码器非干涉、共享逐位置预测、target-query valid、逐 token PSCO、有效统计与成本边界（主要路径已实施；训练收益/GPU 未证） | 现行 / 混合 |
 | <a id="math-L2579"></a><a id="sec-2.2.15"></a>[§2.2.15](dev.md#sec-2.2.15) | 　　盲区审计：slow-feature collapse 与时间维条件信息塌缩（借鉴 H-JEPA 附录 L / Sobal 2022） | DEV |
 | <a id="math-L2583"></a><a id="sec-2.2.15.1"></a>[§2.2.15.1](dev.md#sec-2.2.15.1) | 　　　问题来源：H-JEPA 揭示的 JEPA 固有归纳偏置 | DEV |
@@ -132,6 +133,13 @@
 | <a id="math-L2686"></a><a id="sec-2.2.15.9"></a>[§2.2.15.9](dev.md#sec-2.2.15.9) | 　　　诚实边界 | DEV |
 | <a id="math-L2692"></a><a id="sec-2.2.15.10"></a>[§2.2.15.10](dev.md#sec-2.2.15.10) | 　　　落地门禁（按 AGENTS.md 规则 3，缺一不可） | DEV |
 | <a id="sec-2.2.16"></a>[§2.2.16](dev.md#sec-2.2.16) | 　　非对称共享 Z：共享预测器梯度、跨模态无泄漏读取、dense CE 候选、Flow 条件一致性、端点可解码性、分类边界与预训练文本塔 C4 | DEV / 混合（dense CE、中心 cross-pred、SigLIP 文本前端默认关，核心集合/空集合/前端代数已证；原生 32/32 参照受未 mask 固定 pad/末尾 pooler 限制，不是 valid-only JEPA 的公平基线） |
+| <a id="sec-2.2.16-c48"></a>[§2.2.16 C48](dev.md#sec-2.2.16-c48) | 　　固定外部教师 memory 的跨模态关系 KL 预检；区分于已排除的 EMA 塌缩队列；含 forward/backward profile 与 torch.compile 失败记录 | DEV / 未实现；线性 pooled 读出训练 KL 下降但 held-out top1=1/32，不做完整队列/不扫参；否定范围不含非线性/区域/端到端新构造；无新增 Lean；compile KeyError 不泛化到所有版本 |
+| <a id="sec-2.2.16-c47"></a>[§2.2.16 C47](dev.md#sec-2.2.16-c47) | 　　跨模态文本 decoder 的目标 valid 协议：内容位置/pad 隔离与物理绝对位置/no-valid 的训练—探针一致性；own/C1/C25 同开关 | DEV / 默认 False；C43b 两协议矩阵差约 0.046–0.073、top1 均 0–3/32；右 pad q=j，不声称位置错位或 kernel 已证；Lean 只覆盖索引/active/空集合/content-safe 条件复合；100 步 main32 context top1=4/32 但 skip32/all-mask/pooled 未复现，不转默认/不扫参 |
+| <a id="sec-2.2.16-c46"></a>[§2.2.16 C46](dev.md#sec-2.2.16-c46) | 　　同模态逐有效 token 原生 hidden 方向保持：复用 target 干净前向 hook、无 bias 线性读出、模态内有效行均值后两模态等权，B=1 有定义，教师 detach | DEV / 默认 0；有限加权余弦界已证；100 步 token loss≈1.010→0.524、训练 cos 图像≈0.249/文本≈0.675，但 pooled top1=1/32、1/32，main32 context Δ<0、all-mask 仅弱正；不转默认/不扫参/延长，不证明位置去捷径、区域对应、优化、反塌缩或泛化 |
+| <a id="sec-2.2.16-c52"></a>[§2.2.16 C52](dev.md#sec-2.2.16-c52) | 　　dense 全 mask cross-CE 进一步排除 tokenizer special/句界 ID，只过滤跨模态目标，不改自重建/JEPA；ID 由入口写入 cfg | DEV / 默认 False；100 步稳定但 online/target/NP top1≤1/32、CE top1≤2/32、main Δ 全负、source other−own<0，内容词 CE≈6.366 未改善；不转默认/不扫参/延长；Lean 只证子集/分解/空集 |
+| <a id="sec-2.2.16-c51"></a>[§2.2.16 C51](dev.md#sec-2.2.16-c51) | 　　高秩冻结前端、全 mask query 下把 cross-CE 从 replaced-active 扩为全部有效位置；与 C49 同配方单变量 100 步复验 | DEV / 默认 False；dense CE 下降且 rank99=161/58，但 pooled top1=1/32、CE top1≤2/32、跨窗口 Δ 不稳，zero-attn−own 转负；不转默认/不扫参/延长；DenseCrossModalCE Lean 不证明收益 |
+| <a id="sec-2.2.16-c45"></a>[§2.2.16 C45](dev.md#sec-2.2.16-c45) | 　　CE 行/列难度分解与 leave-one-target-row-out source 校准、直接干净文本 decoder 对照、train128→eval 逐 token ridge | DEV / 只读；行均值 std≈1.1–1.4、source 列均值 std≈0.001–0.009；最好 LOO 单窗口 top1=4/32、rank≈12.72；直接文本 CE≈6.08/6.10；ridge R²≈0.28–0.32，均不证明配对或严格上界 |
+| <a id="sec-2.2.16-c44"></a>[§2.2.16 C44](dev.md#sec-2.2.16-c44) | 　　reader pre-LN/post-LN 源增益与干净文本 oracle 反事实，区分消息幅度、LN 尺度和 reader/decoder 样本利用 | DEV / 只读；pre-LN 增益被 LayerNorm 抵消，post-LN 2/4 无稳定配对改善；文本 oracle other−own≈+0.00278/16 中 11 例，与图像相近；不证明信息缺失、decoder 无记忆或局部对应不可能 |
 | <a id="sec-2.2.16-c43"></a>[§2.2.16 C43](dev.md#sec-2.2.16-c43) | 　　C42 后教师共同分量诊断与历史均值残差蒸馏：上一 step detach EMA 的 Z/投影/教师均值、B=1 非自身中心化、步末提交与 checkpoint 恢复；含 C43a 重复追加的 2× 实现更正与 C43b 等权复验 | DEV / 默认 0；平移抵消/均值零和已证；教师中心化 top1=12/10、7/11；C43b CE 四窗口弱正但 top1≤2/32、pooled 随机、原 Z 残差 Δ<0；不转默认/不扫参/延长，不证明配对或 grounding |
 | <a id="sec-2.2.16-c42"></a>[§2.2.16 C42](dev.md#sec-2.2.16-c42) | 　　原生 SigLIP pooler 的逐样本方向保持：共同 Z masked mean→线性教师坐标、fp32 余弦、B=1 旁路、教师 detach；含 C41 双端原生 pooler/最后位置语义与 C40 ridge 边界 | DEV / 默认 0；有限抽象余弦界已证；100 步 NP 1.016→0.333、rank99=161/61，但原/投影 pooled top1≤2/32、CE top1≤2/32、source16 other−own<0；不转默认/不扫参/不延长，不证明可表示性、优化、语义、反塌缩或检索泛化 |
 | <a id="sec-2.2.16-c36"></a>[§2.2.16 C36](dev.md#sec-2.2.16-c36) | 　　C27 完整 resume 至 step300 的单次预算对照：保留原 schedule 分母，区分流式游标不可精确恢复与一般 zero 源效用 | DEV / 300 步；rank99=164/55、pooled 随机、main32 负间隔；zero−own=+0.269/14/16 而 other−own≈0；不再延长/扫参，不排除更长或更多唯一数据 |
@@ -221,6 +229,7 @@
 | <a id="math-L3758"></a><a id="sec-3.3"></a>[§3.3](archive.md#sec-3.3) | 　互补压缩与多模态 codec（plan P7） | 归档 |
 | <a id="math-L3780"></a><a id="sec-3.4"></a>[§3.4](active.md#sec-3.4) | 　多模态硬对齐的训练策略（PAC） | 现行 |
 | <a id="math-L3833"></a><a id="sec-3.4.1"></a>[§3.4.1](archive.md#sec-3.4.1) | 　　与当前实现的偏离（文档审计） | 归档 |
+| <a id="sec-3.4.2-c50"></a>[§3.4.2 C50](active.md#sec-3.4.2-c50) | 　　损失观测 parts 与实际 loss_contrib 的口径、按目标模态的 PAC 门控、CF 单次门控归因及 ZU 组装 | ACTIVE / 实现更正；`LossAttribution.lean` 只证有限标量恒等式；默认图像锚定 total 不变，文本锚定 CF/ZU 旧目标需重读，不证明训练收益 |
 | <a id="math-L3844"></a><a id="sec-3.4.2"></a>[§3.4.2](active.md#sec-3.4.2) | 　　平稳性门控的多阶段课程（Stationarity-Gated Curriculum） | 现行 |
 | <a id="math-L3931"></a><a id="sec-3.5"></a>[§3.5](dev.md#sec-3.5) | 　描述与推理：隐含模式 $h$（plan P5） | DEV |
 | <a id="math-L3955"></a><a id="sec-3.6"></a>[§3.6](dev.md#sec-3.6) | 　预测-校正闭环观测器（plan P8） | DEV |

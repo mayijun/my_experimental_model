@@ -3337,6 +3337,31 @@ N=|V|,\qquad
 
 修复非零 pad 后，0.3B/B=1/g=4/100 步 sparse/dense 单 seed 对照已完成。dense 组在 16 样本固定探针上的 other−own ΔCE 为 −0.00195（sparse 目标）和 −0.00205（dense 目标），sparse 组为 −0.00165/−0.00112；两组 reader 的 other−own Z 平均绝对差均约 \(6\times10^{-4}\)。8 样本的免训练 QK 温度扫描（1/4/8/16 倍）也没有稳定改善换图 CE。故 `cross_text_dense_ce` 保持默认 0，不继续通过提高 CE 权重或温度放大该方向；这只是否定当前短程设置下的收益，不是所有 dense 监督或局部对应目标的一般否定。完整数值与边界见 [实验报告](../experiments/2026-12-05_dense-cross-ce/README.md)。
 
+<a id="sec-2.2.16-c51"></a>
+**C51 高秩背景复验（2026-12-08，仍未通过）。** 在 C49 的冻结 SigLIP 双前端、正确 cross-pred 路由、NP/residual=0.05、all-mask query、decoder-valid=0 配方上，仅令 `cross_text_dense_ce=1`，从同初始化新训 100 步（B=1/g=4、seed42）。训练 dense cross_txt≈12.694→4.915，中位≈4.79 s/step、峰值≈5.99 GB，rank99=161/58、dead=0；但 pooled top1=1/32、1/32，CE32 top1≤2/32 且 main context/no-valid all-mask 的 other−own 为负。source16 sparse valid/no-valid other−own≈+0.00103/−0.00240，all-valid≈+0.00115（10/9/11 of 16 other 更差）；zero-attn−own 分别≈−0.0568/−0.1348/−0.0223，no-valid 0/16 zero 更差，未复现 C49 的正一般源效用。故仍不转默认、不扫目标子集/权重/延长。run1 因远程数据盘满未保存 ckpt，run2 改存系统盘完成；探针只对 run2。详见 [C51 报告](../experiments/2026-12-08_c51-dense-ce/README.md)。
+
+<a id="sec-2.2.16-c53"></a>
+**C53. 冻结 frontend 时仅训练 SigLIP 原生连接器（DEV；默认 False；100 步单臂待裁决）。** C49/C52 ckpt 逐位比较证实：`freeze_frontend_img/txt=1` 不仅冻结原生塔与 frontend 块，也冻结了 `patch_embed.proj` 的两个随机初始化 Linear；两个 ckpt 的四个投影张量 bit-equal，PAC anchor/new 组因此各只剩 3/2 个带状态参数。C53 不改变原生塔、frontend 块、head/core、reader、损失或 PAC 学习率，只在对应 `freeze_frontend_*=1` 时将 `patch_embed.proj` 从 C18 冻结集合豁免并恢复 `requires_grad`；它进入既有 anchor/new 参数组，EMA target/anchor 协议不变。默认 False 保持 C18/C20/C49 行为。
+
+数学上这只是参数冻结集合的改变，不是“恢复全部 frontend 训练”：连接器 \(\phi_m\) 可沿其输出路径接受梯度，而其余 \(\theta_m\) 对损失的导数为零。`FrozenFrontendAblation.lean` 的 C53 标量命题证明 \(\partial_\phi(\psi\phi x-y)^2=2(\psi x)(\psi\phi x-y)\)，并给出 \(\psi,x\) 与残差均非零时梯度非零、下游闭合 \(\psi=0\) 时为零的条件；它**不证明真实 Linear/LayerNorm/Transformer Jacobian 非零、优化有效、表示秩保持或恢复、教师可映射、跨模态配对、反塌缩或收敛**。C18 已证明参数冻结不等于表示冻结，反之只放开连接器也不等于此前“整个 frontend 可训练”的实验。
+
+实验仅在 C49 配方上增加两个连接器开关，不混入 C51/C52 的 dense/content-only CE；B=1/g=4、seed42、100 步、NP/residual=0.05。验收须同时看连接器位移/梯度、held-out rank99/std/dead、NP/教师方向、pooled 与 CE32 两窗口/source16；若只有教师 cos 或连接器变化而无跨窗口配对改善，不转默认、不扫 lr/层/权重、不延长。
+
+<a id="sec-2.2.16-c52"></a>
+**C52. dense CE 的非特殊内容目标子集（DEV；默认 False；由 C51 token 分解触发，单臂复验）。** C51 的逐位置分解显示：16 个 special/句界 token 的 own CE 从 C49 的≈1.463 降到≈0.219，而 303 个非特殊内容词从≈6.242 略升至≈6.254；按这 319 个位置的 token 加权，special 项对整体变化的贡献约 −0.0624，内容词约 +0.0121。该分解是 16 个 eval 样本的描述性证据，不是训练梯度占比、统计显著性或因果证明；overall 报告若按序列等权平均，也不能与这里的逐 token 合并均值直接比较。
+
+为检验 dense CE 的收益是否主要来自句界模板，C52 在 C51 的全 mask+dense 基础上把目标集合改为
+\[
+Y_{\rm content}=V\setminus S,\qquad
+\mathcal L_{\rm content}=\frac1{|Y_{\rm content}|}\sum_{j\in Y_{\rm content}}\ell_j
+\quad(|Y_{\rm content}|>0),
+\]
+其中 \(S\) 是实际 tokenizer 的 `all_special_ids` 加 pad/mask；query 仍保留原序列位置和 mask/valid 协议，**不删除输入中的 BOS/EOS/pad**。自重建、JEPA、cross_pred 的目标集合不变，只有图像→文本 cross CE 使用 \(Y_{\rm content}\)。空集合沿用 `text_reconstruction_loss` 的连接 decoder/query 精确零，不按 0 伪造有效内容健康证据。特殊 ID 由训练入口写入 cfg 并随 ckpt 保存，通用损失不硬编码 SigLIP 词表；启用时要求 dense+all-mask 且 ID 非空，旧 ckpt 缺省为空且开关 False。
+
+`DenseCrossModalCE.lean` 的 C52 补充只证明 \(Y_{\rm content}\subseteq V\)、与 special 集合不交、目标和的 content+special 分解，以及全 special 时内容集合为空。**不证明两个均值之间的单调关系、内容词梯度更大、special 可安全删除、query 位置不受影响、配对/检索改善或训练收敛。** 由于分母从 \(|V|\) 变为 \(|Y_{\rm content}|\)，C52 与 C51 的 raw `cross_txt` 不可直接比较；必须同时报告固定内容探针、all-valid 分组 CE、source/zero 反事实和候选/pooled 指标。实验只做这一个预设子集单臂，不继续扫描 special 列表、目标比例或权重；若内容词指标仍无跨窗口改善，不转默认。
+
+**C52 结果（2026-12-08，未通过）。** 真实 SigLIP special IDs=(0,1,2,3,4,106,107) 已写入 ckpt；100 步 B=1/g=4 稳定，raw content-CE≈12.667→5.296（分母不同于 C51，不能直接比较），中位≈4.82 s/step、峰值≈5.99 GB，rank99=160/64、dead=0。但 online/target/NP pooled top1≤1/32，CE32 top1≤2/32；main 四设置 rank≈17.5–19.3 且 other−own 全负，skip32 只有弱正/近零。source16 sparse valid/no-valid other−own≈−0.00188/−0.00105（6/7 of 16 other 更差），zero−own≈−0.101/−0.043。all-valid 内容词 own CE≈6.366，高于 C49/C51 的≈6.242/6.254，未显示 held-out 内容可读性改善。故不转默认、不扫 special 列表/比例/权重、不延长；这只否定当前单 seed/100 步/小候选配方，不排除区域—短语、非线性教师或更长唯一数据等独立方向。详见 [C52 报告](../experiments/2026-12-08_c52-content-only-ce/README.md)。
+
 **C1. 实验：other-source 反事实 CE 排序（2026-12-05，默认关闭；短程未显示可迁移配对收益）。** 固定文本 query 与目标 token，令 \(Z_I^{\rm own}\) 为配对图像源、\(Z_I^{\rm other}\) 为另一条样本的 detached 源，\(\ell_{\rm own},\ell_{\rm other}\) 为同一 reader/decoder 下的平均条件 CE。实验目标为
 
 \[
@@ -3344,7 +3369,7 @@ x=m+\ell_{\rm own}-\ell_{\rm other}^{\rm sg},\qquad
 \mathcal L_{\rm cf}=\operatorname{softplus}(x)=\log(1+e^x), \tag{C1.1}
 \]
 
-其中 \(m>0\) 是边际；默认 `sg` 表示 other 分支在 `no_grad` 下计算且不回传。实验开关 `cross_cf_other_detach=False` 可保留 other reader/decoder/query 的梯度（other 源 Z 仍 detach），此时使用完整差分 \(\nabla\ell_{\rm own}-\nabla\ell_{\rm other}\)，与 stop-grad 版不是同一目标梯度。实际 total 再乘独立配置权重与文本侧 PAC gate，不乘 DDP world size。它只要求正确源的 CE 比错误源低 \(m\)，不是 InfoNCE、不是全局图文相似度，也不使用大 batch 负样本分母。
+其中 \(m>0\) 是边际；默认 `sg` 表示 other 分支在 `no_grad` 下计算且不回传。实验开关 `cross_cf_other_detach=False` 可保留 other reader/decoder/query 的梯度（other 源 Z 仍 detach），此时使用完整差分 \(\nabla\ell_{\rm own}-\nabla\ell_{\rm other}\)，与 stop-grad 版不是同一目标梯度。实际 total 再乘独立配置权重与文本目标 PAC gate \(g_T\)，不乘 DDP world size。C50 起 `base` 已含一次 \(g_T\)，归因表不得再次相乘；默认图像锚定 \(g_T=1-p\)，文本锚定 \(g_T=p\)。详见 [§3.4.2 C50](active.md#sec-3.4.2-c50)。它只要求正确源的 CE 比错误源低 \(m\)，不是 InfoNCE、不是全局图文相似度，也不使用大 batch 负样本分母。
 
 **小 batch 负源。** \(B>1\) 时在当前 microbatch 内循环轮换图像源；\(B=1\) 时使用同一 optimizer window 内**上一个 microbatch** 的 detached \(Z_I\) 与 valid；严格 \(B=1,g=1\)、窗口尚无历史或当前文本无有效目标时精确旁路。每步清空，不使用跨 step 队列、不入 checkpoint。故默认额外状态只有上一块图像 Z/valid，约一份 \(B L_I d\) 激活的 detached 存储；不保存全量历史。负源不要求独立同分布，连续轨迹或相邻样本可能近似重复；other 也可能与 own 语义相近，因此“other 一定是错误配对”只是实验构造，不是数据定理。
 
@@ -4185,6 +4210,53 @@ H(x_1)\ne H(x_2)\ \not\Rightarrow\ G(H(x_1))\ne G(H(x_2)).
 
 首轮不调 margin/权重、不扩大 B。训练窗口 `cross_cf` 下降只表示当前 own CE 相对 detached other 基线改善，不证明图像特异性或泛化。主验收为固定 held-out32 的 other−own CE、正值样本数、候选 CE top-1/排名、pooled 检索与能量—秩；若固定探针仍无稳定正间隔，不延长、不转默认、不追加 full-detach 扫参。若间隔改善但 pooled 检索不改善，只能宣称 reader 的源条件间隔改善，不能宣称完整跨模态检索或语义对齐。
 
+<a id="sec-2.2.16-c48"></a>
+**C48. 固定外部教师 memory 的跨模态关系 KL 预检与性能诊断（DEV；未实现、未训练 JEPA）。** 为避开随 online 塌缩的 EMA 队列，本候选只考虑冻结原生 SigLIP 教师 key：对当前学生投影 \(p_q\) 与另一模态教师 memory \(t_k\)，计算 \(s^S_{qk}=\cos(p_q,t_k)/\tau\)，并匹配教师分布 \(p^T_{qk}=\mathrm{softmax}_k(\cos(t_q,t_k)/\tau)\) 的 KL。它与 C19 的 batch 内 PC、C42/C43/C46 的逐样本方向回归不同，B=1 可使用历史固定 key；但不把 other 当硬负例，也不证明 memory 中没有假负例、陈旧度或域漂移问题。
+
+C43 已保存特征的预检显示：原始教师余弦≈0.025，\(\tau=0.07\) 时 train128 分布有效候选约 123–125/128；train128 均值中心化后有效候选约 96–101，但教师自身 top1 仅 27/128、25/128，不能当作可靠身份真值。固定 C43a online pooled Z、只训练同一线性读出的对照中，relation 训练 KL/row-cos 明显改善，但 held-out 两窗口 top1 均 1/32；image 最好 Δ≈+0.00263、rank≈15.31，text 最好 Δ≈+0.00305、rank≈15.25，整体不如同容量 direct 读出的 image top1=2/32、rank≈12.3–13.2。故**不实现完整队列、不跑端到端 100 步、不扫 τ/队列长度/权重**。该否定只覆盖当前 pooled Z、线性读出、train128 固定教师 key 与所测温度；不排除非线性关系头、其他教师层、区域—短语对应或端到端新构造。本轮没有新增生产损失或 Lean 命题，也不把 KL 的有限代数性质冒充对齐证明。
+
+性能侧：完整 target/anchor 的 B=1 forward/backward profile 未发现可安全删除的重复前向；target 每步 EMA、anchor 永不更新，且图像有随机水平翻转，不能复用或按输入缓存。`torch.compile=1` 在远程 torch 2.8.0+cu128 的首个训练步分别因 `_scaled_dot_product_flash_attention_12` / `_scaled_dot_product_efficient_attention_12` 的 Inductor partitioner KeyError 失败；未获得加速数据，不改默认后端。详见 [C48 报告](../experiments/2026-12-08_c48-relation-readout-perf/README.md)。
+
+<a id="sec-2.2.16-c47"></a>
+**C47. 跨模态文本 decoder 的目标 valid 协议审计与可选统一（DEV；默认关闭）。** C45 的“直接文本 Z vs 跨模态 own CE”对照最初忽略了 decoder 调用差异：直接文本自重建调用 `text_reconstruction_loss(..., valid=valid_t)`，而训练 own/cross、C1/C25 辅助分支与 source16 探针使用 `source_is_text=False` 且不传 `valid`；32 候选矩阵探针则一直显式传 `valid`。`TextDecoder` 在有 `valid` 时使用 `content_position_ids(valid)`、把 `valid` 传入主干注意力/SSM；无 `valid` 时使用物理绝对位置且不做 pad 隔离。CE 的 `target_valid=(ids!=pad)` 与 `loss_valid` 在调用 decoder 前确定，因此该开关不改变监督目标集合，只改变 decoder 表示。
+
+对 C43b 的同一 16 样本、全 mask query、固定奇数内容目标，content-position+valid 协议下 direct/own CE≈6.078/6.184，absolute/no-valid 下≈6.330/6.126；两种协议的 direct−own 方向不同。故 C45 旧稿“direct 仅比 own 低约 0.02–0.05”只在各自原调用协议下成立，**不能解释成同协议的图像信息损失或严格 decoder 上限**。32×32 矩阵在 no-valid 对照下元素平均绝对变化约 0.046–0.073，C43b main/skip32 的弱正间隔缩小或转负，但 top1 仍为 0–3/32；没有任何协议显示强配对。
+
+令 \(v_{b,l}\) 为目标文本有效位，\(q_{b,l}=\#\{k<l:v_{b,k}=1\}\)。开启统一协议时，decoder 使用 \(q\) 与同一 \(v\)；关闭时保留旧路径。对右 pad 的第 \(j\) 个内容槽，物理下标 \(l=j\)，既有 `rightPadded_contentQ_eq` 给出 \(q_{b,l}=j\)，所以**当前右 pad 数据上两种位置编号在有效位相同**，本候选不能宣称“修正了右 pad 的位置错位”。对左 pad，\(l=p+j\) 而 \(q=j\)，二者不同；统一协议只在 content-safe 主干、真实 key mask 与 SSM skip 满足既有前提时提供 pad 布局不变性。这里的 Lean 命题只覆盖有限索引恒等式、CE active 集合/空集合代数，以及既有 `fold_contentSafe` 的条件性复合；**不证明真实 SDPA/SSM kernel 安全、pad 信息一定有害、开启后 CE/配对/收敛改善，也不证明 decoder 对所有 pad 槽的输出有语义**。
+
+实现采用独立开关 `cross_text_decoder_valid`（默认 False），同时作用于 own cross CE、C1 other 与 C25 zero 基线，避免只改 own 而改变排序基线的比较口径。实验从 C43b 同初始化配方（NP=0.05、residual=0.05、native token=0）新训 100 步，只改变 decoder valid 开关。实际训练稳定，step100 cross txt≈4.509、NP/residual≈0.457/0.953、grad≈1.84，中位≈4.86 s、显存≈5.99 GB；rank99=161/60、dead=0，online pooled top1=2/32、0/32。valid 协议 CE：main32 context top1=4/32、Δ≈+0.001356，all-mask=0/32、Δ≈+0.000192；skip32 context=2/32、Δ≈+0.000304，all-mask=0/32、Δ≈−0.000459。no-valid 重评 top1≤1/32，main32 context 均值受单个 Δ≈−0.439 样本主导（其余 31 行均值≈+0.00006），不能称普遍恶化。source16 valid other−own≈+0.00395（9/16）、zero−own≈+0.166（13/16）；no-valid other−own≈+0.00205（11/16）。因此 main32 context 的 top1 提升未在第二窗口/all-mask/pooled 复现，**不转默认、不扫参、不延长**；开关只作为后续显式统一训练/评测协议的工具。详见 [C47 报告](../experiments/2026-12-07_c47-decoder-valid/README.md)。
+
+<a id="sec-2.2.16-c46"></a>
+**C46. 同模态逐 token 原生 hidden 方向保持（DEV；已实现、默认 0；100 步未改善 held-out 可读性或配对）。** C45 的 train128→eval32 线性 ridge 显示，C43b 学生 Z 对冻结原生 hidden 仍有跨窗口可读性：图像 \(R^2\approx0.28\)、文本约 0.28–0.32，centered cos≈0.54–0.58。该结果可能由位置、共有 token 或局部内容共同贡献，**不证明已有图文区域对应**。C46 只检验一个更窄的问题：直接在有效 token 行上约束同模态教师方向，是否比 pooled 目标更能保留局部信息并改善后续配对。
+
+令 \(z^m_{b,l}\in\mathbb R^d\) 为干净 online 共同 Z，\(v^m_{b,l}\in\{0,1\}\) 为有效位，\(h^m_{b,l}\) 为同一干净输入的冻结原生塔 `last_hidden_state`（detach，位于随机 `proj` 之前），\(P_m:\mathbb R^d\to\mathbb R^{768}\) 复用 C42 的无 bias 线性读出。对每个 microbatch：
+
+\[
+\ell^m_{b,l}=1-\cos(P_mz^m_{b,l},h^m_{b,l}),\qquad
+L_m=\frac{\sum_{b,l}v^m_{b,l}\ell^m_{b,l}}{\sum_{b,l}v^m_{b,l}},
+\qquad L_{\mathrm{NT}}=\frac{L_I+L_T}{2}.
+\]
+
+若某模态无有效行，该模态项为连接投影参数的精确零；另一模态仍计算，总项固定为两项的 \(1/2\)，不按当前有效模态数重新归一化。这样 B=1/g=1 有定义，图像 256 行与文本约 20 行在各自模态内先平均，文本不会因行数少而被图像淹没。梯度累积的每个 microbatch 等权相加，**不是**跨整个 optimizer window 的全局 token 加权平均；DDP 下各 rank 也先算本地 microbatch，不做跨 rank 行数归一化。教师来自现有 no_grad target 干净前向的 hook，不增加第三次塔前向；不使用 batch other、跨模态负例、协方差或历史状态。默认权重 0 时不创建投影、不注册 hook；C42/C43 与 C46 可共用 \(P_m\)，但各项独立记录和加权。
+
+Lean 只证明：若 \(w_i\ge0\)、\(W=\sum_iw_i>0\)、\(0\le\ell_i\le2\)，则 \(0\le(\sum_iw_i\ell_i)/W\le2\)；若加权均值为零且 \(\ell_i\ge0\)，则 \(\sum_iw_i\ell_i=0\)。这里 \(w_i=v^m_{b,l}\) 或任何非负行权重。**不证明**欧氏 Cauchy–Schwarz、真实零向量/eps、每个有效行的教师方向可表示、优化可达、位置捷径可消除、跨模态对应、CE/检索改善、反塌缩或泛化。原生文本 hidden 受右侧 pad、固定长度与 attention mask 影响；图像/文本的位置对齐只按各自序列索引，不假定图文 token 语义一一对应。
+
+实验从 C43b 同初始化配方新训 100 步，`native_token_distill_weight=0.05`，不 resume、不扫权重/层/λ。主验收为逐 token 训练/held-out cos、token ridge、pooled/ckpt-mean 检索、CE32 两窗口、source16、rank99/dead、B=1/g=4 成本与稳定性。若只有 token cos/ridge 上升而 CE/配对无跨窗口改善，不转默认、不延长、不扫参；若局部可读性提高但检索仍随机，也不能据此直接推出区域对应损失有效。
+
+实际 100 步中未加权 `L_NT` 约 1.010→0.524，step100 训练 image/text cos≈0.249/0.675，grad norm≈1.80，中位 step≈5.01 s、峰值显存≈5.99 GB；held-out image/text rank99=161/61、dead=0。online pooled i2t/t2i=1/32、1/32，投影 pooled=1/32、1/32；CE top1≤1/32，main32 context Δ≈−0.000233、all-mask≈+0.000492，skip32 context≈+0.000725、all-mask≈−0.000294；source16 other−own≈+0.00306（10/16）、zero−own≈+0.08625（11/16）。同一 train128→eval ridge 与 C43b 几乎相同（图像 \(R^2\approx0.283/0.278\)，文本≈0.283/0.318），所以训练窗口方向拟合没有转化为更好的跨窗口线性可读性或候选配对。裁决为不转默认、不扫参、不延长；详见 [C46 报告](../experiments/2026-12-07_c46-native-token/README.md)。
+
+<a id="sec-2.2.16-c45"></a>
+**C45. CE 校准、直接文本 decoder 与 token ridge 只读审计（DEV；诊断）。** 对 C27/C42/C43a/C43b 的已保存 32×32 CE 矩阵，按“目标 caption 固定、图像 source 变化”的行做分解：目标行平均 CE 的标准差约 1.1–1.4，而 source 列均值标准差仅约 0.001–0.009；因此不同 caption 的整体语言难度不会直接改变同一图像行内的 argmin。进一步使用 leave-one-target-row-out 的 source 列均值校准，最好单窗口 top1=4/32、top5=8/32、rank≈12.72（C43b skip32 context），没有发现被加性 caption 难度掩盖的强配对。该校准不是训练好的语义校准器，也不排除非线性或逐样本偏置。
+
+C43b 上，干净 online 文本 Z 绕过 reader/query 直接送入 text decoder，固定奇数目标 CE 在 held-out16 约 6.080、train16（train manifest 前 16 对，不等于已记住样本）约 6.104；对应 source16 原协议跨模态 own CE≈6.126/6.118。**C47 复核发现 direct 使用 content-position+valid，而 source16 own 使用 absolute/no-valid，故这些 direct−own 差值不是同协议比较**；同协议 C47 数值见 [C47](#sec-2.2.16-c47)。直接文本路径含答案，本身也不是严格信息上界。
+
+同一 checkpoint 的逐 token ridge 使用 train128 有效行拟合 256→768 线性映射，并在 eval skip0/skip32 上评估：图像 \(R^2=0.2829/0.2792\)（λ=10）、centered cos≈0.539/0.536；文本最好 λ=10 时 \(R^2=0.2792/0.3170\)、centered cos≈0.560/0.576。train128 不是实际训练消费窗口，ridge 也不是端到端改善；位置/共有结构与内容贡献尚未分离。该结果只支持 C46 的可读性假设，不支持“token 对应已存在”。
+
+<a id="sec-2.2.16-c44"></a>
+**C44. reader 源通路增益与文本 oracle（DEV；只读反事实，未改结构/默认）。** C42/C43 后仍不能区分“源消息幅度过小”与“reader/decoder 不使用样本特异 source”。对 C43b step100 的 16 个 held-out 样本、全 mask query、固定奇数内容 CE，在同一 own/other/zero 协议下扫描两类增益：其一缩放 `_attend` 的原始输出，再经 `norm1`；其二缩放 `norm1` 输出，即改变 \(q+g\,\mathrm{norm1}(h)\) 中源残差强度。前者 g=0.25/0.5/2/4 时 reader Z 的 other−own L1 均约 0.0655，验证正标量被 LayerNorm 基本抵消；后者 g=2 时 own CE≈6.123、other−own≈+0.00181（9/16），g=4 时 own CE≈6.462、other−own 均值≈+0.00497 但中位≈−0.00638、仅 7/16 other 更差。故不实施增益或门控扫参，不把均值当普遍改善。
+
+同一 `txt_from_img` 改喂同 caption 的干净在线文本 Z（含答案 token）作为分布不匹配的 oracle，other−own≈+0.00278、11/16，zero−own 均值/中位≈+0.051/+0.014；图像源为 +0.00297、11/16，zero−own≈+0.036/+0.039。C27 文本 oracle 为 −0.00064、6/16。该 oracle 不是严格信息上界，也不是可训练图像路径：文本 Z 的长度、分布与训练时图像 source 不同，且 query 全 mask。它只否定“干净文本 source 会在当前 held-out reader/decoder 上自动形成强正确间隔”的直接预期，不证明 Z 无样本信息、decoder 无记忆或局部对应不可能。C29 的固定 4 对可记忆与此并不矛盾。详见 [C44 报告](../experiments/2026-12-07_c44-source-path-gain/README.md)。
+
 <a id="sec-2.2.16-c43"></a>
 **C43. 历史均值残差化的原生 pooler 方向保持（DEV；已实现、默认 0；100 步仅有限残余拟合，未恢复配对）。** C42 后新增的只读诊断显示：在 C42 checkpoint 上，held-out 教师原始 cos 约 0.49/0.81，但用 train128 均值分别中心化后仅约 0.016/0.039；因此原始余弦的大部分来自共同分量。与此同时，原生教师自身用 train128 均值中心化后，Flickr eval 两窗口 top1 提升至 12/10 与 7/11（i2t/t2i，/32），own−other≈+0.063/+0.074、平均 rank≈6.28/4.25；这说明教师残差含更强的候选区分信号，而不是证明学生已经学到该残差。固定 C42 Z/投影的 train128 中心化 ridge 在 λ=0.1–100 下仍只有 top1≤2/4（/32）、rank≈12.9–15.2，只否定该固定表示上的线性读出，不否定端到端编码器训练。
 
@@ -4268,7 +4340,7 @@ C30 在首个 32 eval 行未发现精确/高相似 caption 或重复/近重复�
 \[
 x=m+\ell_{\rm own}-\ell_0,\qquad L_{\rm zu}=\operatorname{softplus}(x),
 \]
-total 加入 \(w_{\rm zu}g_{\rm new}L_{\rm zu}\)，其中 \(g_{\rm new}\) 复用 C1/PAC 的 new 门控，不乘 DDP world size。`cross_zero_util_weight=0` 时不执行额外 reader/decoder 前向；>0 时每 microbatch 增加一次 detached reader+decoder 前向，但不保存基线激活，也不重跑图像/文本 encoder。`pad_id` 由 `forward_losses` 显式传入，不能沿用 C1 辅助函数中 pad=0 的历史默认。
+total 加入 \(w_{\rm zu}g_TL_{\rm zu}\)，其中 \(g_T\) 是**文本目标**的 PAC 门控：默认 `anchor_modality=image` 时 \(g_T=1-p=g_{\rm new}\)，文本锚定时 \(g_T=p=g_{\rm anchor}\)；不乘 DDP world size。C50 前的实现硬编码 \(g_{\rm new}\)，只在默认图像锚定下等价；详见 [§3.4.2 C50](active.md#sec-3.4.2-c50)。`cross_zero_util_weight=0` 时不执行额外 reader/decoder 前向；>0 时每 microbatch 增加一次 detached reader+decoder 前向，但不保存基线激活，也不重跑图像/文本 encoder。`pad_id` 由 `forward_losses` 显式传入，不能沿用 C1 辅助函数中 pad=0 的历史默认。
 
 **C25.2 数学与 Lean 边界。** `ZeroAttentionUtility.lean` 复用 `CounterfactualSourceRanking` 的 violation/softplus/own 导数，证明 \(a+m\le z\Rightarrow x\le0\)、softplus 严格为正、等 CE 且 m=0 时 own 标量导数为 \(1/2\)；另用标量 witness 区分“零 attention 保留 q”与“全空 source 抑制整个 reader 状态”。它不证明真实 attention/MLP/Jacobian 非零、own 参数梯度非零、基线与诊断探针在所有 mask 下完全一致、Adam 更新、收敛、样本配对、检索或 grounding。满足 margin 时 softplus 仍为正，不是精确零 hinge；\(\ell_0\) detach 后只反传 own，不存在“把 zero 基线推高”的梯度。
 

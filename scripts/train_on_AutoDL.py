@@ -799,8 +799,12 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--spectral-smallbatch-mode", getattr(args, "spectral_smallbatch_mode", None)),
         ("--higher-order-target-mode", getattr(args, "higher_order_target_mode", None)),
         ("--higher-order-joint-gate", getattr(args, "higher_order_joint_gate", None)),
+        ("--train-native-connector-txt", getattr(args, "train_native_connector_txt", None)),
+        ("--train-native-connector-img", getattr(args, "train_native_connector_img", None)),
         ("--cross-text-all-mask-query", getattr(args, "cross_text_all_mask_query", None)),
         ("--cross-text-dense-ce", getattr(args, "cross_text_dense_ce", None)),
+        ("--cross-text-content-only-ce", getattr(args, "cross_text_content_only_ce", None)),
+        ("--cross-text-decoder-valid", getattr(args, "cross_text_decoder_valid", None)),
         ("--cross-cf-weight", getattr(args, "cross_cf_weight", None)),
         ("--cross-cf-margin", getattr(args, "cross_cf_margin", None)),
         ("--cross-cf-other-detach", getattr(args, "cross_cf_other_detach", None)),
@@ -815,6 +819,7 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--native-pool-distill-eps", getattr(args, "native_pool_distill_eps", None)),
         ("--native-pool-residual-weight", getattr(args, "native_pool_residual_weight", None)),
         ("--native-pool-residual-alpha", getattr(args, "native_pool_residual_alpha", None)),
+        ("--native-token-distill-weight", getattr(args, "native_token_distill_weight", None)),
         ("--token-pos-spectral-weight", getattr(args, "token_pos_spectral_weight", None)),
         ("--paired-hsic-weight", getattr(args, "paired_hsic_weight", None)),
         ("--paired-hsic-sigma", getattr(args, "paired_hsic_sigma", None)),
@@ -903,6 +908,8 @@ def parse_args():
                    help="是否冻结 SigLIP-2 视觉塔（不传=config 默认 True）")
     p.add_argument("--freeze-frontend-txt", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     p.add_argument("--freeze-frontend-img", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
+    p.add_argument("--train-native-connector-txt", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
+    p.add_argument("--train-native-connector-img", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     p.add_argument("--steps", type=int, default=10000)
     p.add_argument("--schedule-steps", type=int, default=None,
                    help="课程/PAC/交叉掩码归一化分母（默认=steps）；短程复现长训练课程时设为原总步数")
@@ -995,6 +1002,10 @@ def parse_args():
                    help="文本→图像跨模态 CE 使用全 mask query（实验开关，默认不传）")
     p.add_argument("--cross-text-dense-ce", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                    help="跨模态文本 CE 监督全部有效位置；需同时开启全 mask query")
+    p.add_argument("--cross-text-content-only-ce", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                   help="C52：dense 跨模态 CE 排除 tokenizer 特殊/句界 ID")
+    p.add_argument("--cross-text-decoder-valid", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                   help="C47：跨模态文本 decoder 接收目标 valid；默认关闭")
     p.add_argument("--cross-cf-weight", type=float, default=None)
     p.add_argument("--cross-cf-margin", type=float, default=None)
     p.add_argument("--cross-cf-other-detach",
@@ -1010,6 +1021,7 @@ def parse_args():
     p.add_argument("--native-pool-distill-eps", type=float, default=None)
     p.add_argument("--native-pool-residual-weight", type=float, default=None)
     p.add_argument("--native-pool-residual-alpha", type=float, default=None)
+    p.add_argument("--native-token-distill-weight", type=float, default=None)
     p.add_argument("--token-pos-spectral-weight", type=float, default=None)
     p.add_argument("--token-trace-norm-weight", type=float, default=None)
     p.add_argument("--token-mpr-weight", type=float, default=None)

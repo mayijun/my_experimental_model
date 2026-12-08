@@ -48,6 +48,10 @@ class MJEPAConfig:
     # C18：消融性冻结在线模态输入嵌入/位置/frontend（到 head 前），默认关闭。
     freeze_frontend_txt: bool = False
     freeze_frontend_img: bool = False
+    # C53：在 freeze_frontend_*=1 时仅豁免 SigLIP patch_embed.proj 连接器，
+    # 其余 frontend/嵌入/位置仍冻结；默认 False 保持 C18/C20 行为。
+    train_native_connector_txt: bool = False
+    train_native_connector_img: bool = False
     ema_decay: float = 0.99    # 目标编码器的 EMA 系数 μ。
     mask_ratio: float = 0.5    # JEPA 掩码比例。
     # 损失权重
@@ -62,6 +66,13 @@ class MJEPAConfig:
     # True=跨模态文本 CE 监督全部有效位置，而非仅随机替换位置。
     # 必须与 cross_text_all_mask_query=True 同时使用，否则未替换标签会经 query 回灌。
     cross_text_dense_ce: bool = False
+    # C52：dense CE 进一步排除 text_special_token_ids（BOS/EOS/句界等）。
+    # 默认 False；True 时要求 dense+all-mask，并由训练入口写入非空显式 ID 集合。
+    cross_text_content_only_ce: bool = False
+    text_special_token_ids: tuple[int, ...] = ()
+    # C47：跨模态文本 decoder 是否接收目标 valid（内容位置/pad 隔离）。
+    # 默认 False 保持历史训练路径；不改变 CE 目标集合，只改变 decoder 表示。
+    cross_text_decoder_valid: bool = False
     # other-source 反事实 CE 排序；other 分支 stop-gradient，B=1/g=1 无历史时旁路。
     cross_cf_weight: float = 0.0
     cross_cf_margin: float = 0.1
@@ -85,6 +96,8 @@ class MJEPAConfig:
     # 学生 Z/投影与教师 pooler；不是当前 batch 中心化，B=1 有定义。
     native_pool_residual_weight: float = 0.0
     native_pool_residual_alpha: float = 0.1
+    # C46/DEV §2.2.16-c46：同模态逐有效 token 的原生 hidden 方向保持。
+    native_token_distill_weight: float = 0.0
     # 配对集合 HSIC：在当前 optimizer window 的 paired masked-mean 上估计
     # 跨模态统计依赖；总损失为 -w*HSIC（最大化依赖）。G<min_pairs 或任一侧
     # 无变异时为 0；不是单独反塌缩或语义证明。
@@ -411,14 +424,26 @@ PRESETS = {
 }
 
 
-def validate_cross_modal_config(cfg):
-    """阻止已知会造成标签泄漏、前端 id 协议错位或无效结构参数的组合。"""
+def validate_cross_modal_config(cfg, require_content_ids=True):
+    """阻止已知会造成标签泄漏、前端 id 协议错位或无效结构参数的组合。
+
+    fresh build_config 阶段尚未读取 tokenizer，可暂时为空；tokenizer 装配后
+    必须以 require_content_ids=True 复核，ckpt 恢复也走严格检查。
+    """
     center = float(getattr(cfg, "ssm_token_center", 0.0))
     if not math.isfinite(center) or not 0.0 <= center <= 1.0:
         raise ValueError("ssm_token_center 必须是 [0,1] 内的有限数")
     if (getattr(cfg, "cross_text_dense_ce", False)
             and not getattr(cfg, "cross_text_all_mask_query", False)):
         raise ValueError("cross_text_dense_ce=True 要求 cross_text_all_mask_query=True")
+    for mod, freeze_name in (("txt", "freeze_frontend_txt"), ("img", "freeze_frontend_img")):
+        if getattr(cfg, f"train_native_connector_{mod}", False) and not getattr(cfg, freeze_name, False):
+            raise ValueError(f"train_native_connector_{mod}=1 要求 {freeze_name}=1")
+    if getattr(cfg, "cross_text_content_only_ce", False):
+        if not getattr(cfg, "cross_text_dense_ce", False):
+            raise ValueError("cross_text_content_only_ce=True 要求 cross_text_dense_ce=True")
+        if require_content_ids and not getattr(cfg, "text_special_token_ids", ()):
+            raise ValueError("cross_text_content_only_ce=True 需要非空 text_special_token_ids")
     return cfg
 
 
@@ -443,7 +468,7 @@ def build_config(preset="1b", **overrides):
     for key, value in overrides.items():
         if value is not None and hasattr(cfg, key):
             setattr(cfg, key, value)
-    return validate_cross_modal_config(cfg)
+    return validate_cross_modal_config(cfg, require_content_ids=False)
 
 
 def config_from_checkpoint(raw_cfg):

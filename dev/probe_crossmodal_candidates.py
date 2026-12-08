@@ -43,6 +43,8 @@ def main(argv=None):
                     help="额外评估统一全 mask query 模式；目标 ids/位置不变，pad 不变")
     ap.add_argument("--source-kind", choices=["image", "text"], default="image",
                     help="image=候选图像源；text=候选干净文本 Z 的 oracle 通路上限，不是检索方案")
+    ap.add_argument("--decoder-no-valid", action="store_true",
+                    help="不把目标文本 valid 传给 text_decoder；默认与历史候选探针一致传 valid")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
     if not torch.cuda.is_available():
@@ -106,7 +108,9 @@ def main(argv=None):
                     zb = torch.cat([source_z[j][0] for j in range(start, stop)], dim=0)
                     zvb = torch.cat([source_z[j][1] for j in range(start, stop)], dim=0)
                     read = model.txt_from_img(qb, zb, q_valid=vb, source_valid=zvb)
-                    h = model.text_decoder(read, return_logits=False, valid=vb)
+                    h = model.text_decoder(
+                        read, return_logits=False,
+                        valid=None if a.decoder_no_valid else vb)
                     hh = h[targets[i].expand(count, -1)].reshape(count, -1, cfg.dim)
                     logits = model.text_decoder.head(hh).float()
                     labels = ids[i][targets[i]].unsqueeze(0).expand(count, -1)
@@ -132,6 +136,7 @@ def main(argv=None):
                "skip": a.skip, "shuffle_buffer": a.shuffle_buffer,
                "augment": False, "target_rule": "non_special_content_odd_index",
                "uniform_allmask_requested": bool(a.all_mask_query),
+               "decoder_valid": not bool(a.decoder_no_valid),
                "source_kind": a.source_kind, "modes": {}}
     for mode in row["modes"]:
         rows = [r["modes"][mode] for r in records]

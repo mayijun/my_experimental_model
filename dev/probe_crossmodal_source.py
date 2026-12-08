@@ -14,6 +14,7 @@ CE 用 fp32 logits 计算，避免 bf16 把微小差异量化为 0。
 """
 import argparse
 import json
+import statistics
 import sys
 from pathlib import Path
 from unittest import mock
@@ -38,6 +39,16 @@ def main(argv=None):
                    help="诊断时把所有有效文本位置替换为 mask")
     p.add_argument("--all-valid-targets", action="store_true",
                    help="CE 评估全部有效文本位置，而非固定奇数内容位置")
+    p.add_argument("--token-breakdown", action="store_true",
+                   help="额外按非特殊内容词/特殊token汇总逐位置CE；只影响诊断输出")
+    p.add_argument("--attention-gains", type=float, nargs="+", default=[],
+                   help="只读缩放 _attend 原始输出；会被后续 LayerNorm 基本抵消，用于验证尺度不变性")
+    p.add_argument("--residual-gains", type=float, nargs="+", default=[],
+                   help="只读缩放 norm1(_attend) 后的残差分支；1=原始，作用在 q+gain*norm1(h)")
+    p.add_argument("--direct-text-baseline", action="store_true",
+                   help="额外把干净 online 文本 Z 直接送入 text_decoder（绕过 reader/query）")
+    p.add_argument("--decoder-valid", action="store_true",
+                   help="C47：own/other/zero 文本 decoder 接收目标 valid；默认保持历史 no-valid 训练路径")
     p.add_argument("--source-kind", choices=["image", "text"], default="image",
                    help="image=正常图像源；text=干净文本 Z 的 oracle 通路上限，不是可训练跨模态方案")
     p.add_argument("--seed", type=int, default=123)
@@ -67,6 +78,10 @@ def main(argv=None):
     input_dtype = next(model.image_online.parameters()).dtype
 
     records = []
+    direct_text_records = []
+    token_breakdown_values = {"content": [], "special": []}
+    gain_records = {f"attend:{g}": [] for g in args.attention_gains}
+    gain_records.update({f"residual:{g}": [] for g in args.residual_gains})
     skipped = 0
     with torch.no_grad():
         for i in range(args.samples):
@@ -102,19 +117,42 @@ def main(argv=None):
                 other_z, other_valid = model.text_online(other_ids, pad_id=pad_id)
             txt_ctx, _ = model.text_online(txt_masked, pad_id=pad_id)
 
-            def conditional(image_z, image_valid, zero_attention=False):
+            def conditional(image_z, image_valid, zero_attention=False, gain=None,
+                            residual_gain=None):
                 if zero_attention:
                     with mock.patch.object(
                             model.txt_from_img, "_attend",
                             return_value=img_z.new_zeros(1, valid_t.size(1), cfg.dim)):
                         z = model.txt_from_img(
                             txt_ctx, image_z, q_valid=valid_t, source_valid=image_valid)
+                elif gain is not None and gain != 1.0:
+                    original_attend = model.txt_from_img._attend
+
+                    def scaled_attend(*attend_args, **attend_kwargs):
+                        return original_attend(*attend_args, **attend_kwargs) * gain
+
+                    with mock.patch.object(model.txt_from_img, "_attend",
+                                           side_effect=scaled_attend):
+                        z = model.txt_from_img(
+                            txt_ctx, image_z, q_valid=valid_t, source_valid=image_valid)
+                elif residual_gain is not None and residual_gain != 1.0:
+                    def scale_norm_output(_module, _inputs, output):
+                        return output * residual_gain
+
+                    handle = model.txt_from_img.norm1.register_forward_hook(
+                        scale_norm_output)
+                    try:
+                        z = model.txt_from_img(
+                            txt_ctx, image_z, q_valid=valid_t, source_valid=image_valid)
+                    finally:
+                        handle.remove()
                 else:
                     z = model.txt_from_img(
                         txt_ctx, image_z, q_valid=valid_t, source_valid=image_valid)
                 _loss, logits, ce_valid = text_reconstruction_loss(
                     model.text_decoder, z, ids, pad_id,
-                    source_is_text=False, loss_valid=replaced)
+                    source_is_text=False, valid=valid_t if args.decoder_valid else None,
+                    loss_valid=replaced)
                 loss = F.cross_entropy(logits.float(), ids[ce_valid])
                 return loss, z, logits, int(ce_valid.sum())
 
@@ -122,6 +160,46 @@ def main(argv=None):
             other_loss, other_read, other_logits, _ = conditional(other_z, other_valid)
             zero_loss, zero_read, zero_logits, _ = conditional(
                 own_source_z, own_source_valid, zero_attention=True)
+            if args.direct_text_baseline:
+                direct_loss, direct_logits, direct_valid = text_reconstruction_loss(
+                    model.text_decoder, model.text_online(ids, pad_id=pad_id)[0],
+                    ids, pad_id, source_is_text=True, valid=valid_t,
+                    loss_valid=replaced)
+                direct_text_records.append({
+                    "index": i, "ce": float(direct_loss),
+                    "n_ce": int(direct_valid.sum()),
+                    "target_logit_mean": float(direct_logits.float().gather(
+                        -1, ids[replaced].unsqueeze(-1)).mean()),
+                })
+            if args.token_breakdown:
+                # 与 overall CE 使用同一 query/decoder/目标集合，只按目标 id 是否
+                # 为非特殊内容词分组；保存逐位置 sum/count，避免短序列均值重复等权。
+                with torch.no_grad():
+                    # text_reconstruction_loss 只返回 ce_valid 位置的扁平 logits；
+                    # 此处 replaced 已是 target_valid & loss_valid 的最终集合。
+                    def full_position_ce(logits):
+                        values = F.cross_entropy(
+                            logits.float(), ids[replaced], reduction="none")
+                        out = torch.zeros(ids.shape, device=ids.device, dtype=values.dtype)
+                        out[replaced] = values
+                        return out
+
+                    per_token_own = full_position_ce(own_logits)
+                    per_token_other = full_position_ce(other_logits)
+                    per_token_zero = full_position_ce(zero_logits)
+                    group_masks = {
+                        "content": replaced & content_t,
+                        "special": replaced & ~content_t,
+                    }
+                    for group, mask in group_masks.items():
+                        count = int(mask.sum())
+                        if count:
+                            token_breakdown_values[group].append({
+                                "own_sum": float(per_token_own[mask].sum()),
+                                "other_sum": float(per_token_other[mask].sum()),
+                                "zero_sum": float(per_token_zero[mask].sum()),
+                                "count": count,
+                            })
             own_loss, other_loss, zero_loss = map(
                 lambda x: float(x), (own_loss, other_loss, zero_loss))
             if args.source_kind == "image":
@@ -133,6 +211,26 @@ def main(argv=None):
                 source_z_diff = float(
                     (_pooled(other_z, other_valid) - _pooled(own_source_z, own_source_valid))
                     .abs().mean())
+            for gain_key in gain_records:
+                kind, value = gain_key.split(":", 1)
+                gain = float(value)
+                kwargs = ({"gain": gain} if kind == "attend"
+                          else {"residual_gain": gain})
+                g_own, g_own_read, g_own_logits, _ = conditional(
+                    own_source_z, own_source_valid, **kwargs)
+                g_other, g_other_read, g_other_logits, _ = conditional(
+                    other_z, other_valid, **kwargs)
+                gain_records[gain_key].append({
+                    "index": i, "own": float(g_own), "other": float(g_other),
+                    "delta_other_minus_own": float(g_other - g_own),
+                    "reader_z_absdiff_other_vs_own": float(
+                        (g_other_read - g_own_read).abs().mean()),
+                    "logits_other_absdiff": float(
+                        (g_other_logits.float() - g_own_logits.float()).abs().mean()),
+                    "target_logit_other_minus_own": float(
+                        (g_other_logits.float() - g_own_logits.float())
+                        .gather(-1, ids[replaced].unsqueeze(-1)).mean()),
+                })
             records.append({
                 "index": i, "source": source, "other_source": other_source,
                 "same_source_type": source == other_source,
@@ -195,11 +293,45 @@ def main(argv=None):
     by_source["__cross_source_type__"] = group_summary(
         [r for r in records if not r["same_source_type"]])
 
+    gain_summary = {}
+    for gain_text, rows in gain_records.items():
+        if rows:
+            deltas = [r["delta_other_minus_own"] for r in rows]
+            gain_summary[gain_text] = {
+                "n": len(rows),
+                "mean_own_ce": sum(r["own"] for r in rows) / len(rows),
+                "mean_other_ce": sum(r["other"] for r in rows) / len(rows),
+                "mean_delta_other_minus_own": sum(deltas) / len(rows),
+                "median_delta_other_minus_own": statistics.median(deltas),
+                "other_worse_count": sum(x > 0 for x in deltas),
+                "mean_reader_z_absdiff_other_vs_own": sum(
+                    r["reader_z_absdiff_other_vs_own"] for r in rows) / len(rows),
+                "mean_logits_other_absdiff": sum(
+                    r["logits_other_absdiff"] for r in rows) / len(rows),
+                "mean_target_logit_other_minus_own": sum(
+                    r["target_logit_other_minus_own"] for r in rows) / len(rows),
+            }
+
+    token_breakdown = {}
+    for group, rows in token_breakdown_values.items():
+        count = sum(r["count"] for r in rows)
+        if count:
+            own_sum = sum(r["own_sum"] for r in rows)
+            other_sum = sum(r["other_sum"] for r in rows)
+            zero_sum = sum(r["zero_sum"] for r in rows)
+            token_breakdown[group] = {
+                "n_tokens": count, "n_sequences": len(rows),
+                "own_ce": own_sum / count, "other_ce": other_sum / count,
+                "zero_attention_ce": zero_sum / count,
+                "other_minus_own": (other_sum - own_sum) / count,
+                "zeroattn_minus_own": (zero_sum - own_sum) / count,
+            }
     summary = {
         "ckpt": args.ckpt, "samples_requested": args.samples,
         "samples_used": len(records), "skipped_no_replaced_tokens": skipped,
         "all_mask_query": bool(args.all_mask_query),
         "all_valid_targets": bool(args.all_valid_targets),
+        "decoder_valid": bool(args.decoder_valid),
         "source_kind": args.source_kind, "seed": args.seed,
         "skip": args.skip, "shuffle_buffer": args.shuffle_buffer,
         "target_rule": ("all_valid" if args.all_valid_targets
@@ -225,7 +357,19 @@ def main(argv=None):
         "mean_target_logit_zeroattn_minus_own": mean("target_logit_zeroattn_minus_own"),
         "target_logit_other_higher_count": sum(
             r["target_logit_other_minus_own"] > 0 for r in records),
+        "direct_text_decoder_baseline": {
+            "n": len(direct_text_records),
+            "mean_ce": (sum(r["ce"] for r in direct_text_records)
+                        / max(1, len(direct_text_records))),
+            "mean_target_logit": (sum(r["target_logit_mean"] for r in direct_text_records)
+                                  / max(1, len(direct_text_records))),
+            "records": direct_text_records,
+            "boundary": "干净文本Z直接进入text_decoder，绕过reader和masked query；含答案，仅诊断自重建可读性，不是跨模态检索或严格上界。",
+        },
         "by_source": by_source,
+        "token_breakdown": token_breakdown,
+        "attention_gain_summary": gain_summary,
+        "attention_gain_records": gain_records,
         "boundary": ("ORACLE clean-text source, including answer tokens; only an upper-bound "
                      "pathway diagnostic, never a trainable image alignment result. "
                      if args.source_kind == "text" else "") +

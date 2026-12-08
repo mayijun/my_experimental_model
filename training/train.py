@@ -35,7 +35,8 @@ from data_prepare.synthetic import CharTokenizer, build_dataset, synthetic_batch
 from evaluation.health import assert_health, collect_health_stats
 from evaluation.metrics import evaluate, evaluate_real
 from model import PRESETS, MultimodalJEPA, build_config
-from model.config import config_from_checkpoint, validate_tokenizer_frontend
+from model.config import (
+    config_from_checkpoint, validate_cross_modal_config, validate_tokenizer_frontend)
 from model.representation import update_target
 from training.losses import (
     block_mask_patches,
@@ -594,8 +595,9 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                     tracker.update(_c)
             (micro_loss / grad_accum).backward()
             agg_loss = agg_loss + micro_loss.detach()
-            # parts 是未加权/经门控的分项；与总 loss 一样对 grad_accum 个 microbatch 取均值，
-            # 避免 TensorBoard 总 loss 是窗口均值、分项却只显示最后一个 microbatch。
+            # parts 是诊断观测：既有未加权核/模态和，也有已部分组合或门控的项，
+            # 不能统一当作“未加权损失”。实际计入 total 的权重/PAC/课程/world 因子
+            # 见 loss_contrib_*；两者都对 grad_accum 个 microbatch 取均值。
             for k, v in parts.items():
                 if torch.is_tensor(v):
                     v = v.detach()
@@ -1077,6 +1079,10 @@ def main():
                         help="C18：冻结文本输入嵌入/位置/frontend（head 前）；默认 0")
     parser.add_argument("--freeze-frontend-img", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="C18：冻结图像 patch 嵌入/位置/frontend（head 前）；默认 0")
+    parser.add_argument("--train-native-connector-txt", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="C53：冻结文本 frontend 时仅训练 SigLIP patch_embed.proj；默认 0")
+    parser.add_argument("--train-native-connector-img", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="C53：冻结图像 frontend 时仅训练 SigLIP patch_embed.proj；默认 0")
     # 训练编排默认值集中在 model/config.py（单一事实源；training/train_config.py 为兼容 re-export）；以下一律 default=None，
     # parse 后由 DEFAULTS 回填。不要在这里写死数值，避免与入口脚本漂移。
     parser.add_argument("--steps", type=int, default=None)
@@ -1096,6 +1102,10 @@ def main():
                         help="文本→图像跨模态 CE 使用全 mask 文本 query（默认关闭）")
     parser.add_argument("--cross-text-dense-ce", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="跨模态文本 CE 监督全部有效位置；必须同时开启全 mask query（默认关闭）")
+    parser.add_argument("--cross-text-content-only-ce", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="C52：dense 跨模态 CE 排除 tokenizer 特殊/句界 ID；默认关闭")
+    parser.add_argument("--cross-text-decoder-valid", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="C47：跨模态文本 decoder 接收目标 valid（内容位置/pad 隔离）；默认关闭")
     parser.add_argument("--cross-cf-weight", type=float, default=None,
                         help="other-source 反事实 CE 排序权重；other 分支 detach，默认 0")
     parser.add_argument("--cross-cf-margin", type=float, default=None)
@@ -1115,6 +1125,7 @@ def main():
     parser.add_argument("--native-pool-distill-eps", type=float, default=None)
     parser.add_argument("--native-pool-residual-weight", type=float, default=None)
     parser.add_argument("--native-pool-residual-alpha", type=float, default=None)
+    parser.add_argument("--native-token-distill-weight", type=float, default=None)
     parser.add_argument("--pac-new-lr-scale", type=float, default=None,
                         help="覆盖新模态前端/解码器参数组 lr 倍率（默认 None→3.0）")
     parser.add_argument("--pac-z-lr-scale", type=float, default=None,
@@ -1432,6 +1443,8 @@ def main():
         freeze_vision=args.freeze_vision,
         freeze_frontend_txt=args.freeze_frontend_txt,
         freeze_frontend_img=args.freeze_frontend_img,
+        train_native_connector_txt=args.train_native_connector_txt,
+        train_native_connector_img=args.train_native_connector_img,
         anchor_frozen=args.anchor_frozen,
         block_mask=args.block_mask,
         block_mask_num=args.block_mask_num,
@@ -1507,6 +1520,8 @@ def main():
         cross_mask_weight=args.cross_mask_weight,
         cross_text_all_mask_query=args.cross_text_all_mask_query,
         cross_text_dense_ce=args.cross_text_dense_ce,
+        cross_text_content_only_ce=args.cross_text_content_only_ce,
+        cross_text_decoder_valid=args.cross_text_decoder_valid,
         cross_cf_weight=args.cross_cf_weight,
         cross_cf_margin=args.cross_cf_margin,
         cross_cf_other_detach=args.cross_cf_other_detach,
@@ -1521,6 +1536,7 @@ def main():
         native_pool_distill_eps=args.native_pool_distill_eps,
         native_pool_residual_weight=args.native_pool_residual_weight,
         native_pool_residual_alpha=args.native_pool_residual_alpha,
+        native_token_distill_weight=args.native_token_distill_weight,
         pac_new_lr_scale=args.pac_new_lr_scale,
         pac_z_lr_scale=args.pac_z_lr_scale,
         recon_weight=args.recon_weight,
@@ -1744,6 +1760,14 @@ def main():
             tokenizer_meta = {"type": "char", "itos": getattr(tokenizer, "itos", None)}
         batch_fn = synthetic_batch_fn(images, caption_ids, args.batch_size, device)
 
+    if getattr(cfg, "cross_text_content_only_ce", False):
+        # 特殊 ID 由实际 tokenizer 提供，避免在通用损失中硬编码 SigLIP 词表。
+        # pad/mask 也显式排除；checkpoint cfg 保存同一集合，供恢复和只读探针复核。
+        hf_tok = getattr(tokenizer, "tok", None)
+        special_ids = set(getattr(hf_tok, "all_special_ids", []) or [])
+        special_ids.update({int(pad_id), int(mask_id)})
+        cfg.text_special_token_ids = tuple(sorted(special_ids))
+        validate_cross_modal_config(cfg)
     validate_tokenizer_frontend(cfg, tokenizer)
 
     if resume_blob is not None:

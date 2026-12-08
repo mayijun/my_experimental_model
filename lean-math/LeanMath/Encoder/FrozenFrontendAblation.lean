@@ -47,4 +47,42 @@ theorem frozen_frontend_still_depends_on_input (x₁ x₂ θ : ℝ) (hx : x₁ �
 
 end
 
+/-! ### C53: exempting only the native connector from C18 freezing -/
+
+/-- Scalar model of a trainable connector θ before downstream scale ψ. -/
+def connectorZ (θ ψ x : ℝ) : ℝ := ψ * (θ * x)
+
+def connectorLoss (θ ψ x y : ℝ) : ℝ := (connectorZ θ ψ x - y) ^ 2
+
+theorem connectorLoss_hasDerivAt_theta (θ ψ x y : ℝ) :
+    HasDerivAt (fun t => connectorLoss t ψ x y)
+      (2 * (ψ * x) * (ψ * (θ * x) - y)) θ := by
+  unfold connectorLoss connectorZ
+  have hx : HasDerivAt (fun t : ℝ => t * x) x θ := by
+    simpa using (hasDerivAt_id θ).mul_const x
+  have hu : HasDerivAt (fun t => ψ * (t * x)) (ψ * x) θ :=
+    hx.const_mul ψ
+  convert (hu.sub_const y).pow 2 using 1
+  simp
+  ring
+
+theorem connector_gradient_nonzero_of_path_and_residual
+    {θ ψ x y : ℝ} (hψ : ψ ≠ 0) (hx : x ≠ 0)
+    (hr : ψ * (θ * x) - y ≠ 0) :
+    2 * (ψ * x) * (ψ * (θ * x) - y) ≠ 0 := by
+  exact mul_ne_zero (mul_ne_zero (by norm_num) (mul_ne_zero hψ hx)) hr
+
+/-- A closed downstream path gives no connector gradient; trainability alone
+does not imply a nonzero current-block gradient. -/
+theorem connector_gradient_zero_of_downstream_closed (θ x y : ℝ) :
+    2 * ((0 : ℝ) * x) * ((0 : ℝ) * (θ * x) - y) = 0 := by
+  ring
+
+/-- The rest of the frozen frontend remains independent of its parameter φ. -/
+def frozenRest (x _φ : ℝ) : ℝ := x
+
+theorem frozenRest_hasDerivAt_phi (x φ : ℝ) :
+    HasDerivAt (fun t => frozenRest x t) 0 φ := by
+  simpa [frozenRest] using hasDerivAt_const φ x
+
 end FrozenFrontendAblation

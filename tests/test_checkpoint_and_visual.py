@@ -134,6 +134,37 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(cfg.escape_loss_weight, 0.5)
         self.assertFalse(hasattr(cfg, "rho_removed"))
 
+    def test_c52_content_only_config_roundtrip_and_old_defaults_off(self):
+        raw = dataclasses.asdict(build_config(
+            "tiny", cross_text_all_mask_query=True, cross_text_dense_ce=True,
+            cross_text_content_only_ce=True, text_special_token_ids=(1, 2, 3)))
+        cfg = config_from_checkpoint(raw)
+        self.assertTrue(cfg.cross_text_content_only_ce)
+        self.assertEqual(cfg.text_special_token_ids, (1, 2, 3))
+
+        old = dataclasses.asdict(build_config("tiny"))
+        old.pop("cross_text_content_only_ce", None)
+        old.pop("text_special_token_ids", None)
+        restored = config_from_checkpoint(old)
+        self.assertFalse(restored.cross_text_content_only_ce)
+        self.assertEqual(restored.text_special_token_ids, ())
+
+        invalid = dict(raw, text_special_token_ids=())
+        with self.assertRaises(ValueError):
+            config_from_checkpoint(invalid)
+
+    def test_c53_connector_config_roundtrip_and_old_defaults_off(self):
+        raw = dataclasses.asdict(build_config(
+            "tiny", freeze_frontend_txt=True, train_native_connector_txt=True))
+        cfg = config_from_checkpoint(raw)
+        self.assertTrue(cfg.train_native_connector_txt)
+        old = dataclasses.asdict(build_config("tiny"))
+        old.pop("train_native_connector_txt", None)
+        old.pop("train_native_connector_img", None)
+        restored = config_from_checkpoint(old)
+        self.assertFalse(restored.train_native_connector_txt)
+        self.assertFalse(restored.train_native_connector_img)
+
     def test_c8_config_roundtrip_and_old_defaults_off(self):
         raw = dataclasses.asdict(build_config(
             "tiny", token_center_anchor_weight=0.1,

@@ -1488,6 +1488,14 @@ Z=P(H_m)\in\mathbb R^{L_m\times d},\qquad \widetilde Z=G(Z),
 
 pad 隔离、内容序号、masked attention、SSM skip、空有效分母和跨模态读取的前提与定理见 [§2.2.14.22](dev.md#sec-2.2.14.22) 及 `EncoderPaddingInvariance.lean` 的 A1–A6；有效目标计数、不同位置类型、空集合为零、逐元素均值与 microbatch/DDP 口径见 `MaskedJepaLoss.lean`。这些定理是有限集合代数，不证明真实 SDPA kernel、完整 PyTorch 计算图或所有下游 valid 传播。无干净答案泄漏要求被预测的原始 target 标签不存在于该 query 的 source、mask 后输入、其他 Z 状态或控制旁路中；只改变已替换 target 标签时，确定性条件分支应保持相同。其标签替换与确定性编码核心见 [§2.2.16](dev.md#sec-2.2.16) 和 `SharedZAlgebra.lean` 的 `applyMask_independent_of_target_labels`、`deterministic_encoder_independent_of_masked_labels`。实际无泄漏仍需计算图审计和扰动测试；当前已有损失位置掩码、稀疏 CE、reader source pad/空集合回归，以及“固定 mask 后改变被替换位置原始标签不改变跨模态解码器输入 \(Z\)”的 CPU 测试。该测试只覆盖这一标签回灌旁路，不证明所有可能的干净答案路径均不存在；源模态置乱/移除的依赖性测试尚未完成，不能宣称跨模态条件分支确实依赖源模态。
 
+<a id="sec-2.2.17-c49"></a>
+**C49 路由表（2026-12-08 实现更正）。** reader 名称的第一个模态是 target/query，第二个是 source。图像目标的 cross-prediction 必须计算
+\[
+\widehat Z_I=Q_\theta\big(R_{I\leftarrow T}(Z_I^q,Z_T^s;\kappa_I)\big),\qquad
+\mathcal L^X_I=\ell(\widehat Z_I,\operatorname{sg}(Z_I^t)),
+\]
+文本目标则为 \(\widehat Z_T=Q_\theta(R_{T\leftarrow I}(Z_T^q,Z_I^s;\kappa_T))\)。CE 与 cross-prediction 共用这一 target/source 方向，但 decoder/目标有效性集合可以不同。两个 reader 同构、 \(d\) 相同且 \(L_q\ne L_s\) 时形状检查不能发现互换；因此以 query/source 长度和模块身份回归固定路由，`CrossPredictionRouting.lean` 只证明该有限路由表及错误交换被拒绝。**2026-12-08 之前的 `cross_pred` 实现曾把两个 reader 互换**；其历史曲线、梯度归因和相关稳定性结论只代表旧路由，不代表修正后的条件预测。CE 候选矩阵、pooled 检索和 own/other/zero source 探针不经过这两行 cross-prediction 调用，不受该缺陷直接影响。路由正确不证明语义对应、梯度不冲突或训练收益。C49 的 100 步单臂中 CE/pooled 仍无跨窗口稳定改善；source16 的 shuffle−own cosine error 为图像≈−0.00004、文本≈+0.00018，而 zero−own≈+0.00380/+0.02419（15–16/16），只支持一般源存在性效应，不支持配对特异性。shuffle 同时改变样本、长度和 mask，不能把小差值解释为源信息为零。
+
 **4. 逐 token PSCO：固定的是每位置跨扫描步的系数。** 对样本 \(i\) 的有效位置 \(\ell\)，令一次调用开始时 \(h_{i\ell}=H(z_{i\ell})\)，并由此得到该位置的 \(a_{i\ell},b_{i\ell}\)。在后续 \(k=0,\ldots,N-1\) 步中保持
 
 \[
@@ -1681,7 +1689,22 @@ $$\text{advance\_S3}(t)\iff \bigl(\text{drift}_t<\varepsilon\;\wedge\;|\Delta_m(
 
 **共享主干下的适配。** `share_trunk=True` 时锚/新模态共享产生 $Z$ 的主干，只有薄前端接口私有。因此 PAC「冻结已有 $Z$」退化为：新模态接入时只新增薄前端接口（高 lr），共享主干与已有薄接口保持低 lr（软锚定），$Z$ 不硬冻结——与「锚定 ≠ 冻结」（§3.2）一致。**〔设计断言〕** 此适配的最优 lr 比例需实验确定。
 
-**模态门控的近似实现。** 真正的单模态前向（按 $p_{\text{anchor}}$ 跳模态）会破坏 `forward_losses` 的张量形状约定；实现上**以 $p_{\text{anchor}}$ 缩放锚/新模态的损失权重**（$w_{\text{anchor}}=p_{\text{anchor}}$、$w_{\text{new}}=(1-p_{\text{anchor}})/(K-1)$）达到「锚梯度主导」的同等效果，不跳前向。**〔设计断言〕** 损失权重缩放与真正跳前向在梯度上的等价性未形式化。
+**模态门控的近似实现。** 真正的单模态前向（按 $p_{\text{anchor}}$ 跳模态）会破坏 `forward_losses` 的张量形状约定；实现上**以 $p_{\text{anchor}}$ 缩放锚/新模态的损失权重**（$w_{\text{anchor}}=p_{\text{anchor}}$、$w_{\text{new}}=(1-p_{\text{anchor}})/(K-1)$）达到「锚梯度主导」的同等效果，不跳前向。**〔设计断言〕** 损失权重缩放与真正跳前向在梯度上的等价性未形式化。当前两模态实现不取 $1/(K-1)$：$K=2$ 时直接使用 $g_A=p_{\text{anchor}}$、$g_N=1-p_{\text{anchor}}$，这是现有代码事实，不表示已证明该权重是最优采样概率。
+
+<a id="sec-3.4.2-c50"></a>
+**C50 损失归因与文本目标门控（2026-12-08 审计）。** 令 $a=\texttt{anchor\_modality}$，并定义实际模态门控
+\[
+(g_I,g_T)=
+\begin{cases}
+(p,1-p),&a=\texttt{image},\\
+(1-p,p),&a=\texttt{text}.
+\end{cases}
+\]
+对 JEPA、recon、cross、cross-pred 等使用 `mscale` 的项，若原始标量为 $c_I,c_T$、配置权重为 $w$，进入 total 的值是 $w(g_Ic_I+g_Tc_T)$，不是 $w(c_I+c_T)$。`parts` 主要保存损失核、原始模态和或已经过部分组合的观测值，**不承诺统一为“未加权且未门控”**；例如 `token_spectral` 已经过 `escale`，部分 PSI/flow/score 观测也已含阶段门。实际总损失贡献的唯一对账口径是 `loss_contrib_*`：它包含配置权重、PAC/Adapt 模态组合、课程门与 DDP `world_size`。
+
+C1 other-source CF 与 C25 zero-utility 都是**文本 target**项，因此其 PAC 系数必须是 $g_T$，而不是固定的 $g_N$。CF 的 `base` 已保存 $w_{\rm CF}g_Tc_{\rm CF}$，total 直接加一次，故其归因因子必须为 1；若归因再乘 $g_T$，只会把 detached 报表写成 $w_{\rm CF}g_T^2c_{\rm CF}$，不改变 total 或梯度。zero-utility 的 `base` 保存 $w_{\rm ZU}c_{\rm ZU}$，total 与归因各通过同一个 $g_T$ 组装一次。对 $a=\texttt{image}$，$g_T=g_N=1-p$，所以默认图像锚定的历史训练 total 不因 C50 的模态映射修正而改变；对 $a=\texttt{text}$ 且开启 CF/ZU 的运行，旧实现错误使用 $1-p$ 而不是 $p$，会改变实际目标，需按新口径重读。该结论只覆盖组装与报表代数，不证明 PAC 本身改善收敛、配对或反塌缩，也不证明未逐一列入的实验项都应使用同一 PAC 门控；C15/C16/C17 等显式规定不经过完整 `mscale` 的项仍按各自契约记录。
+
+`LossAttribution.lean` 只证明上述有限标量恒等式：两种 `anchor_modality` 下 $g_I,g_T$ 的映射、CF 只门控一次的贡献等式、重复门控产生 $g^2$ 的差值恒等式、固定使用 $1-p$ 在文本锚定且 $p\ne1-p$ 时与正确 $p$ 不同的具体 witness，以及原始 $c_I+c_T$ 一般不等于 PAC 加权和的 witness。它不证明完整损失表所有键、DDP 通信、PyTorch autograd、梯度累积、优化器更新或训练收益。Python 回归必须在 B=1 的第二微批、dense/all-mask 有效目标下激活 CF/ZU；首微批 CF 按契约旁路，不能用恒零损失证明门控正确。历史 C21/C27 报表重算见 [C50 报告](../experiments/2026-12-08_c50-loss-attribution/README.md)。
 
 **与既有契约的兼容性。** 本课程只调整训练目标的**启用顺序与权重门控**，不改变模型结构：$Z$ 全程连续（$\rho$ 压缩作用于 token 层，不触及潜空间，§2.6）、不引入语义量化瓶颈、反塌缩约束（方差正则从 S1 即启用）保持不变。$\Psi$ 的收缩性（`Contractive.contraction_comp`）与读端锚定（$L_{\text{stop}}$）保证 S3 开启改端时不动点不漂移出界。**历史实现注记（ρ 子系统已删除）**：以下三道 ρ 门控及 `curriculum_rho_start`/`RhoCompressor` 调度只描述重构前的实现，当前不可作为配置或代码事实引用。当时「先写后压」在课程调度层落地为三道门控——(1) **forward 层** `rho_active`（S1 $t<\rho_{\text{start}}$ 时 ρ 压缩休眠：不丢 token、不产生码率信号，S2 起激活丢 token，[`model/encoder.py`](file:///home/simon-ma/JEPA/model/encoder.py) `RhoCompressor.forward(active=...)`）；(2) **参数层** `rho_memory` 独立分组（S1 冻结 `lr=0`、S2 解冻，[`training/train.py`](file:///home/simon-ma/JEPA/training/train.py) `build_param_groups`/`apply_rho_schedule`）；(3) **损失层** `rate` warmup（`curriculum_gates` 的 `rate` 门控，[`training/losses.py`](file:///home/simon-ma/JEPA/training/losses.py)）。`curriculum_enabled=False` 时三道门控全部旁路，等价旧行为（ρ 全程激活）。
 

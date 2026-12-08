@@ -82,4 +82,79 @@ theorem allMask_query_independent_of_raw_labels {α β : Type*} {n : ℕ}
       = E (SharedZAlgebra.applyMask rawY (fun _ => true) maskToken) :=
   SharedZAlgebra.allMask_encoder_independent_of_raw_labels E rawX rawY maskToken
 
+/-! ### C52: 从 dense 有效目标中排除特殊/句界 token -/
+
+/-- 非特殊内容目标：有效且不在显式 special 集合中。 -/
+def contentActive (valid special : ι → Bool) : Finset ι :=
+  Finset.univ.filter (fun i => active valid (fun _ => true) i && !special i)
+
+/-- 被排除的特殊目标：有效且 special。 -/
+def specialActive (valid special : ι → Bool) : Finset ι :=
+  Finset.univ.filter (fun i => active valid (fun _ => true) i && special i)
+
+theorem contentActive_subset_valid (valid special : ι → Bool) :
+    contentActive valid special
+      ⊆ Finset.univ.filter (fun i => active valid (fun _ => true) i) := by
+  intro i hi
+  have hb : (active valid (fun _ => true) i && !special i) = true := by
+    simpa [contentActive] using hi
+  have ha : active valid (fun _ => true) i = true := (Bool.and_eq_true_iff.mp hb).1
+  simpa using ha
+
+theorem contentActive_disjoint_special (valid special : ι → Bool) :
+    Disjoint (contentActive valid special) (specialActive valid special) := by
+  refine Finset.disjoint_left.mpr ?_
+  intro i hc hs
+  have hcb : (active valid (fun _ => true) i && !special i) = true := by
+    simpa [contentActive] using hc
+  have hsb : (active valid (fun _ => true) i && special i) = true := by
+    simpa [specialActive] using hs
+  have hnot : (!special i) = true := (Bool.and_eq_true_iff.mp hcb).2
+  have hyes : special i = true := (Bool.and_eq_true_iff.mp hsb).2
+  simp [hyes] at hnot
+
+/-- 有效目标恰好分为非特殊内容与特殊两部分；这是求和分解而非均值单调性。 -/
+theorem targetSum_eq_content_add_special
+    (valid special : ι → Bool) (loss : ι → ℝ) :
+    targetSum valid (fun _ => true) loss =
+      ∑ i ∈ contentActive valid special, loss i
+        + ∑ i ∈ specialActive valid special, loss i := by
+  classical
+  unfold targetSum contentActive specialActive
+  let V := Finset.univ.filter (fun i => active valid (fun _ => true) i)
+  let C := Finset.univ.filter (fun i => active valid (fun _ => true) i && !special i)
+  let S := Finset.univ.filter (fun i => active valid (fun _ => true) i && special i)
+  have hCS : Disjoint C S := by
+    refine Finset.disjoint_left.mpr ?_
+    intro i hc hs
+    have hcb : (active valid (fun _ => true) i && !special i) = true := by simpa [C] using hc
+    have hsb : (active valid (fun _ => true) i && special i) = true := by simpa [S] using hs
+    have hnot : (!special i) = true := (Bool.and_eq_true_iff.mp hcb).2
+    have hyes : special i = true := (Bool.and_eq_true_iff.mp hsb).2
+    simp [hyes] at hnot
+  have hUnion : C ∪ S = V := by
+    ext i
+    simp only [C, S, V, Finset.mem_filter, Finset.mem_univ, true_and, Finset.mem_union]
+    constructor
+    · rintro (h | h)
+      · exact (Bool.and_eq_true_iff.mp h).1
+      · exact (Bool.and_eq_true_iff.mp h).1
+    · intro h
+      by_cases hs : special i
+      · exact Or.inr (Bool.and_eq_true_iff.mpr ⟨h, hs⟩)
+      · exact Or.inl (Bool.and_eq_true_iff.mpr ⟨h, by simp [hs]⟩)
+  change ∑ i ∈ V, loss i = ∑ i ∈ C, loss i + ∑ i ∈ S, loss i
+  rw [← Finset.sum_union hCS, hUnion]
+
+/-- 若全部有效位置都是 special，则内容目标为空；实现必须走精确零均值旁路。 -/
+theorem contentActive_empty_of_all_special (valid special : ι → Bool)
+    (h : ∀ i, active valid (fun _ => true) i = true → special i = true) :
+    contentActive valid special = ∅ := by
+  simp only [contentActive, Finset.filter_eq_empty_iff]
+  intro i _hi hv
+  have ha : active valid (fun _ => true) i = true := (Bool.and_eq_true_iff.mp hv).1
+  have hnot : (!special i) = true := (Bool.and_eq_true_iff.mp hv).2
+  have hs : special i = true := h i ha
+  simp [hs] at hnot
+
 end DenseCrossModalCE

@@ -138,6 +138,7 @@ def main(argv=None):
             "token_within", "token_center_anchor",
             "token_center_pr", "token_c9", "token_c10", "token_c17",
             "token_c17_img", "gram_anchor", "psi_readout",
+            "native_pool", "native_pool_residual", "native_token",
             "psi_var", "psi_h_var", "psi_h_cov", "score_dsm", "score_anchor"}]
         grads = {}
         errors = {}

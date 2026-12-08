@@ -9,7 +9,8 @@ import torch.nn.functional as F
 
 from model.config import build_config
 from model.jepa import MultimodalJEPA
-from training.losses import native_pool_cosine_loss, native_pool_residual_term
+from training.losses import (native_pool_cosine_loss, native_pool_residual_term,
+                             native_token_cosine_loss)
 
 
 class NativePoolDistillTests(unittest.TestCase):
@@ -89,6 +90,44 @@ class NativePoolDistillTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(next(self.pi.parameters())).all())
 
 
+class NativeTokenDistillTests(unittest.TestCase):
+    def test_valid_row_weighting_and_empty_modality(self):
+        torch.manual_seed(0)
+        z_i = torch.randn(2, 3, 4, requires_grad=True)
+        z_t = torch.randn(2, 2, 4, requires_grad=True)
+        teacher_i = torch.randn(2, 3, 6)
+        teacher_t = torch.randn(2, 2, 6)
+        pi = torch.nn.Linear(4, 6, bias=False)
+        pt = torch.nn.Linear(4, 6, bias=False)
+        valid_i = torch.tensor([[True, False, False], [True, True, False]])
+        valid_t = torch.zeros(2, 2, dtype=torch.bool)
+        loss, info = native_token_cosine_loss(
+            z_i, valid_i, z_t, valid_t, teacher_i, teacher_t, pi, pt)
+        with torch.no_grad():
+            cos_i = F.cosine_similarity(pi(z_i), teacher_i, dim=-1)
+            expected_i = (1.0 - cos_i[valid_i]).mean()
+        self.assertAlmostEqual(float(loss.detach()), 0.5 * float(expected_i), places=6)
+        self.assertEqual(info["image"]["rows"], 3)
+        self.assertFalse(info["text"]["valid"])
+        loss.backward()
+        self.assertIsNotNone(pi.weight.grad)
+        # 空文本模态仍通过 pt 产生连接零梯度，而不是跳过整个计算图。
+        self.assertIsNotNone(pt.weight.grad)
+        self.assertEqual(float(pt.weight.grad.abs().sum()), 0.0)
+
+    def test_b1_all_rows_and_teacher_detach(self):
+        z = torch.randn(1, 4, 3, requires_grad=True)
+        teacher = torch.randn(1, 4, 5, requires_grad=True)
+        proj = torch.nn.Linear(3, 5, bias=False)
+        valid = torch.ones(1, 4, dtype=torch.bool)
+        loss, info = native_token_cosine_loss(
+            z, valid, z, valid, teacher, teacher, proj, proj)
+        self.assertEqual(info["image"]["rows"], 4)
+        loss.backward()
+        self.assertIsNotNone(z.grad)
+        self.assertIsNone(teacher.grad)
+
+
 class NativePoolResidualTests(unittest.TestCase):
     def test_uninitialized_bypasses_with_zero_gradient(self):
         p = torch.randn(2, 6, requires_grad=True)
@@ -159,7 +198,12 @@ class _DummyText(torch.nn.Module):
 
 
 class NativePoolMeanLifecycleTests(unittest.TestCase):
-    def _model(self):
+    def _model(self, **overrides):
+        kwargs = dict(
+            native_pool_distill_weight=0.05,
+            native_pool_residual_weight=0.05,
+            freeze_frontend_img=True, freeze_frontend_txt=True)
+        kwargs.update(overrides)
         cfg = build_config(
             "tiny", image_size=32, patch_size=16, dim=16, hidden_dim=16,
             depth=1, heads=4, flow_heads=2, flow_depth=1, text_max_len=4,
@@ -168,10 +212,9 @@ class NativePoolMeanLifecycleTests(unittest.TestCase):
             token_spectral_weight=0.0, escape_loss_weight=0.0,
             higher_order_weight=0.0, curriculum_enabled=False,
             pac_enabled=False, image_frontend="siglip2", freeze_vision=True,
-            freeze_frontend_img=True, text_frontend="siglip2_text",
-            freeze_text_tower=True, freeze_frontend_txt=True,
-            native_pool_distill_weight=0.05,
-            native_pool_residual_weight=0.05)
+            text_frontend="siglip2_text",
+            freeze_text_tower=True,
+            **kwargs)
         with patch("transformers.AutoConfig.from_pretrained",
                    return_value=SimpleNamespace(model_type="siglip")), \
              patch("transformers.SiglipVisionModel.from_pretrained",
@@ -179,6 +222,50 @@ class NativePoolMeanLifecycleTests(unittest.TestCase):
              patch("transformers.AutoModel.from_pretrained",
                    return_value=SimpleNamespace(text_model=_DummyText())):
             return MultimodalJEPA(cfg, 32)
+
+    def test_c53_only_native_connectors_unfrozen_and_receive_grad(self):
+        from training.train import build_param_groups
+        model = self._model(
+            train_native_connector_img=True, train_native_connector_txt=True)
+        connector_ids = set()
+        for mod_name in ("image", "text"):
+            enc = getattr(model, f"{mod_name}_online")
+            connector = enc.patch_embed.proj
+            for p in connector.parameters():
+                self.assertTrue(p.requires_grad)
+                connector_ids.add(id(p))
+                self.assertNotIn(id(p), model._c18_frozen_param_ids)
+            for p in enc.frontend.parameters():
+                self.assertFalse(p.requires_grad)
+            for name, p in enc.patch_embed.named_parameters():
+                if not name.startswith("proj."):
+                    self.assertFalse(p.requires_grad, name)
+        groups = build_param_groups(model, 2e-4)
+        grouped = {id(p) for g in groups for p in g["params"]}
+        self.assertTrue(connector_ids <= grouped)
+        for g in groups:
+            if g["name"] in ("anchor", "new"):
+                own = {id(p) for p in g["params"]}
+                if g["name"] == "anchor":
+                    self.assertTrue(any(id(p) in own for p in model.image_online.patch_embed.proj.parameters()))
+                else:
+                    self.assertTrue(any(id(p) in own for p in model.text_online.patch_embed.proj.parameters()))
+        batch = (torch.randn(1, 3, 32, 32), torch.tensor([[2, 7, 8, 3]]))
+        loss, _, _ = model(*batch, pad_id=0, mask_id=4, step=1)
+        loss.backward()
+        for mod_name in ("image", "text"):
+            for p in getattr(model, f"{mod_name}_online").patch_embed.proj.parameters():
+                self.assertIsNotNone(p.grad)
+                self.assertTrue(torch.isfinite(p.grad).all())
+
+    def test_c53_requires_frontend_freeze_and_old_defaults_off(self):
+        with self.assertRaises(ValueError):
+            self._model(freeze_frontend_img=False, train_native_connector_img=True)
+        model = self._model()
+        for mod_name in ("image", "text"):
+            self.assertTrue(all(
+                not p.requires_grad
+                for p in getattr(model, f"{mod_name}_online").patch_embed.proj.parameters()))
 
     def test_g4_pending_commits_once_and_second_step_uses_history(self):
         model = self._model()
@@ -213,6 +300,71 @@ class NativePoolMeanLifecycleTests(unittest.TestCase):
         self.assertTrue(torch.equal(old_mean, model.np_proj_mean_image))
         model.commit_native_pool_means()
         self.assertFalse(torch.equal(old_mean, model.np_proj_mean_image))
+
+    def test_token_only_forward_captures_teachers_and_reports_rows(self):
+        model = self._model(native_pool_distill_weight=0.0,
+                            native_pool_residual_weight=0.0,
+                            native_token_distill_weight=0.05)
+        model.train()
+        batch = (torch.randn(1, 3, 32, 32),
+                 torch.tensor([[2, 7, 8, 3]]))
+        loss, parts, stats, contrib = model(
+            *batch, pad_id=0, mask_id=4, step=1, return_contrib=True)
+        self.assertTrue(torch.isfinite(loss))
+        self.assertIn("native_token", parts)
+        self.assertEqual(stats["native_token_valid_image"], 1)
+        self.assertEqual(stats["native_token_rows_image"], 4)
+        self.assertEqual(stats["native_token_rows_text"], 4)
+        self.assertIn("native_token_cos_image", stats)
+        self.assertNotIn("native_pool_valid", stats)
+        self.assertAlmostEqual(
+            float(contrib["loss_contrib_native_token"].detach()),
+            float(0.05 * parts["native_token"].detach()), places=6)
+        loss.backward()
+        self.assertIsNotNone(model.native_pool_image.weight.grad)
+        self.assertTrue(torch.isfinite(model.native_pool_image.weight.grad).all())
+
+    def test_b1_g1_token_only_update_is_finite(self):
+        model = self._model(native_pool_distill_weight=0.0,
+                            native_pool_residual_weight=0.0,
+                            native_token_distill_weight=0.05)
+        model.train()
+        opt = torch.optim.SGD(model.parameters(), lr=1e-4)
+        batch = (torch.randn(1, 3, 32, 32),
+                 torch.tensor([[2, 7, 8, 3]]))
+        model._reset_ac_buffer()
+        loss, _, _ = model(*batch, pad_id=0, mask_id=4, step=1)
+        loss.backward()
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        self.assertTrue(torch.isfinite(grad_norm))
+        opt.step()
+        self.assertTrue(torch.isfinite(model.native_pool_image.weight).all())
+        self.assertTrue(torch.isfinite(model.native_pool_text.weight).all())
+
+    def test_token_only_checkpoint_saves_and_restores_projections(self):
+        from training.train import save_checkpoint
+
+        model = self._model(native_pool_distill_weight=0.0,
+                            native_pool_residual_weight=0.0,
+                            native_token_distill_weight=0.05)
+        model.eval()
+        with torch.no_grad():
+            model.native_pool_image.weight.normal_()
+            model.native_pool_text.weight.normal_()
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "c46.pt"
+            save_checkpoint(path, model, model.cfg, 32,
+                            save_dtype="fp32", step=1)
+            blob = torch.load(path, map_location="cpu", weights_only=False)
+            restored = self._model(native_pool_distill_weight=0.0,
+                                   native_pool_residual_weight=0.0,
+                                   native_token_distill_weight=0.05)
+            restored.load_state_dict_for_restore(blob["model"])
+        self.assertTrue(torch.equal(restored.native_pool_image.weight,
+                                    model.native_pool_image.weight.cpu()))
+        self.assertTrue(torch.equal(restored.native_pool_text.weight,
+                                    model.native_pool_text.weight.cpu()))
+        self.assertAlmostEqual(restored.cfg.native_token_distill_weight, 0.05)
 
     def test_bf16_checkpoint_keeps_mean_fp32_and_restores(self):
         from training.train import save_checkpoint

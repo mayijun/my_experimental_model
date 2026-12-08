@@ -151,6 +151,15 @@ class MultimodalJEPA(nn.Module):
                 for p in module.parameters():
                     p.requires_grad_(False)
                     self._c18_frozen_param_ids.add(id(p))
+            if getattr(cfg, f"train_native_connector_{'txt' if mod_name == 'text' else 'img'}", False):
+                connector = getattr(getattr(encoder, "patch_embed", None), "proj", None)
+                if connector is None:
+                    raise ValueError(
+                        f"train_native_connector_{mod_name}=1 需要 SigLIP patch_embed.proj")
+                # 只恢复随机原生连接器；冻结塔本体、frontend 块、位置和其他嵌入仍冻结。
+                for p in connector.parameters():
+                    p.requires_grad_(True)
+                    self._c18_frozen_param_ids.discard(id(p))
             if getattr(encoder, "pos_embed", None) is not None:
                 self._c18_frozen_param_ids.add(id(encoder.pos_embed))
             self._frozen_online_frontends.append(mod_name)
@@ -265,8 +274,9 @@ class MultimodalJEPA(nn.Module):
         self.native_pool_text = None
         _np_w = float(getattr(cfg, "native_pool_distill_weight", 0.0) or 0.0)
         _np_rw = float(getattr(cfg, "native_pool_residual_weight", 0.0) or 0.0)
+        _nt_w = float(getattr(cfg, "native_token_distill_weight", 0.0) or 0.0)
         self._native_pool_pending = {} if _np_rw > 0.0 else None
-        if _np_w > 0.0 or _np_rw > 0.0:
+        if _np_w > 0.0 or _np_rw > 0.0 or _nt_w > 0.0:
             from model.encoder import SigLIP2Frontend, SigLIPTextFrontend
             if not isinstance(self.image_online.patch_embed, SigLIP2Frontend):
                 raise ValueError("native pool distill 当前要求 image_frontend=siglip2")
