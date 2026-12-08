@@ -174,6 +174,21 @@ class ProbeLayerCaptureTests(unittest.TestCase):
         self.assertEqual(rank["top5_any"], 1.0)
 
 
+    def test_repeated_chain_occurrences_keep_their_own_first_word_and_type(self):
+        text = ("[/EN#597/people A man] and [/EN#596/people a little girl] "
+                "near [/EN#597/vehicles their cart] .\n")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "597.txt"
+            path.write_text(text)
+            phrases = read_sentences_official(path)[0]["phrases"]
+        self.assertEqual([p["first_word_index"] for p in phrases], [0, 3, 7])
+        self.assertEqual([p["phrase_type"][0] for p in phrases],
+                         ["people", "people", "vehicles"])
+        self.assertEqual([p["phrase_id"] for p in phrases], ["597", "596", "597"])
+        # A chain-keyed dict would retain only the final first/type for 597.
+        by_chain = {p["phrase_id"]: p for p in phrases}
+        self.assertEqual(by_chain["597"]["first_word_index"], 7)
+
     def test_c61_disjoint_cross_pair_and_text_mask(self):
         boxes = [
             {"chain_id": "A", "indices": [0, 1]},

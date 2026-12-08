@@ -306,7 +306,7 @@ def main():
                 h2.remove()
                 continue
             phrases = []
-            for sent in sentences[:args.sentences_per_image]:
+            for sentence_index, sent in enumerate(sentences[:args.sentences_per_image]):
                 encoded = tok.tok(sent["sentence"], add_special_tokens=True,
                                   return_offsets_mapping=True)
                 raw_ids = encoded["input_ids"][:cfg.text_len]
@@ -317,7 +317,7 @@ def main():
                     zt, _vt = model.text_online(ids_t.to(device), pad_id=tok.pad_id)
                 h2.remove()
                 h2 = model.text_online.patch_embed.text.register_forward_hook(ht)
-                for phrase in sent["phrases"]:
+                for occurrence_index, phrase in enumerate(sent["phrases"]):
                     cid = phrase["phrase_id"]
                     if cid not in anno["boxes"]:
                         counts["skip_no_box_chain"] += 1
@@ -334,6 +334,10 @@ def main():
                         continue
                     phrases.append({
                         "phrase": phrase["phrase"], "chain_id": cid,
+                        "sentence_index": sentence_index,
+                        "occurrence_index": occurrence_index,
+                        "first_word_index": int(phrase["first_word_index"]),
+                        "phrase_type": list(phrase.get("phrase_type") or []),
                         "token_positions": positions, "positive_indices": positives,
                         "student": pool_tokens(zt[0], positions),
                         "native": pool_tokens(store["native_text"], positions),
