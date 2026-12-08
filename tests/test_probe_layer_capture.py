@@ -5,6 +5,7 @@ import torch
 from model.config import build_config
 from model.jepa import MultimodalJEPA
 from dev.probe_retrieval_target import append_layer_pools, capture_encoder_layers
+from dev.probe_crossmodal_ridge import fit_ridge, retrieval_metrics
 
 
 class ProbeLayerCaptureTests(unittest.TestCase):
@@ -41,6 +42,28 @@ class ProbeLayerCaptureTests(unittest.TestCase):
         for enc in (model.image_online, model.text_online):
             self.assertEqual(len(enc.core._forward_hooks), 0)
             self.assertEqual(len(enc.core.norm._forward_hooks), 0)
+
+
+    def test_crossmodal_kernel_ridge_matches_primal_and_retrieval_rank(self):
+        g = torch.Generator().manual_seed(0)
+        x = torch.randn(8, 5, generator=g)
+        y = torch.randn(8, 7, generator=g)
+        lam = 0.7
+        model = fit_ridge(x, y, lam)
+        xc = (x.double() - x.double().mean(0))
+        yc = (y.double() - y.double().mean(0))
+        w = torch.linalg.solve(
+            xc.t() @ xc + lam * torch.eye(5, dtype=torch.float64), xc.t() @ yc)
+        expected = (xc @ w + y.double().mean(0)).float()
+        torch.testing.assert_close(model.predict(x), expected, atol=1e-5, rtol=1e-5)
+        metrics = retrieval_metrics(torch.eye(4), torch.eye(4))
+        self.assertEqual(metrics["i2t_top1"], 1.0)
+        self.assertEqual(metrics["mean_rank"], 1.0)
+        perm = torch.tensor([1, 0, 3, 2])
+        swapped = torch.eye(4)[perm]
+        metrics = retrieval_metrics(torch.eye(4), swapped)
+        self.assertEqual(metrics["i2t_top1"], 0.0)
+        self.assertEqual(metrics["mean_rank"], 2.0)
 
 
 if __name__ == "__main__":

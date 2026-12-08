@@ -3347,6 +3347,8 @@ N=|V|,\qquad
 
 实验仅在 C49 配方上增加两个连接器开关，不混入 C51/C52 的 dense/content-only CE；B=1/g=4、seed42、100 步、NP/residual=0.05。验收须同时看连接器位移/梯度、held-out rank99/std/dead、NP/教师方向、pooled 与 CE32 两窗口/source16；若只有教师 cos 或连接器变化而无跨窗口配对改善，不转默认、不扫 lr/层/权重、不延长。
 
+**C53 结果（2026-12-08，未通过）。** 四个 online 连接器均更新，text proj.0/2 权重 update-L2≈10.06/9.18，image≈3.23/3.07；冻结 frontend 块逐位不变，anchor 保持初始值，target 按 EMA 更新。step100 NP image/text cos≈0.381/0.699，仅比 C49 的≈0.365/0.682 小幅提高。但 rank99 从 161/58 降至 **115/10**，std≈0.403/0.179、dead=0；online/target/NP pooled top1≤1/32，CE32 最高 3/32 且第二窗口≤1/32、排名近随机，source16 other−own 在 valid/no-valid 为 +0.000616/−0.000706。中位 step≈5.50 s vs C49≈4.84 s（+13.7%），峰值显存约 6.14 GB。故不转默认、不扫 lr/层/权重、不延长；文本位移与秩下降只是同run相关，不能宣称因果。详见 [C53 报告](../experiments/2026-12-08_c53-native-connector/README.md)。
+
 <a id="sec-2.2.16-c52"></a>
 **C52. dense CE 的非特殊内容目标子集（DEV；默认 False；由 C51 token 分解触发，单臂复验）。** C51 的逐位置分解显示：16 个 special/句界 token 的 own CE 从 C49 的≈1.463 降到≈0.219，而 303 个非特殊内容词从≈6.242 略升至≈6.254；按这 319 个位置的 token 加权，special 项对整体变化的贡献约 −0.0624，内容词约 +0.0121。该分解是 16 个 eval 样本的描述性证据，不是训练梯度占比、统计显著性或因果证明；overall 报告若按序列等权平均，也不能与这里的逐 token 合并均值直接比较。
 
