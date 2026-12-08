@@ -177,6 +177,13 @@ class CheckpointTests(unittest.TestCase):
         restored = config_from_checkpoint(old)
         self.assertFalse(restored.native_pool_text_last_nomask)
 
+    def test_c57_text_mask_config_roundtrip_and_old_default(self):
+        raw = dataclasses.asdict(build_config("tiny", native_text_no_mask=True))
+        self.assertTrue(config_from_checkpoint(raw).native_text_no_mask)
+        old = dataclasses.asdict(build_config("tiny"))
+        old.pop("native_text_no_mask", None)
+        self.assertFalse(config_from_checkpoint(old).native_text_no_mask)
+
     def test_c8_config_roundtrip_and_old_defaults_off(self):
         raw = dataclasses.asdict(build_config(
             "tiny", token_center_anchor_weight=0.1,

@@ -6,6 +6,8 @@
 PSCO（§3.7.3）的算子迭代层也挂在表征层，见 model/psco.py。
 """
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -104,6 +106,75 @@ class RelationFieldReader(nn.Module):
         return x
 
 
+class _SurrogateSpike(torch.autograd.Function):
+    """前向硬阈值，反向使用 C66 约定的盒形 surrogate derivative。"""
+
+    @staticmethod
+    def forward(ctx, v, theta):
+        ctx.save_for_backward(v)
+        ctx.theta = float(theta)
+        return (v >= theta).to(v.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (v,) = ctx.saved_tensors
+        grad_v = ((v - ctx.theta).abs() <= 0.5).to(grad_output.dtype)
+        return grad_output * grad_v, None
+
+
+class ReaderSpikingAdapter(nn.Module):
+    """DEV C66/§2.2.16-c66：逐位置 Q 支路非线性残差。
+
+    ``lif`` 每个前向、每个 query 位置从 v=0 开始，执行带硬 reset 的有限
+    时间步；``gelu`` 是等参连续对照。输出投影零初始化，因此初始时严格等价
+    于没有适配器。没有跨样本或跨 optimizer step 的膜状态。
+    """
+
+    def __init__(self, dim, mode="lif", ratio=0.25, beta=0.9,
+                 threshold=0.5, steps=4, gamma=1.0):
+        super().__init__()
+        if mode not in ("lif", "gelu"):
+            raise ValueError("q_adapter mode 只支持 lif|gelu")
+        if not math.isfinite(float(ratio)) or ratio <= 0.0:
+            raise ValueError("q_adapter_ratio 必须为正有限数")
+        if not math.isfinite(float(beta)) or not 0.0 <= beta <= 1.0:
+            raise ValueError("q_adapter_beta 必须是 [0,1] 内的有限数")
+        if not math.isfinite(float(threshold)) or threshold <= 0.0:
+            raise ValueError("q_adapter_threshold 必须为正有限数")
+        if int(steps) < 1:
+            raise ValueError("q_adapter_steps 必须 >= 1")
+        if not math.isfinite(float(gamma)) or gamma <= 0.0:
+            raise ValueError("q_adapter_gamma 必须为正有限数")
+        hidden = max(1, int(math.ceil(dim * float(ratio))))
+        self.mode = mode
+        self.beta = float(beta)
+        self.threshold = float(threshold)
+        self.steps = int(steps)
+        self.gamma = float(gamma)
+        self.norm = nn.LayerNorm(dim)
+        self.inp = nn.Linear(dim, hidden)
+        self.out = nn.Linear(hidden, dim)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def _activation(self, q):
+        x = self.inp(self.norm(q))
+        if self.mode == "gelu":
+            return F.gelu(x)
+        # v 不跨 batch、位置、microbatch 或 optimizer step 保存。
+        v = torch.zeros_like(x)
+        spikes = torch.zeros_like(x)
+        for _ in range(self.steps):
+            v = self.beta * v + (1.0 - self.beta) * x
+            s = _SurrogateSpike.apply(v, self.threshold)
+            v = v - s * self.threshold
+            spikes = spikes + s
+        return spikes / float(self.steps)
+
+    def forward(self, q):
+        return q + self.gamma * self.out(self._activation(q))
+
+
 class CrossModalReader(nn.Module):
     """共同 Z 内的 target-query → source-token cross-attention。
 
@@ -111,7 +182,9 @@ class CrossModalReader(nn.Module):
     source_valid=False 的位置不参与 softmax；整行无有效 source 时输出零。
     """
 
-    def __init__(self, dim, heads, mlp_ratio=4.0, grad_checkpoint=False, depth=1):
+    def __init__(self, dim, heads, mlp_ratio=4.0, grad_checkpoint=False, depth=1,
+                 q_adapter="none", q_adapter_ratio=0.25, q_adapter_beta=0.9,
+                 q_adapter_threshold=0.5, q_adapter_steps=4, q_adapter_gamma=1.0):
         super().__init__()
         self.dim = dim
         self.heads = heads
@@ -124,6 +197,16 @@ class CrossModalReader(nn.Module):
         self.norm2 = nn.LayerNorm(dim)
         hidden = int(dim * mlp_ratio)
         self.mlp = nn.Sequential(nn.Linear(dim, hidden), nn.GELU(), nn.Linear(hidden, dim))
+        if q_adapter == "none":
+            self.q_adapter = None
+        else:
+            # 不让新支路的随机初始化改变其后 decoder 的随机流；同 seed 的
+            # none/gelu/lif 对照因此只增加适配器参数，而非重新初始化下游。
+            with torch.random.fork_rng():
+                self.q_adapter = ReaderSpikingAdapter(
+                    dim, mode=q_adapter, ratio=q_adapter_ratio, beta=q_adapter_beta,
+                    threshold=q_adapter_threshold, steps=q_adapter_steps,
+                    gamma=q_adapter_gamma)
         self.grad_checkpoint = grad_checkpoint
 
     def _attend(self, q, source, source_valid):
@@ -156,6 +239,8 @@ class CrossModalReader(nn.Module):
         return h
 
     def forward(self, q, source, q_valid=None, source_valid=None):
+        if self.q_adapter is not None:
+            q = self.q_adapter(q)
         h = _ckpt(self._attend, q, source, source_valid,
                   enabled=self.grad_checkpoint, training=self.training)
         x = q + self.norm1(h)

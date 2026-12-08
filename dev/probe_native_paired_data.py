@@ -55,6 +55,8 @@ def main(argv=None):
     ap.add_argument("--text-len", type=int, default=64)
     ap.add_argument("--model", default="google/siglip2-base-patch16-224",
                     help="必须同时匹配 manifest 的 SigLIP 文本 tokenizer；LLaDA/Char 流不适用")
+    ap.add_argument("--text-no-mask", action="store_true",
+                    help="原生文本塔不传 attention_mask；固定长度物理末位 pooler 是 C55 的强读出协议，不是 pad-invariant 句向量")
     ap.add_argument("--candidate-batch", type=int, default=8)
     ap.add_argument("--output", required=True)
     ap.add_argument("--features-output", default=None,
@@ -94,7 +96,7 @@ def main(argv=None):
             # Match model.encoder.SigLIP2Frontend: [0,1] -> [-1,1].
             pixels = (torch.stack(images[start:stop]).to(device) - 0.5) / 0.5
             tokens = torch.stack(ids[start:stop]).to(device)
-            mask = (tokens != tokenizer.pad_id).long()
+            mask = None if a.text_no_mask else (tokens != tokenizer.pad_id).long()
             iv = vision(pixel_values=pixels, interpolate_pos_encoding=True)
             tv = text_model(input_ids=tokens, attention_mask=mask)
             # SigLIP's native contrastive head may include learned scale/bias;
@@ -131,6 +133,7 @@ def main(argv=None):
     out = {
         "model": a.model, "split": a.split, "samples": a.samples, "skip": a.skip,
         "seed": a.seed, "shuffle_buffer": a.shuffle_buffer, "augment": False,
+        "text_attention_mask": "none" if a.text_no_mask else "valid_ids_ne_pad",
         "native_projected_cosine": summarize(sim),
         "native_pooler_cosine": summarize(pooled_sim),
         "sources": sorted(set(sources)), "records": records,

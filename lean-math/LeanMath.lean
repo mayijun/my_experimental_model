@@ -79,6 +79,8 @@ import LeanMath.Encoder.RelationField
 import LeanMath.Encoder.EncoderPaddingInvariance
 import LeanMath.Encoder.SharedZBoundary
 import LeanMath.Encoder.MaskedJepaLoss
+import LeanMath.Encoder.ModalDropoutViews
+import LeanMath.Encoder.MaskedL1Prediction
 import LeanMath.Encoder.PairedHSIC
 import LeanMath.Encoder.DenseCrossModalCE
 import LeanMath.Encoder.CounterfactualSourceRanking
@@ -98,6 +100,7 @@ import LeanMath.Encoder.NativeTokenDistill
 import LeanMath.Encoder.DecoderValidProtocol
 import LeanMath.Encoder.CrossPredictionRouting
 import LeanMath.Encoder.LossAttribution
+import LeanMath.Encoder.ReaderSpikingAdapter
 import LeanMath.Encoder.CenteredAnchorEnergyGate
 import LeanMath.Encoder.AnchorSpectralInterpolation
 import LeanMath.Encoder.IntermediateCosineAnchor

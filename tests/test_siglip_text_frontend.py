@@ -23,9 +23,11 @@ class DummyTextTower(torch.nn.Module):
         self.embed = torch.nn.Embedding(vocab, hidden)
         self.scale = torch.nn.Parameter(torch.tensor(0.25))
         self.calls = 0
+        self.attention_masks = []
 
     def forward(self, input_ids, attention_mask=None):
         self.calls += 1
+        self.attention_masks.append(attention_mask)
         h = self.embed(input_ids) * self.scale
         # 故意让 pad 行也非零，验证下游 valid 屏蔽不是可有可无的。
         h = h + 0.01
@@ -128,6 +130,34 @@ class SigLIPTextEncoderTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             enc(torch.zeros(1, 9, dtype=torch.long), valid=torch.ones(1, 9, dtype=torch.bool))
 
+    def test_c57_native_only_mask_switch_and_valid_contract(self):
+        tower = _load_tower()
+        with patch("transformers.AutoModel.from_pretrained",
+                   return_value=SimpleNamespace(text_model=tower)):
+            enc = TextEncoder(
+                32, 4, 16, heads=4, depth=1, hidden_dim=16,
+                frontend_depth=1, core_depth=0, text_frontend="siglip2_text",
+                native_text_no_mask=True)
+        ids = torch.tensor([[2, 7, 8, 0]])
+        valid = ids != 0
+        z, returned_valid = enc(ids, valid=valid)
+        self.assertIsNone(tower.attention_masks[-1])
+        self.assertTrue(torch.equal(returned_valid, valid))
+        self.assertEqual(tuple(z.shape), (1, 4, 16))
+        self.assertTrue(enc.patch_embed.native_no_mask)
+
+        default_tower = _load_tower()
+        with patch("transformers.AutoModel.from_pretrained",
+                   return_value=SimpleNamespace(text_model=default_tower)):
+            default_enc = TextEncoder(
+                32, 4, 16, heads=4, depth=1, hidden_dim=16,
+                frontend_depth=1, core_depth=0, text_frontend="siglip2_text")
+        default_enc(ids, valid=valid)
+        self.assertTrue(torch.equal(default_tower.attention_masks[-1], valid.long()))
+        with self.assertRaises(ValueError):
+            TextEncoder(32, 4, 16, heads=4, depth=1,
+                        text_frontend="patch", native_text_no_mask=True)
+
     def test_shared_tower_ema_checkpoint_and_restore(self):
         tower = _load_tower()
         with patch("transformers.AutoModel.from_pretrained", return_value=SimpleNamespace(text_model=tower)) as load:
@@ -159,13 +189,32 @@ class SigLIPTextEncoderTests(unittest.TestCase):
         self.assertIs(restored.anchor_text.patch_embed.text,
                       restored.text_online.patch_embed.text)
 
-    def test_b1_g4_update_and_checkpoint_roundtrip_finite(self):
+    def test_c57_online_only_switch_keeps_target_and_anchor_masked(self):
+        tower = _load_tower()
+        with patch("transformers.AutoModel.from_pretrained",
+                   return_value=SimpleNamespace(text_model=tower)):
+            model = MultimodalJEPA(_cfg(native_text_no_mask=True), 32)
+        self.assertTrue(model.text_online.patch_embed.native_no_mask)
+        self.assertFalse(model.text_target.patch_embed.native_no_mask)
+        self.assertFalse(model.anchor_text.patch_embed.native_no_mask)
+        self.assertIs(model.text_online.patch_embed.text,
+                      model.text_target.patch_embed.text)
+        ids = torch.tensor([[2, 7, 8, 0]])
+        valid = ids != 0
+        model.text_online(ids, valid=valid)
+        self.assertIsNone(tower.attention_masks[-1])
+        model.text_target(ids, valid=valid)
+        self.assertTrue(torch.equal(tower.attention_masks[-1], valid.long()))
+        model.anchor_text(ids, valid=valid)
+        self.assertTrue(torch.equal(tower.attention_masks[-1], valid.long()))
+
+    def test_c57_b1_g4_update_and_checkpoint_roundtrip_finite(self):
         from training.train import save_checkpoint, train
 
         tower = _load_tower()
         with patch("transformers.AutoModel.from_pretrained",
                    return_value=SimpleNamespace(text_model=tower)):
-            model = MultimodalJEPA(_cfg(), 32)
+            model = MultimodalJEPA(_cfg(native_text_no_mask=True), 32)
         before = model.text_online.patch_embed.proj[0].weight.detach().clone()
         samples = iter([
             (torch.randn(1, 3, 8, 8), torch.tensor([[2, 7, 8, 3]])),
@@ -188,10 +237,13 @@ class SigLIPTextEncoderTests(unittest.TestCase):
                                             "model": "fake-siglip", "mask_id": 4},
                             save_dtype="fp32", step=1)
             blob = torch.load(path, map_location="cpu", weights_only=False)
+        self.assertTrue(blob["cfg"]["native_text_no_mask"])
         with patch("transformers.AutoModel.from_pretrained",
                    return_value=SimpleNamespace(text_model=_load_tower())):
-            restored = MultimodalJEPA(_cfg(), 32)
+            restored = MultimodalJEPA(_cfg(native_text_no_mask=True), 32)
         restored.load_state_dict_for_restore(blob["model"])
+        self.assertTrue(restored.cfg.native_text_no_mask)
+        self.assertTrue(restored.text_online.patch_embed.native_no_mask)
         self.assertTrue(torch.equal(
             after, restored.text_online.patch_embed.proj[0].weight))
 

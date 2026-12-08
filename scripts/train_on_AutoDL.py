@@ -749,6 +749,8 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--cross-mask-weight", getattr(args, "cross_mask_weight", None)),
         ("--cross-weight", getattr(args, "cross_weight", None)),
         ("--jepa-weight", getattr(args, "jepa_weight", None)),
+        ("--cross-pred-query-mode", getattr(args, "cross_pred_query_mode", None)),
+        ("--cross-pred-loss", getattr(args, "cross_pred_loss", None)),
         ("--cross-pred-center-weight", getattr(args, "cross_pred_center_weight", None)),
         ("--cross-pred-center-eps", getattr(args, "cross_pred_center_eps", None)),
         ("--spectral-reg", args.spectral_reg),
@@ -786,6 +788,8 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--token-center-cos-img-weight", getattr(args, "token_center_cos_img_weight", None)),
         ("--token-frontend-center-cos-weight", getattr(args, "token_frontend_center_cos_weight", None)),
         ("--token-frontend-center-cos-img-weight", getattr(args, "token_frontend_center_cos_img_weight", None)),
+        ("--token-frontend-center-anchor-weight", getattr(args, "token_frontend_center_anchor_weight", None)),
+        ("--token-frontend-center-anchor-img-weight", getattr(args, "token_frontend_center_anchor_img_weight", None)),
         ("--token-c17-weight", getattr(args, "token_c17_weight", None)),
         ("--token-c17-img-weight", getattr(args, "token_c17_img_weight", None)),
         ("--token-c17-rho", getattr(args, "token_c17_rho", None)),
@@ -801,6 +805,7 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--higher-order-joint-gate", getattr(args, "higher_order_joint_gate", None)),
         ("--train-native-connector-txt", getattr(args, "train_native_connector_txt", None)),
         ("--train-native-connector-img", getattr(args, "train_native_connector_img", None)),
+        ("--native-text-no-mask", getattr(args, "native_text_no_mask", None)),
         ("--cross-text-all-mask-query", getattr(args, "cross_text_all_mask_query", None)),
         ("--cross-text-dense-ce", getattr(args, "cross_text_dense_ce", None)),
         ("--cross-text-content-only-ce", getattr(args, "cross_text_content_only_ce", None)),
@@ -815,6 +820,12 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--relation-field-rank", getattr(args, "relation_field_rank", None)),
         ("--relation-field-lambda", getattr(args, "relation_field_lambda", None)),
         ("--relation-field-eta", getattr(args, "relation_field_eta", None)),
+        ("--cross-txt-q-adapter", getattr(args, "cross_txt_q_adapter", None)),
+        ("--cross-txt-q-adapter-ratio", getattr(args, "cross_txt_q_adapter_ratio", None)),
+        ("--cross-txt-q-adapter-beta", getattr(args, "cross_txt_q_adapter_beta", None)),
+        ("--cross-txt-q-adapter-threshold", getattr(args, "cross_txt_q_adapter_threshold", None)),
+        ("--cross-txt-q-adapter-steps", getattr(args, "cross_txt_q_adapter_steps", None)),
+        ("--cross-txt-q-adapter-gamma", getattr(args, "cross_txt_q_adapter_gamma", None)),
         ("--native-pool-distill-weight", getattr(args, "native_pool_distill_weight", None)),
         ("--native-pool-text-last-nomask", getattr(args, "native_pool_text_last_nomask", None)),
         ("--native-pool-distill-eps", getattr(args, "native_pool_distill_eps", None)),
@@ -911,6 +922,7 @@ def parse_args():
     p.add_argument("--freeze-frontend-img", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     p.add_argument("--train-native-connector-txt", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     p.add_argument("--train-native-connector-img", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
+    p.add_argument("--native-text-no-mask", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     p.add_argument("--steps", type=int, default=10000)
     p.add_argument("--schedule-steps", type=int, default=None,
                    help="课程/PAC/交叉掩码归一化分母（默认=steps）；短程复现长训练课程时设为原总步数")
@@ -987,6 +999,8 @@ def parse_args():
     p.add_argument("--cross-mask-weight", type=float, default=None)
     p.add_argument("--cross-weight", type=float, default=None)
     p.add_argument("--jepa-weight", type=float, default=None)
+    p.add_argument("--cross-pred-query-mode", choices=["legacy", "ctx", "alternate"], default=None)
+    p.add_argument("--cross-pred-loss", choices=["cosine", "l1"], default=None)
     p.add_argument("--cross-pred-center-weight", type=float, default=None)
     p.add_argument("--cross-pred-center-eps", type=float, default=None)
     p.add_argument("--spectral-reg", type=str, default=None,
@@ -1018,6 +1032,12 @@ def parse_args():
     p.add_argument("--relation-field-rank", type=int, default=None)
     p.add_argument("--relation-field-lambda", type=float, default=None)
     p.add_argument("--relation-field-eta", type=float, default=None)
+    p.add_argument("--cross-txt-q-adapter", choices=["none", "lif", "gelu"], default=None)
+    p.add_argument("--cross-txt-q-adapter-ratio", type=float, default=None)
+    p.add_argument("--cross-txt-q-adapter-beta", type=float, default=None)
+    p.add_argument("--cross-txt-q-adapter-threshold", type=float, default=None)
+    p.add_argument("--cross-txt-q-adapter-steps", type=int, default=None)
+    p.add_argument("--cross-txt-q-adapter-gamma", type=float, default=None)
     p.add_argument("--native-pool-distill-weight", type=float, default=None)
     p.add_argument("--native-pool-text-last-nomask",
                    type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
@@ -1060,6 +1080,8 @@ def parse_args():
     p.add_argument("--token-center-cos-img-weight", type=float, default=None)
     p.add_argument("--token-frontend-center-cos-weight", type=float, default=None)
     p.add_argument("--token-frontend-center-cos-img-weight", type=float, default=None)
+    p.add_argument("--token-frontend-center-anchor-weight", type=float, default=None)
+    p.add_argument("--token-frontend-center-anchor-img-weight", type=float, default=None)
     p.add_argument("--token-c17-weight", type=float, default=None)
     p.add_argument("--token-c17-img-weight", type=float, default=None)
     p.add_argument("--token-c17-rho", type=float, default=None)

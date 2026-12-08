@@ -13,6 +13,7 @@ from model.encoder import (
 )
 from model.decoder import TextDecoder
 from model.jepa import MultimodalJEPA
+from training import losses as losses_mod
 from training.losses import text_reconstruction_loss
 from model.cumulative_memory import (
     CumulativeMemoryBank,
@@ -2498,6 +2499,116 @@ class FrontendCenterCosTests(unittest.TestCase):
             restored = config_from_checkpoint(blob["cfg"])
             self.assertEqual(restored.token_frontend_center_cos_weight, 0.1)
             self.assertEqual(restored.token_frontend_center_cos_img_weight, 0.1)
+
+
+class FrontendNormalizedAnchorTests(unittest.TestCase):
+    def _cfg(self, **overrides):
+        values = dict(
+            dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
+            patch_size=8, text_max_len=6, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=True, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            token_corr_weight=0.0, token_anchor_weight=0.0,
+            token_center_anchor_weight=0.0, token_center_pr_weight=0.0,
+            token_c9_weight=0.0, token_c10_weight=0.0,
+            token_mid_cos_weight=0.0, token_direct_ctx_weight=0.0,
+            token_ctx_recon_weight=0.0, token_center_cos_weight=0.0,
+            token_center_cos_img_weight=0.0,
+            token_frontend_center_cos_weight=0.0,
+            token_frontend_center_cos_img_weight=0.0,
+            token_frontend_center_anchor_weight=0.1,
+            token_frontend_center_anchor_img_weight=0.0,
+            block_mask=False)
+        values.update(overrides)
+        return build_config("tiny", **values)
+
+    def test_text_only_contribution_and_no_final_z_c8_call(self):
+        torch.manual_seed(78)
+        cfg = self._cfg()
+        model = MultimodalJEPA(cfg, 32)
+        with torch.no_grad():
+            model.text_online.frontend.norm.weight.add_(0.01)
+        img = torch.randn(1, 3, 16, 16)
+        txt = torch.tensor([[1, 2, 3, 4, 0, 0]])
+        with mock.patch("training.losses.centered_anchor_normalized_loss",
+                        wraps=losses_mod.centered_anchor_normalized_loss) as normalized:
+            loss, parts, _stats, contrib = model(
+                img, txt, pad_id=0, mask_id=10, diagnostics=True,
+                return_contrib=True)
+        # One C78 text call only; C8 final-Z remains disabled and image weight=0.
+        self.assertEqual(normalized.call_count, 1)
+        self.assertEqual(int(parts["token_frontend_center_anchor_valid_txt"]), 1)
+        self.assertEqual(int(parts["token_frontend_center_anchor_tokens_txt"]), 4)
+        self.assertGreater(parts["token_frontend_center_anchor"].item(), 0.0)
+        self.assertTrue(torch.isfinite(parts["token_frontend_center_anchor"]))
+        self.assertEqual(parts["token_frontend_center_anchor_img_raw"].item(), 0.0)
+        expected = 0.1 * parts["token_frontend_center_anchor"].item()
+        self.assertAlmostEqual(
+            contrib["loss_contrib_token_frontend_center_anchor"], expected, places=5)
+        self.assertEqual(contrib["loss_contrib_token_frontend_center_anchor_img"], 0.0)
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        grad = model.text_online.frontend.norm.weight.grad
+        self.assertIsNotNone(grad)
+        self.assertTrue(torch.isfinite(grad).all())
+
+    def test_image_switch_and_default_off(self):
+        cfg = self._cfg(token_frontend_center_anchor_weight=0.0,
+                        token_frontend_center_anchor_img_weight=0.1)
+        model = MultimodalJEPA(cfg, 32)
+        img = torch.randn(1, 3, 16, 16)
+        txt = torch.tensor([[1, 2, 3, 4, 0, 0]])
+        with mock.patch("training.losses.centered_anchor_normalized_loss",
+                        wraps=losses_mod.centered_anchor_normalized_loss) as normalized:
+            loss, parts, _ = model(img, txt, pad_id=0, mask_id=10, diagnostics=False)
+        self.assertEqual(normalized.call_count, 1)
+        self.assertEqual(parts["token_frontend_center_anchor"].item(), 0.0)
+        self.assertGreaterEqual(parts["token_frontend_center_anchor_img_raw"].item(), 0.0)
+        self.assertTrue(torch.isfinite(loss))
+
+        off = MultimodalJEPA(self._cfg(
+            token_frontend_center_anchor_weight=0.0), 32)
+        with mock.patch("training.losses.encode_with_frontend_capture",
+                        wraps=losses_mod.encode_with_frontend_capture) as capture:
+            _loss, off_parts, _ = off(img, txt, pad_id=0, mask_id=10, diagnostics=False)
+        capture.assert_not_called()
+        self.assertEqual(off_parts["token_frontend_center_anchor"].item(), 0.0)
+
+    def test_b1_g1_g4_update_and_checkpoint(self):
+        import tempfile
+        from training.train import save_checkpoint, train
+        from model.config import config_from_checkpoint
+        cfg = self._cfg()
+        torch.manual_seed(781)
+        model = MultimodalJEPA(cfg, 32)
+        with torch.no_grad():
+            model.text_online.frontend.norm.weight.add_(0.01)
+        sample = (torch.randn(1, 3, 16, 16),
+                  torch.tensor([[1, 2, 3, 4, 0, 0]]))
+        param = model.text_online.frontend.norm.weight
+        before = param.detach().clone()
+        writer = RecordingWriter()
+        for accum in (1, 4):
+            train(model, lambda: sample, pad_id=0, mask_id=10,
+                  device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+                  writer=writer, max_grad_norm=1.0, grad_accum=accum,
+                  diag_every=1, schedule_steps=1)
+            self.assertIn(("train/loss_contrib_token_frontend_center_anchor", 1),
+                          writer.scalars)
+            self.assertGreater(
+                writer.scalars[("train/loss_contrib_token_frontend_center_anchor", 1)], 0.0)
+            self.assertTrue(torch.isfinite(param.detach()).all())
+        self.assertFalse(torch.equal(before, param.detach()))
+        with tempfile.TemporaryDirectory() as td:
+            path = f"{td}/c78.pt"
+            save_checkpoint(path, model, cfg, 32, step=1,
+                            tokenizer_meta={"type": "char"}, save_dtype="fp32")
+            blob = torch.load(path, map_location="cpu", weights_only=False)
+            restored = config_from_checkpoint(blob["cfg"])
+            self.assertEqual(restored.token_frontend_center_anchor_weight, 0.1)
+            self.assertEqual(restored.token_frontend_center_anchor_img_weight, 0.0)
 
 
 class WhitenedAnchorProjectionTests(unittest.TestCase):

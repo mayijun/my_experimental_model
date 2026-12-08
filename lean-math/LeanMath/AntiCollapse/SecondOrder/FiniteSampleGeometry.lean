@@ -460,6 +460,62 @@ theorem rankAdaptiveSpectralLoss_ge_sq_trace_div_sub_one {d r : ℕ}
         ≤ ((r : ℝ) * ((∑ i, lam i ^ 2) - 2 * (∑ i, lam i) + r)) * (r : ℝ) := hmul
     _ = ((∑ i, lam i ^ 2) - 2 * (∑ i, lam i) + r) * (r : ℝ) ^ 2 := by ring
 
+/-- Full gauss loss with at most `r` supported directions and `r ≤ d` has the
+standard rank-deficiency floor `1 - r/d`.  This holds for every trace `T`. -/
+theorem fullGaussSpectralLoss_ge_one_sub_r_div_d {d r : ℕ}
+    (lam : Fin d → ℝ) (s : Finset (Fin d)) (hs : SupportedOn lam s)
+    (hsr : s.card ≤ r) (hr : 0 < r) (hrd : r ≤ d) :
+    1 - (r : ℝ) / d ≤ ((∑ i, lam i ^ 2) - 2 * (∑ i, lam i) + d) / d := by
+  have hr0 : (r : ℝ) ≠ 0 := by exact_mod_cast hr.ne'
+  have hrpos : (0 : ℝ) < r := by exact_mod_cast hr
+  have hdpos : 0 < d := lt_of_lt_of_le hr hrd
+  have hd0 : (d : ℝ) ≠ 0 := by exact_mod_cast hdpos.ne'
+  have hc := sq_sum_le_r_mul_sum_sq_of_supportedOn lam s hs hsr
+  have hmain : (r : ℝ) * ((∑ i, lam i ^ 2) - 2 * (∑ i, lam i) + r)
+      ≥ ((∑ i, lam i) - r) ^ 2 := by
+    nlinarith [hc, sq_nonneg (∑ i, lam i - (r : ℝ))]
+  have hprod : 0 ≤ (r : ℝ) * ((∑ i, lam i ^ 2) - 2 * (∑ i, lam i) + r) :=
+    (sq_nonneg _).trans hmain
+  have hnum : 0 ≤ (∑ i, lam i ^ 2) - 2 * (∑ i, lam i) + r :=
+    (mul_nonneg_iff_of_pos_left hrpos).mp hprod
+  have hmain2 : (d : ℝ) * ((d : ℝ) - r)
+      ≤ (d : ℝ) * ((∑ i, lam i ^ 2) - 2 * (∑ i, lam i) + d) := by
+    have hrd' : (r : ℝ) ≤ d := by exact_mod_cast hrd
+    exact mul_le_mul_of_nonneg_left (by linarith) (by exact_mod_cast hdpos.le)
+  have hleft : 1 - (r : ℝ) / d = ((d : ℝ) - r) / d := by
+    field_simp [hd0]
+  rw [hleft]
+  rw [div_le_div_iff₀ (by exact_mod_cast (lt_of_lt_of_le hr hrd))
+    (by exact_mod_cast (lt_of_lt_of_le hr hrd))]
+  simpa [mul_comm] using hmain2
+
+/-- If the trace is at least `d` (as when every population standard deviation is
+at least one) and `0 < r ≤ d`, full gauss has the stronger floor `d/r - 1`.
+This is a static zero-set/feasibility bound, not a training-gradient theorem. -/
+theorem fullGaussSpectralLoss_ge_d_div_r_sub_one_of_trace_ge_dim {d r : ℕ}
+    (lam : Fin d → ℝ) (s : Finset (Fin d)) (hs : SupportedOn lam s)
+    (hsr : s.card ≤ r) (hr : 0 < r) (hrd : r ≤ d)
+    (hT : (d : ℝ) ≤ ∑ i, lam i) :
+    (d : ℝ) / r - 1 ≤ ((∑ i, lam i ^ 2) - 2 * (∑ i, lam i) + d) / d := by
+  have hr0 : (r : ℝ) ≠ 0 := by exact_mod_cast hr.ne'
+  have hdpos : 0 < d := lt_of_lt_of_le hr hrd
+  have hd0 : (d : ℝ) ≠ 0 := by exact_mod_cast hdpos.ne'
+  have hrpos : (0 : ℝ) < r := by exact_mod_cast hr
+  have hrd' : (r : ℝ) ≤ d := by exact_mod_cast hrd
+  have hc := sq_sum_le_r_mul_sum_sq_of_supportedOn lam s hs hsr
+  have hdr_nonneg : 0 ≤ (d : ℝ) - r := by linarith
+  have hTdr : (d : ℝ) - r ≤ (∑ i, lam i) - r := by linarith
+  have hsq : ((d : ℝ) - r) ^ 2 ≤ ((∑ i, lam i) - r) ^ 2 := by
+    gcongr
+  have hmain : (r : ℝ) * ((∑ i, lam i ^ 2) - 2 * (∑ i, lam i) + d)
+      ≥ (d : ℝ) * ((d : ℝ) - r) := by
+    nlinarith [hc, hsq]
+  have hleft : (d : ℝ) / r - 1 = ((d : ℝ) - r) / r := by
+    field_simp [hr0]
+  rw [hleft]
+  rw [div_le_div_iff₀ hrpos (by exact_mod_cast hdpos)]
+  simpa [mul_comm] using hmain
+
 /-- 因此 `L_r ≥ 0`。 -/
 theorem rankAdaptiveSpectralLoss_nonneg {d r : ℕ}
     (lam : Fin d → ℝ) (s : Finset (Fin d)) (hs : SupportedOn lam s)

@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from data_prepare.hf_datasets import mixture_iterator  # noqa: E402
 from inference.run import load_checkpoint  # noqa: E402
 from dev.common.ckpt import text_content_mask  # noqa: E402
+from dev.common.reader import scale_reader_query_residual  # noqa: E402
 
 
 def main(argv=None):
@@ -43,6 +44,10 @@ def main(argv=None):
                     help="额外评估统一全 mask query 模式；目标 ids/位置不变，pad 不变")
     ap.add_argument("--source-kind", choices=["image", "text"], default="image",
                     help="image=候选图像源；text=候选干净文本 Z 的 oracle 通路上限，不是检索方案")
+    ap.add_argument("--query-residual-scale", type=float, default=1.0,
+                    help="诊断缩放 reader 残差 q：g 时 x=g*q+norm1(h)；不改变 QKV 中的 Q")
+    ap.add_argument("--decoder-fp32", action="store_true",
+                    help="仅将 text_decoder 权重/输入转 fp32；编码器和 reader 仍为 bf16，用于评分精度审计")
     ap.add_argument("--decoder-no-valid", action="store_true",
                     help="不把目标文本 valid 传给 text_decoder；默认与历史候选探针一致传 valid")
     ap.add_argument("--output", required=True)
@@ -52,6 +57,8 @@ def main(argv=None):
     device = torch.device("cuda")
     model, cfg, tok = load_checkpoint(a.ckpt, device)
     model.eval()
+    if a.decoder_fp32:
+        model.text_decoder.float()
     pad_id, mask_id = tok.pad_id, tok.mask_id
     man = json.loads(Path(a.manifest).read_text(encoding="utf-8"))
     gen = mixture_iterator(man[a.split], tok, pad_id, cfg.text_len, cfg.image_size,
@@ -107,9 +114,12 @@ def main(argv=None):
                     vb = valid[i].expand(count, -1)
                     zb = torch.cat([source_z[j][0] for j in range(start, stop)], dim=0)
                     zvb = torch.cat([source_z[j][1] for j in range(start, stop)], dim=0)
-                    read = model.txt_from_img(qb, zb, q_valid=vb, source_valid=zvb)
+                    with scale_reader_query_residual(
+                            model.txt_from_img, a.query_residual_scale):
+                        read = model.txt_from_img(qb, zb, q_valid=vb, source_valid=zvb)
+                    decoder_input = read.float() if a.decoder_fp32 else read
                     h = model.text_decoder(
-                        read, return_logits=False,
+                        decoder_input, return_logits=False,
                         valid=None if a.decoder_no_valid else vb)
                     hh = h[targets[i].expand(count, -1)].reshape(count, -1, cfg.dim)
                     logits = model.text_decoder.head(hh).float()
@@ -134,9 +144,12 @@ def main(argv=None):
     n = len(records)
     summary = {"ckpt": a.ckpt, "candidates": n, "seed": a.seed, "split": a.split,
                "skip": a.skip, "shuffle_buffer": a.shuffle_buffer,
+               "query_residual_scale": float(a.query_residual_scale),
+               "query_residual_semantics": "x=g*q+norm1(_attend); Q/K/V attention unchanged; g=0 does not zero attention Q",
                "augment": False, "target_rule": "non_special_content_odd_index",
                "uniform_allmask_requested": bool(a.all_mask_query),
                "decoder_valid": not bool(a.decoder_no_valid),
+               "decoder_fp32_only": bool(a.decoder_fp32),
                "source_kind": a.source_kind, "modes": {}}
     for mode in row["modes"]:
         rows = [r["modes"][mode] for r in records]

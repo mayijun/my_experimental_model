@@ -589,8 +589,10 @@ class SigLIPTextFrontend(nn.Module):
     still carry nonzero hidden states.
     """
 
-    def __init__(self, model_name, hidden_dim, freeze=True, shared_text=None):
+    def __init__(self, model_name, hidden_dim, freeze=True, shared_text=None,
+                 native_no_mask=False):
         super().__init__()
+        self.native_no_mask = bool(native_no_mask)
         if shared_text is not None:
             self.text = shared_text
         else:
@@ -621,7 +623,7 @@ class SigLIPTextFrontend(nn.Module):
                 f"SigLIP 文本序列长度 {ids.size(1)} 超过塔位置上限 {self.max_length}；"
                 "请下调 --text-max-len，不能复用旧 LLaDA 预设的 1024。"
             )
-        attention_mask = valid.to(dtype=torch.long)
+        attention_mask = None if self.native_no_mask else valid.to(dtype=torch.long)
         if self.freeze:
             with torch.no_grad():
                 feat = self.text(input_ids=ids, attention_mask=attention_mask).last_hidden_state
@@ -645,18 +647,21 @@ class TextEncoder(nn.Module):
                  ssm_delta_max=1.0, ssm_spec_gamma=0.05, ssm_token_center=0.0,
                  frontend_depth=None, core_depth=0, core_attn_layers=1,
                  text_frontend="patch", siglip2_text_model="google/siglip2-base-patch16-224",
-                 freeze_text_tower=True, shared_text_tower=None):
+                 freeze_text_tower=True, shared_text_tower=None,
+                 native_text_no_mask=False):
         super().__init__()
         hidden_dim = hidden_dim or dim
         self.frontend_name = text_frontend
         if text_frontend == "siglip2_text":
             self.patch_embed = SigLIPTextFrontend(
                 siglip2_text_model, hidden_dim, freeze=freeze_text_tower,
-                shared_text=shared_text_tower)
+                shared_text=shared_text_tower, native_no_mask=native_text_no_mask)
             self.embedding = None
             self.embed_proj = None
             self.pos_embed = None
         else:
+            if native_text_no_mask:
+                raise ValueError("native_text_no_mask=1 仅支持 text_frontend=siglip2_text")
             # 词嵌入低秩分解（§2.2.7，ALBERT factorized embedding）：V×H → V×F + F×H。
             # 中型档 hidden_dim 大（1024–4096）× 词表大（~126k）时，embedding 可占 ~500M 参数，
             # 低秩分解到 F（如 128）可省一个量级，且不动主干、成熟低风险。

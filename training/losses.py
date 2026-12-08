@@ -210,6 +210,25 @@ def centered_prediction_loss(pred, target, valid=None, eps=1e-6):
     return loss, info
 
 
+def cross_pred_query_drop(mode, global_micro_step=None):
+    """C70：返回 (图像目标 query 全 mask, 文本目标 query 全 mask)。
+
+    legacy/ctx 都保留目标模态上下文；alternate 在偶数块文本 drop、图像 ctx，
+    奇数块相反。该函数只做确定性调度，不生成 mask 或改变 source。
+    """
+    mode = str(mode)
+    if mode in ("legacy", "ctx"):
+        return False, False
+    if mode != "alternate":
+        raise ValueError(f"未知 cross_pred_query_mode={mode}")
+    if global_micro_step is None:
+        raise ValueError("cross_pred_query_mode=alternate 需要 global_micro_step")
+    r = int(global_micro_step)
+    if r < 0:
+        raise ValueError("global_micro_step 必须为非负整数")
+    return r % 2 == 1, r % 2 == 0
+
+
 def cosine_loss(a, b, valid=None):
     """潜空间余弦距离，JEPA 预测目标。
 
@@ -222,6 +241,26 @@ def cosine_loss(a, b, valid=None):
     mask = valid.to(dtype=per_pos.dtype)
     denom = mask.sum()
     zero = a.sum() * 0.0
+    return torch.where(denom > 0, (per_pos * mask).sum() / denom.clamp_min(1.0), zero)
+
+
+def masked_l1_loss(pred, target, valid=None):
+    """C75 式 (C75.2)：目标 token 等权、最后一维坐标平均的 L1。
+
+    ``valid`` 为可选的 ``[B,L]`` bool 掩码；空目标返回与 ``pred`` 相连的零。
+    target 由调用方 detach；非目标位置和非 active 坐标不进入分子。B>1 时
+    一个 microbatch 内所有有效 token 合并计数，梯度累积仍逐块等权平均。
+    """
+    if pred.shape != target.shape:
+        raise ValueError(f"L1 pred/target shape mismatch: {pred.shape} vs {target.shape}")
+    per_pos = (pred - target).abs().mean(dim=-1)  # [B,L]，坐标平均
+    if valid is None:
+        return per_pos.mean()
+    mask = valid.to(dtype=per_pos.dtype)
+    if mask.shape != per_pos.shape:
+        raise ValueError(f"L1 valid shape {mask.shape} != token shape {per_pos.shape}")
+    denom = mask.sum()
+    zero = pred.sum() * 0.0
     return torch.where(denom > 0, (per_pos * mask).sum() / denom.clamp_min(1.0), zero)
 
 
@@ -1831,7 +1870,7 @@ def covariance_rank_evidence(n, C):
 
 def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None, drift=None,
                    mbar_delta=None, diagnostics=True, return_contrib=False,
-                   return_weighted=False):
+                   return_weighted=False, global_micro_step=None):
     """跑通「编码 → 对齐/推理 → 解码」；默认返回 (总损失, 原始分项, 诊断统计)。
 
     ``return_contrib=True`` 时第四项返回与总损失逐项对应的**实际加权贡献**，包括
@@ -1858,7 +1897,10 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     _mid_cos_block = int(getattr(cfg, "token_mid_cos_block", 5))
     _front_center_w = float(getattr(cfg, "token_frontend_center_cos_weight", 0.0) or 0.0)
     _front_center_img_w = float(getattr(cfg, "token_frontend_center_cos_img_weight", 0.0) or 0.0)
-    _need_front_capture = _front_center_w > 0.0 or _front_center_img_w > 0.0
+    _front_anchor_w = float(getattr(cfg, "token_frontend_center_anchor_weight", 0.0) or 0.0)
+    _front_anchor_img_w = float(getattr(cfg, "token_frontend_center_anchor_img_weight", 0.0) or 0.0)
+    _need_front_capture = (_front_center_w > 0.0 or _front_center_img_w > 0.0
+                           or _front_anchor_w > 0.0 or _front_anchor_img_w > 0.0)
     _c17_w = float(getattr(cfg, "token_c17_weight", 0.0) or 0.0)
     _c17_img_w = float(getattr(cfg, "token_c17_img_weight", 0.0) or 0.0)
 
@@ -1963,7 +2005,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 or _mid_cos_w > 0.0 or _center_cos_w > 0.0 or _center_cos_img_w > 0.0
                 or _c17_w > 0.0 or _c17_img_w > 0.0
                 or _need_front_capture) and getattr(model, "anchor_image", None) is None:
-            raise ValueError("token_anchor/C7/C9/C11/C15/C16/C17 实验项>0 要求 anchor_frozen=True")
+            raise ValueError("token_anchor/C7/C9/C11/C15/C16/C17/C78 实验项>0 要求 anchor_frozen=True")
         if _need_anchor_forward and getattr(model, "anchor_image", None) is not None:
             if _mid_cos_w > 0.0 or _need_front_capture:
                 img_anchor, _, mid_anchor_i, front_anchor_i = encode_with_frontend_capture(
@@ -2594,6 +2636,23 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         front_cos_i, front_cos_energy_i, front_cos_anchor_energy_i = \
             centered_cosine_anchor_loss(front_online_i, front_anchor_i, valid_i, valid_i)
 
+    # C78：与 C16 同一 frontend.norm 捕获点，但使用 C8 的非尺度不变、
+    # 锚能量归一化平方残差；不与最终 Z 的 C8 项合并或再次 PAC 门控。
+    front_anchor_loss_i = front_anchor_loss_t = torch.zeros((), device=device)
+    front_anchor_info = {"img": {}, "txt": {}}
+    if _front_anchor_w > 0.0:
+        if front_online_t is None or front_anchor_t is None:
+            raise ValueError("C78 文本项需要同次在线/anchor frontend 输出")
+        front_anchor_loss_t, front_anchor_info["txt"] = centered_anchor_normalized_loss(
+            front_online_t, front_anchor_t, valid_t,
+            min_energy=float(getattr(cfg, "token_center_anchor_min_energy", 0.01)))
+    if _front_anchor_img_w > 0.0:
+        if front_online_i is None or front_anchor_i is None:
+            raise ValueError("C78 图像项需要同次在线/anchor frontend 输出")
+        front_anchor_loss_i, front_anchor_info["img"] = centered_anchor_normalized_loss(
+            front_online_i, front_anchor_i, valid_i,
+            min_energy=float(getattr(cfg, "token_center_anchor_min_energy", 0.01)))
+
     center_anchor_i = center_anchor_t = torch.zeros((), device=device)
     center_anchor_info = {"img": {}, "txt": {}}
     if _center_anchor_w > 0.0:
@@ -2683,6 +2742,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     pred_i = pred_t = None
     cross_center_i = torch.zeros((), device=device)
     cross_center_t = torch.zeros((), device=device)
+    img_drop_query = txt_drop_query = False
+    cm_target_valid_i = torch.zeros_like(valid_i, dtype=torch.bool)
+    cm_target_valid_t = torch.zeros_like(valid_t, dtype=torch.bool)
     _center_w = float(getattr(cfg, "cross_pred_center_weight", 0.0) or 0.0)
     center_info_i = {"count": 0, "valid": False, "target_residual_norm_mean": 0.0}
     center_info_t = dict(center_info_i)
@@ -2694,7 +2756,30 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         cm_src_i, cm_valid_i = model.image_online(img, mask=cm_img_mask)
         cm_src_t, cm_valid_t = model.text_online(cm_txt_masked, pad_id=pad_id)
         cm_q_i, cm_q_t = cm_src_i, cm_src_t
-        if getattr(cfg, "cross_text_all_mask_query", False):
+        # C70 的目标集合独立于 query/source valid。legacy 保持全部 valid；
+        # ctx/alternate 只监督本次 cross-prediction 实际 mask 的位置。
+        cm_target_valid_i = cm_valid_i
+        cm_target_valid_t = cm_valid_t
+        query_mode = str(getattr(cfg, "cross_pred_query_mode", "legacy"))
+        c70_mode = query_mode != "legacy"
+        img_drop_query = txt_drop_query = False
+        if c70_mode:
+            cm_target_valid_i = cm_valid_i & cm_img_mask
+            cm_target_valid_t = valid_t & (txt != cm_txt_masked)
+            if query_mode == "alternate":
+                img_drop_query, txt_drop_query = cross_pred_query_drop(
+                    query_mode, global_micro_step)
+            # ctx 控制始终使用第二次随机上下文，不受 CE 的全 mask 开关影响。
+            if img_drop_query:
+                # 与前面的图像 CE 全 mask query 完全相同，复用编码和计算图。
+                cm_q_i = img_cross_q
+            if txt_drop_query:
+                if getattr(cfg, "cross_text_all_mask_query", False):
+                    cm_q_t = txt_cross_ctx
+                else:
+                    all_txt_mask = txt.masked_fill(valid_t, mask_id)
+                    cm_q_t, _ = model.text_online(all_txt_mask, pad_id=pad_id)
+        elif getattr(cfg, "cross_text_all_mask_query", False):
             # query 与 source 必须分开：只把目标侧 query 全 mask，源上下文
             # 仍保留上面的随机掩码；否则会意外同时移除两侧源信息。
             # CE 分支已经编码过完全相同的全 mask query，直接复用其 Z 与计算图，
@@ -2711,14 +2796,22 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             cm_q_t, cm_src_i, q_valid=cm_valid_t, source_valid=cm_valid_i)
         pred_i = model.predictor(cm_read_i)
         pred_t = model.predictor(cm_read_t)
-        cross_pred_i = cosine_loss(pred_i, img_tgt, valid=cm_valid_i)
-        cross_pred_t = cosine_loss(pred_t, txt_tgt, valid=cm_valid_t)
+        # C75-J1a：距离与目标集合正交；legacy 下仍为全部 valid 位置。
+        _cp_loss_kind = str(getattr(cfg, "cross_pred_loss", "cosine"))
+        if _cp_loss_kind == "l1":
+            cp_loss = masked_l1_loss
+        elif _cp_loss_kind == "cosine":
+            cp_loss = cosine_loss
+        else:
+            raise ValueError("cross_pred_loss 只支持 cosine|l1")
+        cross_pred_i = cp_loss(pred_i, img_tgt, valid=cm_target_valid_i)
+        cross_pred_t = cp_loss(pred_t, txt_tgt, valid=cm_target_valid_t)
         if _center_w > 0.0:
             cross_center_i, center_info_i = centered_prediction_loss(
-                pred_i, img_tgt, valid=cm_valid_i,
+                pred_i, img_tgt, valid=cm_target_valid_i,
                 eps=float(getattr(cfg, "cross_pred_center_eps", 1e-6)))
             cross_center_t, center_info_t = centered_prediction_loss(
-                pred_t, txt_tgt, valid=cm_valid_t,
+                pred_t, txt_tgt, valid=cm_target_valid_t,
                 eps=float(getattr(cfg, "cross_pred_center_eps", 1e-6)))
         else:
             center_info_i = {"count": 0, "valid": False, "target_residual_norm_mean": 0.0}
@@ -2864,6 +2957,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_center_cos_img": _center_cos_img_w * center_cos_i,
         "token_frontend_center_cos": _front_center_w * front_cos_t,
         "token_frontend_center_cos_img": _front_center_img_w * front_cos_i,
+        "token_frontend_center_anchor": _front_anchor_w * front_anchor_loss_t,
+        "token_frontend_center_anchor_img": _front_anchor_img_w * front_anchor_loss_i,
         "token_c17": _c17_w * c17_t,
         "token_c17_img": _c17_img_w * c17_i,
         "cross_pred": cfg.cross_mask_weight * mscale(cross_pred_i, cross_pred_t),
@@ -2915,6 +3010,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["token_center_cos_img"]  # C15：图像同构项，独立开关
         + base["token_frontend_center_cos"]  # C16：文本 frontend norm 输出
         + base["token_frontend_center_cos_img"]  # C16：图像 frontend norm 输出
+        + base["token_frontend_center_anchor"]  # C78：文本 frontend 锚能量归一化残差
+        + base["token_frontend_center_anchor_img"]  # C78：图像同构项，独立开关
         + base["token_c17"]                      # C17：文本 anchor 白化残差，rank-local
         + base["token_c17_img"]                  # C17：图像独立开关
         + base["cross_pred"]
@@ -3010,11 +3107,20 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_frontend_center_cos_energy_img": front_cos_energy_i,
         "token_frontend_center_cos_anchor_energy_img": front_cos_anchor_energy_i,
         "token_frontend_center_cos_count_img": valid_i.sum().detach(),
+        "token_frontend_center_anchor": front_anchor_loss_t.detach(),
+        "token_frontend_center_anchor_img_raw": front_anchor_loss_i.detach(),
         "token_c17": c17_t.detach(),
         "token_c17_img_raw": c17_i.detach(),
         "cross_pred": cross_pred_i + cross_pred_t,
         "cross_pred_img": cross_pred_i.detach(),
         "cross_pred_txt": cross_pred_t.detach(),
+        "cross_pred_query_img_drop": float(img_drop_query),
+        "cross_pred_query_txt_drop": float(txt_drop_query),
+        "cross_pred_target_tokens_img": cm_target_valid_i.sum().detach(),
+        "cross_pred_target_tokens_txt": cm_target_valid_t.sum().detach(),
+        # 单 microbatch 内表示是否存在目标位；经梯度累积日志平均后是非空块比例。
+        "cross_pred_target_valid_img": cm_target_valid_i.any().to(torch.float32).detach(),
+        "cross_pred_target_valid_txt": cm_target_valid_t.any().to(torch.float32).detach(),
         "cross_center": cross_center_i + cross_center_t,
         "psi_readout": psi_readout_i + psi_readout_t,
         "psi_var": psi_var_i + psi_var_t,
@@ -3053,6 +3159,14 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 if info.get(key) is not None:
                     value = int(info[key]) if key in ("valid", "sequences", "tokens") else info[key]
                     parts[f"token_center_anchor_{key}_{mod}"] = value
+    if _front_anchor_w > 0.0 or _front_anchor_img_w > 0.0:
+        for mod in ("img", "txt"):
+            info = front_anchor_info[mod]
+            for key in ("valid", "sequences", "tokens", "eligible_fraction",
+                        "anchor_energy", "online_energy"):
+                if info.get(key) is not None:
+                    value = int(info[key]) if key in ("valid", "sequences", "tokens") else info[key]
+                    parts[f"token_frontend_center_anchor_{key}_{mod}"] = value
     if _center_pr_w > 0.0:
         for mod in ("img", "txt"):
             info = center_pr_info[mod]
@@ -3144,8 +3258,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         ]
         if pred_i is not None:
             prediction_sets.extend([
-                ("cross_pred", "img", pred_i, img_tgt, cm_valid_i),
-                ("cross_pred", "txt", pred_t, txt_tgt, cm_valid_t),
+                ("cross_pred", "img", pred_i, img_tgt, cm_target_valid_i),
+                ("cross_pred", "txt", pred_t, txt_tgt, cm_target_valid_t),
             ])
             # 只读 pooled 几何：img 方向的 source 是文本，txt 方向的 source 是图像。
             parts.update(cross_prediction_observations(
@@ -3453,6 +3567,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             "token_center_cos_img": 1.0,
             "token_frontend_center_cos": 1.0,
             "token_frontend_center_cos_img": 1.0,
+            "token_frontend_center_anchor": 1.0,
+            "token_frontend_center_anchor_img": 1.0,
             "token_c17": 1.0, "token_c17_img": 1.0,
             "cross_pred": 1.0,
             "cross_center": 1.0,

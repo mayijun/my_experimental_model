@@ -28,6 +28,7 @@ from data_prepare.hf_datasets import mixture_iterator  # noqa: E402
 from inference.run import load_checkpoint  # noqa: E402
 from training.losses import text_reconstruction_loss  # noqa: E402
 from dev.common.ckpt import text_content_mask  # noqa: E402
+from dev.common.reader import scale_reader_query_residual  # noqa: E402
 
 
 def main(argv=None):
@@ -45,6 +46,8 @@ def main(argv=None):
                    help="只读缩放 _attend 原始输出；会被后续 LayerNorm 基本抵消，用于验证尺度不变性")
     p.add_argument("--residual-gains", type=float, nargs="+", default=[],
                    help="只读缩放 norm1(_attend) 后的残差分支；1=原始，作用在 q+gain*norm1(h)")
+    p.add_argument("--query-residual-scale", type=float, default=1.0,
+                   help="诊断缩放 reader 残差 q：g 时 x=g*q+norm1(h)；0 不移除注意力 Q，只移除残差 q")
     p.add_argument("--direct-text-baseline", action="store_true",
                    help="额外把干净 online 文本 Z 直接送入 text_decoder（绕过 reader/query）")
     p.add_argument("--decoder-valid", action="store_true",
@@ -119,36 +122,38 @@ def main(argv=None):
 
             def conditional(image_z, image_valid, zero_attention=False, gain=None,
                             residual_gain=None):
-                if zero_attention:
-                    with mock.patch.object(
-                            model.txt_from_img, "_attend",
-                            return_value=img_z.new_zeros(1, valid_t.size(1), cfg.dim)):
+                with scale_reader_query_residual(
+                        model.txt_from_img, args.query_residual_scale):
+                    if zero_attention:
+                        with mock.patch.object(
+                                model.txt_from_img, "_attend",
+                                return_value=img_z.new_zeros(1, valid_t.size(1), cfg.dim)):
+                            z = model.txt_from_img(
+                                txt_ctx, image_z, q_valid=valid_t, source_valid=image_valid)
+                    elif gain is not None and gain != 1.0:
+                        original_attend = model.txt_from_img._attend
+
+                        def scaled_attend(*attend_args, **attend_kwargs):
+                            return original_attend(*attend_args, **attend_kwargs) * gain
+
+                        with mock.patch.object(model.txt_from_img, "_attend",
+                                               side_effect=scaled_attend):
+                            z = model.txt_from_img(
+                                txt_ctx, image_z, q_valid=valid_t, source_valid=image_valid)
+                    elif residual_gain is not None and residual_gain != 1.0:
+                        def scale_norm_output(_module, _inputs, output):
+                            return output * residual_gain
+
+                        handle = model.txt_from_img.norm1.register_forward_hook(
+                            scale_norm_output)
+                        try:
+                            z = model.txt_from_img(
+                                txt_ctx, image_z, q_valid=valid_t, source_valid=image_valid)
+                        finally:
+                            handle.remove()
+                    else:
                         z = model.txt_from_img(
                             txt_ctx, image_z, q_valid=valid_t, source_valid=image_valid)
-                elif gain is not None and gain != 1.0:
-                    original_attend = model.txt_from_img._attend
-
-                    def scaled_attend(*attend_args, **attend_kwargs):
-                        return original_attend(*attend_args, **attend_kwargs) * gain
-
-                    with mock.patch.object(model.txt_from_img, "_attend",
-                                           side_effect=scaled_attend):
-                        z = model.txt_from_img(
-                            txt_ctx, image_z, q_valid=valid_t, source_valid=image_valid)
-                elif residual_gain is not None and residual_gain != 1.0:
-                    def scale_norm_output(_module, _inputs, output):
-                        return output * residual_gain
-
-                    handle = model.txt_from_img.norm1.register_forward_hook(
-                        scale_norm_output)
-                    try:
-                        z = model.txt_from_img(
-                            txt_ctx, image_z, q_valid=valid_t, source_valid=image_valid)
-                    finally:
-                        handle.remove()
-                else:
-                    z = model.txt_from_img(
-                        txt_ctx, image_z, q_valid=valid_t, source_valid=image_valid)
                 _loss, logits, ce_valid = text_reconstruction_loss(
                     model.text_decoder, z, ids, pad_id,
                     source_is_text=False, valid=valid_t if args.decoder_valid else None,
@@ -330,6 +335,8 @@ def main(argv=None):
         "ckpt": args.ckpt, "samples_requested": args.samples,
         "samples_used": len(records), "skipped_no_replaced_tokens": skipped,
         "all_mask_query": bool(args.all_mask_query),
+        "query_residual_scale": float(args.query_residual_scale),
+        "query_residual_semantics": "x=g*q+norm1(_attend); Q/K/V attention unchanged; g=0 does not zero attention Q",
         "all_valid_targets": bool(args.all_valid_targets),
         "decoder_valid": bool(args.decoder_valid),
         "source_kind": args.source_kind, "seed": args.seed,

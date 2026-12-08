@@ -58,6 +58,35 @@ def _param_map(raw):
     return out
 
 
+def _param_groups(raw):
+    """Trainable parameter groups with shared-parameter IDs deduplicated."""
+    names, seen = [], set()
+    for name, p in raw.named_parameters():
+        if id(p) in seen or not p.requires_grad:
+            continue
+        seen.add(id(p))
+        names.append((name, p))
+
+    def select(predicate):
+        return [(name, p) for name, p in names if predicate(name)]
+
+    groups = {
+        "shared_core": select(lambda n: n.startswith("shared_online.") or
+                              (".core." in n and not n.startswith(("image_online", "text_online")))),
+        "image_input_frontend": select(lambda n: n.startswith((
+            "image_online.patch_embed.", "image_online.frontend.",
+            "image_online.embedding.", "image_online.embed_proj.", "image_online.pos_embed"))),
+        "text_input_frontend": select(lambda n: n.startswith((
+            "text_online.patch_embed.", "text_online.frontend.",
+            "text_online.embedding.", "text_online.embed_proj.", "text_online.pos_embed"))),
+        "image_head": select(lambda n: n.startswith("image_online.head.")),
+        "text_head": select(lambda n: n.startswith("text_online.head.")),
+        "txt_from_img_reader": select(lambda n: n.startswith("txt_from_img.")),
+        "text_decoder": select(lambda n: n.startswith("text_decoder.")),
+    }
+    return groups
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("ckpt")
@@ -111,6 +140,7 @@ def main(argv=None):
     # representative tensors; frozen entries will be recorded as None.
     params = [pmap[k] if pmap[k].requires_grad else None for k in pnames]
     trainable = [p for p in raw.parameters() if p.requires_grad]
+    groups = _param_groups(raw)
     optimizer = make_optimizer(raw, 2e-4, a.optim)
     if blob.get("optimizer"):
         optimizer.load_state_dict(blob["optimizer"])
@@ -155,6 +185,8 @@ def main(argv=None):
             except RuntimeError as exc:
                 errors[key] = str(exc)[:300]
 
+        group_vectors = {}
+        group_norms = {}
         full_norms = {}
         for key in sorted(full_norm_losses & set(weighted)):
             try:
@@ -162,18 +194,48 @@ def main(argv=None):
                                          allow_unused=True)
                 sq = sum(float(g.detach().float().square().sum()) for g in gs if g is not None)
                 full_norms[key] = math.sqrt(sq)
+                by_id = {id(p): g.detach().float() for p, g in zip(trainable, gs)
+                         if g is not None}
+                group_vectors[key] = {}
+                group_norms[key] = {}
+                for group_name, items in groups.items():
+                    pieces = [by_id[id(p)].reshape(-1).cpu()
+                              for _, p in items if id(p) in by_id]
+                    vec = torch.cat(pieces) if pieces else None
+                    group_vectors[key][group_name] = vec
+                    group_norms[key][group_name] = None if vec is None else float(vec.norm())
             except RuntimeError as exc:
                 full_norms[key] = {"error": str(exc)[:200]}
+                group_norms[key] = {"error": str(exc)[:200]}
 
-        # Total gradient on representative parameters, independent of the many
-        # per-loss graphs; retain graph until this final backward is complete.
-        active_total = [(i, p) for i, p in enumerate(params) if p is not None]
-        total_grads = torch.autograd.grad(total, [p for _, p in active_total],
-                                          retain_graph=False, allow_unused=True)
-        total_by_index = {i: g for (i, _), g in zip(active_total, total_grads)}
-        total_flat = {name: (None if total_by_index.get(i) is None else
-                             total_by_index[i].detach().float().reshape(-1).cpu())
-                      for i, (name, _) in enumerate(pmap.items())}
+        # One total-gradient pass supplies representative and grouped cosines.
+        total_grads = torch.autograd.grad(total, trainable, retain_graph=False,
+                                          allow_unused=True)
+        total_by_id = {id(p): g.detach().float() for p, g in zip(trainable, total_grads)
+                       if g is not None}
+        total_flat = {name: (None if id(pmap[name]) not in total_by_id else
+                             total_by_id[id(pmap[name])].reshape(-1).cpu())
+                      for name in pnames}
+        total_group_vectors = {}
+        for group_name, items in groups.items():
+            pieces = [total_by_id[id(p)].reshape(-1).cpu()
+                      for _, p in items if id(p) in total_by_id]
+            total_group_vectors[group_name] = torch.cat(pieces) if pieces else None
+        group_cos_total = {}
+        group_pairwise = {}
+        for key, per_group in group_vectors.items():
+            group_cos_total[key] = {
+                name: _cos(vec, total_group_vectors.get(name))
+                for name, vec in per_group.items()}
+        for ka, kb in (("token_spectral", "recon"), ("token_spectral", "jepa"),
+                       ("token_spectral", "cross"), ("escape_loss", "recon"),
+                       ("escape_loss", "jepa"), ("align_higher", "recon"),
+                       ("align_higher", "jepa"), ("recon", "jepa")):
+            if ka not in group_vectors or kb not in group_vectors:
+                continue
+            group_pairwise[f"{ka}__{kb}"] = {
+                name: _cos(group_vectors[ka][name], group_vectors[kb].get(name))
+                for name in groups}
 
         # Local counterfactual Adafactor updates on shared.core.last only. Clone
         # second-moment state so the real optimizer/checkpoint stays untouched.
@@ -215,6 +277,9 @@ def main(argv=None):
                       for name, vec in per.items()}
                 for key, per in grads.items()},
             "full_trainable_grad_norm": full_norms,
+            "group_grad_norm": group_norms,
+            "group_cos_to_total": group_cos_total,
+            "group_pairwise_cos": group_pairwise,
             "counterfactual_adafactor_update_shared": update_records,
             "cos_to_total_by_param": {
                 key: {name: _cos(per.get(name), total_flat.get(name)) for name in pnames}
@@ -252,7 +317,7 @@ def main(argv=None):
         print(json.dumps({"sample": sample_index, "loss": sample["total_loss"],
                           "full_norms": full_norms,
                           "c7": sample["grad_norm"].get("token_center_anchor")}, indent=2))
-        del total, weighted, grads, total_grads
+        del total, weighted, grads, total_grads, group_vectors, total_group_vectors
 
     out = {
         "schema": "g1_loss_gradients_v1",

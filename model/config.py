@@ -52,6 +52,9 @@ class MJEPAConfig:
     # 其余 frontend/嵌入/位置仍冻结；默认 False 保持 C18/C20 行为。
     train_native_connector_txt: bool = False
     train_native_connector_img: bool = False
+    # C57/DEV §2.2.16-c57：只取消 SigLIP 原生文本塔内部的 key mask；
+    # 下游 frontend/core 仍使用 valid。固定长度协议消融，默认 False。
+    native_text_no_mask: bool = False
     ema_decay: float = 0.99    # 目标编码器的 EMA 系数 μ。
     mask_ratio: float = 0.5    # JEPA 掩码比例。
     # 损失权重
@@ -89,6 +92,14 @@ class MJEPAConfig:
     relation_field_rank: int = 16
     relation_field_lambda: float = 1.0
     relation_field_eta: float = 1.0
+    # C66/DEV §2.2.16-c66：仅 txt_from_img 的 Q 支路逐位置残差适配器。
+    # none 不创建参数；lif/gelu 等参，out 零初始化。只支持 attention reader。
+    cross_txt_q_adapter: str = "none"
+    cross_txt_q_adapter_ratio: float = 0.25
+    cross_txt_q_adapter_beta: float = 0.9
+    cross_txt_q_adapter_threshold: float = 0.5
+    cross_txt_q_adapter_steps: int = 4
+    cross_txt_q_adapter_gamma: float = 1.0
     # C42/DEV §2.2.16-c42：原生 SigLIP pooler 的逐样本方向保持；默认关闭。
     native_pool_distill_weight: float = 0.0
     native_pool_distill_eps: float = 1e-12
@@ -257,6 +268,10 @@ class MJEPAConfig:
     # C16：frontend 最终 norm 输出（head 前）的逐序列居中 anchor 余弦，默认关闭。
     token_frontend_center_cos_weight: float = 0.0
     token_frontend_center_cos_img_weight: float = 0.0
+    # C78：frontend norm 输出的 C8 式锚能量归一化平方残差，默认关闭。
+    # 复用 token_center_anchor_min_energy；与 C16 的尺度不变余弦相互独立。
+    token_frontend_center_anchor_weight: float = 0.0
+    token_frontend_center_anchor_img_weight: float = 0.0
     # C17：detach anchor 特征基上的白化完整残差；默认关闭。
     token_c17_weight: float = 0.0
     token_c17_img_weight: float = 0.0
@@ -272,6 +287,13 @@ class MJEPAConfig:
     # —— 交叉掩码（§3.2 式 18）：本模态剩余 + 其他模态联合预测被掩部分，防模态坍缩 ——
     cross_mask: bool = True          # 启用跨模态交叉掩码
     cross_mask_weight: float = 1.0   # 交叉掩码损失权重
+    # C70：legacy=旧 query/全部 valid 目标；ctx=第二次掩码上下文+实际 replaced 目标；
+    # alternate=ctx 与全内容 mask query 按全局 microbatch 奇偶互补交替。
+    cross_pred_query_mode: str = "legacy"
+    # C75/DEV §2.2.16-c75：只改变 cross-prediction 距离，不改变 query/source、
+    # 第二次 cm mask 或目标集合。cosine 为历史逐位路径；l1 为 token 等权、
+    # 坐标平均的 masked L1。不作用于同模态 JEPA。
+    cross_pred_loss: str = "cosine"
     cross_pred_center_weight: float = 0.0  # 序列内中心化辅助预测；默认关闭
     cross_pred_center_eps: float = 1e-6   # 目标残差范数门限，不是健康 std 阈值
     cross_mask_ratio_start: float = 0.2  # ρ_mask(t) 起始掩码比
@@ -439,12 +461,36 @@ def validate_cross_modal_config(cfg, require_content_ids=True):
     if (getattr(cfg, "cross_text_dense_ce", False)
             and not getattr(cfg, "cross_text_all_mask_query", False)):
         raise ValueError("cross_text_dense_ce=True 要求 cross_text_all_mask_query=True")
+    if getattr(cfg, "cross_pred_query_mode", "legacy") not in ("legacy", "ctx", "alternate"):
+        raise ValueError("cross_pred_query_mode 只支持 legacy|ctx|alternate")
+    if getattr(cfg, "cross_pred_loss", "cosine") not in ("cosine", "l1"):
+        raise ValueError("cross_pred_loss 只支持 cosine|l1")
     for mod, freeze_name in (("txt", "freeze_frontend_txt"), ("img", "freeze_frontend_img")):
         if getattr(cfg, f"train_native_connector_{mod}", False) and not getattr(cfg, freeze_name, False):
             raise ValueError(f"train_native_connector_{mod}=1 要求 {freeze_name}=1")
     if (getattr(cfg, "native_pool_text_last_nomask", False)
             and float(getattr(cfg, "native_pool_distill_weight", 0.0) or 0.0) <= 0.0):
         raise ValueError("native_pool_text_last_nomask=1 要求 native_pool_distill_weight>0")
+    q_adapter = str(getattr(cfg, "cross_txt_q_adapter", "none"))
+    if q_adapter not in ("none", "lif", "gelu"):
+        raise ValueError("cross_txt_q_adapter 只支持 none|lif|gelu")
+    if q_adapter != "none":
+        if getattr(cfg, "cross_txt_reader", "attention") != "attention":
+            raise ValueError("cross_txt_q_adapter 目前只支持 cross_txt_reader=attention")
+        ratio = float(cfg.cross_txt_q_adapter_ratio)
+        beta = float(cfg.cross_txt_q_adapter_beta)
+        threshold = float(cfg.cross_txt_q_adapter_threshold)
+        gamma = float(cfg.cross_txt_q_adapter_gamma)
+        if not math.isfinite(ratio) or ratio <= 0.0:
+            raise ValueError("cross_txt_q_adapter_ratio 必须为正有限数")
+        if not math.isfinite(beta) or not 0.0 <= beta <= 1.0:
+            raise ValueError("cross_txt_q_adapter_beta 必须是 [0,1] 内的有限数")
+        if not math.isfinite(threshold) or threshold <= 0.0:
+            raise ValueError("cross_txt_q_adapter_threshold 必须为正有限数")
+        if int(cfg.cross_txt_q_adapter_steps) < 1:
+            raise ValueError("cross_txt_q_adapter_steps 必须 >= 1")
+        if not math.isfinite(gamma) or gamma <= 0.0:
+            raise ValueError("cross_txt_q_adapter_gamma 必须为正有限数")
     if getattr(cfg, "cross_text_content_only_ce", False):
         if not getattr(cfg, "cross_text_dense_ce", False):
             raise ValueError("cross_text_content_only_ce=True 要求 cross_text_dense_ce=True")

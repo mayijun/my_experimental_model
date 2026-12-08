@@ -93,6 +93,7 @@ class MultimodalJEPA(nn.Module):
             embed_factor=cfg.embed_factor,
             text_frontend=cfg.text_frontend, siglip2_text_model=cfg.siglip2_text_model,
             freeze_text_tower=cfg.freeze_text_tower,
+            native_text_no_mask=cfg.native_text_no_mask,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_online,
             **ssm_kw,
         )
@@ -124,6 +125,9 @@ class MultimodalJEPA(nn.Module):
             embed_factor=cfg.embed_factor,
             text_frontend=cfg.text_frontend, siglip2_text_model=cfg.siglip2_text_model,
             freeze_text_tower=cfg.freeze_text_tower, shared_text_tower=shared_text,
+            # C57：只改变在线学生的原生塔 mask；target/anchor 继续提供
+            # masked-valid JEPA 目标、Gram 锚和 C42/C43/C46 教师。
+            native_text_no_mask=False,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_target,
             **ssm_kw,
         )
@@ -194,6 +198,9 @@ class MultimodalJEPA(nn.Module):
                 self.anchor_text.patch_embed.text = online_text
             else:
                 self.anchor_text = copy.deepcopy(self.text_online)
+            if cfg.text_frontend == "siglip2_text":
+                # deepcopy 继承 online 的标志；锚必须保持 masked-valid 协议。
+                self.anchor_text.patch_embed.native_no_mask = False
             if cfg.share_trunk:
                 # deepcopy 会各自复制一份 trunk；文本锚点复用图像锚点的主干，避免重复两份。
                 self.anchor_text.core = self.anchor_image.core
@@ -220,7 +227,13 @@ class MultimodalJEPA(nn.Module):
                 relation_eta=cfg.relation_field_eta)
         elif _txt_reader == "attention":
             self.txt_from_img = CrossModalReader(
-                cfg.dim, dec_heads, cfg.mlp_ratio, cfg.grad_checkpoint)
+                cfg.dim, dec_heads, cfg.mlp_ratio, cfg.grad_checkpoint,
+                q_adapter=cfg.cross_txt_q_adapter,
+                q_adapter_ratio=cfg.cross_txt_q_adapter_ratio,
+                q_adapter_beta=cfg.cross_txt_q_adapter_beta,
+                q_adapter_threshold=cfg.cross_txt_q_adapter_threshold,
+                q_adapter_steps=cfg.cross_txt_q_adapter_steps,
+                q_adapter_gamma=cfg.cross_txt_q_adapter_gamma)
         else:
             raise ValueError("cross_txt_reader 只支持 attention|relation_field")
 
@@ -350,7 +363,7 @@ class MultimodalJEPA(nn.Module):
 
     def forward(self, img, txt, pad_id=None, mask_id=None, step=None, total_steps=None,
                 mode="pretrain", drift=None, mbar_delta=None, diagnostics=True,
-                return_contrib=False, return_weighted=False):
+                return_contrib=False, return_weighted=False, global_micro_step=None):
         """训练前向。mode="pretrain"：编码→对齐/推理→解码（§2-§5）；
         mode="flow"：只训速度场 v_ψ（§4.2(e)），冻结 E_ξ/E_θ，仅 velocity 产生梯度。
 
@@ -365,7 +378,8 @@ class MultimodalJEPA(nn.Module):
         return forward_losses(self, img, txt, pad_id, mask_id, step=step,
                               total_steps=total_steps, drift=drift, mbar_delta=mbar_delta,
                               diagnostics=diagnostics, return_contrib=return_contrib,
-                              return_weighted=return_weighted)
+                              return_weighted=return_weighted,
+                              global_micro_step=global_micro_step)
 
     def _forward_flow(self, img, txt, pad_id=None):
         """Flow 阶段：冻结 online 条件与目标分布，只训练速度场。"""

@@ -389,4 +389,22 @@ theorem leftPadded_contentQ_eq {n p : ℕ} (c : Fin n → α) (j : Fin n) :
         (Fin.cast (leftPadded_contentCount c).symm j)) = j.val := by
   apply contentQ_contentIndex
 
+/-! C57: removing the native tower key mask admits pad values. The scalar
+witness uses equal positive logits and one content/one pad key; it does not
+model learned Q/K/V, the downstream masked backbone, or training benefit. -/
+
+/-- Two-key unmasked attention output: content value 1 and pad value 100
+with equal weights 1/2. -/
+noncomputable def unmaskedPadWitness : ℝ := (1 + 100) / 2
+
+/-- Masking the pad key leaves only the content value. -/
+def maskedPadWitness : ℝ := 1
+
+theorem unmasked_pad_attention_changes_content_output :
+    unmaskedPadWitness ≠ maskedPadWitness := by
+  norm_num [unmaskedPadWitness, maskedPadWitness]
+
+theorem unmasked_pad_witness_eq : unmaskedPadWitness = 101 / 2 := by
+  norm_num [unmaskedPadWitness]
+
 end EncoderPaddingInvariance

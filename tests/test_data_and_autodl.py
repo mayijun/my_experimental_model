@@ -149,6 +149,13 @@ class AutoDLArgumentTests(unittest.TestCase):
             "freeze_frontend_txt": None, "freeze_frontend_img": None,
             "train_native_connector_txt": True, "train_native_connector_img": False,
             "native_pool_text_last_nomask": True,
+            "native_text_no_mask": True,
+            "cross_txt_q_adapter": "lif",
+            "cross_txt_q_adapter_ratio": 0.25,
+            "cross_txt_q_adapter_beta": 0.9,
+            "cross_txt_q_adapter_threshold": 0.5,
+            "cross_txt_q_adapter_steps": 4,
+            "cross_txt_q_adapter_gamma": 1.0,
             "spectral_reg": None, "higher_order_weight": None,
             "token_mpr_weight": None, "token_mpr_r_cap": None,
             "token_mpr_eps": None, "token_anchor_weight": None,
@@ -175,6 +182,9 @@ class AutoDLArgumentTests(unittest.TestCase):
             "token_c17_eps": None,
             "ssm_token_center": None,
             "cross_mask_weight": None,
+            "cross_pred_loss": "l1",
+            "token_frontend_center_anchor_weight": 0.1,
+            "token_frontend_center_anchor_img_weight": 0.0,
             "pac_new_lr_scale": None,
             "spectral_smallbatch_mode": None,
             "higher_order_target_mode": None, "higher_order_joint_gate": None,
@@ -212,7 +222,17 @@ class AutoDLArgumentTests(unittest.TestCase):
                             ("--image-frontend", "siglip2"),
                             ("--train-native-connector-txt", "True"),
                             ("--train-native-connector-img", "False"),
-                            ("--native-pool-text-last-nomask", "True")):
+                            ("--native-pool-text-last-nomask", "True"),
+                            ("--native-text-no-mask", "True"),
+                            ("--cross-txt-q-adapter", "lif"),
+                            ("--cross-txt-q-adapter-ratio", "0.25"),
+                            ("--cross-txt-q-adapter-beta", "0.9"),
+                            ("--cross-txt-q-adapter-threshold", "0.5"),
+                            ("--cross-txt-q-adapter-steps", "4"),
+                            ("--cross-txt-q-adapter-gamma", "1.0"),
+                            ("--cross-pred-loss", "l1"),
+                            ("--token-frontend-center-anchor-weight", "0.1"),
+                            ("--token-frontend-center-anchor-img-weight", "0.0")):
             self.assertEqual(argv[argv.index(flag) + 1], value)
 
 
@@ -243,7 +263,14 @@ class TrainingCLIArgumentTests(unittest.TestCase):
                       "--freeze-frontend-img",
                       "--train-native-connector-txt",
                       "--train-native-connector-img",
-                      "--native-pool-text-last-nomask"):
+                      "--native-pool-text-last-nomask",
+                      "--native-text-no-mask",
+                      "--cross-txt-q-adapter",
+                      "--cross-txt-q-adapter-ratio",
+                      "--cross-txt-q-adapter-beta",
+                      "--cross-txt-q-adapter-threshold",
+                      "--cross-txt-q-adapter-steps",
+                      "--cross-txt-q-adapter-gamma"):
             self.assertIn(flag, help_text)
 
 

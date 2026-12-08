@@ -419,7 +419,8 @@ def _grad_norm_without_redundant_scaling(params, max_grad_norm):
 def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", rank=0,
           writer=None, optimizer=None, start_step=0,
           save_path=None, save_every=0, save_dtype="fp32", vocab_size=0, tokenizer_meta=None,
-          max_grad_norm=1.0, grad_accum=4, diag_every=25, schedule_steps=None):
+          max_grad_norm=1.0, grad_accum=4, diag_every=25, schedule_steps=None,
+          start_micro_step=None):
     """通用训练循环：从 batch_fn 拉 (img, txt)，跑「编码→对齐/推理→解码」。
 
     resume 时传入已恢复状态的 optimizer 与 start_step，从 start_step+1 继续；
@@ -448,6 +449,11 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
     )
     if optimizer is None:
         optimizer = make_optimizer(model, lr, optim)
+    next_micro_step = int(start_step * grad_accum if start_micro_step is None
+                          else start_micro_step)
+    if next_micro_step < 0:
+        raise ValueError("start_micro_step 必须为非负整数")
+    raw.global_micro_step = next_micro_step
 
     def _as_float_values(mapping):
         """把 CUDA 标量合并取回；Evidence 仅输出有效数值，不把 None 送进 stack。"""
@@ -578,6 +584,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                     img, txt, pad_id, mask_id, step=step, total_steps=schedule_total,
                     drift=drift_val, mbar_delta=mbar_delta_val,
                     diagnostics=full_diagnostics, return_contrib=writer is not None,
+                    global_micro_step=next_micro_step + micro_index,
                 )
             if writer is not None:
                 micro_loss, parts, stats, micro_contrib = micro_outputs
@@ -603,7 +610,9 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                     v = v.detach()
                 parts_sum[k] = parts_sum.get(k, 0.0) + v
                 if k.startswith(("token_center_anchor_anchor_energy_",
-                                 "token_center_anchor_online_energy_")):
+                                 "token_center_anchor_online_energy_",
+                                 "token_frontend_center_anchor_anchor_energy_",
+                                 "token_frontend_center_anchor_online_energy_")):
                     c8_energy_obs[k] = c8_energy_obs.get(k, 0) + 1
                 if k.startswith("token_c9_") and k.endswith((
                         "_img", "_txt")) and any(
@@ -631,19 +640,19 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         parts = {k: v / micro_count for k, v in parts_sum.items()}
         # C7-N 能量只在 N_Q>0 的 microbatch 有定义；缺失不能按 0 参与均值。
         # 覆盖率/序列数/token 数仍按全部 microbatch 平均，保留“未覆盖”的事实。
-        for mod in ("img", "txt"):
-            for key in ("anchor_energy", "online_energy"):
-                name = f"token_center_anchor_{key}_{mod}"
-                if name not in parts_sum:
-                    continue
-                observations = 0
-                # parts_sum 只保存累加值；用该 step 的有效 token 数无法逐块恢复
-                # 观测次数，因此在累加阶段另存计数（见 c8_energy_obs）。
-                observations = c8_energy_obs.get(name, 0)
-                if observations:
-                    parts[name] = parts_sum[name] / observations
-                else:
-                    parts.pop(name, None)
+        for prefix in ("token_center_anchor", "token_frontend_center_anchor"):
+            for mod in ("img", "txt"):
+                for key in ("anchor_energy", "online_energy"):
+                    name = f"{prefix}_{key}_{mod}"
+                    if name not in parts_sum:
+                        continue
+                    # parts_sum 只保存累加值；用该 step 的有效 token 数无法逐块恢复
+                    # 观测次数，因此在累加阶段另存计数（见 c8_energy_obs）。
+                    observations = c8_energy_obs.get(name, 0)
+                    if observations:
+                        parts[name] = parts_sum[name] / observations
+                    else:
+                        parts.pop(name, None)
         # C9 的均值/能量/谱尺度只在有选中序列或有效在线迹的 microbatch 出现；
         # 未定义不能按 0 参与平均。计数/原因码沿用 parts 的 microbatch 平均口径。
         for name, observations in c9_obs.items():
@@ -688,6 +697,8 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         raw.memory_bank.commit_step_ema()
         apply_pac_schedule(optimizer, step, schedule_total, cfg)
         update_target(raw, cfg.ema_decay)
+        next_micro_step += grad_accum
+        raw.global_micro_step = next_micro_step
         step_time = time.time() - t0
         if layer_trace is not None:
             layer_trace.end_step(step)
@@ -825,7 +836,8 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                     os.remove(_p)
             save_checkpoint(tmp, raw, cfg, vocab_size, tokenizer_meta=tokenizer_meta,
                             save_dtype=save_dtype, optimizer=optimizer, step=step,
-                            rng_state=_capture_rng())
+                            rng_state=_capture_rng(),
+                            global_micro_step=next_micro_step)
             os.replace(tmp, save_path)
             print(f"[ckpt] 周期保存 step {step} → {save_path}", flush=True)
 
@@ -935,9 +947,33 @@ def _cast_floating(obj, dtype):
     return obj
 
 
+def apply_c70_resume_query_mode(cfg, cli_query_mode):
+    """resume 默认沿用 ckpt；显式 CLI 可覆盖这个不改变权重形状的实验开关。"""
+    if cli_query_mode is not None:
+        if cli_query_mode not in ("legacy", "ctx", "alternate"):
+            raise ValueError("cross_pred_query_mode 只支持 legacy|ctx|alternate")
+        cfg.cross_pred_query_mode = cli_query_mode
+    return cfg
+
+
+def resolve_resume_micro_step(resume_blob, cfg):
+    """C70：恢复全局 microbatch 相位；旧 legacy checkpoint 可由 step*g 推导。"""
+    if resume_blob is None:
+        return None
+    value = resume_blob.get("global_micro_step")
+    if value is None:
+        if getattr(cfg, "cross_pred_query_mode", "legacy") != "legacy":
+            raise ValueError("C70 ctx/alternate resume 需要 checkpoint.global_micro_step")
+        return None
+    value = int(value)
+    if value < 0:
+        raise ValueError("checkpoint.global_micro_step 必须为非负整数")
+    return value
+
+
 def save_checkpoint(path, model, cfg, vocab_size, tokenizer_meta=None, save_dtype="fp32",
                     optimizer=None, step=0, rng_state=None, flow_optimizer=None,
-                    flow_step=0, flow_target_steps=0):
+                    flow_step=0, flow_target_steps=0, global_micro_step=None):
     """落盘模型权重 + 续训所需完整状态（供 inference 加载与 training --resume 续训）。
 
     tokenizer_meta：字符级为 {"type": "char", "itos": [...]}，
@@ -999,6 +1035,7 @@ def save_checkpoint(path, model, cfg, vocab_size, tokenizer_meta=None, save_dtyp
             "flow_optimizer": flow_optimizer_state,
             "flow_step": int(flow_step),
             "flow_target_steps": int(flow_target_steps),
+            "global_micro_step": global_micro_step,
             "rng_state": rng_state,
             "memory_bank": memory_bank_state,
         },
@@ -1083,6 +1120,8 @@ def main():
                         help="C53：冻结文本 frontend 时仅训练 SigLIP patch_embed.proj；默认 0")
     parser.add_argument("--train-native-connector-img", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="C53：冻结图像 frontend 时仅训练 SigLIP patch_embed.proj；默认 0")
+    parser.add_argument("--native-text-no-mask", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="C57：仅取消 SigLIP 原生文本塔内部 key mask，下游 valid 不变；默认 0")
     # 训练编排默认值集中在 model/config.py（单一事实源；training/train_config.py 为兼容 re-export）；以下一律 default=None，
     # parse 后由 DEFAULTS 回填。不要在这里写死数值，避免与入口脚本漂移。
     parser.add_argument("--steps", type=int, default=None)
@@ -1121,6 +1160,13 @@ def main():
     parser.add_argument("--relation-field-rank", type=int, default=None)
     parser.add_argument("--relation-field-lambda", type=float, default=None)
     parser.add_argument("--relation-field-eta", type=float, default=None)
+    parser.add_argument("--cross-txt-q-adapter", choices=["none", "lif", "gelu"],
+                        default=None, help="C66：txt_from_img 的逐位置 Q 残差适配器")
+    parser.add_argument("--cross-txt-q-adapter-ratio", type=float, default=None)
+    parser.add_argument("--cross-txt-q-adapter-beta", type=float, default=None)
+    parser.add_argument("--cross-txt-q-adapter-threshold", type=float, default=None)
+    parser.add_argument("--cross-txt-q-adapter-steps", type=int, default=None)
+    parser.add_argument("--cross-txt-q-adapter-gamma", type=float, default=None)
     parser.add_argument("--native-pool-distill-weight", type=float, default=None)
     parser.add_argument("--native-pool-text-last-nomask",
                         type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
@@ -1136,6 +1182,11 @@ def main():
                         help="自重建总权重（默认 None→cfg=1.0；仅用于损失平衡实验）")
     parser.add_argument("--cross-mask-weight", type=float, default=None,
                         help="cross_pred 权重（默认 None→cfg.cross_mask_weight=1；0=关闭）")
+    parser.add_argument("--cross-pred-query-mode", choices=["legacy", "ctx", "alternate"],
+                        default=None,
+                        help="C70：legacy 旧行为；ctx 第二次掩码上下文+实际 replaced 目标；alternate 与全 mask query 互补交替")
+    parser.add_argument("--cross-pred-loss", choices=["cosine", "l1"], default=None,
+                        help="C75：cross-prediction 距离（默认 cosine）；l1=token 等权、坐标平均，不改目标集合")
     parser.add_argument("--cross-weight", type=float, default=None,
                         help="跨模态重建总权重（默认 None→cfg=0.5）")
     parser.add_argument("--jepa-weight", type=float, default=None,
@@ -1248,6 +1299,10 @@ def main():
                         help="C15：图像逐序列居中 context→frozen anchor 余弦；默认 0")
     parser.add_argument("--token-frontend-center-cos-weight", type=float, default=None,
                         help="C16：文本 frontend 最终 norm 输出的居中 anchor 余弦；默认 0")
+    parser.add_argument("--token-frontend-center-anchor-weight", type=float, default=None,
+                        help="C78：文本 frontend norm 的锚能量归一化残差，默认 0")
+    parser.add_argument("--token-frontend-center-anchor-img-weight", type=float, default=None,
+                        help="C78：图像 frontend norm 的锚能量归一化残差，默认 0")
     parser.add_argument("--token-frontend-center-cos-img-weight", type=float, default=None,
                         help="C16：图像 frontend 最终 norm 输出的居中 anchor 余弦；默认 0")
     parser.add_argument("--token-c17-weight", type=float, default=None,
@@ -1447,6 +1502,7 @@ def main():
         freeze_frontend_img=args.freeze_frontend_img,
         train_native_connector_txt=args.train_native_connector_txt,
         train_native_connector_img=args.train_native_connector_img,
+        native_text_no_mask=args.native_text_no_mask,
         anchor_frozen=args.anchor_frozen,
         block_mask=args.block_mask,
         block_mask_num=args.block_mask_num,
@@ -1511,6 +1567,8 @@ def main():
         token_center_cos_img_weight=args.token_center_cos_img_weight,
         token_frontend_center_cos_weight=args.token_frontend_center_cos_weight,
         token_frontend_center_cos_img_weight=args.token_frontend_center_cos_img_weight,
+        token_frontend_center_anchor_weight=args.token_frontend_center_anchor_weight,
+        token_frontend_center_anchor_img_weight=args.token_frontend_center_anchor_img_weight,
         token_c17_weight=args.token_c17_weight,
         token_c17_img_weight=args.token_c17_img_weight,
         token_c17_rho=args.token_c17_rho,
@@ -1520,6 +1578,8 @@ def main():
         gram_max_tokens=args.gram_max_tokens,
         cross_mask=args.cross_mask,
         cross_mask_weight=args.cross_mask_weight,
+        cross_pred_query_mode=args.cross_pred_query_mode,
+        cross_pred_loss=args.cross_pred_loss,
         cross_text_all_mask_query=args.cross_text_all_mask_query,
         cross_text_dense_ce=args.cross_text_dense_ce,
         cross_text_content_only_ce=args.cross_text_content_only_ce,
@@ -1534,6 +1594,12 @@ def main():
         relation_field_rank=args.relation_field_rank,
         relation_field_lambda=args.relation_field_lambda,
         relation_field_eta=args.relation_field_eta,
+        cross_txt_q_adapter=args.cross_txt_q_adapter,
+        cross_txt_q_adapter_ratio=args.cross_txt_q_adapter_ratio,
+        cross_txt_q_adapter_beta=args.cross_txt_q_adapter_beta,
+        cross_txt_q_adapter_threshold=args.cross_txt_q_adapter_threshold,
+        cross_txt_q_adapter_steps=args.cross_txt_q_adapter_steps,
+        cross_txt_q_adapter_gamma=args.cross_txt_q_adapter_gamma,
         native_pool_distill_weight=args.native_pool_distill_weight,
         native_pool_text_last_nomask=args.native_pool_text_last_nomask,
         native_pool_distill_eps=args.native_pool_distill_eps,
@@ -1613,6 +1679,11 @@ def main():
         # 旧 ckpt 的未知字段过滤与 align_var_weight → escape_loss_weight 迁移
         # 统一由 config_from_checkpoint 完成，推理/诊断共用同一入口。
         cfg = config_from_checkpoint(resume_blob["cfg"])
+        cfg = apply_c70_resume_query_mode(cfg, args.cross_pred_query_mode)
+        if args.cross_pred_loss is not None:
+            if args.cross_pred_loss not in ("cosine", "l1"):
+                raise ValueError("cross_pred_loss 只支持 cosine|l1")
+            cfg.cross_pred_loss = args.cross_pred_loss
         # 纯损失标量 / 布尔开关不影响权重形状，resume 时允许 CLI 覆盖对照。
         # 反塌缩逃逸损失（math.md §2.2.8.3）：旧 ckpt 里 weight=0，对照需可开
         if args.escape_loss_weight is not None:
@@ -1859,12 +1930,14 @@ def main():
         else:
             optimizer.load_state_dict(_opt)
 
+    resume_micro_step = resolve_resume_micro_step(resume_blob, cfg)
     train(model, batch_fn, pad_id, mask_id, device, args.steps, args.lr, optim=args.optim,
           rank=rank, writer=writer, optimizer=optimizer, start_step=start_step,
           save_path=args.save or None, save_every=args.save_every, save_dtype=args.save_dtype,
           vocab_size=vocab_size, tokenizer_meta=tokenizer_meta,
           max_grad_norm=args.max_grad_norm, grad_accum=args.grad_accum,
-          diag_every=args.diag_every, schedule_steps=args.schedule_steps)
+          diag_every=args.diag_every, schedule_steps=args.schedule_steps,
+          start_micro_step=resume_micro_step)
 
     flow_optimizer = None
     flow_step = int(resume_blob.get("flow_step", 0)) if resume_blob else 0
@@ -1900,7 +1973,8 @@ def main():
                                 tokenizer_meta=tokenizer_meta, save_dtype=args.save_dtype,
                                 optimizer=optimizer, step=max(start_step, args.steps),
                                 rng_state=_capture_rng(), flow_optimizer=opt,
-                                flow_step=step, flow_target_steps=args.flow_stage_steps)
+                                flow_step=step, flow_target_steps=args.flow_stage_steps,
+                                global_micro_step=getattr(raw, "global_micro_step", None))
                 os.replace(tmp, args.save)
 
             _, flow_optimizer = train_flow_stage(
@@ -1922,7 +1996,8 @@ def main():
                         tokenizer_meta=tokenizer_meta, save_dtype=args.save_dtype,
                         optimizer=optimizer, step=max(start_step, args.steps),
                         rng_state=_capture_rng(), flow_optimizer=flow_optimizer,
-                        flow_step=flow_step, flow_target_steps=flow_target_steps)
+                        flow_step=flow_step, flow_target_steps=flow_target_steps,
+                        global_micro_step=getattr(raw, "global_micro_step", None))
         os.replace(tmp, args.save)
 
     # —— 健康断言门控（冒烟真实度优化）：保存后、评测前检查塌缩指标，失败 exit 1 ——
