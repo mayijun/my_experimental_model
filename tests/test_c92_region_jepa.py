@@ -5,7 +5,8 @@ from pathlib import Path
 import torch
 
 from data_prepare.flickr_entities import (
-    box_patches, build_sample_metadata, flip_patch_indices, read_sentences,
+    bind_region_train_spec, box_patches, build_sample_metadata,
+    flip_patch_indices, read_sentences, without_region_metadata,
 )
 from model.config import build_config, config_from_checkpoint
 from model.jepa import MultimodalJEPA
@@ -38,6 +39,23 @@ class RegionMetadataTests(unittest.TestCase):
                          ["A man", "a girl", "their cart"])
         self.assertEqual([p["phrase_type"][0] for p in rows[0]["phrases"]],
                          ["people", "people", "vehicles"])
+
+    def test_train_spec_binds_model_grid_and_cli_group_cap(self):
+        spec = {"type": "flickr_entities", "patch_grid": 16, "max_groups": 8}
+        bound = bind_region_train_spec(spec, vision_patch=16, max_groups=3)
+        self.assertEqual(bound["patch_grid"], 16)
+        self.assertEqual(bound["max_groups"], 3)
+        self.assertEqual(spec["max_groups"], 8)
+        with self.assertRaises(ValueError):
+            bind_region_train_spec(spec, vision_patch=8, max_groups=8)
+        other = {"type": "flickr30k", "patch_grid": 99}
+        self.assertIs(bind_region_train_spec(
+            other, vision_patch=16, max_groups=3), other)
+        eval_specs = without_region_metadata([
+            {"type": "flickr_entities", "include_region": True}, other])
+        self.assertFalse(eval_specs[0]["include_region"])
+        self.assertNotIn("include_region", other)
+        self.assertIs(eval_specs[1], other)
 
     def test_flip_maps_gx_and_box_patch_is_nonempty(self):
         indices = box_patches((0, 0, 8, 8), 16, 16, 16, 8)

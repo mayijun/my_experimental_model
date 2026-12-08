@@ -282,6 +282,9 @@ class MultimodalJEPA(nn.Module):
         self._paired_contrast_rows = []
         # other-source 反事实排序的上一 microbatch 图像 Z/valid；每步清空。
         self._cross_cf_prev_image = None
+        # C103：本 optimizer step 更早 microbatch 的 detach 序列均值。
+        # 不进入 M̄、DDP、state_dict 或 checkpoint resume。
+        self._pooled_mean_pr_rows = {"image": [], "text": []}
         self._native_pool_teachers = None
         self.stat_predictors = None
         _sp_w = float(getattr(cfg, "stat_pred_weight", 0.0) or 0.0)
@@ -346,6 +349,7 @@ class MultimodalJEPA(nn.Module):
         self._paired_hsic_rows = []
         self._paired_contrast_rows = []
         self._cross_cf_prev_image = None
+        self._pooled_mean_pr_rows = {"image": [], "text": []}
         self._native_pool_teachers = None
         if self._native_pool_pending is not None:
             self._native_pool_pending = {}

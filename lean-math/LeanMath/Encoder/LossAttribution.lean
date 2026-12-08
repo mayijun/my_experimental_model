@@ -101,4 +101,31 @@ theorem text_anchor_cf_total_witness :
         (1 - 3 / 4) * (1 / 20) * 2 = 1 / 20 := by
   norm_num
 
+/-- C96: image and text cross-reconstruction weights are independent.
+`wt = none` preserves the historical shared `wc` for both directions. -/
+def crossPairSeparate (wc : ℝ) (wt : Option ℝ) (gI gT rI rT : ℝ) : ℝ :=
+  wc * gI * rI + wt.getD wc * gT * rT
+
+theorem crossPairSeparate_default (wc gI gT rI rT : ℝ) :
+    crossPairSeparate wc none gI gT rI rT =
+      wc * (gI * rI + gT * rT) := by
+  simp [crossPairSeparate]
+  ring
+
+theorem crossPairSeparate_text_scaled (wc rho gI gT rI rT : ℝ) :
+    crossPairSeparate wc (some (rho * wc)) gI gT rI rT =
+      wc * gI * rI + rho * (wc * gT * rT) := by
+  simp [crossPairSeparate]
+  ring
+
+theorem crossPairSeparate_nonneg
+    {wc wt gI gT rI rT : ℝ}
+    (hwc : 0 ≤ wc) (hwt : 0 ≤ wt) (hgI : 0 ≤ gI) (hgT : 0 ≤ gT)
+    (hrI : 0 ≤ rI) (hrT : 0 ≤ rT) :
+    0 ≤ crossPairSeparate wc (some wt) gI gT rI rT := by
+  unfold crossPairSeparate
+  exact add_nonneg
+    (mul_nonneg (mul_nonneg hwc hgI) hrI)
+    (mul_nonneg (mul_nonneg hwt hgT) hrT)
+
 end LossAttribution

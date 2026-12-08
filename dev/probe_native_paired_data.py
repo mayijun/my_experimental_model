@@ -14,6 +14,7 @@ Usage:
 import argparse
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
 import torch
@@ -22,6 +23,21 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from data_prepare.hf_datasets import SigLIPTokenizer, mixture_iterator  # noqa: E402
+
+
+def audit_image_ids(image_ids):
+    """Summarize authoritative region IDs without treating missing as valid."""
+    known = [str(x) for x in image_ids if x is not None]
+    counts = Counter(known)
+    return {
+        "available": len(known),
+        "unique": len(counts),
+        "duplicate_ids": sorted(k for k, v in counts.items() if v > 1),
+        "missing_indices": [i for i, x in enumerate(image_ids) if x is None],
+        "semantics": (
+            "IDs come from C92 region metadata and cover only datasets that "
+            "provide them; unavailable/missing is not verified pairing."),
+    }
 
 
 def summarize(sim):
@@ -79,12 +95,20 @@ def main(argv=None):
                            include_source=True, augment=False)
     for _ in range(a.skip):
         next(gen)
-    images, ids, sources = [], [], []
+    images, ids, sources, image_ids, region_flipped = [], [], [], [], []
     for _ in range(a.samples):
-        img, text_ids, source = next(gen)
+        item = next(gen)
+        img, text_ids, source = item[:3]
+        # flickr_entities may append C92 region metadata after source.  It is
+        # the authoritative image_id for auditing path pairing; do not infer
+        # IDs from captions or filenames in this generic probe.
+        region = next((x for x in item[3:] if isinstance(x, dict)
+                        and "image_id" in x), None)
         images.append(img)
         ids.append(torch.as_tensor(text_ids, dtype=torch.long))
         sources.append(source)
+        image_ids.append(None if region is None else str(region["image_id"]))
+        region_flipped.append(None if region is None else bool(region.get("flipped")))
 
     image_feats, text_feats = [], []
     image_pooled, text_pooled = [], []
@@ -126,17 +150,24 @@ def main(argv=None):
     records = []
     for i, source in enumerate(sources):
         records.append({"index": i, "source": source,
+                        "image_id": image_ids[i],
+                        "region_flipped": region_flipped[i],
                         "caption": tokenizer.decode(ids[i].tolist()),
                         "own_cos": float(sim[i, i]),
                         "other_cos_mean": float((sim[i].sum() - sim[i, i]) / (a.samples - 1)),
                         "rank_zero_best": int((sim[i] > sim[i, i]).sum())})
     out = {
         "model": a.model, "split": a.split, "samples": a.samples, "skip": a.skip,
+        "manifest_specs": [{k: spec.get(k) for k in
+                            ("type", "name", "split", "weight", "include_region")}
+                           for spec in manifest[a.split]],
         "seed": a.seed, "shuffle_buffer": a.shuffle_buffer, "augment": False,
         "text_attention_mask": "none" if a.text_no_mask else "valid_ids_ne_pad",
         "native_projected_cosine": summarize(sim),
         "native_pooler_cosine": summarize(pooled_sim),
-        "sources": sorted(set(sources)), "records": records,
+        "sources": sorted(set(sources)),
+        "image_id_audit": audit_image_ids(image_ids),
+        "records": records,
         "boundary": ("Native frozen SigLIP projection/pooler geometry on the same paired stream; "
                      "cosine ranking is unchanged by learned logit scale/bias, but this is not "
                      "JEPA student performance or a semantic-negative audit. Duplicate captions/"
@@ -149,10 +180,11 @@ def main(argv=None):
             "image_projected": torch.cat(raw_image_projected),
             "text_projected": torch.cat(raw_text_projected),
             "ids": torch.stack(ids),
-            "sources": sources,
+            "sources": sources, "image_ids": image_ids,
+            "region_flipped": region_flipped,
             "model": a.model, "split": a.split, "skip": a.skip,
             "seed": a.seed, "shuffle_buffer": a.shuffle_buffer,
-            "attention_mask": "valid_ids_ne_pad",
+            "attention_mask": "none" if a.text_no_mask else "valid_ids_ne_pad",
             "boundary": "未归一化特征；仅对应本文件记录的单一样本窗口，不是训练集或跨窗口统计。",
         }, a.features_output)
     Path(a.output).write_text(json.dumps(out, indent=2), encoding="utf-8")

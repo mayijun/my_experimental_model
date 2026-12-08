@@ -44,6 +44,8 @@ import LeanMath.AntiCollapse.SecondOrder.RankDeficiencyMemory
 import LeanMath.AntiCollapse.SecondOrder.ChanCurrentGradient
 import LeanMath.AntiCollapse.SecondOrder.RFFMeanMemory
 import LeanMath.AntiCollapse.SecondOrder.DirectionPrototypeMemory
+import LeanMath.AntiCollapse.SecondOrder.JointCrossMoments
+import LeanMath.AntiCollapse.SecondOrder.PooledSequenceSpectral
 
 -- 反塌缩：谱势族推广
 import LeanMath.AntiCollapse.Spectral.SpectralAntiCollapse
@@ -86,6 +88,7 @@ import LeanMath.Encoder.RegionTargetJepa
 import LeanMath.Encoder.PairedHSIC
 import LeanMath.Encoder.DenseCrossModalCE
 import LeanMath.Encoder.CounterfactualSourceRanking
+import LeanMath.Encoder.TargetLogitMargin
 import LeanMath.Encoder.PairedContrastive
 import LeanMath.Encoder.LossWeightScaling
 import LeanMath.Encoder.EmbeddingLowRankInit

@@ -318,15 +318,18 @@ def minimum_pr_spectral_from_moments(n, C, r_cap=32, eps=1e-12):
     zero = C.sum() * 0.0 if bool(torch.isfinite(C).all()) else C.new_zeros(())
     n_value = float(n.detach().cpu())
     r_value = min(d, max(int(n_value) - 1, 0), int(r_cap))
-    info = {"r": r_value, "pr": None, "valid": False}
+    info = {"r": r_value, "pr": None, "valid": False,
+            "trace": None, "frob_sq": None}
     if d < 1 or r_value < 2 or n_value < 3.0:
         return zero, info
     denom = n.clamp_min(torch.tensor(1.0, device=n.device, dtype=n.dtype))
     cov = 0.5 * (C / denom + (C / denom).t())
     trace = cov.diagonal().sum()
+    info["trace"] = float(trace.detach().cpu())
     if not bool(torch.isfinite(trace.detach()) and trace.detach() > eps):
         return zero, info
     frob_sq = cov.square().sum()
+    info["frob_sq"] = float(frob_sq.detach().cpu())
     trace_sq = trace.square()
     concentration = frob_sq / trace_sq.clamp_min(torch.finfo(trace.dtype).tiny)
     pr = trace_sq / frob_sq.clamp_min(torch.finfo(trace.dtype).tiny)

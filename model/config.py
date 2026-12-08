@@ -61,6 +61,9 @@ class MJEPAConfig:
     jepa_weight: float = 1.0
     recon_weight: float = 1.0
     cross_weight: float = 0.5   # 硬对齐（双向重建）权重。
+    # C96：文本 target 的跨模态 CE 独立权重；None=沿用 cross_weight（旧行为）。
+    # 图像 target 的 cross-MSE 始终使用 cross_weight。仅用于尺度/稳定性实验。
+    cross_txt_weight: float | None = None
     # 跨模态读取的目标 query 语义：False=沿用本模态随机掩码上下文；
     # True=目标侧所有有效位置替换为 mask，去除可见本模态答案捷径。
     # 当前作用于文本→图像 CE；cross_mask=True 时也作用于双向 cross_pred。
@@ -80,6 +83,9 @@ class MJEPAConfig:
     cross_cf_weight: float = 0.0
     cross_cf_margin: float = 0.1
     cross_cf_other_detach: bool = True
+    # C100：只约束正确 token 的 own-other 平均 logit 差，不含 logsumexp；默认 0。
+    # 复用 cross_cf_margin / cross_cf_other_detach 与上一 microbatch 源。
+    cross_target_logit_weight: float = 0.0
     # C25：own CE 相对 detached zero-attention 基线的 source utility margin。
     # 不需要跨 batch 负源，B=1/g=1 有定义；不证明样本特异性或 grounding。
     cross_zero_util_weight: float = 0.0
@@ -158,6 +164,11 @@ class MJEPAConfig:
     token_corr_var_eps: float = 1e-8      # 仅排除数值不可靠的零方差维，不是健康 std 阈值。
     token_trace_weight: float = 0.0     # 平均谱能量 >1 时的 hinge²；候选防膨胀项，默认关闭。
     token_within_weight: float = 0.0    # 序列内 Cw 的 rank-adaptive 谱势；0=关闭。
+    # C103/DEV §2.2.16-c103：等权 masked sequence mean 的前缀窗口 PR 铰链。
+    # 每 microbatch 立即反向，故只用此前 detach 行+当前块；G<3 或零迹旁路。
+    # 100步 w=.1 未显示配对/检索/区域收益，保持0，不据此转默认或扫参。
+    pooled_mean_pr_weight: float = 0.0
+    pooled_mean_pr_eps: float = 1e-12
     # 按内容位置 q 跨 microbatch 中心化的 pooled 谱（dev §2.2.14.18 P8–P11）。
     # 使用 W/ν、ν=N-Q 与 r=min(d,ν)；rank-local、不入 M̄ checkpoint，默认 0。
     token_pos_spectral_weight: float = 0.0

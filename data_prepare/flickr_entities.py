@@ -149,6 +149,36 @@ def build_sample_metadata(image_id, sentence, phrases, boxes, width, height,
             "groups": groups, "skipped": dict(skipped)}
 
 
+def bind_region_train_spec(spec, *, vision_patch, max_groups):
+    """Bind C92 runtime geometry/group cap without changing the JSON file.
+
+    The region mask and EMA target index the model's ``n_patches`` grid.  A
+    mismatched manifest grid would silently point at the wrong tokens, so fail
+    fast when an explicit value disagrees.  ``region_jepa_max_groups`` is the
+    training-config authority for the per-image occurrence cap.
+    """
+    if spec.get("type") != "flickr_entities":
+        return spec
+    configured = spec.get("patch_grid")
+    if configured is not None and int(configured) != int(vision_patch):
+        raise ValueError(
+            f"flickr_entities patch_grid={configured} does not match "
+            f"model vision_patch={vision_patch}")
+    bound = dict(spec)
+    bound["patch_grid"] = int(vision_patch)
+    bound["max_groups"] = int(max_groups)
+    return bound
+
+
+def without_region_metadata(specs):
+    """Return eval specs that preserve the legacy two-item sample contract."""
+    return [
+        {**spec, "include_region": False}
+        if spec.get("type") == "flickr_entities" else spec
+        for spec in specs
+    ]
+
+
 def flickr_entities_stream(spec, tokenizer, pad_id, text_len, image_size,
                            seed=42, shuffle_buffer=0, augment=True, include_source=False,
                            include_region=False):

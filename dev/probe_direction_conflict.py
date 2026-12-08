@@ -54,8 +54,15 @@ def direction_gates(cfg, step, total_steps):
     return p_anchor, 1.0 - p_anchor
 
 
-def summarize_agd(samples, ratio_low=0.1, ratio_high=10.0):
-    """Apply the pre-registered P0 triage heuristic to shared-core records."""
+def summarize_agd(samples, ratio_low=0.1, ratio_high=10.0,
+                  min_valid=3, priority_fraction=0.75):
+    """Apply the P0 triage heuristic to shared-core records.
+
+    The original C72 rule was ``>=3`` events because N was fixed at 4.  For a
+    larger audit the same heuristic must be a fraction, otherwise 3/16 would
+    be mislabeled as 3/4.  Rows with undefined cosine stay in the norm audit
+    but not in the cosine denominator.  The rule is descriptive triage only.
+    """
     rows = []
     for sample in samples:
         core = sample["groups"].get("shared_core", {})
@@ -69,19 +76,28 @@ def summarize_agd(samples, ratio_low=0.1, ratio_high=10.0):
     valid = [r for r in rows if r["cos"] is not None]
     neg = [r for r in valid if r["cos"] < 0.0]
     imbalanced = [r for r in rows if r["imbalance"]]
-    if len(valid) < 3:
+    neg_threshold = math.ceil(priority_fraction * len(valid)) if valid else 1
+    imbalance_threshold = math.ceil(priority_fraction * len(rows)) if rows else 1
+    if len(valid) < min_valid:
         decision = "AGD_INCONCLUSIVE"
         reason = "fewer than 3 microbatches have nonzero shared-core direction gradients"
-    elif len(neg) >= 3 or len(imbalanced) >= 3:
+    elif (len(neg) >= neg_threshold
+          or len(imbalanced) >= imbalance_threshold):
         decision = "AGD_PRIORITIZED"
-        reason = ">=3/4 windows have negative cosine or >=10x/<=0.1x norm ratio"
+        reason = (f">={priority_fraction:.0%} of valid windows have negative cosine "
+                  f"(threshold {neg_threshold}/{len(valid)}) or >=10x/<=0.1x "
+                  f"norm ratio (threshold {imbalance_threshold}/{len(rows)})")
     else:
         decision = "AGD_NOT_PRIORITIZED"
-        reason = "negative-cosine and norm-imbalance counts both below 3/4"
+        reason = (f"negative cosine {len(neg)}/{len(valid)} and norm imbalance "
+                  f"{len(imbalanced)}/{len(rows)} both below {priority_fraction:.0%}")
     return {"decision": decision, "reason": reason, "rows": rows,
             "negative_cosine_count": len(neg),
             "norm_imbalance_count": len(imbalanced),
             "valid_cosine_count": len(valid),
+            "priority_fraction": priority_fraction,
+            "negative_cosine_threshold": neg_threshold,
+            "norm_imbalance_threshold": imbalance_threshold,
             "heuristic_status": "engineering triage only; not an AGD convergence theorem"}
 
 
@@ -155,6 +171,9 @@ def main(argv=None):
     i2t_gate, t2i_gate = direction_gates(cfg, a.step, a.total_steps)
     cp_weight = float(cfg.cross_mask_weight)
     recon_weight = float(cfg.cross_weight)
+    txt_recon_weight = float(getattr(cfg, "cross_txt_weight", None)
+                              if getattr(cfg, "cross_txt_weight", None) is not None
+                              else cfg.cross_weight)
     ratio = cross_mask_ratio(a.step, a.total_steps, cfg.cross_mask_ratio_start,
                              cfg.cross_mask_ratio_end)
 
@@ -328,13 +347,19 @@ def main(argv=None):
                     if cv is not None:
                         out += cp_weight * gate * cv
                     if rv is not None:
-                        out += recon_weight * gate * rv
+                        # rec_t is the text-target CE; rec_i is image-target MSE.
+                        weight = txt_recon_weight if cp_key == "cp_t" else recon_weight
+                        out += weight * gate * rv
                     return out
 
                 i2t = combine("cp_t", "rec_t", i2t_gate)
                 t2i = combine("cp_i", "rec_i", t2i_gate)
                 sample_groups[group_name] = {
                     "n_parameters": sum(p.numel() for _, p in group_params),
+                    "component_norms": {
+                        comp: (float(component_vectors[(comp, group_name)].norm())
+                               if component_vectors.get((comp, group_name)) is not None else None)
+                        for comp in ("cp_i", "cp_t", "rec_i", "rec_t")},
                     "i2t_norm": float(i2t.norm()) if i2t is not None else None,
                     "t2i_norm": float(t2i.norm()) if t2i is not None else None,
                     "direction_cos": _cos(i2t, t2i),
@@ -385,7 +410,9 @@ def main(argv=None):
         "seed_data": a.seed, "skip": a.skip, "mask_seed": a.mask_seed,
         "step": a.step, "total_steps": a.total_steps,
         "pac_gates": {"i2t_text": i2t_gate, "t2i_image": t2i_gate},
-        "weights": {"cross_mask_weight": cp_weight, "cross_weight": recon_weight},
+        "weights": {"cross_mask_weight": cp_weight, "cross_weight": recon_weight,
+                    "cross_txt_weight": txt_recon_weight,
+                    "legacy_probe_i2t_used_cross_weight": txt_recon_weight == recon_weight},
         "objective_semantics": {
             "cross_pred_i": "image target, text source; cosine over all image valid positions",
             "cross_pred_t": "text target, image source; cosine over all text valid positions",

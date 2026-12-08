@@ -2947,6 +2947,55 @@ w_{k,t+1}=\operatorname{clip}(w_{k,t}+\Delta_{k,t},w_{k,\min},w_{k,\max}),
 若新项只是 \(C\) 的线性函数，或在目标失败状态下 \(A_Wx_c\)、\(A_By_g\) 与现有梯度相比没有可测的有效增益，就不增加记忆/损失。验收必须覆盖 \(B=1,g=1\)、\(B=1,g=4\)、\(B=2/4\)、变长 pad、DDP、resume、分布突变和 held-out 语义指标；不能只以 \(W/B\) 上升或总 loss 下降判定成功。三档实现应复用同一矩阵算子和配置，不新增可学习参数：当前块计算 \(W\) 与 \(C\) 同为 \(O(Nd^2)\)，每次摘要合并为 \(O(d^2)\)，基础状态为 \(O(d^2)\)，逐序列均值的临时状态为 \(O(Gd)\)。以 \(d=768\) 为例，单个 fp32 \(W\) 矩阵约 \(2.25\) MiB；若再保存 \(V\) 或多份 EMA，应按实际槽数另计。更新响应账本的主要成本是周期性固定探针的 `no_grad` 前向，而不是 \(d\times d\) 状态。CPU tiny 走相同数学，GPU 保持 fp32 累加、一次 matmul 和可选 SDPA/编译路径，不引入 \(N\times N\) 核矩阵或逐序列串行循环作为默认路径。
 
 
+<a id="sec-2.2.14.27"></a>
+#### 2.2.14.27 联合模态向量与跨模态二阶矩：配对单位、Chan/EMA 与实现边界（DEV；独立工具，未接训练）
+
+**定义。** 对每个观测序号 \(b\)，必须先有已验证的配对 \((I_b,T_b)\)，再定义
+\[
+u_b=\begin{bmatrix}u_{I,b}\\u_{T,b}\end{bmatrix},\qquad
+u_{I,b}\in\mathbb R^{d_I},\quad u_{T,b}\in\mathbb R^{d_T}.
+\]
+允许的单位包括：(i) 同一图文样本的 pooled/序列表示；(ii) 显式对齐的 patch–词元/region–phrase 行；(iii) 保留 query/source 角色与 mask 的 reader 状态对。**不得把同一文本的全部 token 与全部图像 patch 的笛卡尔积当作真实配对。** 仅把两个独立 token 集合拼接也不产生跨模态对应。
+
+对 \(n\) 个有效配对行，定义
+\[
+\mu_I=\frac1n\sum_b u_{I,b},\quad \mu_T=\frac1n\sum_b u_{T,b},
+\]
+\[
+C_{II}=\sum_b(u_{I,b}-\mu_I)(u_{I,b}-\mu_I)^\top,\quad
+C_{TT}=\sum_b(u_{T,b}-\mu_T)(u_{T,b}-\mu_T)^\top,
+\]
+\[
+\boxed{C_{IT}=\sum_b(u_{I,b}-\mu_I)(u_{T,b}-\mu_T)^\top\in\mathbb R^{d_I\times d_T}.}
+\]
+\(C_{TI}=C_{IT}^\top\)，联合 \(C\) 的四个子块为 \(C_{II},C_{IT},C_{TI},C_{TT}\)；总体协方差分母为 \(n\)，不是 \(n-1\)。空集返回 n=0、零均值/矩阵，不计算 NaN；任一侧缺失有效行的配对不能进入。
+
+**J1（精确 Chan 合并；已 Lean）。** 对非空 disjoint \(A,B\)，\(N=n_A+n_B\)，\(\delta_I=\mu_{IA}-\mu_{IB}\)、\(\delta_T=\mu_{TA}-\mu_{TB}\)，
+\[
+\boxed{C_{IT}=C_{IT,A}+C_{IT,B}+\frac{n_An_B}{N}\delta_I\delta_T^\top.}
+\]
+证明直接复用 `CumulativeMemory.m1_bilinear_law_total`，但实例化的是两个不同的标量坐标序列 \(u_{i,p},v_{i,q}\)，不要求 \(d_I=d_T\) 或 \(u=v\)。Lean：`JointCrossMoments.cross_chan_merge`。这是有限实数代数；不证明真实数据配对、掩码、kernel 或语义。
+
+**J2（单例；已 Lean）。** 单个配对行的块内 \(C_{IT}=0\)，Lean：`crossOn_singleton`。因此 pooled B=1 的当前块不能估计非零跨模态协方差；跨 step 合并必须依赖不同样本及其均值漂移项。图像仍有256 patch、文本有多个 token 时，token 行 n 不等于 B=1，但只有显式一一配对后才能使用本联合统计。
+
+**EMA。** 与当前 `_ema_merge` 同口径，令 \(w_A=1-\alpha,w_B=\alpha\)、\(\widetilde n=w_An_A+w_Bn_B\)，则
+\[
+\widetilde\mu_I=\frac{w_An_A\mu_{IA}+w_Bn_B\mu_{IB}}{\widetilde n},
+\]
+\[
+\boxed{\widetilde C_{IT}=w_AC_{IT,A}+w_BC_{IT,B}
++\frac{w_Aw_Bn_An_B}{\widetilde n}\delta_I\delta_T^\top.}
+\]
+\(\alpha=1\) 或旧记忆为空时取新块。该形式是**加权矩递推**；当 \(0<\alpha<1\) 时，\(\widetilde n\) 是指数加权计数，不满足普通有限并集的 \(n-1\) 秩界，也不自动是当前真实总体协方差。若 \(w_A=0\)，不访问旧均值。均值漂移项不能省略；只衰减旧 \(C_{IT}\) 与当前 \(C_{IT,B}\) 不是混合分布的完整交叉中心矩。
+
+**梯度与状态。** 独立工具的精确 `merge` 默认保留输入梯度，由调用方决定是否 detach 历史；`ema_merge` 默认 detach 旧状态，只让当前块及必要的新均值进入梯度。空块与 n=1 不伪造相关系数；如需归一化 \(R_{IT}=C_{IT}/\sqrt{\operatorname{diag}C_{II}\operatorname{diag}C_{TT}}\)，必须另给方差 epsilon、有效维、支持量和零/空集规则。当前实现不包含 SVD、CCA、白化、InfoNCE 或任何跨模态训练损失，也不证明联合 \(C\) 的 PSD/SVD 反向性质。
+
+**用途边界。** 该工具只提供可合并的二阶分布摘要。全局 \(C_{IT}\) 可由长度、场景、模板、共有均值或非配对混合产生；它不提供样本级身份、phrase–region grounding、独立样本数、非平稳当前真值、语义泛化或训练收益。联合二阶满秩也不蕴含语义对齐。未接入 `CumulativeMemoryBank`、`forward_losses`、optimizer、DDP 或 checkpoint 主格式，因此旧 ckpt 不新增必需字段，恢复语义不变。
+
+**C94 首次只读实证（2026-12-08；C66-LIF step100，不据此接入损失）。** 对 5 个 Flickr val 窗口各 64 个 B=1 配对的有效 token masked-mean 行，逐单例做精确 Chan 合并并计算 \(C_{IT}\)。以固定两侧行、打乱文本行的 2000 次置换为零分布，归一化 Frobenius 能量的经验单侧 \(p\) 在 skip0/64/128/192/256 约为 0.0435/**0.0030**/0.0950/0.4568/0.2889；仅 skip64 在 Frobenius/nuclear/top1-SV 上一致偏强，skip128 只有 nuclear 较弱，后补 skip192/256 不复现。文本 log-length 的单变量线性 \(R^2\) 约0.20–0.27；同窗口长度线性残差后，Frobenius \(p\) 为0.137/0.002/0.004/0.204/0.451，仍无跨位置一致性。原始64候选 pooled top1 基本为1/64；前32→后32、λ=10 的 \(I\to T\) ridge 在后半的 top1 为0–2/32，只有 skip0 的 margin 置换 \(p≈0.002\)，其余≈0.10–0.20。
+
+因此这些结果**不支持把 pooled \(C_{IT}\) 的 Frobenius/nuclear/top1-SV 直接最大化**：窗口级共变、有限样本能量和正确样本排序的跨半窗泛化是三件不同的事。置换只固定两侧行分布，不是图像簇感知或语义硬负例零分布；同窗口长度回归不控制词频、句首、场景、模板或非线性长度，64行也不是64个独立图像簇。skip192/256 是观察前三窗后补的位置检查，不是预注册独立复现，且未做多重比较校正。本项没有新损失或新 Lean 命题；J1/J2 的范围不变。详见 [C94 报告](../experiments/2026-12-08_c94-pooled-cross-moment/README.md)。
+
 <a id="sec-2.2.14.26"></a>
 #### 2.2.14.26 秩亏目标、序列等权摘要与新记忆命题包（DEV，未实施）
 
@@ -3682,7 +3731,7 @@ h_\epsilon(r)=\sqrt{r^2+\epsilon^2},\qquad \epsilon>0,
 同一 ckpt 的 held-out pooled top1 仅1–2/32，image/text rank99≈161/59、dead=0。故 region-ridge AB 信号没有转化为 pooled 图文检索改善，也不证明反塌缩已带来语义对齐或训练收益。仍不实现区域损失、不扫参/扩大 B/延长；下一步优先更多独立 seed、扩大连续匹配支持与候选/硬负例。任何训练目标仍须先过数学、Lean、多正例/空集合与 B=1/g=4 门禁。详见 [C88 报告](../experiments/2026-12-08_c88-seed43-region/README.md)；本项无新 Lean 或生产损失。
 
 <a id="sec-2.2.16-c92"></a>
-**C92. occurrence/chain 区域目标 JEPA 与图像区域 mask（DEV；Lean 核心代数已过，默认0；实现/训练待验收）。** C86–C90 的评价只提供有限且跨 seed 不稳的排序证据，不把“完整身份对应已成立”作为前提。本项研究一个可证伪的最小训练构造：对 Flickr Entities 官方 train 首句的 phrase occurrence \(g=(b,o)\)，由 offset mapping 得文本位置 \(T_g\)，由 chain 得原图框并集映射的 patch 集合 \(R_g\)。同 chain 重复 occurrence 不覆盖 first/type；水平翻转时 \(g_x\mapsto G-1-g_x\)。每图最多8个有效 group，截断计数；无框、offset 不完整或截断的 phrase 跳过。
+**C92. occurrence/chain 区域目标 JEPA 与图像区域 mask（DEV；Lean 核心代数已过，默认0；100步未显示训练增量或跨窗口稳定收益）。** C86–C90 的评价只提供有限且跨 seed 不稳的排序证据，不把“完整身份对应已成立”作为前提。本项研究一个可证伪的最小训练构造：对 Flickr Entities 官方 train 首句的 phrase occurrence \(g=(b,o)\)，由 offset mapping 得文本位置 \(T_g\)，由 chain 得原图框并集映射的 patch 集合 \(R_g\)。同 chain 重复 occurrence 不覆盖 first/type；水平翻转时 \(g_x\mapsto G-1-g_x\)。每图最多8个有效 group，截断计数；无框、offset 不完整或截断的 phrase 跳过。
 
 对每个 group，将本图所有参与 \(R_g\) 的 patch 取并集并强制 mask，得区域图像上下文 \(C^R_b\)；文本 source 只编码当前 phrase token（保留必要 special/pad 处理），不喂整句或其他 phrase。按 C49 路由，图像 query 来自 \(C^R_b\)，经 `img_from_txt` 读取短语 source，再由共享 predictor 得 \(P_g\)。目标为 stop-grad EMA 图像 \(Z^{tgt}_b\) 的区域均值：
 \[
@@ -3701,6 +3750,165 @@ L_{C92}=\frac1{|Q|}\sum_{g\in Q}\ell_g.
 
 **Lean 范围。** `RegionTargetJepa.lean` 已通过 `lake env lean`：`regionMean_empty_zero`、`regionMask_covers_nonempty_region`、`regionMean_congr_on_region`、`groupLoss_empty_zero`、`groupLoss_congr_on_valid`、microbatch/g4 等权代数。它不证明 Flickr 标注/offset/flip 正确、真实编码器无其他泄漏、cosine 零向量行为、reader/predictor 可达、参数梯度非零、DDP/resume、B=1 稳定、反塌缩、语义身份或训练收益。实现必须先用真实数据预检覆盖这些工程边界，再以 B=1/g=4、100步、固定权重0.1验证；C86 val 窗口不参与训练。若自身 region 未被 mask、source 错接整句、空 Q 产生 NaN/假健康、区域梯度为零或 held-out 无一致改善，则停止而不扫权重/扩大 B。详见 [C92 协议](../experiments/2026-12-08_c92-region-target-jepa/protocol.md)。
 
+**实验结果（2026-12-08；不转默认；非严格 region 单变量）。** 真实 train 前32图审计为153 occurrences/129 groups/24 no-boxes。首次2步预检完成训练与保存后，在进程内评测处因 eval 复用三元组 region 流而 `ValueError: too many values to unpack`；正式百步 manifest 显式设置 `eval.include_region=false`，未触发该异常。收尾补充 `without_region_metadata()` 并在 manifest eval 装配处强制关闭 region，C92/probe 20项测试通过；该修复不改变百步训练数据。随后完成 C66-LIF step100 仅模型权重初始化的100步 B=1/g=4、seed42、w=0.1 单 run，optimizer/step/M̄ 重置，`global_micro_step=400`；未加权 region 核0.0640→0.0427（weight=0.1 的贡献约0.00641→0.00427），grad norm 中位1.589/最大2.502，无 NaN/OOM，峰值日志显存6.03 GB。
+
+C86 skip0/64/128 的292条 target-exact 单臂 identity−cross-donor 合并 Δtop1=+4.79 pp [+0.66,+9.00]、ΔMRR=+0.0434 [+0.0156,+0.0710]；107条 AB 为 +20.56 pp [+11.00,+30.28]、+0.1002 [+0.0509,+0.1557]。C89 skip192/256 标准 clean 检索的197条 target-exact 为 +2.03 pp [−3.23,+6.70]/+0.0214 [−0.0085,+0.0493]，80条 AB 为 +3.75 pp [−5.00,+12.66]/+0.0255 [−0.0236,+0.0730]，均跨0；未运行也未声称 C89 的 all-other-mask 干预。
+
+新增 C66-LIF skip192/256 同协议特征后，五窗口按相同 query UID、候选数和首次 donor 配对：489条 target-exact 的 C92−LIF identity Δtop1=−3.27 pp [−7.07,+0.21]、ΔMRR=−0.0189 [−0.0447,+0.0043]，且五个窗口 top1 点估计均为负；187条 AB broad 的 identity Δtop1=0 [−6.84,+6.42]、ΔMRR=+0.0023 [−0.0379,+0.0404]，identity−donor 变化 top1=−0.0160、MRR=−0.0043，均跨0。116条 other-area 小子集点估计多为正但 CI 跨0，且是历史敏感层，不能事后提升为确证。因此相对 C66-LIF 没有一致训练增量；单臂强正不能直接归给 region。
+
+同时存在三组混淆：C92 将 C66 的文本 `token_center_anchor=0.1` 改为 `token_frontend_center_anchor=0.1`（img=0）；训练流从 C66 Flickr-only 改为 Flickr Entities 首句流；只加载权重并重置 optimizer/step/M̄。最终冻结前端/anchor 580个 tensor 逐位不变，但 text decoder/shared core/两个 reader/predictor 均更新，不能把 C92−LIF 全差异归因于 region。held-out pooled top1≤2/32，online image/text rank99=156/49、dead=0（LIF≈161/63）；CE32 top1=0–2/32、other−own 跨窗口/协议变号，source16 other−own 随 valid 改号而 zero-attn−own 两协议均正（13/16），后者只说明一般零源分布差异。裁决为“工程可训练、无 dead，但无明确一致的配对训练增量”；不否定其他数据/seed/权重，不扫 λ/层/phrase 数、不延长、不扩大 B。
+
+**追加同配方 region=0 对照（非严格同 RNG）。** 同 Entities 流、同锚配置、同 C66-LIF 权重初始化与 optimizer/step/M̄ 重置、seed42、100步后，control0 五窗口单臂 donor 效应为正：489条 target-exact 合并 top1 +5.11 pp [+2.01,+8.23]、MRR +0.0394 [+0.0193,+0.0597]；187条 AB 为 +10.16 pp [+4.28,+15.98]、+0.0567 [+0.0216,+0.0907]。故初版“正效应主要来自初始化”并不完整，无 region 的继续训练也保留/增强了 donor 对比。直接同 query 配对 C92−control：target-exact identity top1 −1.02 pp、MRR −0.0031（CI跨0）；AB identity top1 +2.14 pp、contrast top1 +3.21 pp，但 MRR +0.0090/+0.0115 的 CI 跨0且逐窗口方向不一。control−LIF 的 target-exact/AB identity top1 也约−2.25/−2.14 pp、CI跨0。两臂 rank99≈156/49、dead=0；control 中位 step≈5.23 s，region=0.1≈6.17 s（约+18%，主机墙钟，非严格 kernel 消融）。因此只保留“AB小池 top1 有限正向、MRR不稳”，不转默认；该对照仍可能因数据顺序、mask、适配器与课程节奏分叉，不能宣称严格 region 单变量因果。详见 [C92 报告](../experiments/2026-12-08_c92-region-target-jepa/README.md)。
+
+<a id="sec-2.2.16-c96"></a>
+**C96. 文本 cross-CE 独立权重与 I2T/T2I 尺度审计（DEV；Lean/回归已过；100步尺度下降但配对未改善，不转默认）。** C95 对 C66-LIF step100 的16个 B=1 eval microbatch 做四分量 autograd：shared-core 的 `rec_t`（文本 cross-CE，未乘0.5/gate）梯度范数中位约1.015，`rec_i`（图像 cross-MSE，同样未乘0.5/gate）约0.0101，`cp_t/cp_i`（未乘 `cross_mask_weight`/gate，本次该权重为1）约0.109/0.0539；按旧 `cross_weight=0.5`，文本 CE 权重后范数量级约0.51而非1.015，不能直接把1.015与cp_t相除。合成后8/16的 I2T/T2I 范数比≥10、中位约10.5，方向余弦均值约−0.0014。文本 decoder 的 `rec_t` 全组范数更大（中位约5.36），但不能据此推断 Adam 实际更新被支配，也不能把 CE 与像素 MSE 的数值差直接解释为模态压迫。该观察只支持检验“降低文本 CE 相对尺度是否改善共享更新与配对”，不是调权最优解或收敛定理。
+
+当前总组装为
+\[
+L_{\rm cross}=w_c\left(g_I R_I+g_T R_T\right),
+\]
+其中 \(R_I\) 是图像 target 的像素 MSE，\(R_T\) 是文本 target 的 CE，\(g_I,g_T\) 是只按目标模态施加一次的 PAC 门，`parts` 保存未加权的 \(R_I,R_T\)，实际贡献以 `loss_contrib_cross` 为准。C96 增加可空配置 \(w_T\)（`cross_txt_weight`），定义
+\[
+\boxed{L_{\rm C96}=w_c g_I R_I+w_T g_T R_T.}
+\]
+当 \(w_T=\varnothing\) 时取 \(w_T=w_c\)，逐字恢复旧公式；实验取 \(w_c=0.5,w_T=0.05\)，即文本项相对旧值乘 \(\rho=0.1\)，图像项不变。等价地 \(w_T=\rho w_c\) 时文本贡献为旧文本项的 \(\rho\) 倍。不能用只改 `parts["cross_txt"]` 的方式实现，因为日志核不是 total 权重；也不能同时降低 `recon_weight`，否则会改变文本自重建而非仅跨模态 CE。
+
+**有限命题与边界。** `LossAttribution.crossPairSeparate_default` 证明缺省回退恒等，`crossPairSeparate_text_scaled` 证明 \(\rho\) 缩放只作用于文本标量项，`crossPairSeparate_nonneg` 只在权重、门和两项损失均非负时给出总项非负。它们不证明参数梯度按同一比例缩小：共享参数上的梯度是多项向量和，存在方向抵消、不同参数可达性与非线性编码器 Jacobian；Adam/Adafactor 的二阶矩、裁剪、参数组 lr、PAC/课程门和梯度累积会改变实际更新。也不证明 I2T/T2I 应相等、0.05 是最优权重、配对/检索/反塌缩或收敛改善。
+
+**小 batch、状态与成本。** 不新增统计、前向、参数、RNG 或 checkpoint 状态；B=1/g=1、B=1/g=4、DDP 的 world-size 与 PAC 语义保持现状，仍按 microbatch 等权累积，resume 只恢复标量 cfg。空目标/空有效位的 CE 由既有精确零处理，不借缩放制造非零梯度。三档共用同一配置；额外成本仅为一次标量乘法，不改变显存/FLOPs 主项。
+
+**替代构造与停止条件。** 同时降低图像权重会进一步削弱已经较小的 `rec_i`；提高图像权重到 CE 量级会放大像素 decoder 路径，并非更简单的对齐修复；直接调 shared lr 会同时影响 JEPA、谱、 reader 和 decoder，故不优先。首轮沿用 C92-control 的 Entities/前端锚/初始化/重置配方做100步 B=1/g=4、seed42、\(w_T=0.05\)，与已有 control0 对照，不扫 \(\rho\)、不扩大 B、不延长。
+
+**百步结果（2026-12-09；尺度假设未转化为配对收益）。** 100步完成，grad 中位/最大约1.10/1.98，无 >10 尖峰或 NaN/OOM，中位 step≈5.40 s、峰值日志显存≈6.03 GB；step100 total≈6.356 低于 control≈8.172，主要是文本 CE 系数减小的算术结果，不是收敛改善。同 query/候选/首次 donor 对 control0：489条 target-exact identity Δtop1=−0.41 pp、ΔMRR=−0.0037（CI跨0），AB 187条 identity Δtop1=−0.53 pp、ΔMRR=−0.0053、contrast top1=−0.53 pp，均无正收益；C96−LIF 也偏负。单臂 donor 仍为 target-exact +5.11 pp、AB +9.63 pp，与 control 接近，但不是 C96 增量。CE32 top1=0–2/32、margin 变号；source16 other−own 小且不稳；pooled online=1/32、1/32，rank99=156/50、dead=0，无谱/pooled 改善。
+
+相同16个 eval 样本和 mask seed 的最终加权探针显示，shared-core 合成 I2T/T2I 范数比中位由 LIF≈10.5 降至 **2.64**，≥10 样本由8/16降至0/16；方向余弦均值反而约−0.018、10/16为负。这支持“权重改变了梯度尺度”，不支持“范数均衡=方向一致/语义对齐”。**探针修正：** 初版组合对 `rec_t` 误用旧 `cross_weight=0.5`，未读 `cross_txt_weight`；最终按目标模态取权重并记录 cfg，原始四分量范数不受影响。`cp_*` 原始范数也未乘 `cross_mask_weight`/PAC gate，不能直接与已加权 rec 范数相除。control0 训练后 ckpt 已删，无法补做同口径梯度审计，且 LIF→C96 轨迹不同，故不能把全部梯度变化作单变量归因；仍不证明 Adam/裁剪后更新均衡。裁决：不转默认、不扫 \(\rho\)/lr/CE 子集、不延长；只保留默认 `None` 兼容接线和有限否定证据。详见 [C96 报告](../experiments/2026-12-09_c96-cross-txt-weight/README.md)。
+
+<a id="sec-2.2.16-c97"></a>
+**C97. own/other/zero 源交换的 CE 参数梯度敏感性（DEV；纯只读；未提出新目标，无新增 Lean 命题）。** C95/C96 的 I2T/T2I 审计把不同损失分量按模态合成，但没有直接回答“同一文本目标在正确图像与另一图像下的梯度差有多大”。C97 固定文本 query、context、目标位置、mask 与参数点，对同一未加权平均 CE 分别使用 own 图像 \(Z_o\)、顺序 other 样本 \(Z_a\) 和仅把 `txt_from_img` 的 attention 消息置零的条件，得到 \(g_o,g_a,g_0\in\mathbb R^P\)。默认 \(Z_o,Z_a\) detach，另保留一组源编码器梯度；文本 oracle 臂把源换成含答案的干净文本 \(Z\)，仅作诊断参照。
+
+对任一参数组 \(G\)，按参数坐标拼接 fp32 梯度；`allow_unused=True` 产生的 `None` 以同形状零张量补齐。定义
+\[
+c_G=\frac{g_{o,G}+g_{a,G}}2,\qquad d_G=g_{o,G}-g_{a,G},
+\]
+\[
+\boxed{D_{{\rm rel},G}=\frac{\|d_G\|_2}{(\|g_{o,G}\|_2+\|g_{a,G}\|_2)/2}},\qquad
+\boxed{R_{{\rm gen},G}=\frac{\|d_G\|_2}{\|g_{o,G}-g_{0,G}\|_2}},\qquad
+C_G=\cos(g_{o,G},g_{a,G}).
+\]
+\(D_{\rm rel}\) 的分母是梯度范数的均值，不是 \(\|c_G\|\)；\(d_G/2\) 是两梯度围绕 \(c_G\) 的半差。\(R_{\rm gen}\) 是两种干预造成的梯度差范数之比，不是互信息或信噪比。实现的分母使用 \(\max(10^{-12},\cdot)\)，零向量余弦记为缺失；若 \(\|g_o-g_0\|\approx0\)，大 \(R_{\rm gen}\) 只有数值意义，不能解释为真实有限比值。
+
+**观察范围与结果。** C66-LIF step100、Flickr 顺序流、16 个 B=1 样本/臂、all-mask query、decoder valid、固定奇数内容目标位置。源 detach 的 eval/train 臂中，all-trainable 的 \(D_{\rm rel}\) 中位约0.0330/0.0277、\(R_{\rm gen}\)≈0.0902/0.1081、\(C\)≈1；reader 的 \(D_{\rm rel}\)≈0.284/0.287、\(R_{\rm gen}\)≈0.267/0.267、\(C\)≈0.960；decoder 的 \(D_{\rm rel}\)≈0.0189/0.0141，而 own 范数中位约5.40/5.75，远大于 reader 的0.455/0.453。逐样本 \(\|d_G\|^2/\|d_{\rm all}\|^2\) 的中位占比在 eval reader/decoder 约0.608/0.324；这不是可加总的中位数分解，也不是参数更新占比。这里的“相对尺度被压低”**不等于共同梯度与 \(d\) 方向抵消**：令 \(c=(g_o+g_a)/2\)，则 \(\langle d,c\rangle=(\|g_o\|^2-\|g_a\|^2)/2\)，由归档范数复核的 all-trainable \(\cos(d,c)\) 中位在 eval/train 仅约+0.017/−0.016、绝对值中位约0.047/0.044；没有证据把小 \(D_{\rm rel}\) 归因于反向抵消。
+
+文本 oracle 的 all-trainable \(D_{\rm rel}\)≈0.0564、\(R_{\rm gen}\)≈0.1835、交换差范数中位约0.286，约为图像 eval 的1.65倍；text-head/shared 的相对差也增大。保留图像源反传时，reader/decoder/text-head 的上述数值不变，而 all/shared/image-head 的 \(D_{\rm rel}\)≈0.0584/0.2604/0.6578、\(R_{\rm gen}\)≈0.1753/0.2717/0.6693，image-head own 范数中位仅约0.310。故“图像编码器侧还存在源交换梯度”与“reader 的条件输出存在源差异”都成立，不能因 detach 臂 image-head 为零而称图像路径无梯度。
+
+**不得越过的解释边界。**
+
+1. \(d_G\) 同时包含源值变化、reader/decoder/query 的非线性雅可比以及不同源对应的 CE 标量变化；它不是纯语义方向、正确配对梯度、负样本 InfoNCE 梯度或因果信息效应。other 只是顺序下一条样本，未做图像身份/语义硬负例审核。
+2. \(g_o\approx g_a\) 不等于源信息为零：小的单步差分可能经梯度累积、Adam 二阶矩、参数分组和长期非线性放大；反之，较大的 \(\|d\|\) 也不保证方向有利于正确配对。这里没有计算裁剪、Adafactor/Adam 更新、PAC/课程加权或四个 microbatch 的累积，不能把范数比称为实际更新比。
+3. zero 干预只把 `txt_from_img._attend` 的消息置零，Q 残差、norm/MLP、文本 context 与其他损失路径仍存在，且是分布外条件；\(g_o-g_0\) 不是“总源信息量”或“完整无源模型”的梯度。
+4. 文本 oracle 含答案且与图像源分布不同，不是信息上界、可训练教师或应达到的目标。train 顺序流也不是该 checkpoint 的逐样本记忆集，不能据此推断 train–val 记忆差距。
+5. 仅一个 ckpt、16 例和固定 mask，未做独立 seed、置信区间或多 checkpoint 复现；CE 的 \(10^{-3}\) nats 级差异还受 C69 的 bf16 精度敏感性限制。余弦略大于1是浮点误差，不作精确几何解释。
+
+**工程核验与后续门禁。** 初版跳过 `None` 梯度导致坐标数不一致，已改为按参数形状补零；oracle 的 `other_ids` 已修正为张量；`other_trainable` 曾被 `all_trainable` 聚合名误吸收，该无效兜底组不进入结论，share-trunk 下 `image_online_core` 为空则是正常参数去重。重构后同 ckpt 重跑16例，三次 CE 与旧记录逐位相同，组指标最大绝对差约 \(4.5\times10^{-5}\)。本项没有改变模型、损失、状态或默认配置，也没有提出需 Lean 证明的新目标，因此不新增形式化命题；若后续提出“去除共同梯度分量”“源条件梯度投影”或对比/硬负例目标，必须先写出确切向量空间、保留/删除的信息、小 batch 与累积/DDP 口径，并通过核心 Lean 命题、B=1/g=4 及必要的 g=1 回归，不得由本诊断直接授权实施。详见 [C97 报告](../experiments/2026-12-09_c97-source-gradient/README.md)。
+
+<a id="sec-2.2.16-c98"></a>
+**C98. B=1/g=4 累积后的源交换梯度（DEV；纯只读；无新目标或 Lean 命题）。** C97 的单样本差不能直接代表 optimizer step 前的累积梯度。C98 在同一 C66-LIF step100 参数点复用相同16个 eval 样本、other、mask 与未加权 CE，每4个有效 B=1 样本闭窗；不更新参数，故不是四步训练轨迹。按训练循环的 `micro_loss/g.backward()` 口径定义
+\[
+\bar g_s=\frac1g\sum_{i=1}^g g_{s,i},\qquad s\in\{o,a,0\},\quad g=4,
+\]
+并在各组 \(G\) 上计算 C97 的 \(D_{\rm rel},R_{\rm gen}\) 与余弦。这里只保持训练的1/g线性口径；独立反传输出转fp32 CPU后求和，不逐位复现bf16参数梯度累加顺序，也不含其他损失。新增差/共同向量保留率
+\[
+\kappa_d=\frac{\|\sum_i d_i\|}{\sum_i\|d_i\|},\quad d_i=g_{o,i}-g_{a,i};\qquad
+\kappa_c=\frac{\|\sum_i c_i\|}{\sum_i\|c_i\|},\quad c_i=(g_{o,i}+g_{a,i})/2.
+\]
+1/g 同时缩放分子分母，所以相对指标与是否除 g 无关；\(\kappa_d,\kappa_c\) 也不受统一缩放影响。\(\kappa=1\) 是完全同向的三角不等式上界，0 是窗口和精确抵消；中间值依赖方向和各样本范数权重，不是平均余弦、语义保留率或显著性。等范数两两正交的4个向量给 \(\kappa=1/2\)，只作几何参照，不是随机梯度零模型或验收阈值。
+
+**有限结果。** detach 源的4窗 all-trainable \(D_{\rm rel}\)≈0.0288/0.0333/0.0293/0.0309，中位≈0.0301，\(\kappa_d\) 中位≈0.507、\(\kappa_c\)≈0.536、\(R_{\rm gen}\)≈0.0739；reader \(D_{\rm rel}\) 中位≈0.312，shared≈0.0837，decoder≈0.0171。保留图像源反传时 all \(D_{\rm rel}\) 四窗≈0.0530–0.0565、中位≈0.0545，\(\kappa_d\)≈0.511、\(\kappa_c\)≈0.536；shared/image-head \(D_{\rm rel}\)≈0.296/0.709，\(\kappa_d\)≈0.508/0.516。故只可否定“这4窗中源交换差在累积后完全或近完全消失”的狭窄说法，不能称其方向正确或已建立配对。
+
+reader 后两窗 \(D_{\rm rel}\) 升至≈0.332/0.434，但 \(\kappa_c\) 同期降至≈0.413/0.331，因此相对差上升可能来自共同梯度累积尺度变化，不能单独解释为源身份信息增强。窗口 own 范数中位约2.94，约为单样本5.48的一半；这与 \(\kappa_c\approx0.536\) 的较弱方向一致性相符：若等范数且两两正交，和范数按 \(\sqrt4\) 增长，再除以4恰为单样本的1/2。它不是完全同向累积，也不是训练后梯度下降。两臂 CE 与 C97 逐位一致，逐样本相对指标仅有约 \(1.1\times10^{-5}\) 的浮点差。
+
+**边界与门禁。** 仅一个参数点、16例、4窗、固定 mask；没有独立 step/seed、置信区间或随机方向零分布，不覆盖训练中参数变化、其他损失、PAC/课程门、裁剪、Adam、DDP、resume 或真实 M̄ 窗口。other 未审核身份，zero 不是完整无源，图像 head 的高相对差仍有较小绝对范数；\(\kappa\) 不检验正确目标方向。空 `image_online_core` 曾导致首窗缺少 `own` 键，已修为固定 `own/other/zero=None` 并补测试。未实现去共模、投影、对比/硬负例或调权；任何这类新目标必须先定义方向正确性、保留信息、小 batch/累积/DDP 口径，完成数学与 Lean 门禁后再实验。详见 [C98 报告](../experiments/2026-12-09_c98-accumulated-gradient/README.md)。
+
+<a id="sec-2.2.16-c99"></a>
+**C99. CE 差梯度与正确目标 logit 方向：机械项和归一化项分离（DEV；纯只读；无新训练目标/Lean）。** C97/C98 的范数与累积保留率不回答方向正确性。C99 在同一 C66-LIF step100、16个 eval 样本和固定 mask 上，对 own/other 未加权平均 CE \(L_s\) 及相同目标位置的正确 token 平均 logit \(S_s\) 分别求梯度；源 detach 为主臂，保留图像编码器反传为补充。记 \(d_L=g_{L,o}-g_{L,a}\)、\(d_S=g_{S,o}-g_{S,a}\)，检验 \(-d_L\)、\(-g_{L,o}\) 等方向对 \(M_S=S_o-S_a\) 的一阶导数。\(-d_L\) 只是降低 \(M_L=L_o-L_a\) 的合成方向，不是实际 total/Adam 更新；正内积不保证有限步、候选 margin、top1 或泛化。
+
+**必须保留 softmax 分解。** 对目标集合 \(Y\)，逐位置 CE 为 \(A_{s,j}-z^{(s)}_{jy_j}\)，其中 \(A_{s,j}=\operatorname{logsumexp}_v z^{(s)}_{jv}\)。在相同 \(Y\) 上平均得 \(L_s=A_s-S_s\)，故 \(d_L=d_A-d_S\)，且
+\[
+\boxed{(-d_L)^\top d_S=(-d_A)^\top d_S+\|d_S\|_2^2.}
+\]
+\(\|d_S\|^2\) 是 CE 对正确 logit 的直接机械项，不是源配对证据；\(A\) 是当前位置的全词表 logsumexp，不是候选图 InfoNCE 的分母。有限平均和求导线性给出该恒等式；本次未新增 Lean，因为它只是既有线性求导与外积展开的诊断恒等式，不构成新损失或优化命题。若把它用于新目标，则须另过完整推导与 Lean 门禁。
+
+**观察。** detach 臂 all-trainable 的 \(\cos(-d_L,d_S)\) 中位≈0.924、\((-d_L)^\top d_S>0\) 为15/16，但 \((-d_A)^\top d_S\) 中位≈−0.0141、仅3/16为正，\(\cos(-d_A,d_S)\)≈−0.654；reader/decoder/shared 的归一化项正例分别3/16、1/16、1/16，点积中位≈−0.00791/−0.00422/−0.00134。四个 g=4 窗口的 all 归一化项点积均负（约−0.00266至−0.00624）。full-source 的 all/shared/image-head 点积中位≈−0.04497/−0.01384/−0.01694，均仅3/16为正。按 \(\|d_S\|^2\) 归一的 \((-d_A)^\top d_S/\|d_S\|^2\) 中位≈−0.247，只是描述性比值，不是方差分解或百分比。恒等式的最大相对数值残差约 \(2.4\times10^{-4}\)。
+
+同一批目标 logit 的 other−own 均值≈+0.00192、11/16为正，而 C97 CE other−own 均值≈−0.00168；故正确 logit 升高不保证 CE 降低，logsumexp 变化可抵消。**边界：**仅一个参数点、16例、固定 mask、一阶无穷小方向，不覆盖其他词表/候选图、区域对应、完整 softmax 对比、实际优化器或训练动态；不证明所有对比目标无效，也不授权把 \(-d_A\) 反号、去除机械项或做投影/调权。任何这类新目标都需先说明与完整 CE/候选配对的关系，完成 Lean、B=1/g=4 与必要 g=1 验证。详见 [C99 报告](../experiments/2026-12-09_c99-logit-direction/README.md)。
+
+<a id="sec-2.2.16-c103"></a>
+**C103. 等权序列均值的前缀窗口 PR 谱势（DEV；先推导/Lean，默认关闭）。** C102 的固定16对诊断显示：reader+decoder 与全可训练编码器都能降低固定窗口 CE，但未见流 top1 仍约0–1/16；全可训练臂40步后，拟合16对的序列均值 \(PR\) 从初始约11.1/4.1（图/文）降到约2.7/3.0。这只是一个小固定窗口、两次运行的描述性观察，不证明默认100步训练也发生同样变化，更不证明 PR 降低导致泛化失败。它触发一个可独立证伪的几何候选：直接约束 pooled/sequence-mean 的跨样本集中，而不是继续混合全部 token 行或增加图文负例。
+
+**定义必须区别于 token 加权 \(C_B\)。** 对第 \(b\) 条有效序列，\(N_b=\sum_\ell v_{b\ell}>0\)，定义 masked mean
+\[
+m_b=\frac{\sum_\ell v_{b\ell}z_{b\ell}}{N_b}\in\mathbb R^d.
+\]
+一个窗口有 \(G\) 条这样的**等权**观测，令
+\[
+\mu_P=\frac1G\sum_{b=1}^Gm_b,\qquad
+C_P=\sum_b(m_b-\mu_P)(m_b-\mu_P)^\top,\qquad
+\Sigma_P=C_P/G.
+\]
+这与 [§2.2.14.26](#sec-2.2.14.26) 中按 \(N_b\) 加权的 between \(C_B\) **不同**；变长文本下 \(m_b\) 已先除以 \(N_b\)，不能把 \(C_B\) 的加权均值、Chan 项或自由度直接套到 \(C_P\)。相同点仅是非空 \(m_b\) 为任意 \(G\) 个向量，故中心化秩至多 \(\min(d,G-1)\)。
+
+令 \(T=\operatorname{tr}\Sigma_P\ge0\)、\(S=\|\Sigma_P\|_F^2\ge0\)。实现复用已有 PR 代数：
+\[
+r=\min(d,G-1),\qquad
+L_P=\begin{cases}
+[\,S/T^2-1/r\,]_+^2,&r\ge2,\ T>0,\\
+0,&r<2\ \text{或}\ T\le\epsilon\ \text{或数值无效}.
+\end{cases}
+\]
+日志另记 \(G,r,PR,T,S\) 与 `valid`；零迹时 `valid=False`，不能把零损失称为健康。对 \(T>0\) 的非负谱，已有 `MinimumParticipationRatio.loss_eq_zero_iff_pr_ge` 给出 \(L_P=0\iff PR\ge r\)，且 \(PR\) 对整体正缩放不变；对 \(m_b\mapsto cm_b+a\)（\(c>0\)）的平移/正缩放，\(\Sigma_P\mapsto c^2\Sigma_P\)，故损失不变。**它不要求特征值等于1，也不防止所有方向一起膨胀。** 若实际非零谱支撑不超过 \(r\)，Cauchy 给 \(PR\le r\)，因此零损失进一步意味着在全部 \(r\) 个可达方向上 \(PR=r\)、非零谱等高等正；但这不是 \(d\) 维满秩，也不是语义、配对或收敛保证。精确常数 \(m_b\) 的 \(T=0\) 分支显式旁路，故该二阶目标在精确塌缩点没有 onset 逃逸梯度，不能替代现有 escape/结构措施。
+
+**B=1/g=4 的真实梯度口径：前缀而非完整窗口。** 训练循环每个 microbatch 立即 `loss/4` 并 backward，不能在4块结束后才对完整 \(G=4\) 图求导。因此第 \(k\) 个 microbatch 只读取此前 detach 的均值行 \(H\)，保留当前块 \(K\) 的均值梯度，并在 \(H\cup K\) 上重新计算等权 \(\mu_P,C_P\)。B=1 时 \(G_k=k\)、\(r_k=k-1\)：第1块 \(G=1,r=0\) 旁路，第2块 \(r=1<2\) 旁路，第3块 \(r=2\) 可施压，第4块 \(r=3\) 可施压；每 step 开始清空 \(H\)。所以一个 g=4 step 不是“4个等权完整窗口损失”，而是后两个前缀项分别除以4后的累积；不能在报告中把它称为完整4样本协方差的单次目标。严格 B=1/g=1 时每步 \(G=1\)，恒旁路；B>1 时当前块内多个均值都可微，首块即可有 \(G=B\)，不人为拆 batch。窗口只存 \(G\) 个 \(d\) 维均值和有效标记，不进 M̄、EMA、DDP 归并或 checkpoint；resume 从空前缀开始，不恢复上一 optimizer step 的临时行。DDP 下为 rank-local，不把不同 rank 的行拼成负样本或全局统计，也不乘 `world_size`。
+
+**替代构造与代价。** 更简单的是直接对 \(m_b\) 用现有逐维 std hinge，但它不约束维间相关/谱集中，且零迹处依赖 epsilon；full gauss 在 \(G\ll d\) 时把不可达的 \(d\) 维单位谱当目标，容易持续施压并放大能量。rank-adaptive gauss 虽把秩上界改为 \(r\)，仍要求 \(r\) 个特征值为1，可能靠共同放大满足；PR 铰链只要求可达支撑不塌缩、允许共同尺度任意，更贴合 C102 的“集中而非单纯低能量”观察。代价是每块对至多 \(B g\) 个均值做一次 \(G\times d\) 中心化与 \(d\times d\) Gram，约 \(O(Gd^2)\)，与现有 token \(O(Nd^2)\) 相比不增加同量级主成本；不需要 eigvalsh、SVD、队列或跨 step 状态，GPU 路径为 fp32 matmul/sum。三档共用实现，tiny 可通过构造 \(G=3/4\) 直接测函数，真实 B=1 测试需覆盖第3/4块。
+
+**验证、百步结果与否定边界。** Lean 复用 PR 非负/零集/尺度不变与 `positionGram_rank_le_min`，新增薄实例化只明确等权均值的任意行 Gram、\(G=4\Rightarrow r\le3\) 与 g=1 的 \(r=0\)；不证明真实 masked mean、autograd、DDP、收敛或收益。CPU 已覆盖空/单例/零迹/秩1、\(G=3/4\) 数值与尺度不变、历史 detach 而当前均值有梯度、空当前块/非有限输入的连通零、B=1/g=4 第1/2块零且3/4块可非零、更新/保存恢复及旧 cfg 默认0、g=1 恒旁路、total/归因只计一次权重；最终350项全量测试通过。实现另对非有限当前行返回有限零，但这不是全训练 NaN 恢复，其他损失仍会看到原始异常激活。
+
+2026-12-09 完成唯一固定权重 \(w=0.1\) 的100步 B=1/g=4 单臂：loss/grad有限，raw \(L_P\) 中位0.002813、贡献中位0.000281，图/文前缀 PR 中位2.76/2.29，梯度中位1.55/最大4.81，未出现失控。held-out32 pooled=0/32、1/32，token rank99=156/50、dead=0；CE32 仅局部窗口/协议改善，skip32 context 与 source16 不稳；五窗 region positive−negative 均负。与 C100 的固定样本配对 bootstrap 中，唯一不跨0的 margin 变化是 skip0 valid all-mask −0.00223（恶化）；但 C100 还含 target-logit=0.5，故不是严格单变量对照。held-out32 **32个序列均值**的 PR 为图18.35/文6.12，与训练 \(G=4\) 前缀不可直接比较，也未显示同样的严重集中。
+
+裁决：**不转默认、不扫权重/r/eps、不延长、不扩大 B**。该固定低权重短训未建立可迁移配对或整体反塌缩收益；它没有证明“所有 pooled 几何目标无效”，也没有排除更大权重、严格同 RNG 对照或不同窗口定义，但这些都需要新的数学提案与证据，不在本轮自动扫描。实现保留为默认0的 DEV 工具，不进入 M̄/checkpoint。详见 [C103 报告](../experiments/2026-12-09_c103-pooled-mean-pr/README.md) 与 [C102 固定窗口诊断](../experiments/2026-12-09_c102-fixed-pair-fit/README.md)。
+
+<a id="sec-2.2.16-c106"></a>
+**C106. 实际 Adam 更新的 8-bit/fp32 同梯度反事实（DEV；纯只读；无新目标/Lean/默认变更）。** C95–C99 的梯度方向不能代替 optimizer step 后的参数位移，且默认 `adamw8bit` 从未与同历史矩的 fp32 AdamW 在同一恢复点对照。C106 在 C66-LIF step100 后取两个 Flickr-val 窗口（各4个 B=1 样本、`loss/4`、全局裁剪1.0），恢复完整 M̄ 与优化器状态，按真实 fp32 参数 + bf16 autocast 前向；不提交 EMA/M̄、不保存 checkpoint。update101 使用 step100 已设置的 LR：shared/anchor \(2\times10^{-4}\)、new/new_decoder \(6\times10^{-4}\)。两窗口裁剪前总范数≈1.950/1.521，裁剪后≈1.0。
+
+对参数类别 \(G\) 的拼接坐标，令 \(u_8=w^+-w\)、\(u_{32}\) 为同一裁剪梯度和同一反量化 \(m,v\) 下的 torch AdamW 位移，记录 \(\cos(u_8,u_{32})\)、\(\|u_8-u_{32}\|/\|u_{32}\|\)、\(\cos(u_8,-\bar g)\)，以及更新前 \(\cos(m,\bar g)\) 与诊断量 \(\cos(m/(\sqrt v+\epsilon),\bar g)\)。后者省略 bias correction 和实际 Adam 步长，**不是精确更新公式**；权重衰减分解为 \(-\lambda_{\rm wd}\eta w\)，自适应余量为 \(u_8-u_{\rm wd}\)。类别余弦是全部坐标拼接后的点积/范数比，不是逐张量平均。
+
+两个窗口的8类参数均有 \(\cos(u_8,u_{32})\approx0.999999945\)–1.000000118、相对 L2 差≈\(3.32\times10^{-5}\)–\(9.78\times10^{-5}\)，故没有证据把本点的主要更新方向问题归因于 AdamW8bit 与 fp32 kernel 的一步差异；不需要为此跑双百步。`txt_from_img` 的 \(\cos(m,\bar g)\)≈−0.502/−0.400、\(\cos(m/\sqrt v,\bar g)\)≈−0.197/−0.187、\(\cos(u_8,-\bar g)\)≈+0.008/−0.044；text decoder 最后者≈0.033/0.023。权重衰减范数占比仅约0.08%–1.14%，不是低对齐的主要全局来源。
+
+**边界：**仅1个 ckpt、2个更新窗口、8个 eval 样本和固定 mask；post-step100 参数不能精确重建历史第100步，旧 ckpt 也无 `global_micro_step`（legacy 不读它）。这不是长期优化轨迹、独立 seed、DDP/resume、其他 step 或语义配对证明，不证明历史动量是唯一原因，也不授权清动量、换优化器、调 lr/weight decay 或扫参。fp32 臂只比较同一反量化历史的一步，不证明长期轨迹等价。初版因 backward 前以 `grad is None` 跳过状态复制而得到 `states_loaded=0` 的假差异，已作废并加非空/数量校验与5项回归；全量360项 CPU 测试通过。未改生产模型/损失，故无新 Lean 命题。详见 [C106 报告](../experiments/2026-12-09_c106-optimizer-update/README.md)。
+
+<a id="sec-2.2.16-c100"></a>
+**C100. 目标 logit 差的 other-source margin（DEV；Lean/CPU 已过，100步未通过，不转默认/不扫参）。** C99 显示 CE 差可分解为 \(d_L=d_A-d_S\)，且当前样本中归一化项方向与 \(d_S\) 多相反。一个可证伪的直接推论是：若目的只是提高正确 token 的 own−other logit 差，可在现有 C1 other-source 反事实框架中去掉 logsumexp 项，只约束 \(S_o-S_a\)。这不是从 C99 证明出的“最优修复”，只是由该观察触发的候选；不得声称它会改善候选图检索、语义对应、反塌缩或收敛。
+
+对同一文本 query、目标集合 \(Y\) 和 mask，定义 \(S_s=|Y|^{-1}\sum_{j\in Y}z^{(s)}_{jy_j}\)，\(s=o,a\)，\(M_S=S_o-S_a\)。令 \(m\ge0\)，使用与 C1 相同的 softplus 而非 hinge：
+\[
+x=m-M_S=m-S_o+S_a,\qquad
+\boxed{L_{\rm TL}(m,S_o,S_a)=\log(1+e^x).}
+\]
+期望间隔是 \(M_S>m\)；有限 \(x\) 下损失严格为正，只有 \(x\to-\infty\) 才趋于0。\(\sigma(x)=e^x/(1+e^x)\in(0,1)\)，且
+\[
+\frac{\partial L_{\rm TL}}{\partial S_o}=-\sigma(x),\qquad
+\frac{\partial L_{\rm TL}}{\partial S_a}=+\sigma(x).
+\]
+因此梯度下降在标量层提高 \(S_o\)、降低 \(S_a\)。\(m=0,S_o=S_a\) 时损失为 \(\log2\)，两侧导数为 \(\mp1/2\)。这只证明标量方向，不证明编码器参数梯度非零、更新后 logit 上升或候选 margin 改善。
+
+**小 batch、源 detach 与状态。** 复用 C1 的上一 microbatch 图像 \(Z_a\) 与 valid，other 源始终 stop-gradient；每 optimizer step 开始清空，B=1/g=1 首块无历史时返回连接 own query 的精确零。`other_detach=True`（首轮默认）时 \(S_a\) 在 no_grad 下计算，只有 own reader/decoder/query 接收 \(-\sigma(x)\partial S_o\)；`other_detach=False` 时 other 分支的共享 reader/decoder/query 还接收 \(+\sigma(x)\partial S_a\)，但 other 图像编码器不回传。B=1/g=4 每块至多一个 other，各 microbatch 等权；B>1 仅使用上一块整体源，不构造批内全配对。无队列、无跨 rank negative、无 M̄ 新状态、无新增前向塔；相对 C1 需要从已有 logits 计算目标分数，不增加模型参数。resume 不保存上一 microbatch，与 C1 相同，窗口从空历史开始。
+
+**风险与替代比较。** 只约束正确 logit 可通过放大 own logit、压低 other logit 或改变整体 logit 尺度降低损失，而不改善归一化 CE；这正是去掉 \(A\) 的代价。它也可能把顺序 other 的具体文本目标分数压低，而 other 使用同一目标 token，不是候选图分类，更不是语义硬负例。C1 的 CE margin 同时约束 \(A-S\)，不会直接丢弃归一化竞争；因此 C100 不是严格优于 C1 的替代。另一个更简单的候选是只提高 \(S_o\)（target logit 最大化），但它没有 other 对照，更容易退化为 logit 尺度膨胀，故首轮保留差分项。不得同时开启 C1 与 C100 后把效果单独归因于其中一个；首轮固定 `cross_cf_weight=0`，只改变新开关。
+
+**Lean 与验收门槛。** `TargetLogitMargin.lean` 已通过单文件与全量 `lake build`（18478 jobs），只覆盖 softplus 正性、正违反大于 \(\log2\)、own/other 导数、等 logit 零边际 ±1/2 和有限间隔条件；不证明真实 mean-logit 实现、参数梯度、logit 有界、优化、检索或收敛。实现后必须验证旧 cfg 缺省 0、空历史/空目标精确零、other detach、B=1/g=1/g=4 更新与保存恢复、total/归因只乘一次文本门和配置权重。首轮若做训练，只在 C66-LIF 同初始化/数据/锚配方上100步 B=1/g=4、固定一个小权重与 \(m=0.1\)，不扫 \(m\)/权重/seed、不扩大 B；必须同时报告 target logit、logsumexp、CE、logit 范数/最大值、梯度/显存、pooled/CE32/source16/五窗口 region 与谱健康。若出现 logit 膨胀、CE/检索退化或间隔只由尺度造成，则不转默认并停止该方向；若只有训练 \(M_S\) 上升而 held-out 无改善，也不宣称对齐。
+
+**百步结果（2026-12-09；未通过）。** 按上述唯一固定值 \(w=0.5,m=0.1\) 完成100步 B=1/g=4，loss/grad有限、无OOM，step2–100主机步时中位约5.3 s。raw \(L_{\rm TL}\) 从0.5587到0.5595，step25/50/75为0.5562/0.5581/0.5570，没有持续下降；violation≈0.091–0.102。不同step的score来自不同样本，不能把50/75的整体上移当同一批logit膨胀；max-abs约9.5–12.2，未见失控。held-out source16 \(S_o-S_a\) 仅+0.00021(valid,8/16)/+0.00090(no-valid,10/16)，other−own CE随协议变号；CE32 top1=0–4/32，skip32两协议margin均负；pooled online=1/32、1/32，rank99=156/51、dead=0。五窗口同图 phrase→box ridge top1≈18.0–23.9%、positive−negative max均负；该评价不是跨图donor配对，C96同query分析脚本缺失，故未伪造C100−control差值或CI。裁决：不转默认、不扫权重/m、不延长；该特定“去掉A、只约束S差”的配方未建立可迁移配对或反塌缩收益，不排除候选级InfoNCE、区域监督或其他新构造。详见 [C100 报告](../experiments/2026-12-09_c100-target-logit-margin/README.md)。
+
 <a id="sec-2.2.16-c90"></a>
 **C90. 同 query 跨 seed/变体稳定性（DEV；纯只读；绝对排名相关，identity−donor 效应跨 seed 不稳）。** 不直接迁移不同 seed 的 ridge \(W\)（\(Z\) 坐标基不同），而是让各 run 保留自身 train64 ridge，比较 C86 GELU/LIF seed42 与 C88 LIF seed43 的相同107条 AB query、候选和第一次 donor。lif42↔lif43 的 identity MRR Pearson/Spearman≈+0.391/+0.413、top1 一致率66.4%，但逐 query \(\Delta MRR=MRR_{\rm identity}-MRR_{\rm donor}\) 的 Pearson/Spearman≈−0.044/−0.026；三个窗口的效应 Spearman≈+0.110/−0.228/+0.002。donor 自身 MRR 的跨 seed Spearman≈+0.521，提示绝对排名稳定性至少部分来自共同 query/候选难度与协变量。同 seed GELU↔LIF 的 identity/effect Spearman≈0.951/0.759，作为同谱系对照。
 
@@ -3709,11 +3917,13 @@ lif43 的64图像簇留一不重训 ridge/不重建池：删除任一图后合�
 因此 C86/C88 的合并正 CI 不能升级为“逐 query phrase 身份效应已跨 seed 稳定复现”；也不能反过来说全部信号虚假或由单图/小池/句首造成。结论仅限：同 seed 内评价高度可重复，跨 seed 的绝对排序有中等相关而身份增量不稳；不实现区域损失、不事后挑选稳定子集训练、不扫 seed/层/λ。任何后续区域目标仍需独立预注册、数学/Lean、多正例/空集合与 B=1/g=4 门禁。详见 [C90 报告](../experiments/2026-12-08_c90-cross-seed-stability/README.md)；无新 Lean 或生产代码。
 
 <a id="sec-2.2.16-c91"></a>
-**C91. 图像 patch 空间置换（DEV；只读；初版结果因候选切片 bug 作废，v2 重算中）。** 对 C66-GELU/LIF step100，在 Flickr val main/skip32、32候选、context/allmask、decoder-fp32 下比较 clean、所有候选16×16完整 RGB patch 置换（seed=9100+index、patch 内不变）与仅正确图置换。文本 query、目标位置、候选顺序不变。
+**C91. 图像 patch 空间置换（DEV；只读；最终 v4）。** 对 C66-GELU/LIF step100，在 Flickr val main/skip32、32候选、context/allmask、decoder-fp32 下比较 clean、所有候选16×16完整 RGB patch 置换（seed=9100+index、patch 内不变）与仅正确图置换。评价使用 C66 独立源码快照，只替换修复后的探针。
 
-初版实现先在 reshape 轴顺序和 own 局部分类索引上出错；修复 own 时又使 clean/all 的后续 batch 以全局 index 索引局部列表，导致候选错配。**因此初版 all/own/clean-repeat 的所有差值、top1/rank 波动及“GPU 重跑噪声”解释全部撤回，不能作为空间机制或数值精度证据。** 已把全局 `[start:stop]` 切片与 own 的 `i-start` 替换抽成 `select_source_bank`，由实际探针函数测试覆盖 none/all/own、多个 query 和所有 batch；旧 JSON/log 隔离到 `invalid_batch_indexing_v1/`。
+all-permuted 的8个 arm/window/mode Δmargin 配对 query bootstrap CI **全部跨0**，点估计约 −0.00062～+0.00098 nats，方向不一，故未建立跨变体/窗口的一致空间布局效应。own 条件下其他候选 CE 与 clean 逐位相同，所以 Δmargin=−Δown CE；LIF context main/skip32 的 Δmargin≈+0.00109/+0.00099，CI 分别约 [+0.00036,+0.00183]、[+0.00021,+0.00194]，平均 rank 前移，但 LIF allmask 不稳，GELU main 为负、skip32 CI 跨0。该阳性仅限 LIF context 与“只改正确候选”的相对分布干预，不能升级为跨 seed 空间/语义机制或“破坏布局有益”。
 
-最终空间结论只采用修复后完整重跑，并仍限定为16×16整 patch 干预、两个同 seed 变体、32候选和 CE 指标；置换同时改变位置/邻接/自然统计，不能单独识别语义对应。无新 Lean 命题或生产训练路径。详见 [C91 报告](../experiments/2026-12-08_c91-spatial-source/README.md)。
+**实现与重复性。** 初版 patch 轴顺序、own 局部索引及随后 clean/all 的全局/局部 index 回归导致候选错配；初版“GPU 重跑噪声很大”的推断**已撤回**，旧 JSON/log 全部隔离作废。最终 `select_source_bank` 统一全局切片与 `i-start` 替换，12项探针测试覆盖实际函数；聚合断言 all/own 的 correct own-CE 相同且 own 其他候选与 clean 逐位相同。同快照 clean 独立重跑在 context/allmask 共 **2048/2048 CE 逐位相同**，rank/top1 不变。该确定性只限于本协议/快照，不否定 C69 的 decoder bf16/fp32 精度差异，也不证明其他 kernel/batch/GPU 路径确定。
+
+不能称模型完全不用空间信息：整 patch 置换同时改变位置/邻接/自然统计，且只有两个同 seed 变体、32候选。不扫 patch grid/seed、不做空间增强、不新增损失。无新 Lean 或生产训练路径。详见 [C91 报告](../experiments/2026-12-08_c91-spatial-source/README.md)。
 
 <a id="sec-2.2.16-c84"></a>
 **C84. 平衡跨图区域—短语评价与第二窗口（DEV；离线只读；历史数字受 chain-last occurrence 覆盖影响，最终由 C86 取代）。** 针对 C65 的类型、长度、句首和面积混杂，固定 C66-LIF step100 与 train 前64图/294条 phrase、λ=10，在 val skip0/64 各32图、每图第一句上，将候选限制在“官方首个 phrase 类型 × 词数1/2–3/≥4 × 首词0/1–3/≥4 × chain 平均面积<10k/10–40k/≥40k px²”的同层跨图 chain；另做 people/nonpeople 粗层。候选在层内按 `(image,chain)` 去重，查询保留 phrase 记录，`NO_SUPPORT` 不放宽层。exact 支持90/113条，另有23/20条无支持；每 query 平均4.64/4.85个其他候选，随机 top1≈23.3/23.7%，故不能与 C82 的约28.6候选绝对 top1 直接比较。

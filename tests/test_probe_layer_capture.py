@@ -10,6 +10,7 @@ from model.jepa import MultimodalJEPA
 from dev.probe_retrieval_target import append_layer_pools, capture_encoder_layers
 from dev.probe_crossmodal_ridge import fit_ridge, retrieval_metrics
 from dev.probe_crossmodal_candidates import permute_image_patches, select_source_bank
+from dev.probe_fixed_pair_fit import summarize_ce_matrix
 from dev.common.reader import scale_reader_query_residual
 from model.representation import CrossModalReader
 from dev.probe_region_phrase import (
@@ -24,6 +25,24 @@ from dev.analyze_region_matched_pairs import (
 
 
 class ProbeLayerCaptureTests(unittest.TestCase):
+    def test_fixed_pair_ce_summary_uses_lower_is_better_and_tie_contract(self):
+        ce = torch.tensor([
+            [1.0, 2.0, 3.0],
+            [0.5, 2.0, 1.0],
+            [4.0, 0.0, 3.0],
+        ])
+        out = summarize_ce_matrix(ce)
+        self.assertEqual(out["n"], 3)
+        self.assertAlmostEqual(out["own_ce"], 2.0)
+        self.assertAlmostEqual(out["other_ce"], (2.5 + 0.75 + 2.0) / 3.0)
+        # row0 rank0; row1 both other sources lower (rank2); row2 one lower.
+        self.assertEqual(out["top1"], 1)
+        self.assertEqual(out["mean_rank_zero_best"], 1.0)
+        self.assertEqual([r["rank_zero_best"] for r in out["records"]], [0, 2, 1])
+        self.assertTrue(all(len(r["ces"]) == 3 for r in out["records"]))
+        with self.assertRaises(ValueError):
+            summarize_ce_matrix(torch.zeros(1, 1))
+
     def test_shared_trunk_captures_each_modality_separately_and_removes_hooks(self):
         cfg = build_config(
             "tiny", dim=16, hidden_dim=16, image_size=16, patch_size=8,

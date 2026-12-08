@@ -260,6 +260,12 @@ def main(argv=None):
             out["checkpoint_mean_residual_projected"] = pooled_cosine_retrieval(
                 list(pi_r), list(pt_r))
             out["checkpoint_mean_residual_rms"] = residual_metrics
+    # One masked mean per sequence: unlike spectrum_aggregate's pooled token
+    # rows, this is the cross-sample geometry relevant to pooled retrieval.
+    out["sequence_mean_spectrum"] = {
+        name: spectrum_rows(torch.stack(raw_features[name]))
+        for name in ("online_image", "online_text", "target_image", "target_text")
+        if raw_features[name]}
     if a.layer_retrieval:
         image_layers = {k.split(":", 1)[1]: v for k, v in layer_pools.items()
                         if k.startswith("image:")}

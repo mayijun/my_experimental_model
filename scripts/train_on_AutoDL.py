@@ -748,6 +748,7 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--recon-weight", getattr(args, "recon_weight", None)),
         ("--cross-mask-weight", getattr(args, "cross_mask_weight", None)),
         ("--cross-weight", getattr(args, "cross_weight", None)),
+        ("--cross-txt-weight", getattr(args, "cross_txt_weight", None)),
         ("--jepa-weight", getattr(args, "jepa_weight", None)),
         ("--cross-pred-query-mode", getattr(args, "cross_pred_query_mode", None)),
         ("--cross-pred-loss", getattr(args, "cross_pred_loss", None)),
@@ -819,6 +820,7 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--cross-cf-weight", getattr(args, "cross_cf_weight", None)),
         ("--cross-cf-margin", getattr(args, "cross_cf_margin", None)),
         ("--cross-cf-other-detach", getattr(args, "cross_cf_other_detach", None)),
+        ("--cross-target-logit-weight", getattr(args, "cross_target_logit_weight", None)),
         ("--cross-zero-util-weight", getattr(args, "cross_zero_util_weight", None)),
         ("--cross-zero-util-margin", getattr(args, "cross_zero_util_margin", None)),
         ("--cross-txt-reader", getattr(args, "cross_txt_reader", None)),
@@ -839,6 +841,8 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--native-pool-residual-alpha", getattr(args, "native_pool_residual_alpha", None)),
         ("--native-token-distill-weight", getattr(args, "native_token_distill_weight", None)),
         ("--token-pos-spectral-weight", getattr(args, "token_pos_spectral_weight", None)),
+        ("--pooled-mean-pr-weight", getattr(args, "pooled_mean_pr_weight", None)),
+        ("--pooled-mean-pr-eps", getattr(args, "pooled_mean_pr_eps", None)),
         ("--paired-hsic-weight", getattr(args, "paired_hsic_weight", None)),
         ("--paired-hsic-sigma", getattr(args, "paired_hsic_sigma", None)),
         ("--paired-hsic-min-pairs", getattr(args, "paired_hsic_min_pairs", None)),
@@ -1008,6 +1012,7 @@ def parse_args():
     p.add_argument("--recon-weight", type=float, default=None)
     p.add_argument("--cross-mask-weight", type=float, default=None)
     p.add_argument("--cross-weight", type=float, default=None)
+    p.add_argument("--cross-txt-weight", type=float, default=None)
     p.add_argument("--jepa-weight", type=float, default=None)
     p.add_argument("--cross-pred-query-mode", choices=["legacy", "ctx", "alternate"], default=None)
     p.add_argument("--cross-pred-loss", choices=["cosine", "l1"], default=None)
@@ -1041,6 +1046,7 @@ def parse_args():
     p.add_argument("--cross-cf-margin", type=float, default=None)
     p.add_argument("--cross-cf-other-detach",
                    type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
+    p.add_argument("--cross-target-logit-weight", type=float, default=None)
     p.add_argument("--cross-zero-util-weight", type=float, default=None)
     p.add_argument("--cross-zero-util-margin", type=float, default=None)
     p.add_argument("--cross-txt-reader", choices=["attention", "relation_field"], default=None)
@@ -1062,6 +1068,8 @@ def parse_args():
     p.add_argument("--native-pool-residual-alpha", type=float, default=None)
     p.add_argument("--native-token-distill-weight", type=float, default=None)
     p.add_argument("--token-pos-spectral-weight", type=float, default=None)
+    p.add_argument("--pooled-mean-pr-weight", type=float, default=None)
+    p.add_argument("--pooled-mean-pr-eps", type=float, default=None)
     p.add_argument("--token-trace-norm-weight", type=float, default=None)
     p.add_argument("--token-mpr-weight", type=float, default=None)
     p.add_argument("--token-mpr-r-cap", type=int, default=None)

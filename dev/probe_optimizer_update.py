@@ -1,0 +1,528 @@
+#!/usr/bin/env python3
+"""C106: same-gradient counterfactual AdamW8bit vs fp32 AdamW update audit.
+
+Usage:
+  python dev/probe_optimizer_update.py CKPT MANIFEST --output out.json
+
+The checkpoint supplies the parameters, optimizer moments, parameter-group
+learning rates and (strictly) M-bar history.  One gradient-accumulation window
+is replayed in the real fp32-parameter + bf16-autocast training path.  The same
+clipped gradients are then handed to:
+
+1. the restored bitsandbytes AdamW8bit optimizer; and
+2. a torch AdamW initialized from dequantized first/second moments.
+
+No checkpoint, TensorBoard event, EMA target or M-bar EMA is committed.  This
+measures one post-checkpoint update, not the optimizer's historical trajectory
+or a 100-step training comparison.  ``save_dtype=bf16`` means both parameter and
+moment states have already undergone a checkpoint round trip.
+"""
+import argparse
+import json
+import math
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from data_prepare.hf_datasets import mixture_iterator  # noqa: E402
+from dev.common.ckpt import build_model, load_blob, step_of  # noqa: E402
+from training.losses import maybe_autocast  # noqa: E402
+from training.train import (  # noqa: E402
+    _grad_norm_without_redundant_scaling,
+    apply_pac_schedule,
+    build_param_groups,
+    make_optimizer,
+)
+
+
+CATEGORIES = (
+    "shared_core", "img_from_txt_reader", "txt_from_img_reader",
+    "image_decoder", "text_decoder", "image_head", "text_head",
+    "image_input_frontend", "text_input_frontend", "other_trainable",
+)
+
+
+def cast_floating_tree(value, dtype=torch.float32):
+    """Match training resume: all saved floating optimizer state is fp32."""
+    if torch.is_tensor(value):
+        return value.to(dtype=dtype) if value.is_floating_point() else value
+    if isinstance(value, dict):
+        return {k: cast_floating_tree(v, dtype) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        converted = [cast_floating_tree(v, dtype) for v in value]
+        return type(value)(converted) if isinstance(value, tuple) else converted
+    return value
+
+
+def classify_parameter(name, shared_ids, param_id):
+    if param_id in shared_ids or name.startswith("shared_online."):
+        return "shared_core"
+    if name.startswith("img_from_txt."):
+        return "img_from_txt_reader"
+    if name.startswith("txt_from_img."):
+        return "txt_from_img_reader"
+    if name.startswith("image_decoder."):
+        return "image_decoder"
+    if name.startswith("text_decoder."):
+        return "text_decoder"
+    if name.startswith("image_online.head."):
+        return "image_head"
+    if name.startswith("text_online.head."):
+        return "text_head"
+    if name.startswith((
+            "image_online.patch_embed.", "image_online.frontend.",
+            "image_online.embedding.", "image_online.embed_proj.",
+            "image_online.pos_embed")):
+        return "image_input_frontend"
+    if name.startswith((
+            "text_online.patch_embed.", "text_online.frontend.",
+            "text_online.embedding.", "text_online.embed_proj.",
+            "text_online.pos_embed")):
+        return "text_input_frontend"
+    return "other_trainable"
+
+
+class MomentAccumulator:
+    """Sufficient statistics for global cosine/norm metrics over parameter shards."""
+
+    def __init__(self):
+        self.n = 0
+        self.gsq = 0.0
+        self.sq8 = 0.0
+        self.sqf = 0.0
+        self.sqdiff = 0.0
+        self.dot8f = 0.0
+        self.dot8neg = 0.0
+        self.dotfneg = 0.0
+        self.sqdecay = 0.0
+        self.sqadaptive = 0.0
+        self.dotadaptneg = 0.0
+        self.sqm = 0.0
+        self.dotmg = 0.0
+        self.sqprecond = 0.0
+        self.dotprecondg = 0.0
+        self.moment_parameters = 0
+        self.finite = True
+
+    def add_moments(self, grad, m, v, eps=1e-8):
+        g = grad.detach().float().reshape(-1)
+        mf = m.detach().float().reshape(-1)
+        vf = v.detach().float().reshape(-1)
+        u = mf / (vf.sqrt() + eps)
+        if not (torch.isfinite(mf).all() and torch.isfinite(vf).all()
+                and torch.isfinite(u).all()):
+            self.finite = False
+            return
+        self.moment_parameters += g.numel()
+        self.sqm += float(torch.dot(mf, mf))
+        self.dotmg += float(torch.dot(mf, g))
+        self.sqprecond += float(torch.dot(u, u))
+        self.dotprecondg += float(torch.dot(u, g))
+
+    def add(self, grad, delta8, deltaf, decay=None):
+        g = grad.detach().float().reshape(-1)
+        d8 = delta8.detach().float().reshape(-1)
+        df = deltaf.detach().float().reshape(-1)
+        if not (torch.isfinite(g).all() and torch.isfinite(d8).all()
+                and torch.isfinite(df).all()):
+            self.finite = False
+            return
+        self.n += g.numel()
+        self.gsq += float(torch.dot(g, g))
+        self.sq8 += float(torch.dot(d8, d8))
+        self.sqf += float(torch.dot(df, df))
+        diff = d8 - df
+        self.sqdiff += float(torch.dot(diff, diff))
+        self.dot8f += float(torch.dot(d8, df))
+        self.dot8neg -= float(torch.dot(d8, g))
+        self.dotfneg -= float(torch.dot(df, g))
+        if decay is not None:
+            wd = decay.detach().float().reshape(-1)
+            adaptive = d8 - wd
+            self.sqdecay += float(torch.dot(wd, wd))
+            self.sqadaptive += float(torch.dot(adaptive, adaptive))
+            self.dotadaptneg -= float(torch.dot(adaptive, g))
+
+    def result(self):
+        def sqrt(x):
+            return math.sqrt(max(0.0, x))
+
+        gn, n8, nf = sqrt(self.gsq), sqrt(self.sq8), sqrt(self.sqf)
+        return {
+            "numel": self.n,
+            "finite": self.finite,
+            "grad_norm": gn,
+            "adamw8bit_update_norm": n8,
+            "adamw_fp32_update_norm": nf,
+            "update_norm_ratio_8bit_over_fp32": n8 / nf if nf > 1e-12 else None,
+            "update_cos_8bit_vs_fp32": (
+                self.dot8f / (n8 * nf) if n8 > 1e-12 and nf > 1e-12 else None),
+            "relative_l2_update_difference": (
+                sqrt(self.sqdiff) / nf if nf > 1e-12 else None),
+            "update_difference_norm": sqrt(self.sqdiff),
+            "cos_8bit_update_to_negative_grad": (
+                self.dot8neg / (n8 * gn) if n8 > 1e-12 and gn > 1e-12 else None),
+            "cos_fp32_update_to_negative_grad": (
+                self.dotfneg / (nf * gn) if nf > 1e-12 and gn > 1e-12 else None),
+            "update_norm_over_grad_norm_8bit": n8 / gn if gn > 1e-12 else None,
+            "update_norm_over_grad_norm_fp32": nf / gn if gn > 1e-12 else None,
+            "decoupled_weight_decay_norm": sqrt(self.sqdecay),
+            "adaptive_plus_moment_update_norm": sqrt(self.sqadaptive),
+            "weight_decay_norm_over_total_update_norm": (
+                sqrt(self.sqdecay) / n8 if n8 > 1e-12 else None),
+            "cos_adaptive_update_to_negative_grad": (
+                self.dotadaptneg / (sqrt(self.sqadaptive) * gn)
+                if self.sqadaptive > 1e-24 and gn > 1e-12 else None),
+            "weight_decay_formula": (
+                "delta_wd=-lr*weight_decay*w_before; adaptive=delta_8bit-delta_wd; "
+                "AdamW uses lr at the evaluated schedule step"),
+            "restored_moment_numel": self.moment_parameters,
+            "cos_m_to_current_grad": (
+                self.dotmg / (sqrt(self.sqm) * gn)
+                if self.sqm > 1e-24 and gn > 1e-12 else None),
+            "cos_m_over_sqrt_v_to_current_grad": (
+                self.dotprecondg / (sqrt(self.sqprecond) * gn)
+                if self.sqprecond > 1e-24 and gn > 1e-12 else None),
+            "moment_direction_boundary": (
+                "m,v are restored before this update; m/sqrt(v) omits bias correction "
+                "and the epsilon placement is diagnostic only, not the exact Adam step"),
+        }
+
+
+def dequantize_state_moments(state):
+    """Return fp32 Adam m/v from either 8-bit blockwise or fp32 bnb state.
+
+    bitsandbytes uses 256-element optimizer blocks (see Optimizer2State.init_state),
+    which is distinct from the 4096-element default in dequantize_blockwise.
+    """
+    moments = {}
+    for index, (state_key, absmax_key) in enumerate((
+            ("state1", "absmax1"), ("state2", "absmax2")), start=1):
+        value = state[state_key]
+        if value.dtype == torch.uint8:
+            from bitsandbytes.functional import dequantize_blockwise
+            if absmax_key not in state:
+                raise ValueError(f"missing {absmax_key} for quantized {state_key}")
+            value = dequantize_blockwise(
+                value, absmax=state[absmax_key], code=state[f"qmap{index}"],
+                blocksize=256)
+        elif value.is_floating_point():
+            value = value.float().clone()
+        else:
+            raise TypeError(f"unsupported optimizer moment dtype {value.dtype}")
+        moments["exp_avg" if index == 1 else "exp_avg_sq"] = value
+    return moments
+
+
+def make_fp32_adamw_from_bnb(raw, optimizer8):
+    """Construct torch AdamW with copied LR/schedule and dequantized moments."""
+    groups = []
+    for group in optimizer8.param_groups:
+        groups.append({
+            "name": group.get("name"),
+            "params": group["params"],
+            "lr": group["lr"],
+            "betas": group["betas"],
+            "eps": group["eps"],
+            "weight_decay": group["weight_decay"],
+        })
+    optimizer = torch.optim.AdamW(groups)
+    loaded = 0
+    for group8, group32 in zip(optimizer8.param_groups, optimizer.param_groups):
+        assert len(group8["params"]) == len(group32["params"])
+        for p8, p32 in zip(group8["params"], group32["params"]):
+            # State must be copied before backward, when p.grad is still None.
+            # Gradient presence decides whether this param participates in the
+            # later step, not whether its restored Adam history exists.
+            state8 = optimizer8.state.get(p8)
+            if not state8:
+                continue
+            state32 = optimizer.state[p32]
+            state32.clear()
+            step = state8.get("step")
+            if torch.is_tensor(step):
+                step_value = float(step.detach().reshape(()).float().cpu())
+            else:
+                step_value = float(step)
+            # torch 2.8 AdamW's multi-tensor path requires singleton step tensors.
+            state32["step"] = torch.tensor(
+                [step_value], dtype=torch.float32, device=p32.device)
+            state32.update(dequantize_state_moments(state8))
+            loaded += 1
+    return optimizer, loaded
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("ckpt")
+    ap.add_argument("manifest")
+    ap.add_argument("--split", choices=("eval", "train"), default="eval")
+    ap.add_argument("--microbatches", type=int, default=4,
+                    help="number of B=1 microbatches; loss is averaged by this count")
+    ap.add_argument("--skip", type=int, default=0)
+    ap.add_argument("--shuffle-buffer", type=int, default=0,
+                    help="stream shuffle buffer; nonzero changes sample order and RNG use")
+    ap.add_argument("--augment", action="store_true",
+                    help="enable the same stream augmentation option as training; "
+                         "default keeps evaluation-style deterministic images")
+    ap.add_argument("--seed", type=int, default=123)
+    ap.add_argument("--mask-seed", type=int, default=42)
+    ap.add_argument("--step", type=int, required=True,
+                    help="next optimizer update index (checkpoint step + 1 for continuation)")
+    ap.add_argument("--total-steps", type=int, required=True)
+    ap.add_argument("--max-grad-norm", type=float, default=1.0)
+    ap.add_argument("--output", required=True)
+    ap.add_argument("--per-tensor", action="store_true")
+    a = ap.parse_args(argv)
+    if not torch.cuda.is_available():
+        raise SystemExit("需要 CUDA 与 bitsandbytes；本工具比较 GPU 8-bit optimizer")
+    if a.microbatches < 1:
+        raise SystemExit("--microbatches 必须 >=1")
+
+    device = torch.device("cuda")
+    blob = load_blob(a.ckpt)
+    cfg, tok, raw = build_model(blob, device, eval_mode=False)
+    if not blob.get("memory_bank"):
+        raise SystemExit("该反事实窗口需要 checkpoint 中完整的 memory_bank；拒绝以空 M̄ 替代")
+    raw.memory_bank.load_state_dict(blob["memory_bank"])
+    raw.memory_bank.to(device)
+    raw.train()
+
+    saved_groups = blob.get("optimizer", {}).get("param_groups")
+    if not saved_groups:
+        raise SystemExit("checkpoint 缺少 optimizer.param_groups")
+    lr = float(saved_groups[0].get("base_lr", saved_groups[0]["lr"]))
+    expected_groups = build_param_groups(raw, lr) if cfg.pac_enabled else [
+        {"params": list(raw.parameters())}]
+    if len(saved_groups) != len(expected_groups):
+        raise SystemExit("optimizer param-group count does not match current model")
+    for index, (saved, current) in enumerate(zip(saved_groups, expected_groups)):
+        if current.get("name") is not None and saved.get("name") != current.get("name"):
+            raise SystemExit(f"optimizer group {index} name mismatch")
+        if len(saved["params"]) != len(current["params"]):
+            raise SystemExit(f"optimizer group {index} parameter count mismatch")
+
+    optimizer8 = make_optimizer(raw, lr, "adamw8bit")
+    optimizer8.load_state_dict(cast_floating_tree(blob["optimizer"]))
+    restored_optimizer_steps = sorted({
+        float(state["step"].reshape(()).cpu()) if torch.is_tensor(state["step"])
+        else float(state["step"])
+        for group in optimizer8.param_groups for p in group["params"]
+        if (state := optimizer8.state.get(p)) and "step" in state})
+    # train.py applies schedule(step) *after* optimizer.step().  Thus the update
+    # executed at `a.step` uses the LR installed by `a.step - 1`; a checkpoint
+    # saved immediately after step100 contains the post-step100 schedule.
+    lr_schedule_step = max(0, a.step - 1)
+    apply_pac_schedule(optimizer8, lr_schedule_step, a.total_steps, cfg)
+    optimizer32, states_loaded = make_fp32_adamw_from_bnb(raw, optimizer8)
+
+    shared_ids = {id(p) for p in raw.shared_online.parameters()} \
+        if getattr(raw, "shared_online", None) is not None else set()
+    names = {}
+    for name, p in raw.named_parameters():
+        names.setdefault(id(p), name)
+    trainable = [p for p in raw.parameters() if p.requires_grad]
+    optimizer8.zero_grad(set_to_none=True)
+
+    manifest = json.loads(Path(a.manifest).read_text(encoding="utf-8"))
+    stream = mixture_iterator(
+        manifest[a.split], tok, tok.pad_id, cfg.text_len, cfg.image_size,
+        seed=a.seed, shuffle_buffer=a.shuffle_buffer, include_source=True,
+        augment=a.augment)
+    for _ in range(a.skip):
+        next(stream)
+
+    raw._reset_ac_buffer()
+    micro_records = []
+    micro_base = blob.get("global_micro_step")
+    micro_index_known = micro_base is not None
+    if micro_base is None:
+        if cfg.cross_pred_query_mode == "alternate":
+            raise SystemExit(
+                "old checkpoint lacks global_micro_step; alternate query schedule "
+                "cannot be safely reconstructed; pass a compatible newer checkpoint")
+        # legacy/ctx do not read the micro index. Zero is only a forward sentinel;
+        # JSON records that the checkpoint did not contain the real base index.
+        micro_base = 0
+    for micro_index in range(a.microbatches):
+        img, ids, source = next(stream)
+        img = img.unsqueeze(0).to(device, dtype=torch.bfloat16)
+        ids = torch.as_tensor(ids).unsqueeze(0).to(device)
+        torch.manual_seed(a.mask_seed + micro_index)
+        torch.cuda.manual_seed_all(a.mask_seed + micro_index)
+        with maybe_autocast(device):
+            loss, _parts, _stats = raw(
+                img, ids, pad_id=tok.pad_id, mask_id=tok.mask_id,
+                step=a.step, total_steps=a.total_steps, diagnostics=False,
+                global_micro_step=int(micro_base) + micro_index)
+        (loss / a.microbatches).backward()
+        micro_records.append({"micro": micro_index, "loss": float(loss.detach()),
+                              "source": str(source) if source is not None else None})
+
+    preclip_norm = float(torch.nn.utils.get_total_norm(
+        [p.grad for p in trainable if p.grad is not None], norm_type=2.0).detach())
+    clip_returned_norm = float(_grad_norm_without_redundant_scaling(
+        trainable, a.max_grad_norm).detach())
+    postclip_norm = float(torch.nn.utils.get_total_norm(
+        [p.grad for p in trainable if p.grad is not None], norm_type=2.0).detach())
+    clip_coef = (min(1.0, a.max_grad_norm / (preclip_norm + 1e-6))
+                 if a.max_grad_norm > 0 else 1.0)
+    grads = {p: p.grad.detach().clone() for p in trainable if p.grad is not None}
+    all_saved_states = sum(
+        1 for group in optimizer8.param_groups for p in group["params"]
+        if optimizer8.state.get(p))
+    if states_loaded != all_saved_states:
+        raise RuntimeError(
+            f"restored Adam state mismatch: fp32 loaded {states_loaded}, "
+            f"8-bit has {all_saved_states}; refusing comparison")
+    missing_active = [names.get(id(p), "?") for p in grads
+                      if not optimizer8.state.get(p)]
+    if missing_active:
+        raise RuntimeError(
+            f"{len(missing_active)} parameters have gradients but no restored Adam state; "
+            f"first names={missing_active[:5]}")
+    before = {p: p.detach().clone() for p in grads}
+    categories = {}
+    tensor_accumulators = {}
+    param_records = []
+
+    def category_for(p):
+        return classify_parameter(names.get(id(p), "?"), shared_ids, id(p))
+
+    group_eps_by_param = {}
+    for group in optimizer8.param_groups:
+        for p in group["params"]:
+            group_eps_by_param[p] = float(group["eps"])
+
+    # Moment geometry must be measured before either optimizer updates m/v in place.
+    for p, grad in grads.items():
+        category = category_for(p)
+        acc = categories.setdefault(category, MomentAccumulator())
+        state32 = optimizer32.state.get(p)
+        if state32 is not None:
+            acc.add_moments(grad, state32["exp_avg"], state32["exp_avg_sq"],
+                            group_eps_by_param[p])
+        if a.per_tensor:
+            one = MomentAccumulator()
+            if state32 is not None:
+                one.add_moments(grad, state32["exp_avg"], state32["exp_avg_sq"],
+                                group_eps_by_param[p])
+            tensor_accumulators[p] = one
+
+    # First obtain the fp32-Adam delta, then restore parameters and run native 8-bit.
+    for p, grad in grads.items():
+        p.grad.copy_(grad)
+    optimizer32.step()
+    delta_fp = {p: (p.detach() - before[p]).clone() for p in grads}
+
+    for p in grads:
+        p.data.copy_(before[p])
+        p.grad.copy_(grads[p])
+    optimizer8.step()
+
+    group_lr_by_param = {}
+    group_wd_by_param = {}
+    for group in optimizer8.param_groups:
+        for p in group["params"]:
+            group_lr_by_param[p] = float(group["lr"])
+            group_wd_by_param[p] = float(group["weight_decay"])
+
+    for p, grad in grads.items():
+        d8 = p.detach() - before[p]
+        df = delta_fp[p]
+        decay = -before[p] * group_lr_by_param[p] * group_wd_by_param[p]
+        category = category_for(p)
+        categories[category].add(grad, d8, df, decay)
+        if a.per_tensor:
+            one = tensor_accumulators[p]
+            one.add(grad, d8, df, decay)
+            result = one.result()
+            result.update({
+                "name": names.get(id(p), "?"),
+                "category": category,
+                "shape": list(p.shape),
+                "state_step": (
+                    float(optimizer8.state[p]["step"].reshape(()).item())
+                    if torch.is_tensor(optimizer8.state[p]["step"])
+                    else float(optimizer8.state[p]["step"])),
+                "state1_dtype": str(optimizer8.state[p]["state1"].dtype),
+            })
+            param_records.append(result)
+
+    group_lrs = []
+    for index, group in enumerate(optimizer8.param_groups):
+        group_lrs.append({"index": index, "name": group.get("name"),
+                          "lr": group["lr"], "base_lr": group.get("base_lr"),
+                          "params": len(group["params"]),
+                          "weight_decay": group["weight_decay"],
+                          "betas": list(group["betas"]), "eps": group["eps"]})
+
+    import bitsandbytes as bnb
+    result = {
+        "schema": "c106_optimizer_update_v1",
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "ckpt": str(a.ckpt),
+        "checkpoint_step": step_of(blob),
+        "checkpoint_global_micro_step": blob.get("global_micro_step"),
+        "global_micro_step_known": micro_index_known,
+        "forward_schedule_step": a.step,
+        "restored_optimizer_steps": restored_optimizer_steps,
+        "is_immediate_continuation": (
+            step_of(blob) is not None and a.step == int(step_of(blob)) + 1),
+        "lr_schedule_step_used_for_update": lr_schedule_step,
+        "checkpoint_schedule_note": (
+            "saved param-group LR is post-checkpoint-step; replayed update uses step-1"),
+        "total_steps": a.total_steps,
+        "split": a.split,
+        "skip": a.skip,
+        "shuffle_buffer": a.shuffle_buffer,
+        "augment": bool(a.augment),
+        "data_seed": a.seed,
+        "mask_seed": a.mask_seed,
+        "microbatches": a.microbatches,
+        "batch_size_per_microbatch": 1,
+        "loss_divisor": a.microbatches,
+        "max_grad_norm": a.max_grad_norm,
+        "preclip_total_grad_norm": preclip_norm,
+        "clip_returned_preclip_norm": clip_returned_norm,
+        "postclip_total_grad_norm": postclip_norm,
+        "clip_coef": clip_coef,
+        "clipped_total_grad_norm_legacy_alias": clip_returned_norm,
+        "parameter_dtype_at_update": "float32",
+        "forward_autocast": "cuda.bfloat16",
+        "memory_bank_restored": True,
+        "memory_window_reset_once_before_accumulation": True,
+        "optimizer_states_loaded_to_fp32_adamw": states_loaded,
+        "bitsandbytes_version": bnb.__version__,
+        "torch_version": torch.__version__,
+        "group_lrs": group_lrs,
+        "microbatches_records": micro_records,
+        "categories": {key: categories[key].result()
+                       for key in CATEGORIES if key in categories},
+        "parameters": param_records,
+        "scope": (
+            "One replayed B=1 gradient-accumulation window at the restored checkpoint. "
+            "Both arms use identical clipped gradients and dequantized restored moments; "
+            "AdamW8bit still uses its native update kernel. Differences include 8-bit "
+            "moment round trip and optimizer-kernel arithmetic, not quantization alone. "
+            "Checkpoint weights themselves were bf16-roundtripped. No claim about "
+            "historical updates, future trajectory, semantic alignment or convergence."),
+    }
+    output = Path(a.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    print(json.dumps({
+        "output": str(output), "step": step_of(blob),
+        "preclip_grad_norm": preclip_norm, "clip_coef": clip_coef,
+        "states_loaded": states_loaded,
+        "categories": result["categories"],
+    }, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

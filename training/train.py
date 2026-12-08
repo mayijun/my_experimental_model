@@ -1158,6 +1158,8 @@ def main():
     parser.add_argument("--cross-cf-other-detach",
                         type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="1=other 分支 stop-gradient（默认）；0=保留完整 own-other 差分梯度")
+    parser.add_argument("--cross-target-logit-weight", type=float, default=None,
+                        help="C100：正确 token own-other 平均 logit margin 权重；默认 0")
     parser.add_argument("--cross-zero-util-weight", type=float, default=None,
                         help="C25：own CE 相对 detached zero-attention 基线的 utility 权重，默认 0")
     parser.add_argument("--cross-zero-util-margin", type=float, default=None)
@@ -1195,7 +1197,9 @@ def main():
     parser.add_argument("--cross-pred-loss", choices=["cosine", "l1"], default=None,
                         help="C75：cross-prediction 距离（默认 cosine）；l1=token 等权、坐标平均，不改目标集合")
     parser.add_argument("--cross-weight", type=float, default=None,
-                        help="跨模态重建总权重（默认 None→cfg=0.5）")
+                        help="图像/文本跨模态重建基础权重（默认 None→cfg=0.5；文本未单独覆盖时两者相同）")
+    parser.add_argument("--cross-txt-weight", type=float, default=None,
+                        help="C96：仅文本 target 跨模态 CE 的独立权重；None→沿用 cross-weight")
     parser.add_argument("--jepa-weight", type=float, default=None,
                         help="JEPA 总权重（默认 None→cfg=1.0）")
     parser.add_argument("--stat-pred-weight", type=float, default=None,
@@ -1247,6 +1251,9 @@ def main():
     parser.add_argument("--text-embedding-projection", choices=["random_orthogonal", "prefix"],
                         default=None, help="wte 4096→H 的初始化坐标投影，默认固定 seed 随机正交")
     parser.add_argument("--token-within-weight", type=float, default=None) # 序列内 rank-adaptive 谱势；0=关闭
+    parser.add_argument("--pooled-mean-pr-weight", type=float, default=None,
+                        help="C103：等权序列均值前缀窗口 PR 铰链；G<3/零迹旁路，默认0")
+    parser.add_argument("--pooled-mean-pr-eps", type=float, default=None)
     parser.add_argument("--token-pos-spectral-weight", type=float, default=None,
                         help="按内容位置跨 microbatch 中心化的 pooled 谱；ν=N-Q，默认 0")
     parser.add_argument("--token-within-pr-weight", type=float, default=None,
@@ -1538,6 +1545,8 @@ def main():
         text_embedding_init_path=args.text_embedding_init_path,
         text_embedding_projection=args.text_embedding_projection,
         token_within_weight=args.token_within_weight,
+        pooled_mean_pr_weight=args.pooled_mean_pr_weight,
+        pooled_mean_pr_eps=args.pooled_mean_pr_eps,
         token_pos_spectral_weight=args.token_pos_spectral_weight,
         token_within_pr_weight=args.token_within_pr_weight,
         token_pos_pr_weight=args.token_pos_pr_weight,
@@ -1614,6 +1623,7 @@ def main():
         cross_cf_weight=args.cross_cf_weight,
         cross_cf_margin=args.cross_cf_margin,
         cross_cf_other_detach=args.cross_cf_other_detach,
+        cross_target_logit_weight=args.cross_target_logit_weight,
         cross_zero_util_weight=args.cross_zero_util_weight,
         cross_zero_util_margin=args.cross_zero_util_margin,
         cross_txt_reader=args.cross_txt_reader,
@@ -1637,6 +1647,7 @@ def main():
         pac_z_lr_scale=args.pac_z_lr_scale,
         recon_weight=args.recon_weight,
         cross_weight=args.cross_weight,
+        cross_txt_weight=args.cross_txt_weight,
         jepa_weight=args.jepa_weight,
         cross_pred_center_weight=args.cross_pred_center_weight,
         cross_pred_center_eps=args.cross_pred_center_eps,
@@ -1822,7 +1833,20 @@ def main():
         if data_cfg and data_cfg.get("train"):
             # 中档 manifest：train 多数据集加权混合 + 独立 eval 集。
             train_specs = data_cfg["train"]
+            if cfg.region_jepa_weight > 0:
+                from data_prepare.flickr_entities import bind_region_train_spec
+                train_specs = [
+                    bind_region_train_spec(
+                        spec, vision_patch=cfg.vision_patch,
+                        max_groups=cfg.region_jepa_max_groups)
+                    for spec in train_specs
+                ]
             eval_specs = data_cfg.get("eval") or train_specs
+            # In-training evaluation always uses the legacy 2-item contract.
+            # If no separate eval block exists, do not reuse the region side
+            # channel from the training specs.
+            from data_prepare.flickr_entities import without_region_metadata
+            eval_specs = without_region_metadata(eval_specs)
             gen = mixture_iterator(
                 train_specs, tokenizer, pad_id, cfg.text_len, cfg.image_size,
                 seed=args.seed + rank, shuffle_buffer=args.shuffle_buffer,

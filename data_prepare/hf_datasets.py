@@ -259,18 +259,44 @@ def real_batch_fn(gen, batch_size, device, pin_memory=False, non_blocking=False)
     return fn
 
 
+def _select_text(text, selection="first", rng=None):
+    """Select one caption without changing legacy first-caption behavior.
+
+    ``random`` chooses uniformly from the complete string/list caption set and
+    requires a local RNG so data selection never consumes model RNG.  Invalid
+    selection modes fail loudly rather than silently falling back to first.
+    """
+    if selection not in ("first", "random"):
+        raise ValueError(f"unsupported text_selection={selection!r}")
+    if isinstance(text, (list, tuple)):
+        captions = [x for x in text if x]
+        if not captions:
+            return ""
+        if selection == "random":
+            if rng is None:
+                raise ValueError("random text selection requires a local RNG")
+            return rng.choice(captions)
+        return captions[0]
+    return text or ""
+
+
 def _make_stream(ds, image_key, text_key, tokenizer, pad_id, text_len, image_size,
-                 augment=True):
+                 augment=True, text_selection="first", seed=42):
     """单个数据集的无限流式生成器：顺序遍历完一轮后自动重头再来。
 
     ``augment=False`` 关闭随机水平翻转，供只读 checkpoint 探针在不同模型间使用
-    完全相同的图像；默认 True 保持训练数据增强行为不变。
+    完全相同的图像；默认 True 保持训练数据增强行为不变。``text_selection`` 是
+    数据 manifest 的显式协议；random 使用独立 RNG，不改变模型初始化/mask RNG。
     """
+    if text_selection not in ("first", "random"):
+        raise ValueError(f"unsupported text_selection={text_selection!r}")
+    text_rng = random.Random(int(seed) + 104)
+
     def gen():
         while True:
             for ex in ds:
                 img = ex.get(image_key)
-                text = _first_text(ex.get(text_key))
+                text = _select_text(ex.get(text_key), text_selection, text_rng)
                 if img is None or not text:
                     continue
                 yield (image_transform(img, image_size, train=augment),
@@ -445,6 +471,7 @@ def mixture_iterator(specs, tokenizer, pad_id, text_len, image_size, seed=42,
             stream = _make_stream(
                 ds, spec.get("image_key", "image"), spec.get("text_key", "text"),
                 tokenizer, pad_id, text_len, image_size, augment=augment,
+                text_selection=spec.get("text_selection", "first"), seed=seed,
             )
         streams.append(stream)
         weights.append(float(spec.get("weight", 1.0)))
