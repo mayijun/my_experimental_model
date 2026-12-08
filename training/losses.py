@@ -1873,9 +1873,92 @@ def covariance_rank_evidence(n, C):
             "pr_over_d": Evidence.valid(pr, n=n_int), "r": r}
 
 
+def region_target_jepa_loss(model, img, txt, img_tgt, region_meta, pad_id, device):
+    """C92: phrase-only text source -> masked image query -> chain target mean.
+
+    Region metadata is an optional tuple aligned to the image batch.  All valid
+    phrase groups in a microbatch are encoded as one small batch.  Empty sets
+    return a graph-connected zero and explicit invalid/count observations.
+    """
+    weight = float(getattr(model.cfg, "region_jepa_weight", 0.0) or 0.0)
+    zero = img_tgt.sum() * 0.0
+    empty_info = {"groups": 0, "images": 0, "patches": 0, "valid": False,
+                  "loss": zero, "pred_rms": zero, "target_rms": zero}
+    if weight <= 0.0 or region_meta is None:
+        return zero, empty_info
+
+    def connected_zero():
+        return next(model.predictor.parameters()).sum() * 0.0 + zero
+
+    n = min(int(img_tgt.size(0)), len(region_meta))
+    mask = torch.zeros((n, model.cfg.n_patches), dtype=torch.bool, device=device)
+    prepared = []
+    total_patches = 0
+    for b, meta in enumerate(region_meta[:n]):
+        groups = meta.get("groups") if isinstance(meta, dict) else None
+        if not groups:
+            continue
+        for group in groups:
+            indices = sorted(set(int(i) for i in group["patch_indices"]
+                                 if 0 <= int(i) < model.cfg.n_patches))
+            positions = sorted(set(int(j) for j in group["token_positions"]
+                                   if 0 <= int(j) < txt.size(1)))
+            if not indices or not positions:
+                continue
+            mask[b, torch.tensor(indices, device=device)] = True
+            prepared.append((b, indices, positions))
+            total_patches += len(indices)
+    if not prepared:
+        return connected_zero(), empty_info
+
+    # Every participating chain patch is masked in the shared image context.
+    region_img_z, region_img_valid = model.image_online(img[:n], mask=mask)
+    if not prepared:
+        return region_img_z.sum() * 0.0, empty_info
+
+    g_count = len(prepared)
+    phrase_ids = txt.new_full((g_count, txt.size(1)), pad_id)
+    phrase_keep = torch.zeros_like(phrase_ids, dtype=torch.bool)
+    image_rows = []
+    for row, (b, _indices, positions) in enumerate(prepared):
+        pos = torch.tensor(positions, device=device)
+        phrase_ids[row, pos] = txt[b, pos]
+        phrase_keep[row, pos] = True
+        image_rows.append(b)
+    text_z, text_valid = model.text_online(phrase_ids, pad_id=pad_id)
+    text_valid = text_valid & phrase_keep
+    image_index = torch.tensor(image_rows, device=device)
+    q = region_img_z.index_select(0, image_index)
+    q_valid = region_img_valid.index_select(0, image_index)
+    read = model.img_from_txt(q, text_z, q_valid=q_valid, source_valid=text_valid)
+    pred = model.predictor(read)
+
+    losses, pred_means, target_means, valid_rows = [], [], [], []
+    for row, (b, indices, _positions) in enumerate(prepared):
+        if not bool(text_valid[row].any()):
+            continue
+        index = torch.tensor(indices, device=device)
+        pred_mean = pred[row, index].mean(dim=0)
+        target_mean = img_tgt[b, index].mean(dim=0)
+        cos = torch.nn.functional.cosine_similarity(
+            pred_mean.float(), target_mean.float().detach(), dim=0, eps=1e-6)
+        losses.append(1.0 - cos.to(pred_mean.dtype))
+        pred_means.append(pred_mean.detach())
+        target_means.append(target_mean.detach())
+        valid_rows.append(row)
+    if not losses:
+        return region_img_z.sum() * 0.0, empty_info
+    loss = torch.stack(losses).mean()
+    info = {"groups": len(losses), "images": len({image_rows[r] for r in valid_rows}),
+            "patches": total_patches, "valid": True, "loss": loss.detach(),
+            "pred_rms": torch.stack(pred_means).square().mean().sqrt(),
+            "target_rms": torch.stack(target_means).square().mean().sqrt()}
+    return loss, info
+
+
 def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None, drift=None,
                    mbar_delta=None, diagnostics=True, return_contrib=False,
-                   return_weighted=False, global_micro_step=None):
+                   return_weighted=False, global_micro_step=None, region_meta=None):
     """跑通「编码 → 对齐/推理 → 解码」；默认返回 (总损失, 原始分项, 诊断统计)。
 
     ``return_contrib=True`` 时第四项返回与总损失逐项对应的**实际加权贡献**，包括
@@ -2043,6 +2126,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         return 0.5 * (lam_i * a + lam_t * b)
 
     # —— 推理：图文共享唯一逐位置 JEPA 预测器 ——
+    region_jepa, region_info = region_target_jepa_loss(
+        model, img, txt, img_tgt, region_meta, pad_id, device)
     img_pred = model.predictor(img_ctx)
     txt_pred = model.predictor(txt_ctx)
     jepa_i = cosine_loss(img_pred, img_tgt)
@@ -3002,6 +3087,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_c17": _c17_w * c17_t,
         "token_c17_img": _c17_img_w * c17_i,
         "cross_pred": cfg.cross_mask_weight * mscale(cross_pred_i, cross_pred_t),
+        "region_jepa": float(getattr(cfg, "region_jepa_weight", 0.0) or 0.0) * region_jepa,
         "stat_pred_img": stat_pred_i,
         "stat_pred_txt": stat_pred_t,
         "cross_center": _center_w * mscale(cross_center_i, cross_center_t),
@@ -3057,6 +3143,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["token_c17"]                      # C17：文本 anchor 白化残差，rank-local
         + base["token_c17_img"]                  # C17：图像独立开关
         + base["cross_pred"]
+        + base["region_jepa"]
         + base["stat_pred_img"]
         + base["stat_pred_txt"]
         + base["cross_center"]
@@ -3156,6 +3243,13 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_c17": c17_t.detach(),
         "token_c17_img_raw": c17_i.detach(),
         "cross_pred": cross_pred_i + cross_pred_t,
+        "region_jepa": region_info["loss"],
+        "region_jepa_groups": float(region_info["groups"]),
+        "region_jepa_images": float(region_info["images"]),
+        "region_jepa_patches": float(region_info["patches"]),
+        "region_jepa_valid": float(region_info["valid"]),
+        "region_jepa_pred_rms": region_info["pred_rms"],
+        "region_jepa_target_rms": region_info["target_rms"],
         "stat_pred": stat_pred_raw_i + stat_pred_raw_t,
         "stat_pred_img": stat_pred_raw_i.detach(),
         "stat_pred_txt": stat_pred_raw_t.detach(),
@@ -3624,6 +3718,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             "token_frontend_center_anchor_img": 1.0,
             "token_c17": 1.0, "token_c17_img": 1.0,
             "cross_pred": 1.0,
+            "region_jepa": 1.0,
             "stat_pred_img": 1.0, "stat_pred_txt": 1.0,
             "cross_center": 1.0,
             "psi_readout": gates["psi_read"], "psi_stop": gates["psi_read"],

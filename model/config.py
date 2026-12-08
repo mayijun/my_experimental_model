@@ -303,6 +303,9 @@ class MJEPAConfig:
     cross_pred_loss: str = "cosine"
     cross_pred_center_weight: float = 0.0  # 序列内中心化辅助预测；默认关闭
     cross_pred_center_eps: float = 1e-6   # 目标残差范数门限，不是健康 std 阈值
+    # C92/DEV：occurrence/chain phrase->masked-region JEPA；默认关闭。
+    region_jepa_weight: float = 0.0
+    region_jepa_max_groups: int = 8
     cross_mask_ratio_start: float = 0.2  # ρ_mask(t) 起始掩码比
     cross_mask_ratio_end: float = 0.8    # ρ_mask(t) 终点掩码比
 

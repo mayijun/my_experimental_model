@@ -3658,8 +3658,65 @@ h_\epsilon(r)=\sqrt{r^2+\epsilon^2},\qquad \epsilon>0,
 
 **J1b 严格同 RNG 双臂结果（C83，2026-12-08，未通过）。** 为分离目标集合与距离效应，C83 在同一 `ctx/Y_hit` 上比较 cosine 与 L1，B=1/g=4、100 步、seed42。两臂完整 state hash、400/400 microbatch 输入、全部 mask 与每块 RNG 状态共 2003 条记录逐事件一致，cfg 唯一差异为 `cross_pred_loss`。L1 不改变目标计数，step1/100 文本目标均值约 4.5/15.75；最终 online rank99 同为 160/60、dead=0、pooled top1≈1/32。但相同样本的 8/8 组 CE own 均值升高（paired Δ≈+0.055～+0.312 nats），7/8 组 other−own 均值下降，top1≤2/32；source16 valid paired Δmargin≈−0.00344、4/16 改善，no-valid≈−0.00083、5/16。故 J1b 不转默认、不扫参/延长。它不单独证明 `Y_hit` 本身有害，也不排除其他权重/平滑构造/J2；C83 与 J1a/C49 的历史差仍含目标集合变化。详见 [C79 报告](../experiments/2026-12-08_c83-c75-j1b-rng-paired-final/README.md)。
 
+<a id="sec-2.2.16-c89"></a>
+**C89. 全 other-span 遮蔽、同指异述/严格同义与新窗口身份复验（DEV；只读；上下文非劣未通过，身份增量未稳定复现）。** 为检验区域—短语信号是否独立于其他 span 的上下文角色，固定 C66-GELU/LIF step100、train64 ridge λ=10、val skip192/256（各32图，不与 C86 窗口重叠）。按 occurrence 保留 target，将首句中与其词区间不重叠的全部 other phrase spans 替换为 `[MASK]`；240个 target 均有独立 other，共924个。候选仍为同 broad/词数/首词/面积层的跨图人工 chain，支持107/109 query 每窗口。预注册非劣边界为 clean−mask 的 MRR≤0.02、top1≤3 pp，且合并 bootstrap CI 上界不超过边界、mask 后 identity−donor 为正且 MRR CI 下界>0。
+
+结果：GELU/LIF 合并 clean−mask top1 为 +4.17/+2.31 pp，95% CI 上界 +9.36/+7.56 pp；MRR 为 +0.0345/+0.0278，上界 +0.0772/+0.0715，均未落入非劣边界。mask 后 MRR 仍约0.30–0.38，不能称信号完全消失，但也不能称上下文无关。mask 状态 identity−跨图 donor 的合并 top1/MRR：GELU −0.46 pp/−0.0038，LIF +0.46 pp/−0.0005，区间均跨0；skip192 点估计略正、skip256 为负，故身份保持条件未满足，C86 的小池身份增量未在这些新窗口/候选总体中复现。该干预不能分离句法语义、位置统计和 mask 分布偏移，因此也不能反向证明全部效应由 other-span 造成。
+
+同义方面，同 chain、同词数的官方异述有73个 target/104个去重 pair，但保守严格同义仅10 pair，落入当前支持池的只有5 query；形式变化仅6+3 query/窗口，不能作稳定同义结论。跨图 donor 未独立标注非等价，不是确认性硬负例。元数据支撑显示 broad+词数+首词+面积层中152/240 target 有≥8候选、84有≥16、0有≥31；去面积后141有≥31。下一轮硬负例应在模型评分前冻结候选与 independent equivalent/non-equivalent/unknown 标签，优先 K=7/15，unknown 不作硬负例，并将 clean/mask 与同一硬负例池交叉；K=31 或去面积必须另经独立校准预注册。当前不实现区域—短语损失、不扫参、不扩大 B。详见 [C89 报告](../experiments/2026-12-08_c89-c87-context-invariance-synonym/README.md)；无新 Lean 或默认开关。
+
+<a id="sec-2.2.16-c86"></a>
+**C86. occurrence 修正、第二变体、第三窗口与 target/other 联合平衡（DEV；只读；小候选池 AB 信号在两 arm 有限复现，严格层与混杂边界仍在）。** C84 的 `chain_id→first/type` 元数据会被同句重复 chain 的后一 occurrence 覆盖；C86 改用 `(image,sentence,occurrence)`，探针保存 occurrence 字段，并以 C66-GELU/LIF step100、train64/294 phrase、λ=10、val skip0/64/128 重新采集。共有 LIF skip0/64 的113/133条 student/native 向量与 C84 逐位一致，故只修正分层和评价，不改变前向。两 arm 同 seed/配方、仅 Q 适配器不同，**不是独立 seed**；冻结 native 教师在两 arm 相同。
+
+每图第一句前两个不同 chain 的成功 phrase 互为 target/other。主 AB 层为 target people/词数/首词/面积 + other people/词数/首词；候选限同层跨图 chain，主 null 从 query 自己的同层跨图池有放回抽 donor 并重算 ridge。AB 支持33/37/37条（GELU skip0/64/128）与33/37/37条（LIF，skip128另有23条无支持），合并107条/arm，平均约1.7–4.0候选。学生 identity−cross-donor 合并图像簇 bootstrap：GELU top1 **+18.69 pp [+7.21,+30.48]**、MRR **+0.1051 [+0.0477,+0.1651]**；LIF **+20.56 pp [+11.43,+30.19]**、**+0.1075 [+0.0616,+0.1558]**；两 arm 均3/3窗口 top1/MRR 点估计为正，达到预注册有限复现门槛，但 skip0 单窗口 CI 跨0。native 两 arm 均为 +29.91 pp/+0.1819，且教师相同，不能算作两次独立复现。
+
+全 phrase target-exact 修正后支持89/113/90（skip0/64/128），合并292条；GELU top1/MRR +9.59 pp/+0.0708，LIF +7.19 pp/+0.0526，区间均为正。严格敏感性并非全部稳定：加入 other 面积后每 arm 仅62条，GELU/LIF top1 均+6.45 pp且 CI 跨0，MRR +0.0444/+0.0390也跨0；exact target+other 类型下 LIF top1 CI 跨0；仅 people×首词宽层 LIF 也跨0。主层同层 target/other 连续首词平均绝对差仍约0.18–0.95与0.54–1.24词，other log-area 差约1.45–1.60；未选中的后续 phrase、同义词、人数/姿态、未标注区域和硬负例均未控制。
+
+故 C86 只支持“**同 seed 两变体、三窗口、小人工 chain 候选池、离散 target/other 平衡下的有限排序复现**”，不证明独立 seed、完整 localization、所有混杂消除、学生可学习性或训练收益。不实现区域—短语损失、不扫参/扩大 B/延长；下一步需真正独立 checkpoint、更大连续匹配支持集、更多硬负例。任何训练目标仍须先过数学、Lean、多正例/空集合和 B=1/g=4 门禁。详见 [C86 报告](../experiments/2026-12-08_c86-c85-balanced-region-rep/README.md)。本项无新 Lean 或生产损失。
+
+<a id="sec-2.2.16-c88"></a>
+**C88. 独立 seed43/new-init 复核（DEV；真实100步训练+三窗口只读评价；仅 AB 子总体有限复现，全 phrase 未一致通过）。** 除将 C66-LIF 的 seed42 改为43并重新初始化外，保持 0.3B、Flickr-only、B=1/g=4、100 步、schedule100、LIF T=4、NP=0.05 等配方；训练核心文件与 C66 提交 `4d79158` 哈希一致，region 探针使用 occurrence-correct 版本。未记录逐事件 RNG 配对，因此 seed、数据顺序、mask、初始化和轨迹变化是一个整体，不能作单变量归因。训练 loss/grad 全部有限，grad 中位/最大≈1.69/28.06，峰值 allocated 显存≈5.98 GB；step100 `global_micro_step=400`，M̄ window image/text `n=1024/81`。
+
+沿用 C86 的 ridge、三窗口、AB 主层、跨图 donor、5个种子与图像簇 bootstrap。107条支持 AB query 上，identity−first donor 的合并 top1 **+11.21 pp [+4.00,+18.18]**、MRR **+0.0776 [+0.0370,+0.1198]**，且3/3窗口 top1/MRR 点估计为正，达到预注册单 arm 有限复现门槛；但 skip64/128 的 top1 单窗口 CI 下界为0。**全 phrase target-exact 的292条合并结果为 top1 +1.03 pp [−3.73,+5.45]、MRR +0.0234 [−0.0086,+0.0546]，target-people 宽层也跨0**，故不能称所有 phrase 身份信号或跨 seed 普遍复现。AB+other-area 小子集62条为强正，但该层在 C86 不稳且非独立确认；position-broad 不支持。
+
+同一 ckpt 的 held-out pooled top1 仅1–2/32，image/text rank99≈161/59、dead=0。故 region-ridge AB 信号没有转化为 pooled 图文检索改善，也不证明反塌缩已带来语义对齐或训练收益。仍不实现区域损失、不扫参/扩大 B/延长；下一步优先更多独立 seed、扩大连续匹配支持与候选/硬负例。任何训练目标仍须先过数学、Lean、多正例/空集合与 B=1/g=4 门禁。详见 [C88 报告](../experiments/2026-12-08_c88-seed43-region/README.md)；本项无新 Lean 或生产损失。
+
+<a id="sec-2.2.16-c92"></a>
+**C92. occurrence/chain 区域目标 JEPA 与图像区域 mask（DEV；Lean 核心代数已过，默认0；实现/训练待验收）。** C86–C90 的评价只提供有限且跨 seed 不稳的排序证据，不把“完整身份对应已成立”作为前提。本项研究一个可证伪的最小训练构造：对 Flickr Entities 官方 train 首句的 phrase occurrence \(g=(b,o)\)，由 offset mapping 得文本位置 \(T_g\)，由 chain 得原图框并集映射的 patch 集合 \(R_g\)。同 chain 重复 occurrence 不覆盖 first/type；水平翻转时 \(g_x\mapsto G-1-g_x\)。每图最多8个有效 group，截断计数；无框、offset 不完整或截断的 phrase 跳过。
+
+对每个 group，将本图所有参与 \(R_g\) 的 patch 取并集并强制 mask，得区域图像上下文 \(C^R_b\)；文本 source 只编码当前 phrase token（保留必要 special/pad 处理），不喂整句或其他 phrase。按 C49 路由，图像 query 来自 \(C^R_b\)，经 `img_from_txt` 读取短语 source，再由共享 predictor 得 \(P_g\)。目标为 stop-grad EMA 图像 \(Z^{tgt}_b\) 的区域均值：
+\[
+\bar z^t_{b,g}=\frac1{|R_g|}\sum_{i\in R_g}Z^{tgt}_{b,i},\qquad
+\bar p_g=\frac1{|R_g|}\sum_{i\in R_g}P_{g,i},
+\]
+\[
+\ell_g=1-\frac{\langle\bar p_g,\bar z^t_{b,g}\rangle}
+{\max(\|\bar p_g\|_2\|\bar z^t_{b,g}\|_2,\epsilon)},\qquad
+L_{C92}=\frac1{|Q|}\sum_{g\in Q}\ell_g.
+\tag{C92.1}
+\]
+\(Q\) 是当前 microbatch 有效 group；每个 occurrence 等权，不按 phrase token、patch、chain 框数或图像数加权。空 \(R_g\) 不进入 Q；Q 为空时返回连接区域参数的精确零并记录 `valid=False`，不能把零解释为区域预测准确。不同 microbatch 的 group 数可不同，grad accumulation 仍按既有 microbatch 等权，不声称等于全 window phrase 数加权。DDP 保持 rank-local，不跨 rank 合并 group 或乘 world size；无新增 M̄、EMA、优化器或 resume 状态。
+
+该构造不是多正例对比损失：不要求不同 chain 语义互斥，也不把未标注 patch 当负例。区域均值丢失 patch 内空间细节，且同一 chain 的多框/共指、嵌套 span、遮挡和错误标注仍会影响目标。强制 mask 只保证自身 region 不在图像 source 的可见 patch 中，不排除文本短语泄漏答案；这正是设计意图（文本给定 phrase），但也意味着损失衡量的是“短语→被遮区域预测”，不是从整句发现 phrase 对应。
+
+**Lean 范围。** `RegionTargetJepa.lean` 已通过 `lake env lean`：`regionMean_empty_zero`、`regionMask_covers_nonempty_region`、`regionMean_congr_on_region`、`groupLoss_empty_zero`、`groupLoss_congr_on_valid`、microbatch/g4 等权代数。它不证明 Flickr 标注/offset/flip 正确、真实编码器无其他泄漏、cosine 零向量行为、reader/predictor 可达、参数梯度非零、DDP/resume、B=1 稳定、反塌缩、语义身份或训练收益。实现必须先用真实数据预检覆盖这些工程边界，再以 B=1/g=4、100步、固定权重0.1验证；C86 val 窗口不参与训练。若自身 region 未被 mask、source 错接整句、空 Q 产生 NaN/假健康、区域梯度为零或 held-out 无一致改善，则停止而不扫权重/扩大 B。详见 [C92 协议](../experiments/2026-12-08_c92-region-target-jepa/protocol.md)。
+
+<a id="sec-2.2.16-c90"></a>
+**C90. 同 query 跨 seed/变体稳定性（DEV；纯只读；绝对排名相关，identity−donor 效应跨 seed 不稳）。** 不直接迁移不同 seed 的 ridge \(W\)（\(Z\) 坐标基不同），而是让各 run 保留自身 train64 ridge，比较 C86 GELU/LIF seed42 与 C88 LIF seed43 的相同107条 AB query、候选和第一次 donor。lif42↔lif43 的 identity MRR Pearson/Spearman≈+0.391/+0.413、top1 一致率66.4%，但逐 query \(\Delta MRR=MRR_{\rm identity}-MRR_{\rm donor}\) 的 Pearson/Spearman≈−0.044/−0.026；三个窗口的效应 Spearman≈+0.110/−0.228/+0.002。donor 自身 MRR 的跨 seed Spearman≈+0.521，提示绝对排名稳定性至少部分来自共同 query/候选难度与协变量。同 seed GELU↔LIF 的 identity/effect Spearman≈0.951/0.759，作为同谱系对照。
+
+lif43 的64图像簇留一不重训 ridge/不重建池：删除任一图后合并 ΔMRR 约+0.068～+0.083、Δtop1约+0.095～+0.123，故合并不由单张图像独家决定；但图像均值效应正/零/负=22/35/7。候选1–2的65条在 lif42/lif43 的 ΔMRR≈0.131/0.028，候选≥3的42条≈0.072/0.154，说明 C88 阳性并非主要来自极小1–2候选池，但候选规模/位置子层跨 run 不稳。三 run 均 top1 的 query 为27条（donor 12条），其中两个 run 属同 seed，不能视为三独立谱系或纯语义子集。
+
+因此 C86/C88 的合并正 CI 不能升级为“逐 query phrase 身份效应已跨 seed 稳定复现”；也不能反过来说全部信号虚假或由单图/小池/句首造成。结论仅限：同 seed 内评价高度可重复，跨 seed 的绝对排序有中等相关而身份增量不稳；不实现区域损失、不事后挑选稳定子集训练、不扫 seed/层/λ。任何后续区域目标仍需独立预注册、数学/Lean、多正例/空集合与 B=1/g=4 门禁。详见 [C90 报告](../experiments/2026-12-08_c90-cross-seed-stability/README.md)；无新 Lean 或生产代码。
+
+<a id="sec-2.2.16-c91"></a>
+**C91. 图像 patch 空间置换（DEV；只读；初版结果因候选切片 bug 作废，v2 重算中）。** 对 C66-GELU/LIF step100，在 Flickr val main/skip32、32候选、context/allmask、decoder-fp32 下比较 clean、所有候选16×16完整 RGB patch 置换（seed=9100+index、patch 内不变）与仅正确图置换。文本 query、目标位置、候选顺序不变。
+
+初版实现先在 reshape 轴顺序和 own 局部分类索引上出错；修复 own 时又使 clean/all 的后续 batch 以全局 index 索引局部列表，导致候选错配。**因此初版 all/own/clean-repeat 的所有差值、top1/rank 波动及“GPU 重跑噪声”解释全部撤回，不能作为空间机制或数值精度证据。** 已把全局 `[start:stop]` 切片与 own 的 `i-start` 替换抽成 `select_source_bank`，由实际探针函数测试覆盖 none/all/own、多个 query 和所有 batch；旧 JSON/log 隔离到 `invalid_batch_indexing_v1/`。
+
+最终空间结论只采用修复后完整重跑，并仍限定为16×16整 patch 干预、两个同 seed 变体、32候选和 CE 指标；置换同时改变位置/邻接/自然统计，不能单独识别语义对应。无新 Lean 命题或生产训练路径。详见 [C91 报告](../experiments/2026-12-08_c91-spatial-source/README.md)。
+
 <a id="sec-2.2.16-c84"></a>
-**C84. 平衡跨图区域—短语评价与第二窗口（DEV；离线只读；学生 exact 有限信号，不能称稳定身份对应）。** 针对 C65 的类型、长度、句首和面积混杂，固定 C66-LIF step100 与 train 前64图/294条 phrase、λ=10，在 val skip0/64 各32图、每图第一句上，将候选限制在“官方首个 phrase 类型 × 词数1/2–3/≥4 × 首词0/1–3/≥4 × chain 平均面积<10k/10–40k/≥40k px²”的同层跨图 chain；另做 people/nonpeople 粗层。候选在层内按 `(image,chain)` 去重，查询保留 phrase 记录，`NO_SUPPORT` 不放宽层。exact 支持90/113条，另有23/20条无支持；每 query 平均4.64/4.85个其他候选，随机 top1≈23.3/23.7%，故不能与 C82 的约28.6候选绝对 top1 直接比较。
+**C84. 平衡跨图区域—短语评价与第二窗口（DEV；离线只读；历史数字受 chain-last occurrence 覆盖影响，最终由 C86 取代）。** 针对 C65 的类型、长度、句首和面积混杂，固定 C66-LIF step100 与 train 前64图/294条 phrase、λ=10，在 val skip0/64 各32图、每图第一句上，将候选限制在“官方首个 phrase 类型 × 词数1/2–3/≥4 × 首词0/1–3/≥4 × chain 平均面积<10k/10–40k/≥40k px²”的同层跨图 chain；另做 people/nonpeople 粗层。候选在层内按 `(image,chain)` 去重，查询保留 phrase 记录，`NO_SUPPORT` 不放宽层。exact 支持90/113条，另有23/20条无支持；每 query 平均4.64/4.85个其他候选，随机 top1≈23.3/23.7%，故不能与 C82 的约28.6候选绝对 top1 直接比较。
 
 主对照为同层全部 query（含无支持 query）的5次随机 phrase 排列，再重算 ridge 向量。学生 direct/ridge top1 为26.7/28.9%与27.4/30.1%，MRR 为0.489/0.509与0.497/0.523；两窗口 ridge 点估计均高于5次置换范围。合并图像簇 bootstrap（每窗口2000次、窗口内独立重采样后合并）的 identity−first-perm：exact top1 **+6.90 pp、95% CI [+1.56,+11.88]**，MRR **+0.0406 [+0.0095,+0.0728]**；people top1 +5.73 pp [+0.92,+10.67]、MRR +0.0528 [+0.0221,+0.0848]。但 exact 分窗口 top1 CI 为 [−1.25,+12.36]、[0,+15.38]，MRR CI 为 [−0.0031,+0.0822]、[−0.0026,+0.0830]，均跨0。native exact 合并 top1/MRR +8.87 pp/+0.0883，people +17.62 pp/+0.1421，教师信号更强，但不等于学生可学习。
 

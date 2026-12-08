@@ -9,6 +9,7 @@ from model.config import build_config
 from model.jepa import MultimodalJEPA
 from dev.probe_retrieval_target import append_layer_pools, capture_encoder_layers
 from dev.probe_crossmodal_ridge import fit_ridge, retrieval_metrics
+from dev.probe_crossmodal_candidates import permute_image_patches, select_source_bank
 from dev.common.reader import scale_reader_query_residual
 from model.representation import CrossModalReader
 from dev.probe_region_phrase import (
@@ -57,6 +58,49 @@ class ProbeLayerCaptureTests(unittest.TestCase):
             self.assertEqual(len(enc.core._forward_hooks), 0)
             self.assertEqual(len(enc.core.norm._forward_hooks), 0)
 
+
+    def test_spatial_patch_permutation_preserves_patch_bag_and_is_seeded(self):
+        # 4x4 image, grid=2 -> four 2x2 RGB patches with distinct constant values.
+        image = torch.zeros(3, 4, 4)
+        for gy in range(2):
+            for gx in range(2):
+                image[:, gy * 2:(gy + 1) * 2, gx * 2:(gx + 1) * 2] = (
+                    gy * 2 + gx + 1)
+        a = permute_image_patches(image, 9100, grid=2)
+        b = permute_image_patches(image, 9100, grid=2)
+        c = permute_image_patches(image, 9101, grid=2)
+        torch.testing.assert_close(a, b)
+        self.assertEqual(set(a.unique().tolist()), {1.0, 2.0, 3.0, 4.0})
+        # Each output 2x2 patch remains one original constant patch; no pixels
+        # are mixed inside a patch, and the multiset of patches is unchanged.
+        patches = []
+        for gy in range(2):
+            for gx in range(2):
+                patch = a[:, gy * 2:(gy + 1) * 2, gx * 2:(gx + 1) * 2]
+                self.assertEqual(patch.unique().numel(), 1)
+                patches.append(float(patch[0, 0, 0]))
+        self.assertEqual(sorted(patches), [1.0, 2.0, 3.0, 4.0])
+        self.assertEqual(c.shape, image.shape)
+        with self.assertRaises(ValueError):
+            permute_image_patches(torch.zeros(3, 6, 6), 1, grid=4)
+
+    def test_source_batch_slicing_and_own_replacement(self):
+        # Exercise the actual helper used by the probe, not a test-side copy.
+        source = [(f"clean-{j}", True) for j in range(32)]
+        permuted = [(f"perm-{j}", True) for j in range(32)]
+        for condition in ("none", "all", "own"):
+            for i in ((0, 3, 8, 15, 31) if condition == "own" else (0,)):
+                for start in range(0, 32, 8):
+                    stop = start + 8
+                    bank = select_source_bank(i, start, stop, source, permuted, condition)
+                    self.assertEqual(len(bank), stop - start)
+                    expected = []
+                    for j in range(start, stop):
+                        if condition == "all" or (condition == "own" and j == i):
+                            expected.append(f"perm-{j}")
+                        else:
+                            expected.append(f"clean-{j}")
+                    self.assertEqual([item[0] for item in bank], expected)
 
     def test_query_residual_scale_preserves_attention_and_scales_only_q_skip(self):
         torch.manual_seed(71)

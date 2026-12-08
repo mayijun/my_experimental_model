@@ -384,7 +384,8 @@ class MultimodalJEPA(nn.Module):
 
     def forward(self, img, txt, pad_id=None, mask_id=None, step=None, total_steps=None,
                 mode="pretrain", drift=None, mbar_delta=None, diagnostics=True,
-                return_contrib=False, return_weighted=False, global_micro_step=None):
+                return_contrib=False, return_weighted=False, global_micro_step=None,
+                region_meta=None):
         """训练前向。mode="pretrain"：编码→对齐/推理→解码（§2-§5）；
         mode="flow"：只训速度场 v_ψ（§4.2(e)），冻结 E_ξ/E_θ，仅 velocity 产生梯度。
 
@@ -400,7 +401,8 @@ class MultimodalJEPA(nn.Module):
                               total_steps=total_steps, drift=drift, mbar_delta=mbar_delta,
                               diagnostics=diagnostics, return_contrib=return_contrib,
                               return_weighted=return_weighted,
-                              global_micro_step=global_micro_step)
+                              global_micro_step=global_micro_step,
+                              region_meta=region_meta)
 
     def _forward_flow(self, img, txt, pad_id=None):
         """Flow 阶段：冻结 online 条件与目标分布，只训练速度场。"""

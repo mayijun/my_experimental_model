@@ -855,6 +855,8 @@ def run_train(args, manifest_path, ckpt, logdir):
     if args.save_every:
         argv += ["--save-every", str(args.save_every)]
     argv += ["--grad-accum", str(grad_accum)]
+    if getattr(args, "grad_checkpoint", None) is not None:
+        argv += ["--grad-checkpoint", str(int(bool(args.grad_checkpoint)))]
     print(f"[train] optim={optim} batch={args.batch_size} grad_accum={grad_accum} "
           f"effective_batch={args.batch_size * grad_accum} steps={args.steps}+{args.flow_steps}"
           + (f" | resume={args.resume}" if args.resume else "")
@@ -955,6 +957,8 @@ def parse_args():
                    help="resume 时若 --steps 不大于 ckpt 步数，自动追加的训练步数（默认 10000）")
     p.add_argument("--save-every", type=int, default=0,
                    help="每 N 步原子落盘（0=仅结束时）；长跑防中断丢进度")
+    p.add_argument("--grad-checkpoint", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                   help="梯度检查点三态覆盖：不传=preset；1=开启；0=关闭以换取速度（需自行核对显存）")
     p.add_argument("--grad-accum", type=int, default=None,
                    help="梯度累积步数（不传=model.config.DEFAULTS；1 表示关闭累积，>1 增大有效 batch）")
     # h 空间统计的跨 microbatch M̄ 窗口。

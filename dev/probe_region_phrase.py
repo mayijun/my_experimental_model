@@ -9,6 +9,11 @@ multi-positive; unannotated boxes are not asserted to be semantic negatives.
 
 This is a descriptive learnability probe, not a training loss or grounding
 benchmark. No detector, pseudo-box, cross-image candidates or eval fitting.
+
+Official phrase metadata is occurrence-specific: one chain_id can occur several
+times in one sentence with different first_word_index/phrase_type. Feature rows
+therefore carry sentence_index/occurrence_index; downstream analyses must not
+build a chain_id -> first/type dict for the current phrase occurrence.
 """
 import argparse
 import json

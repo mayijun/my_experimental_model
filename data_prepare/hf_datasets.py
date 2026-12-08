@@ -211,26 +211,35 @@ def real_batch_fn(gen, batch_size, device, pin_memory=False, non_blocking=False)
     从而保持评估、健康检查、flow 与探针的既有二元调用契约。
     """
     def fn():
-        imgs, ids, sources = [], [], []
+        imgs, ids, sources, regions = [], [], [], []
         has_source = None
+        has_region = None
         for _ in range(batch_size):
             try:
                 item = next(gen)
             except StopIteration:
                 break
-            if len(item) == 3:
-                im, tids, source = item
-                item_has_source = True
-            else:
-                im, tids = item
-                source = None
-                item_has_source = False
+            im, tids = item[0], item[1]
+            source = None
+            region = None
+            for extra in item[2:]:
+                if isinstance(extra, dict) and "groups" in extra:
+                    region = extra
+                elif isinstance(extra, str):
+                    source = extra
+            item_has_source = source is not None
+            item_has_region = region is not None
             if has_source is None:
                 has_source = item_has_source
             elif item_has_source != has_source:
                 raise ValueError("同一数据流不能混用带来源与不带来源的样本")
+            if has_region is None:
+                has_region = item_has_region
+            elif item_has_region != has_region:
+                raise ValueError("同一数据流不能混用带区域元数据与不带区域元数据的样本")
             imgs.append(im)
             ids.append(tids)
+            regions.append(region)
             if has_source:
                 sources.append(str(source))
         if not imgs:
@@ -241,10 +250,12 @@ def real_batch_fn(gen, batch_size, device, pin_memory=False, non_blocking=False)
             images = images.pin_memory()
             text = text.pin_memory()
         fn.last_sources = tuple(sources) if has_source else None
+        fn.last_regions = tuple(regions) if has_region else None
         return (images.to(device, non_blocking=non_blocking),
                 text.to(device, non_blocking=non_blocking))
 
     fn.last_sources = None
+    fn.last_regions = None
     return fn
 
 
@@ -422,6 +433,13 @@ def mixture_iterator(specs, tokenizer, pad_id, text_len, image_size, seed=42,
         if spec.get("type") == "imagefolder":
             stream = _imagefolder_stream(spec, tokenizer, pad_id, text_len, image_size, seed,
                                          ledger=ledger, augment=augment)
+        elif spec.get("type") == "flickr_entities":
+            from data_prepare.flickr_entities import flickr_entities_stream
+            stream = flickr_entities_stream(
+                spec, tokenizer, pad_id, text_len, image_size, seed=seed,
+                shuffle_buffer=shuffle_buffer, augment=augment,
+                include_source=include_source,
+                include_region=bool(spec.get("include_region", False)))
         else:
             ds = _load_spec_dataset(spec, seed, shuffle_buffer)
             stream = _make_stream(
@@ -438,9 +456,15 @@ def mixture_iterator(specs, tokenizer, pad_id, text_len, image_size, seed=42,
     def gen():
         while True:
             i = rng.choices(range(len(streams)), weights=weights, k=1)[0]
-            image, text_ids = next(streams[i])
+            item = next(streams[i])
+            image, text_ids = item[0], item[1]
+            # flickr_entities may append its metadata after source.  Preserve
+            # the legacy 2/3-item contract for all other stream types.
+            extra = list(item[2:])
             if include_source:
-                yield image, text_ids, source_labels[i]
+                yield image, text_ids, source_labels[i], *extra
+            elif extra:
+                yield image, text_ids, *extra
             else:
                 yield image, text_ids
 

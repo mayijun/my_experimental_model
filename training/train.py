@@ -560,6 +560,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             # real_batch_fn 将可选来源放在副作用属性中，batch 本身始终保持二元，
             # 因此训练后的健康检查/评估可安全复用同一个 batch_fn。
             sources = getattr(batch_fn, "last_sources", None)
+            region_meta = getattr(batch_fn, "last_regions", None)
             micro_sources.append(tuple(str(x) for x in sources) if sources else ())
             if sources:
                 for source in sources:
@@ -589,6 +590,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                     drift=drift_val, mbar_delta=mbar_delta_val,
                     diagnostics=full_diagnostics, return_contrib=writer is not None,
                     global_micro_step=next_micro_step + micro_index,
+                    region_meta=region_meta,
                 )
             if writer is not None:
                 micro_loss, parts, stats, micro_contrib = micro_outputs
@@ -1204,6 +1206,10 @@ def main():
     parser.add_argument("--stat-pred-hidden-ratio", type=float, default=None)
     parser.add_argument("--stat-pred-seed", type=int, default=None)
     parser.add_argument("--stat-pred-hidden-dim", type=int, default=None)
+    parser.add_argument("--region-jepa-weight", type=float, default=None,
+                        help="C92 phrase->masked-region JEPA 权重，默认 0")
+    parser.add_argument("--region-jepa-max-groups", type=int, default=None,
+                        help="C92 每图最多 phrase group 数，默认 8")
     parser.add_argument("--cross-pred-center-weight", type=float, default=None,
                         help="序列内中心化 cross-prediction 辅助权重，默认 0")
     parser.add_argument("--cross-pred-center-eps", type=float, default=None,
@@ -1593,6 +1599,8 @@ def main():
         cross_mask_weight=args.cross_mask_weight,
         cross_pred_query_mode=args.cross_pred_query_mode,
         cross_pred_loss=args.cross_pred_loss,
+        region_jepa_weight=args.region_jepa_weight,
+        region_jepa_max_groups=args.region_jepa_max_groups,
         stat_pred_weight=args.stat_pred_weight,
         stat_pred_img_weight=args.stat_pred_img_weight,
         stat_pred_rank=args.stat_pred_rank,

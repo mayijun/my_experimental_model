@@ -82,6 +82,7 @@ import LeanMath.Encoder.MaskedJepaLoss
 import LeanMath.Encoder.ModalDropoutViews
 import LeanMath.Encoder.MaskedL1Prediction
 import LeanMath.Encoder.MaskedStatPrediction
+import LeanMath.Encoder.RegionTargetJepa
 import LeanMath.Encoder.PairedHSIC
 import LeanMath.Encoder.DenseCrossModalCE
 import LeanMath.Encoder.CounterfactualSourceRanking

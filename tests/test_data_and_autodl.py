@@ -130,7 +130,7 @@ class RobotDefaultTests(unittest.TestCase):
 
 
 class AutoDLArgumentTests(unittest.TestCase):
-    def _args(self, grad_accum=None):
+    def _args(self, grad_accum=None, grad_checkpoint=None):
         return type("Args", (), {
             "preset": "tiny", "image_size": None, "data": "real", "data_config": "",
             "optim": "adamw", "batch_size": 2, "steps": 1, "flow_steps": 0,
@@ -192,6 +192,7 @@ class AutoDLArgumentTests(unittest.TestCase):
             "spectral_smallbatch_mode": None,
             "higher_order_target_mode": None, "higher_order_joint_gate": None,
             "resume": "", "save_every": 0, "grad_accum": grad_accum,
+            "grad_checkpoint": grad_checkpoint,
         })()
 
     def test_grad_accum_default_and_explicit_one_are_forwarded(self):
@@ -208,6 +209,26 @@ class AutoDLArgumentTests(unittest.TestCase):
                     with patch("training.train.main", side_effect=capture):
                         run_train(args, Path("m.json"), Path("c.pt"), Path("logs"))
                 self.assertEqual(argv[argv.index("--grad-accum") + 1], str(expected))
+
+    def test_grad_checkpoint_three_state_forwarding(self):
+        for value, expected in ((None, None), (False, "0"), (True, "1")):
+            with self.subTest(value=value):
+                argv = []
+                with patch("scripts.train_on_AutoDL._bnb_ok", return_value=False), \
+                     patch("sys.argv", ["old"]):
+                    args = self._args(grad_checkpoint=value)
+
+                    def capture():
+                        import sys
+                        argv.extend(sys.argv)
+
+                    with patch("training.train.main", side_effect=capture):
+                        run_train(args, Path("m.json"), Path("c.pt"), Path("logs"))
+                if expected is None:
+                    self.assertNotIn("--grad-checkpoint", argv)
+                else:
+                    self.assertEqual(
+                        argv[argv.index("--grad-checkpoint") + 1], expected)
 
     def test_vision_frontend_overrides_are_forwarded(self):
         argv = []

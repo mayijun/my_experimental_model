@@ -27,6 +27,44 @@ from dev.common.ckpt import text_content_mask  # noqa: E402
 from dev.common.reader import scale_reader_query_residual  # noqa: E402
 
 
+def permute_image_patches(image, seed, grid=16):
+    """Permute complete square-grid RGB patches without changing pixels inside.
+
+    image: [C,H,W] or [1,C,H,W].  CPU generator and a local permutation keep
+    this diagnostic independent of training/global RNG.  The inverse permutation
+    is not applied afterwards: the returned image has patches at new locations.
+    """
+    squeeze = image.ndim == 3
+    x = image.unsqueeze(0) if squeeze else image
+    if x.ndim != 4 or x.size(0) != 1:
+        raise ValueError("expected image [C,H,W] or [1,C,H,W]")
+    _, channels, height, width = x.shape
+    if height != width or height % grid or width % grid:
+        raise ValueError(f"square image must be divisible by grid={grid}")
+    patch = height // grid
+    patches = x[0].reshape(channels, grid, patch, grid, patch)
+    # Actual reshape order is [C, gy, py, gx, px]; move gx before py, then
+    # flatten row-major (gy,gx) -> [N, C, py, px].
+    patches = patches.permute(1, 3, 0, 2, 4).reshape(grid * grid, channels, patch, patch)
+    generator = torch.Generator(device="cpu").manual_seed(int(seed))
+    order = torch.randperm(grid * grid, generator=generator)
+    shuffled = patches[order]
+    out = shuffled.reshape(grid, grid, channels, patch, patch)
+    # [gy,gx,C,py,px] -> [C,gy,py,gx,px] -> image.
+    out = out.permute(2, 0, 3, 1, 4).reshape(1, channels, height, width)
+    return out[0] if squeeze else out
+
+
+def select_source_bank(query_index, start, stop, source_z, permuted_z, mode):
+    """Return the local candidate batch with global [start:stop] semantics."""
+    if mode == "all":
+        return list(permuted_z[start:stop])
+    bank = list(source_z[start:stop])
+    if mode == "own" and start <= query_index < stop:
+        bank[query_index - start] = permuted_z[query_index]
+    return bank
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("ckpt")
@@ -44,6 +82,10 @@ def main(argv=None):
                     help="额外评估统一全 mask query 模式；目标 ids/位置不变，pad 不变")
     ap.add_argument("--source-kind", choices=["image", "text"], default="image",
                     help="image=候选图像源；text=候选干净文本 Z 的 oracle 通路上限，不是检索方案")
+    ap.add_argument("--image-spatial-permute", choices=["none", "all", "own"], default="none",
+                    help="all=每个候选图独立置换 patch；own=仅当前 query 的正确图置换；seed=9100+index")
+    ap.add_argument("--patch-grid", type=int, default=16,
+                    help="空间置换的每边 patch 数；256 图像/SigLIP 为16")
     ap.add_argument("--query-residual-scale", type=float, default=1.0,
                     help="诊断缩放 reader 残差 q：g 时 x=g*q+norm1(h)；不改变 QKV 中的 Q")
     ap.add_argument("--decoder-fp32", action="store_true",
@@ -90,7 +132,16 @@ def main(argv=None):
             # Oracle only: each candidate source contains its clean answer.
             source_z = [model.text_online(t, pad_id=pad_id) for t in ids]
         else:
+            # Encode clean and all-permuted candidate banks once.  The own
+            # condition reuses all-permuted source i only while scoring query i;
+            # its other candidates stay clean inside the query loop.
             source_z = [model.image_online(im) for im in images]
+            permuted_z = source_z
+            if a.image_spatial_permute != "none":
+                permuted_z = [model.image_online(permute_image_patches(
+                    im, 9100 + j, grid=a.patch_grid)) for j, im in enumerate(images)]
+        if a.source_kind == "text":
+            permuted_z = source_z
 
     records = []
     with torch.no_grad():
@@ -112,8 +163,14 @@ def main(argv=None):
                     count = stop - start
                     qb = q.expand(count, -1, -1)
                     vb = valid[i].expand(count, -1)
-                    zb = torch.cat([source_z[j][0] for j in range(start, stop)], dim=0)
-                    zvb = torch.cat([source_z[j][1] for j in range(start, stop)], dim=0)
+                    # Always slice the requested global range first.  The
+                    # resulting local bank is indexed 0..count-1; never use a
+                    # global candidate index on this local list.
+                    bank = select_source_bank(
+                        i, start, stop, source_z, permuted_z,
+                        a.image_spatial_permute)
+                    zb = torch.cat([item[0] for item in bank], dim=0)
+                    zvb = torch.cat([item[1] for item in bank], dim=0)
                     with scale_reader_query_residual(
                             model.txt_from_img, a.query_residual_scale):
                         read = model.txt_from_img(qb, zb, q_valid=vb, source_valid=zvb)
@@ -150,7 +207,11 @@ def main(argv=None):
                "uniform_allmask_requested": bool(a.all_mask_query),
                "decoder_valid": not bool(a.decoder_no_valid),
                "decoder_fp32_only": bool(a.decoder_fp32),
-               "source_kind": a.source_kind, "modes": {}}
+               "source_kind": a.source_kind,
+               "image_spatial_permute": a.image_spatial_permute,
+               "patch_grid": a.patch_grid,
+               "spatial_seed_rule": "9100+candidate_index, CPU local generator",
+               "modes": {}}
     for mode in row["modes"]:
         rows = [r["modes"][mode] for r in records]
         summary["modes"][mode] = {
