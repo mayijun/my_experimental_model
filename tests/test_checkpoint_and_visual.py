@@ -165,6 +165,18 @@ class CheckpointTests(unittest.TestCase):
         self.assertFalse(restored.train_native_connector_txt)
         self.assertFalse(restored.train_native_connector_img)
 
+    def test_c56_teacher_protocol_config_roundtrip_and_old_default(self):
+        raw = dataclasses.asdict(build_config(
+            "tiny", native_pool_distill_weight=0.05,
+            native_pool_text_last_nomask=True))
+        cfg = config_from_checkpoint(raw)
+        self.assertTrue(cfg.native_pool_text_last_nomask)
+        old = dataclasses.asdict(build_config(
+            "tiny", native_pool_distill_weight=0.05))
+        old.pop("native_pool_text_last_nomask", None)
+        restored = config_from_checkpoint(old)
+        self.assertFalse(restored.native_pool_text_last_nomask)
+
     def test_c8_config_roundtrip_and_old_defaults_off(self):
         raw = dataclasses.asdict(build_config(
             "tiny", token_center_anchor_weight=0.1,

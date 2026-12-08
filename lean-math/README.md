@@ -105,7 +105,7 @@
 | `LeanMath/Encoder/DecoderValidProtocol.lean` | [DEV §2.2.16 C47](../math/dev.md#sec-2.2.16-c47)：右 pad 第 j 个内容槽物理下标与 q 一致、左 pad 且 p>0 时二者不同、CE active 集合不随 decoder-valid 开关改变、空目标零均值及既有 content-safe 层复合；不证明真实 SDPA/SSM kernel、pad 有害、训练收益、配对或收敛 |
 | `LeanMath/Encoder/NativeTokenDistill.lean` | [DEV §2.2.16 C46](../math/dev.md#sec-2.2.16-c46)：非负行权重、正总权重且 \(\ell_i\in[0,2]\) 时加权均值的界，以及零加权和的逐非负项条件；不证明真实 cosine/eps、可表示性、位置去捷径、优化、跨模态对应、检索或反塌缩 |
 | `LeanMath/Encoder/NativePoolerResidual.lean` | [DEV §2.2.16 C43](../math/dev.md#sec-2.2.16-c43)：共同平移抵消、残差 pairwise 差、有限算术均值零和与 EMA 凸组合界；不证明 EMA 等于当前均值、中心化保持余弦/排序、残差非零、优化、配对或泛化 |
-| `LeanMath/Encoder/NativePoolerDistill.lean` | [DEV §2.2.16 C42](../math/dev.md#sec-2.2.16-c42)：在抽象余弦 \(c\in[-1,1]\) 前提下证明 \(1-c\in[0,2]\)、\(c=1\) 时零损失、零损失蕴含 \(c=1\) 及有限 \(N>0\) 均值界；不证明欧氏 Cauchy–Schwarz、完整向量极小化、真实零向量/eps、可表示性、优化可达、检索泛化或反塌缩 |
+| `LeanMath/Encoder/NativePoolerDistill.lean` | [DEV §2.2.16 C42](../math/dev.md#sec-2.2.16-c42) / [C56](../math/dev.md#sec-2.2.16-c56)：在抽象余弦 \(c\in[-1,1]\) 前提下证明 \(1-c\in[0,2]\)、\(c=1\) 时零损失、零损失蕴含 \(c=1\) 及有限 \(N>0\) 均值界；C56 另证两行均值等于末位当且仅当另一行也等于末位及有限差异 witness。不证明欧氏 Cauchy–Schwarz、完整向量极小化、真实零向量/eps、HF mask/pad、可表示性、优化可达、检索泛化或反塌缩 |
 | `LeanMath/Encoder/ZeroAttentionUtility.lean` | [DEV §2.2.16 C25](../math/dev.md#sec-2.2.16-c25)：复用 C1 排序代数，证明零 attention 保留 query 残差的标量模型、与全空 source 抑制整个 reader 的区别 witness、margin 前提及等 CE 时 own 导数；不证明真实 reader/decoder、参数梯度非零、样本特异性、收敛或检索收益 |
 | `LeanMath/Encoder/LossWeightScaling.lean` | [DEV §2.2.16](../math/dev.md#sec-2.2.16) C2：损失乘标量后的一维导数缩放、总导数线性分解与非负标量的欧氏范数齐次性；不覆盖 Adam/裁剪/更新方向、多步收敛或训练收益 |
 | `LeanMath/Encoder/CenteredPrediction.lean` | [DEV §2.2.16 C3](../math/dev.md#sec-2.2.16)：非空有限有效集合上中心化求和为零、常数输入中心化为零；不证明余弦门控、空集合协议、参数梯度非零、语义对应或训练收益 |

@@ -32,12 +32,18 @@ def retrieval_metrics(image, text):
     labels = torch.arange(n, device=sim.device)
     own = sim.diag()
     other = (sim.sum(dim=1) - own) / (n - 1)
+    row_top1 = float((sim.argmax(dim=1) == labels).float().mean())
+    col_top1 = float((sim.argmax(dim=0) == labels).float().mean())
     return {
         "n": n,
-        "i2t_top1": float((sim.argmax(dim=1) == labels).float().mean()),
-        "t2i_top1": float((sim.argmax(dim=0) == labels).float().mean()),
+        # Legacy names describe matrix axes, not an independent reverse ridge.
+        "i2t_top1": row_top1,
+        "t2i_top1": col_top1,
+        "row_to_column_top1": row_top1,
+        "column_to_row_top1": col_top1,
         "own_minus_other": float((own - other).mean()),
         "mean_rank": float((sim > own[:, None]).sum(dim=1).float().mean() + 1.0),
+        "column_mean_rank_1based": float((sim > own[None, :]).sum(dim=0).float().mean() + 1.0),
         "paired_cos": float(own.mean()),
     }
 
@@ -127,7 +133,9 @@ def main():
         "ckpt": args.ckpt, "manifest": args.manifest,
         "step": blob.get("step"), "seed": args.seed,
         "protocol": "clean unmasked online pooled Z; ridge fit on train split; "
-                    "train-fit and held-out eval retrieval; 1-based mean rank",
+                    "train-fit and held-out eval retrieval; 1-based row mean rank; "
+                    "for a mapped direction row=query/source and column=candidate; "
+                    "column metrics are not a separately fitted reverse map",
         "train_samples": args.train_samples,
         "eval_samples": args.eval_samples,
         "train_baseline": retrieval_metrics(train_i, train_t),

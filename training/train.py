@@ -1122,6 +1122,8 @@ def main():
     parser.add_argument("--relation-field-lambda", type=float, default=None)
     parser.add_argument("--relation-field-eta", type=float, default=None)
     parser.add_argument("--native-pool-distill-weight", type=float, default=None)
+    parser.add_argument("--native-pool-text-last-nomask",
+                        type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     parser.add_argument("--native-pool-distill-eps", type=float, default=None)
     parser.add_argument("--native-pool-residual-weight", type=float, default=None)
     parser.add_argument("--native-pool-residual-alpha", type=float, default=None)
@@ -1533,6 +1535,7 @@ def main():
         relation_field_lambda=args.relation_field_lambda,
         relation_field_eta=args.relation_field_eta,
         native_pool_distill_weight=args.native_pool_distill_weight,
+        native_pool_text_last_nomask=args.native_pool_text_last_nomask,
         native_pool_distill_eps=args.native_pool_distill_eps,
         native_pool_residual_weight=args.native_pool_residual_weight,
         native_pool_residual_alpha=args.native_pool_residual_alpha,

@@ -816,6 +816,7 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--relation-field-lambda", getattr(args, "relation_field_lambda", None)),
         ("--relation-field-eta", getattr(args, "relation_field_eta", None)),
         ("--native-pool-distill-weight", getattr(args, "native_pool_distill_weight", None)),
+        ("--native-pool-text-last-nomask", getattr(args, "native_pool_text_last_nomask", None)),
         ("--native-pool-distill-eps", getattr(args, "native_pool_distill_eps", None)),
         ("--native-pool-residual-weight", getattr(args, "native_pool_residual_weight", None)),
         ("--native-pool-residual-alpha", getattr(args, "native_pool_residual_alpha", None)),
@@ -1018,6 +1019,8 @@ def parse_args():
     p.add_argument("--relation-field-lambda", type=float, default=None)
     p.add_argument("--relation-field-eta", type=float, default=None)
     p.add_argument("--native-pool-distill-weight", type=float, default=None)
+    p.add_argument("--native-pool-text-last-nomask",
+                   type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     p.add_argument("--native-pool-distill-eps", type=float, default=None)
     p.add_argument("--native-pool-residual-weight", type=float, default=None)
     p.add_argument("--native-pool-residual-alpha", type=float, default=None)

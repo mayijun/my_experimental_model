@@ -7,7 +7,9 @@ from unittest.mock import patch
 import torch
 import torch.nn.functional as F
 
+import training.losses as losses
 from model.config import build_config
+from model.encoder import masked_token_mean
 from model.jepa import MultimodalJEPA
 from training.losses import (native_pool_cosine_loss, native_pool_residual_term,
                              native_token_cosine_loss)
@@ -190,11 +192,16 @@ class _DummyText(torch.nn.Module):
                                       max_position_embeddings=8)
         self.embed = torch.nn.Embedding(vocab, hidden)
         self.scale = torch.nn.Parameter(torch.tensor(0.1))
+        self.attention_masks = []
 
     def forward(self, input_ids, attention_mask=None):
+        self.attention_masks.append(attention_mask)
         h = self.embed(input_ids) * self.scale + 0.01
+        pooled = h[:, -1]
+        if attention_mask is None:
+            pooled = pooled + 1.0
         return SimpleNamespace(last_hidden_state=h,
-                               pooler_output=h[:, -1])
+                               pooler_output=pooled)
 
 
 class NativePoolMeanLifecycleTests(unittest.TestCase):
@@ -266,6 +273,91 @@ class NativePoolMeanLifecycleTests(unittest.TestCase):
             self.assertTrue(all(
                 not p.requires_grad
                 for p in getattr(model, f"{mod_name}_online").patch_embed.proj.parameters()))
+
+    def test_c56_last_nomask_only_changes_direct_text_teacher(self):
+        model = self._model(native_pool_text_last_nomask=True)
+        model.train()
+        batch = (torch.randn(1, 3, 32, 32),
+                 torch.tensor([[2, 7, 8, 3]]))
+        model._reset_ac_buffer()
+        captured = {}
+        original_loss = losses.native_pool_cosine_loss
+
+        def capture_loss(z_i, valid_i, z_t, valid_t, teacher_i, teacher_t, *args, **kwargs):
+            captured["pool_t"] = masked_token_mean(z_t, valid_t).detach()
+            captured["teacher_t"] = teacher_t.detach()
+            return original_loss(z_i, valid_i, z_t, valid_t, teacher_i, teacher_t, *args, **kwargs)
+
+        with patch("training.losses.native_pool_cosine_loss", side_effect=capture_loss):
+            loss, parts, stats, contrib = model(
+                *batch, pad_id=0, mask_id=4, step=1, return_contrib=True)
+        tower = model.text_online.patch_embed.text
+        self.assertIs(tower, model.text_target.patch_embed.text)
+        self.assertIsNone(tower.attention_masks[-1])
+        teachers = model._native_pool_teachers
+        self.assertIn("text_last_nomask", teachers)
+        self.assertTrue(torch.equal(
+            teachers["text_last_nomask"], teachers["text"] + 1.0))
+        self.assertTrue(torch.equal(captured["teacher_t"], teachers["text_last_nomask"]))
+        expected_cos = F.cosine_similarity(
+            model.native_pool_text(captured["pool_t"].float()),
+            captured["teacher_t"].float(), dim=-1).mean()
+        self.assertAlmostEqual(
+            float(stats["native_pool_txt_cos"]), float(expected_cos.detach()), places=5)
+        # C43 的 pending 均值仍使用 masked-valid 教师，而非 C56 直接项教师。
+        pending_teacher_sum = model._native_pool_pending["text"][2]
+        self.assertTrue(torch.allclose(
+            pending_teacher_sum, teachers["text"][0].float(), atol=1e-6))
+        self.assertFalse(torch.allclose(
+            pending_teacher_sum, teachers["text_last_nomask"][0].float()))
+        loss.backward()
+        self.assertTrue(torch.isfinite(model.native_pool_text.weight.grad).all())
+
+    def test_c56_requires_positive_direct_weight(self):
+        with self.assertRaises(ValueError):
+            self._model(native_pool_distill_weight=0.0,
+                        native_pool_text_last_nomask=True)
+
+    def test_c56_b1_g4_update_commit_and_restore(self):
+        from training.train import save_checkpoint
+
+        model = self._model(native_pool_text_last_nomask=True)
+        model.train()
+        opt = torch.optim.SGD(model.parameters(), lr=1e-4)
+        before = model.native_pool_text.weight.detach().clone()
+        batch = (torch.randn(1, 3, 32, 32),
+                 torch.tensor([[2, 7, 8, 3]]))
+        model._reset_ac_buffer()
+        opt.zero_grad(set_to_none=True)
+        losses = []
+        for _ in range(4):
+            loss, _, _ = model(*batch, pad_id=0, mask_id=4, step=1)
+            (loss / 4).backward()
+            losses.append(float(loss.detach()))
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        self.assertTrue(torch.isfinite(torch.tensor(losses)).all())
+        self.assertTrue(torch.isfinite(grad_norm))
+        opt.step()
+        model.commit_native_pool_means()
+        self.assertFalse(torch.equal(before, model.native_pool_text.weight))
+        self.assertTrue(bool(model.np_mean_initialized_text))
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "c56.pt"
+            save_checkpoint(path, model, model.cfg, 32,
+                            save_dtype="fp32", step=1)
+            blob = torch.load(path, map_location="cpu", weights_only=False)
+            restored = self._model(native_pool_text_last_nomask=True)
+            result = restored.load_state_dict_for_restore(blob["model"])
+            self.assertIn("native_pool_text.weight", blob["model"])
+            missing_trainable = [
+                k for k in result.missing_keys
+                if ".patch_embed.vision." not in k and ".patch_embed.text." not in k]
+            self.assertEqual(missing_trainable, [])
+            self.assertEqual(result.unexpected_keys, [])
+        self.assertTrue(torch.equal(restored.native_pool_text.weight,
+                                    model.native_pool_text.weight.cpu()))
+        self.assertTrue(torch.equal(restored.np_teacher_mean_text,
+                                    model.np_teacher_mean_text.cpu()))
 
     def test_g4_pending_commits_once_and_second_step_uses_history(self):
         model = self._model()

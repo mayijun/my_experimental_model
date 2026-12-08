@@ -1927,6 +1927,15 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                                  {"image", "text", "image_tokens", "text_tokens"})
             if not required_teachers.issubset(native_teachers):
                 raise RuntimeError("native pooler hook 未捕获 image/text 教师输出")
+            if (_np_w > 0.0
+                    and bool(getattr(cfg, "native_pool_text_last_nomask", False))):
+                # C56：HF SigLIP 末位 pooler 的“sticky EOS”前提与当前 right-pad
+                # 适配器不同。这里显式复现固定长度、无 mask 的经验强读出，只用于
+                # 直接 pooler 余弦项；不覆盖 masked-valid text / text_tokens，
+                # 因而 JEPA target、C43 残差和 C46 token 教师保持原协议。
+                text_frontend = model.text_target.patch_embed
+                last_text = text_frontend.text(input_ids=txt, attention_mask=None)
+                native_teachers["text_last_nomask"] = last_text.pooler_output.detach()
             model._native_pool_teachers = native_teachers
         # 课程漂移使用明确的逐样本有效 token 均值，再对 batch 求均值；
         # 该质心只用于调度，不是训练主路径的 pooled 表征瓶颈。全 pad 行由
@@ -2247,9 +2256,10 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                      paired_active),
         }
     if _np_w > 0.0:
+        direct_text_teacher = teachers.get("text_last_nomask", teachers["text"])
         native_pool_loss, native_pool_info = native_pool_cosine_loss(
             img_tokens, valid_i, txt_tokens, valid_t,
-            teachers["image"], teachers["text"],
+            teachers["image"], direct_text_teacher,
             model.native_pool_image, model.native_pool_text,
             eps=float(getattr(cfg, "native_pool_distill_eps", 1e-12)))
     native_token_loss = torch.zeros((), device=device)

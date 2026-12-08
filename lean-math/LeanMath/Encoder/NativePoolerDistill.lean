@@ -60,6 +60,24 @@ theorem sum_div_by_positive_bounds (N : ℕ) (hN : 0 < N) (f : Fin N → ℝ)
       _ = N * 2 := by simp
       _ ≤ 2 * N := by exact le_of_eq (mul_comm (N : ℝ) 2)
 
+/-! C56: the masked-token student pooler and a fixed-last-position teacher
+readout are different summaries in general. The scalar witness below is only
+the finite two-row algebra; it does not model attention masks or HF kernels. -/
+
+/-- Mean of two rows versus the last row. -/
+def meanTwo (a b : ℝ) : ℝ := (a + b) / 2
+
+theorem meanTwo_eq_last_iff (a b : ℝ) : meanTwo a b = b ↔ a = b := by
+  unfold meanTwo
+  constructor <;> intro h <;> linarith
+
+theorem meanTwo_zero_last_two_diff : meanTwo 0 2 ≠ 2 := by
+  norm_num [meanTwo]
+
+theorem meanTwo_constant (a : ℝ) : meanTwo a a = a := by
+  unfold meanTwo
+  linarith
+
 end
 
 end NativePoolerDistill

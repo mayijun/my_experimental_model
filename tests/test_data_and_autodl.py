@@ -148,6 +148,7 @@ class AutoDLArgumentTests(unittest.TestCase):
             "freeze_vision": None,
             "freeze_frontend_txt": None, "freeze_frontend_img": None,
             "train_native_connector_txt": True, "train_native_connector_img": False,
+            "native_pool_text_last_nomask": True,
             "spectral_reg": None, "higher_order_weight": None,
             "token_mpr_weight": None, "token_mpr_r_cap": None,
             "token_mpr_eps": None, "token_anchor_weight": None,
@@ -210,7 +211,8 @@ class AutoDLArgumentTests(unittest.TestCase):
         for flag, value in (("--patch-size", "16"), ("--text-max-len", "64"),
                             ("--image-frontend", "siglip2"),
                             ("--train-native-connector-txt", "True"),
-                            ("--train-native-connector-img", "False")):
+                            ("--train-native-connector-img", "False"),
+                            ("--native-pool-text-last-nomask", "True")):
             self.assertEqual(argv[argv.index(flag) + 1], value)
 
 
@@ -240,7 +242,8 @@ class TrainingCLIArgumentTests(unittest.TestCase):
                       "--token-c17-eps", "--freeze-frontend-txt",
                       "--freeze-frontend-img",
                       "--train-native-connector-txt",
-                      "--train-native-connector-img"):
+                      "--train-native-connector-img",
+                      "--native-pool-text-last-nomask"):
             self.assertIn(flag, help_text)
 
 

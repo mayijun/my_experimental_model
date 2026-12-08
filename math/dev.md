@@ -3349,6 +3349,31 @@ N=|V|,\qquad
 
 **C53 结果（2026-12-08，未通过）。** 四个 online 连接器均更新，text proj.0/2 权重 update-L2≈10.06/9.18，image≈3.23/3.07；冻结 frontend 块逐位不变，anchor 保持初始值，target 按 EMA 更新。step100 NP image/text cos≈0.381/0.699，仅比 C49 的≈0.365/0.682 小幅提高。但 rank99 从 161/58 降至 **115/10**，std≈0.403/0.179、dead=0；online/target/NP pooled top1≤1/32，CE32 最高 3/32 且第二窗口≤1/32、排名近随机，source16 other−own 在 valid/no-valid 为 +0.000616/−0.000706。中位 step≈5.50 s vs C49≈4.84 s（+13.7%），峰值显存约 6.14 GB。故不转默认、不扫 lr/层/权重、不延长；文本位移与秩下降只是同run相关，不能宣称因果。详见 [C53 报告](../experiments/2026-12-08_c53-native-connector/README.md)。
 
+<a id="sec-2.2.16-c54"></a>
+**C54. 跨模态 pooled Z 线性 ridge（只读；未提出新目标）。** 对 C49/C53 的干净未 mask online pooled Z，在 Flickr train 前 128 对上仅用训练均值中心化，拟合 \(X\to Y\) 的 float64 kernel ridge；λ=0.1/1/10/100，eval skip0/skip32 各 32 对。λ 的 primal 为 \((X_c^\top X_c+\lambda I)^{-1}X_c^\top Y_c\)，不是除以 \(n+\lambda\) 的另一种缩放。C49 λ=0.1 时 I→T/T→I 的 train-fit row top1 均为 128/128、rank=1，但 held-out 各自最好仅 1/32 与 4/32；λ=1 时 T→I 在 skip0 达 4/32、rank≈15.84，其他方向/窗口仍弱。C53 所有 λ 的 train-fit 与 held-out 均更差。λ=100 时 held-out paired cos 仍约 0.97–0.98，却只有 1–3/32 top1，说明收缩到均值可产生高余弦而无样本判别。
+
+train split 可能包含编码器训练已消费的样本，train-fit 不是独立泛化；该实验只覆盖 pooled 线性读出，不排除非线性/token/区域映射、互信息、语义等价、端到端训练或反塌缩。原始 JSON 的 `i2t/t2i` 在 mapped 矩阵中只是行/列指标，只有 row→column 对应当次拟合方向；column 不是独立反向 ridge。故不扫 λ、不据此新增对齐损失。详见 [C54 报告](../experiments/2026-12-08_c54-crossmodal-ridge/README.md)。
+
+<a id="sec-2.2.16-c55"></a>
+**C55. 原生文本 pooler 的 right-pad/无 mask 末位协议与内容控制（只读）。** 当前 SigLIP tokenizer 实测为 right-pad、pad=0、eos=1、add_bos=False/add_eos=True；固定 64 位输入的 EOS 通常不在物理末位。HF `SiglipTextTransformer` 却按 “sticky EOS, last token always EOS” 直接取 `last_hidden_state[:,-1]` 过 head。该 checkpoint 没有 `visual_projection/text_projection`，因此旧探针的 projected/pooler 相同是回退逻辑，不是两个不同投影等价。
+
+同一批 32 个 Flickr eval 样本上，固定长度 right-pad、`attention_mask=None`、物理末位+head 在 skip0/skip32 均为 32/32，own−other≈+0.191/+0.181；mask=valid 后降为 6/7、8/6，真实 EOS 读出为 1/2、4/5，截断到 EOS 无 mask 也仅 1/2、4/5。left-pad 无 mask 为 17/20、23/22，说明位置/pad 交互很强。随机替换内部词后为 1/0、3/1，仅保留 BOS/EOS 也近随机，故 32/32 不能只用长度或 pad 身份解释；内部词序打乱后仍为 29/31、32/32，说明主要是词袋内容而非顺序/句法。它不是 pad/长度不变的通用句向量，也不是语义证明。
+
+C49 学生 mean/last/valid-last 原始检索均近随机；固定 λ=10 的 train128→eval ridge 中，文本教师 \(R^2\) 约 0.37–0.41 train、≤0.002/负 held-out，联合检索最好 4/32。仅在 eval 把学生文本塔 attention mask 改为 None 后，重拟合 ridge 的 joint top1 提高到约 3–7/32、row rank≈8–10，但这不是原 Z 直接检索或端到端训练结果，且忽略 pad mask 会破坏当前 valid-only 隔离边界。详见 [C55 报告](../experiments/2026-12-08_c55-native-text-readout/README.md)。
+
+<a id="sec-2.2.16-c56"></a>
+**C56. 直接 pooler 文本教师切换为 no-mask 固定末位读出（DEV；默认 False；100 步待裁决）。** 令学生图像/文本 pooled 仍为有效 token masked mean \(\bar z^I,\bar z^T\)，投影仍为 \(P_I,P_T\)。C42 直接项的文本目标由 masked-valid teacher \(t_T^{\rm valid}\) 改为
+\[
+t_T^{\rm last}=H_T\big(E_T^{\rm native}(T;\,\text{attention\_mask}=\mathrm{none})_{L}\big),
+\]
+这里的实验协议恰恰是 **不传 attention mask**（所有 64 个位置参与），取物理 \(L=63\) 的 hidden，再过同一个冻结 text head；图像教师不变。损失仍为 \(0.5[(1-\cos(P_I\bar z^I,t_I))+(1-\cos(P_T\bar z^T,t_T^{\rm last}))]\)，权重 0.05，空有效行仍按原 paired-active 规则处理。该开关要求 `native_pool_distill_weight>0`，默认 False，旧 ckpt 缺省恢复 False。
+
+**单变量边界：** JEPA 的干净 target/context 编码、C43 残差项及其 EMA 均值、C46 token hidden 教师、学生文本塔 mask 全部不变；C43 pending 仍累计 masked-valid 文本教师。开启后只在直接项需要额外一次冻结文本塔前向，位于既有 `no_grad` target 区，不增加可训练参数、不改变 \(Z\) 连续性或推理路径。B=1/g=1 有定义，无跨样本统计；梯度累积仍是各 microbatch 等权平均，DDP/world 与 checkpoint 规则不变。
+
+**证明范围：** `NativePoolerDistill.lean` 新增 `meanTwo_eq_last_iff`、`meanTwo_zero_last_two_diff` 与 `meanTwo_constant`：有限两行均值通常不等于末位，只有另一行也等于末位时才相同。这证明“masked mean 与 last readout 不是一般等价重写”，**不证明** HF 双向注意力/pad 行为、32/32 的可泛化性、学生可表示性、参数梯度非零、优化收敛、跨模态对应、检索提升或反塌缩；也不授权把 no-mask 学生塔或 pad 位 pooled 直接转为默认。
+
+**验证计划/停止条件：** 先验证配置 roundtrip、旧默认、教师路由、C43 教师不被替换、B=1/g=4 更新/提交/恢复与真实 GPU 2 步预检，再在 C49 配方上仅增加该开关跑 100 步。必须同时记录 NP 图像/文本 cos、C43 residual、step 时间/显存、held-out rank/std/dead、pooled、CE32 两窗口 context/all-mask、source16 与 ridge。若只有训练教师方向拟合而无跨窗口配对改善，不转默认、不扫权重/λ、不延长，并停止继续更换 pooled 教师读出。
+
 <a id="sec-2.2.16-c52"></a>
 **C52. dense CE 的非特殊内容目标子集（DEV；默认 False；由 C51 token 分解触发，单臂复验）。** C51 的逐位置分解显示：16 个 special/句界 token 的 own CE 从 C49 的≈1.463 降到≈0.219，而 303 个非特殊内容词从≈6.242 略升至≈6.254；按这 319 个位置的 token 加权，special 项对整体变化的贡献约 −0.0624，内容词约 +0.0121。该分解是 16 个 eval 样本的描述性证据，不是训练梯度占比、统计显著性或因果证明；overall 报告若按序列等权平均，也不能与这里的逐 token 合并均值直接比较。
 

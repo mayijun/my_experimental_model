@@ -92,6 +92,9 @@ class MJEPAConfig:
     # C42/DEV §2.2.16-c42：原生 SigLIP pooler 的逐样本方向保持；默认关闭。
     native_pool_distill_weight: float = 0.0
     native_pool_distill_eps: float = 1e-12
+    # C56/DEV §2.2.16-c56：直接 pooler 项的文本教师改用固定长度、无 attention
+    # mask 的末位原生读出；不改变 JEPA target、C43 残差教师或 C46 token 教师。
+    native_pool_text_last_nomask: bool = False
     # C43/DEV §2.2.16-c43：用上一 optimizer step 的 detach EMA 均值残差化
     # 学生 Z/投影与教师 pooler；不是当前 batch 中心化，B=1 有定义。
     native_pool_residual_weight: float = 0.0
@@ -439,6 +442,9 @@ def validate_cross_modal_config(cfg, require_content_ids=True):
     for mod, freeze_name in (("txt", "freeze_frontend_txt"), ("img", "freeze_frontend_img")):
         if getattr(cfg, f"train_native_connector_{mod}", False) and not getattr(cfg, freeze_name, False):
             raise ValueError(f"train_native_connector_{mod}=1 要求 {freeze_name}=1")
+    if (getattr(cfg, "native_pool_text_last_nomask", False)
+            and float(getattr(cfg, "native_pool_distill_weight", 0.0) or 0.0) <= 0.0):
+        raise ValueError("native_pool_text_last_nomask=1 要求 native_pool_distill_weight>0")
     if getattr(cfg, "cross_text_content_only_ce", False):
         if not getattr(cfg, "cross_text_dense_ce", False):
             raise ValueError("cross_text_content_only_ce=True 要求 cross_text_dense_ce=True")
