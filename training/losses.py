@@ -1768,22 +1768,28 @@ def pooled_mean_pr_term(history, current, eps=1e-12, r_cap=None):
     n_history = sum(int(h.size(0)) for h in history_rows)
     g = n_history + int(current.size(0))
     d = int(current.size(1))
-    r = min(d, g - 1)
+    q_alg = min(d, max(g - 1, 0))
+    r = q_alg
     if r_cap is not None:
         r = min(r, int(r_cap))
     info = {"g": g, "r": r, "pr": None, "trace": None,
-            "valid": False, "n_current": int(current.size(0))}
+            "valid": False, "n_current": int(current.size(0)),
+            "rank_mode": "adaptive", "q_alg": q_alg,
+            "reason": "PENDING"}
     # The zero path stays connected to finite current entries without turning
     # NaN/Inf into a false finite PR observation.  Other losses still see the
     # original nonfinite activations; this is not a training-wide NaN recovery.
     safe_current = torch.nan_to_num(current, nan=0.0, posinf=0.0, neginf=0.0)
     zero = safe_current.sum() * 0.0
     if current.size(0) == 0:
+        info["reason"] = "INVALID_EMPTY_CURRENT"
         return zero, info
     x = torch.cat(history_rows + [current.float()], dim=0)
     if not bool(torch.isfinite(x).all()):
+        info["reason"] = "INVALID_NONFINITE"
         return zero, info
     if g < 2 or r < 2:
+        info["reason"] = "INVALID_RANK_CAP" if g >= 2 else "INVALID_G_LT_2"
         return zero, info
     centered = x - x.mean(dim=0, keepdim=True)
     c = moment_matmul(centered.t(), centered)
@@ -1797,10 +1803,13 @@ def pooled_mean_pr_term(history, current, eps=1e-12, r_cap=None):
     info["n_current"] = int(current.size(0))
     if not bool(pr_info["valid"]):
         info["pr"] = None if pr_info.get("pr") is None else pr_info["pr"]
+        info["reason"] = "INVALID_ZERO_TRACE"
         return zero, info
     if not bool(torch.isfinite(loss.detach()).all()):
         info["pr"] = None
+        info["reason"] = "INVALID_NONFINITE"
         return zero, info
+    info["reason"] = "TARGET_VALID"
     return loss.to(current.dtype), info
 
 
@@ -2601,7 +2610,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     pooled_mean_pr = torch.zeros((), device=device)
     pmpr_info = {"image": {"g": 0, "r": 0, "valid": False},
                  "text": {"g": 0, "r": 0, "valid": False}}
-    if _pmpr_w > 0.0 and model.training:
+    if _pmpr_w > 0.0 and (model.training or full_diagnostics):
         pmpr_terms = []
         for mod, tokens, valid in (
                 ("image", img_tokens, valid_i), ("text", txt_tokens, valid_t)):
@@ -2611,18 +2620,94 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                      / weights.sum(dim=1).clamp_min(1.0))
             keep = valid.any(dim=1)
             current = means[keep]
-            history = model._pooled_mean_pr_rows[mod]
+            step_value = None if step is None else int(step)
+            fifo = model.sequence_mean_memory
+            if model.training and step is None and fifo.enabled:
+                raise ValueError("C127 FIFO 训练前向必须提供整数 optimizer step")
+            is_training = bool(getattr(model, "training", False))
+            prefix_blocks = model._pooled_mean_pr_rows[mod] if is_training else []
+            committed = []
+            if fifo.enabled:
+                if not fifo.row_dim:
+                    fifo.row_dim = int(current.size(1))
+                elif fifo.row_dim != int(current.size(1)):
+                    raise ValueError(
+                        f"FIFO {mod} row dim {current.size(1)} != {fifo.row_dim}")
+                # Forward-only/eval must not age-evict persistent training state.
+                fresh = fifo.fresh_rows(mod, step_value, mutate=model.training)
+                if fresh:
+                    committed = [torch.cat(fresh, dim=0).to(
+                        device=device, dtype=torch.float32)]
+            memory_g_available = sum(int(row.size(0)) for row in committed)
+            prefix_g = sum(int(row.size(0)) for row in prefix_blocks)
+            history = committed + prefix_blocks
+            current_k = int(current.size(0))
+            history_limit = None
+            if fifo.enabled:
+                from model.sequence_mean_bank import trailing_history
+                # G≤C whenever the connected current block K≤C.  If K>C we
+                # keep all current rows (never split/drop them) and record the
+                # resulting capacity overflow instead of pretending G≤C.
+                history_limit = max(0, fifo.capacity - current_k)
+                history = trailing_history(
+                    history, history_limit, device=current.device)
+            history_g_used = sum(int(row.size(0)) for row in history)
+            prefix_g_used = min(prefix_g, history_g_used)
+            memory_g_used = history_g_used - prefix_g_used
             term, info = pooled_mean_pr_term(
                 history, current,
                 eps=float(getattr(cfg, "pooled_mean_pr_eps", 1e-12)))
             pmpr_terms.append(term)
             pmpr_info[mod] = info
-            if current.size(0):
-                model._pooled_mean_pr_rows[mod] = history + [current.detach()]
-        pooled_mean_pr = 0.5 * (pmpr_terms[0] + pmpr_terms[1])
+            info["memory_g_available"] = memory_g_available
+            info["memory_g"] = memory_g_used
+            info["history_g"] = history_g_used
+            info["step_prefix_g"] = prefix_g_used
+            info["step_prefix_g_available"] = prefix_g
+            info["history_limit"] = history_limit
+            info["capacity_overflow"] = max(
+                0, current_k + history_g_used - fifo.capacity) if fifo.enabled else 0
+            if current.size(0) and is_training:
+                detached = current.detach()
+                model._pooled_mean_pr_rows[mod].append(detached)
+                if fifo.enabled:
+                    # Stay on device until optimizer.step(); commit transfers
+                    # each completed block once and then clears pending.
+                    model._sequence_mean_pending[mod].append(detached)
+        if model.training:
+            pooled_mean_pr = 0.5 * (pmpr_terms[0] + pmpr_terms[1])
         if full_diagnostics:
             for mod, info in pmpr_info.items():
                 stats[f"pooled_mean_pr_g_{mod}"] = info["g"]
+                stats[f"pooled_mean_pr_memory_g_{mod}"] = info.get("memory_g", 0)
+                stats[f"pooled_mean_pr_memory_g_available_{mod}"] = info.get(
+                    "memory_g_available", 0)
+                stats[f"pooled_mean_pr_step_prefix_g_{mod}"] = info.get("step_prefix_g", 0)
+                history_limit = info.get("history_limit")
+                stats[f"pooled_mean_pr_history_limit_{mod}"] = (
+                    -1 if history_limit is None else history_limit)
+                stats[f"pooled_mean_pr_capacity_overflow_{mod}"] = info.get(
+                    "capacity_overflow", 0)
+                reason_code = {
+                    "TARGET_VALID": 0, "INVALID_G_LT_2": 1,
+                    "INVALID_RANK_CAP": 2, "INVALID_ZERO_TRACE": 3,
+                    "INVALID_NONFINITE": 4, "INVALID_EMPTY_CURRENT": 5,
+                }.get(info.get("reason"), 99)
+                stats[f"pooled_mean_pr_reason_code_{mod}"] = reason_code
+                oldest_age = (
+                    model.sequence_mean_memory.last_oldest_age[mod]
+                    if model.sequence_mean_memory.enabled and is_training else
+                    model.sequence_mean_memory.last_read_oldest_age[mod]
+                    if model.sequence_mean_memory.enabled else None)
+                if oldest_age is not None:
+                    stats[f"pooled_mean_pr_oldest_age_{mod}"] = oldest_age
+                if fifo.enabled and is_training:
+                    # Age eviction occurs before each microbatch; this is the
+                    # last microbatch's count, not a whole-step sum.  Capacity
+                    # eviction happens at commit and is added by train loop.
+                    stats[f"pooled_mean_pr_age_evicted_last_{mod}"] = int(
+                        fifo.last_age_evicted[mod])
+                stats[f"pooled_mean_pr_q_alg_{mod}"] = info["q_alg"]
                 stats[f"pooled_mean_pr_r_{mod}"] = info["r"]
                 stats[f"pooled_mean_pr_valid_{mod}"] = int(info["valid"])
                 if info["pr"] is not None:
@@ -4000,15 +4085,17 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                             continue
                         prefix = f"mbar_seq_{scale}_{mod}"
                         n_value = float(decomp["n"].detach().cpu())
+                        g_value = float(decomp["g"].detach().cpu())
+                        # n/g are independent exact sequence counts; retain them
+                        # even when W/B matrices are unavailable for spectrum.
+                        stats[f"{prefix}_n"] = n_value
+                        stats[f"{prefix}_g"] = g_value
                         if not decomp["within_valid"]:
                             stats[f"{prefix}_within_pr_over_d"] = Evidence.unavailable(
                                 "W_G_NOT_RECOVERED_FROM_PRE_V3_OR_FLAT_OBSERVE",
                                 n=int(n_value))
                             continue
-                        g_value = float(decomp["g"].detach().cpu())
                         nu_value = n_value - g_value
-                        stats[f"{prefix}_n"] = n_value
-                        stats[f"{prefix}_g"] = g_value
                         stats[f"{prefix}_within_nu"] = nu_value
                         stats[f"{prefix}_mean_len"] = n_value / max(g_value, 1.0)
                         exact_count = scale == "window"

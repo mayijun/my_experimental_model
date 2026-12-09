@@ -111,6 +111,14 @@ class PooledMeanPRTrainingTests(unittest.TestCase):
         self.assertEqual(float(parts["pooled_mean_pr"]), 0.0)
         self.assertEqual(stats["pooled_mean_pr_g_image"], 1)
 
+    def test_none_step_keeps_legacy_c103_prefix_behavior_when_fifo_disabled(self):
+        _, model = self._model(pooled_mean_pr_weight=0.2)
+        img, ids = self._batch()
+        for expected_g in (1, 2):
+            _, _, stats = model(img, ids, pad_id=0, mask_id=4, step=None,
+                                total_steps=10, diagnostics=True)
+            self.assertEqual(stats["pooled_mean_pr_g_image"], expected_g)
+
     def test_empty_current_block_is_connected_zero_without_stale_gradient(self):
         current = torch.empty(0, 8, requires_grad=True)
         loss, info = pooled_mean_pr_term([torch.randn(4, 8)], current)

@@ -46,6 +46,8 @@ import LeanMath.AntiCollapse.SecondOrder.RFFMeanMemory
 import LeanMath.AntiCollapse.SecondOrder.DirectionPrototypeMemory
 import LeanMath.AntiCollapse.SecondOrder.JointCrossMoments
 import LeanMath.AntiCollapse.SecondOrder.PooledSequenceSpectral
+import LeanMath.AntiCollapse.SecondOrder.SequenceMeanMemoryContract
+import LeanMath.AntiCollapse.SecondOrder.SequenceMeanFifo
 
 -- 反塌缩：谱势族推广
 import LeanMath.AntiCollapse.Spectral.SpectralAntiCollapse
@@ -103,6 +105,9 @@ import LeanMath.Encoder.NativePoolerDistill
 import LeanMath.Encoder.NativePoolerResidual
 import LeanMath.Encoder.MultiSourceRanking
 import LeanMath.Encoder.CrossDecoderGradProjection
+import LeanMath.Encoder.TangentSpectralFrechet
+import LeanMath.Encoder.LorentzConeTransport
+import LeanMath.Encoder.HyperbolicMeanAndConeOptimality
 import LeanMath.Encoder.NativeTokenDistill
 import LeanMath.Encoder.DecoderValidProtocol
 import LeanMath.Encoder.CrossPredictionRouting

@@ -188,6 +188,10 @@ class MJEPAConfig:
     # 100步 w=.1 未显示配对/检索/区域收益，保持0，不据此转默认或扫参。
     pooled_mean_pr_weight: float = 0.0
     pooled_mean_pr_eps: float = 1e-12
+    # C127：跨 optimizer step 的 detached 序列均值精确行 FIFO。0=旧的step内前缀。
+    # 仅rank-local/world_size=1；max_age=0表示不按step年龄额外淘汰。
+    pooled_mean_pr_memory_capacity: int = 0
+    pooled_mean_pr_memory_max_age: int = 0
     # 按内容位置 q 跨 microbatch 中心化的 pooled 谱（dev §2.2.14.18 P8–P11）。
     # 使用 W/ν、ν=N-Q 与 r=min(d,ν)；rank-local、不入 M̄ checkpoint，默认 0。
     token_pos_spectral_weight: float = 0.0
@@ -489,6 +493,27 @@ PRESETS = {
 }
 
 
+def validate_sequence_mean_memory_config(cfg, *, distributed=False):
+    """Validate the opt-in C127 exact-row FIFO without changing C103 defaults."""
+    capacity = int(getattr(cfg, "pooled_mean_pr_memory_capacity", 0) or 0)
+    max_age = int(getattr(cfg, "pooled_mean_pr_memory_max_age", 0) or 0)
+    if capacity < 0 or max_age < 0:
+        raise ValueError("pooled_mean_pr_memory_capacity/max_age 必须非负")
+    if capacity == 0:
+        return
+    weight = float(getattr(cfg, "pooled_mean_pr_weight", 0.0) or 0.0)
+    eps = float(getattr(cfg, "pooled_mean_pr_eps", 1e-12) or 0.0)
+    if not math.isfinite(weight) or weight <= 0.0:
+        raise ValueError("启用 pooled_mean_pr_memory 时 pooled_mean_pr_weight 必须为有限正数")
+    if not math.isfinite(eps) or eps < 0.0:
+        raise ValueError("pooled_mean_pr_eps 必须为有限非负数")
+    if capacity < 3:
+        raise ValueError("pooled_mean_pr_memory_capacity 必须为 0 或 >=3（保证 r>=2）")
+    if distributed:
+        raise ValueError("C127 sequence-mean FIFO 首版仅支持 world_size=1；"
+                         "DDP 的跨 rank 行合并尚未定义")
+
+
 def validate_cross_modal_config(cfg, require_content_ids=True):
     """阻止已知会造成标签泄漏、前端 id 协议错位或无效结构参数的组合。
 
@@ -546,6 +571,7 @@ def validate_cross_modal_config(cfg, require_content_ids=True):
             raise ValueError("cross_txt_q_adapter_gamma 必须为正有限数")
     from model.image_recon import validate_image_recon_config
     validate_image_recon_config(cfg)
+    validate_sequence_mean_memory_config(cfg)
     grad_block = float(getattr(cfg, "cross_text_decoder_grad_block", 0.0) or 0.0)
     if not math.isfinite(grad_block) or grad_block not in (0.0, 1.0):
         raise ValueError("cross_text_decoder_grad_block 仅支持 0（旧行为）或 1（完全阻断）")

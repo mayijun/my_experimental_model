@@ -3967,6 +3967,210 @@ L_{\rm std}=\operatorname{reduction}\big((\hat x' - x')^2\big).
 
 **Lean 与非结论。** `Decoder/ImageReconReduction.lean` 证明有限标量平方误差的 `patchSumMean_eq_P_mul_pixelMse`、两种导数的 \(P\) 倍关系，以及固定非零仿射归一化的导数因子；不证明真实 `F.unfold`/内存布局、训练集统计代表性、最佳 \(\mu,\sigma\) 或 \(P\)、Adam 更新均衡、源特异信息增加、语义配对、反塌缩、收敛或百步收益。替代方案包括固定 \(1/\sigma^2\) 损失加权（不改输出语义）、逐 step 动态梯度归一化（噪声与目标漂移大，不采用）、直接扫 `cross_weight`（C96 已降低文本权重且无 held-out 收益）以及只阻断 decoder 参数（C117 未通过，且不切断 decoder 输入到 core 的梯度）。
 
+<a id="sec-2.2.16-c129"></a>
+**C129. 双曲 Fréchet 唯一性与 Ganea 锥最优性核心（DEV；Lean 有限命题已过；未实现训练）。** 本节回应 C128 明确未覆盖的两项：一般双曲 Fréchet 均值唯一性，以及 Ganea 锥的“最优 aperture”。结论仍限于精确 Lorentz 模型与明确列出的代数/角度前提，不修改生产 \(Z\)、M̄、损失或配置。Ganea 的“最优”特指其论文四性质（轴向对称、旋转不变、连续 aperture、嵌套传递）所允许的**最大逐点 aperture**，不是所有锥族中体积、语义或下游任务最优。
+
+**1. 双曲距离与三角不等式。** 在 \(c=1\) 上叶面，定义 \(q(x,y)=x_ty_t-x_s\cdot y_s≥1\)、\(d(x,y)=\operatorname{arcosh}q(x,y)\)。C129 由空间 Cauchy–Schwarz 证明 \(q≥1\)，由 \(q=1\) 证明 \(x=y\)；再把 \(b-q(a,b)a\)、\(c-q(a,c)a\) 投影到 \(T_a\)，利用切空间 Lorentz 正定性与 Cauchy–Schwarz 得
+\[
+q(b,c)≤q(a,b)q(a,c)+\sqrt{q(a,b)^2-1}\sqrt{q(a,c)^2-1},
+\]
+从而 \(d(b,c)≤d(a,b)+d(a,c)\) 和 \(|d(a,z)-d(b,z)|≤d(a,b)\)。这里没有调用 Mathlib 中不存在的 CAT(0) 均值定理，也没有证明一般 Hadamard 空间、一般流形或存在性。
+
+**2. 严格中点下降与 Fréchet 唯一性。** 对 \(a\ne b\)，令 \(L=d(a,b)\)、\(s=\sqrt{2(q(a,b)+1)}=2\cosh(L/2)\)、\(m=(a+b)/s\)。则 \(m\) 位于上叶面、\(d(a,m)=L/2\)，且对任意样本点 \(z\) 有
+\[
+q(m,z)=\frac{q(a,z)+q(b,z)}{s}.
+\]
+令 \(A=d(a,z),B=d(b,z),M=(A+B)/2,\delta=(A-B)/2\)。由和差化积、\(|\delta|≤L/2\) 与 \(\cosh\delta≤\cosh(L/2)\) 得 \(d(m,z)≤M\)。当 \(A\ne B\) 时，\(M^2<(A^2+B^2)/2\)；当 \(A=B\) 时，\(\delta=0\) 且 \(L>0\) 给出 \(q(m,z)<\cosh A\)，故 \(d(m,z)<A\)。因此对每个 \(z\) 都有严格不等式
+\[
+\boxed{d(m,z)^2<\frac{d(a,z)^2+d(b,z)^2}{2}.}
+\]
+对有限索引集、\(w_i≥0\) 且至少一个 \(w_{i0}>0\)，加权能量 \(E_w(m)=\sum_iw_id(m,z_i)^2\) 满足 \(E_w(m)<(E_w(a)+E_w(b))/2\)。若 \(a,b\) 都是全局最小点，则 \(E_w(a)≤E_w(m)\)、\(E_w(b)≤E_w(m)\)，与上式矛盾，故 \(a=b\)。`frechet_unique` 另给非空有限样本、全权重 1 的直接形式。**只证至多一个全局最小点，不证最小值存在、迭代收敛、闭式均值或任意连续分布；全零权重时所有点能量均为 0，唯一性为假。** C126 的两点反例仍成立且不矛盾：它比较的是固定原点切空间算术均值与另一可行点，不是这里的流形中点。
+
+**3. Ganea 模型与最优性的准确含义。** Ganea 使用 Poincaré 球的**欧氏半径** \(r=\|x\|\in(0,1)\)，不是 C128 的 Lorentz 空间半径。令 \(R=d_{\mathbb D}(0,x)\)、\(\sinh R=2r/(1-r^2)\)，并定义
+\[
+h(r)=\frac{r}{1-r^2}\sin\widetilde\psi(r).
+\]
+论文 Theorem 3 的结论是嵌套传递推出 \(h\) 非增；Theorem 3/4 的“最优”是在固定 \(\epsilon= r_{\min}\) 与 \(K=h(\epsilon)\) 下令 \(h(r)\equiv K\)，得到
+\[
+\boxed{\psi_K(r)=\arcsin\!\left(\frac{K(1-r^2)}{r}\right),\qquad r≥\epsilon,}
+\]
+并要求 \(K≤\epsilon/(1-\epsilon^2)\)。等价地，最小允许半径为
+\[
+\epsilon_{\min}(K)=\frac{2K}{1+\sqrt{1+4K^2}},\qquad 0<\epsilon_{\min}<1.
+\]
+C129 已证该阈值等价、闭形式在定义域内可达且 \(h(r)=K\)，并在 \(h(r)≤K\)、\(0≤ψ≤π/2\) 下证明 \(\psi≤\psi_K(r)\)，所以它确是逐点最大 aperture。固定 \(K,\epsilon\) 时，若要求 \(h(r)=K\)，等号形式唯一。
+
+**4. 已形式化的正弦律核心。** 对 \(O,a,b\)，记 \(r_a=\|a_s\|=\sinh R_a\)、\(Q=q(a,b)^2-1\)、\(D^2=r_a^2r_b^2-(a_s\cdot b_s)^2\)。C128 的共同恒等式给出
+\[
+\sin^2 e_a=\frac{D^2}{r_a^2Q},\qquad
+\sin^2 e_b=\frac{D^2}{r_b^2Q},
+\]
+其中 \(e_a,e_b\) 是 C128 的径向—弦外角。因此
+\[
+\frac{\sin e_a}{r_b}=\frac{\sin e_b}{r_a}.
+\]
+在 Ganea 证明所用的角度序关系 \(\psi_b≤\angle yx'b≤π/2\)、\(\angle Oxx'=π-\psi_a\) 下，\(\sin\psi_b≤\sin\angle yx'b\)、\(\sin(π-\psi_a)=\sin\psi_a\)，于是
+\[
+\sin\psi_b\,\sinh R_b≤\sin\psi_a\,\sinh R_a,
+\]
+再由 \(\sinh R=2r/(1-r^2)\) 得 \(h(r_b)≤h(r_a)\)。`poincareSinhRadius_eq_sinh` 另证 \(2r/(1-r^2)=\sinh(2\operatorname{artanh}r)\)。
+
+**5. 尚未形式化的 Ganea 部分。** 上述角度序关系目前是 `ganea_transitivity_step` 的显式前提，不是从完整锥定义自动推出的定理。仍未证明：(i) 对任意 \(r<r'\)，存在半径 \(r\) 的点 \(x\) 和半径 \(r'\) 的锥边界点 \(x'\)（论文用单位速度边界测地线连续性和边界极限，Eq. 53/57）；(ii) Lemma 2 的 \(\psi≤π/2\) 及 Appendix E/F 中角度等式/不等式的完整综合；(iii) Theorem 4 的充分性，即闭形式锥满足全局嵌套包含；(iv) Theorem 5 的 Poincaré 角公式、锥隶属判定与训练 hinge。故本轮**不能宣称 Ganea 完整最优锥定理已全部 Lean 验证**。论文附录确实给出了 Theorem 3 的正弦律证明概要，但 Theorem 4 正文只说证明类似 Theorem 3；C129 没有把“类似”当作机器证明。
+
+**6. 边界与后续门禁。** 所有结论均为精确实数几何，不涉及 token \(n\)、W/B、EMA、DDP、checkpoint、梯度或 B=1 统计；没有生产代码或默认值变化。未来若实现锥损失，仍需单独证明隶属/ hinge 零集、近原点与 \(q=1\) 旁路、数值稳定性、真实 autograd、小 batch 与 GPU 开销，并先通过几何分诊，不能由唯一性或 aperture 最优推出语义蕴含、传递学习、反塌缩、检索改善或训练收敛。Lean 证据：`Encoder/HyperbolicMeanAndConeOptimality.lean`；C128 的 `exterior_identity` 仅由私有改为同项目可复用公开定理，公式未变。
+
+<a id="sec-2.2.16-c128"></a>
+**C128. 一般 Lorentz 锥角、近原点边界与移动参考点/传输前提（DEV；Lean 有限命题已过；未实现训练）。** 本节承接 C126 的双曲几何分诊，只定义有限维实数 Lorentz 模型并证明几何恒等式、定义域和反例；不修改当前欧氏 \(Z\)、M̄、损失、配置或默认值。编号 C128 用于避开已由序列均值 FIFO 使用的 C127。
+
+**1. 曲率约定与外角。** 取 \(c>0\)、\(x=(x_s,x_t)\in\mathbb R^d\times\mathbb R\)，叶面为
+\[
+c(x_t^2-X)=1,\qquad X=\|x_s\|_2^2,\qquad x_t>0,
+\]
+并定义
+\[
+\langle p,q\rangle_L=p_s\cdot q_s-p_tq_t,\qquad
+q(x,y)=-c\langle x,y\rangle_L=c(x_ty_t-x_s\cdot y_s).
+\]
+记 \(r_x=\sqrt X\)、\(Y=\|y_s\|^2\)、\(Z_s=x_s\cdot y_s\)、\(N=y_t-qx_t\)。候选外角余弦为
+\[
+\boxed{\cos e=\frac{N}{r_x\sqrt{q^2-1}}.}
+\]
+这里分子**不含**额外 \(\sqrt c\)；\(\sqrt c\,r_x\) 只出现在下文独立的半角尺度公式中。核心恒等式为
+\[
+\boxed{X(q^2-1)-N^2=c(XY-Z_s^2).}
+\]
+由空间 Cauchy–Schwarz \(Z_s^2≤XY\) 得 \(N^2≤X(q^2-1)\)。因此在 \(c>0\)、两点位于上叶面、\(X>0\)、\(q>1\) 时，\(|\cos e|≤1\)，且 `arccos` 构造的角满足 \(\cos e=\mathrm{extCos}\)。
+
+**2. 这确实是切空间夹角，不只是代数比值。** 令 \(u=y-qx\) 为 \(x\) 处的弦切向量，\(R_x=(\sqrt c\,x_t x_s/r_x,\sqrt c\,r_x)\) 为径向单位切向量。Lean 证明
+\[
+\langle x,u\rangle_L=0,\qquad
+\langle u,u\rangle_L=\frac{q^2-1}{c},\qquad
+\langle R_x,R_x\rangle_L=1,
+\]
+以及
+\[
+\langle R_x,u\rangle_L=\frac{N}{\sqrt c\,r_x}.
+\]
+所以在 \(q>1,r_x>0\) 时
+\[
+\frac{\langle R_x,u\rangle_L}
+{\sqrt{\langle u,u\rangle_L}}
+=\frac{N}{r_x\sqrt{q^2-1}}=\cos e.
+\]
+这证明了“径向方向—弦方向”的切空间余弦解释；**没有**证明 Ganea 最优锥定理、锥的最优性、一般流形上的测地线/Fréchet 唯一性、语义蕴含或传递闭包。
+
+**3. 原点与重合边界。** 当 \(r_x=0\) 时，\(x_s=0\)、\(x_t=1/\sqrt c\)，径向方向不存在；由 Cauchy–Schwarz 得 \(Z_s=0\)，并由叶面关系得 \(N=0\)，同时外角分母为 0。Lean 的实数除法是全量化的，故 `extCos` 会算出 0；这**不是**“原点外角为 \(\pi/2\)”的几何定理，而是必须显式拦截的 `UNDEFINED_ORIGIN`。同理 \(q=1\) 时 \(q^2-1=0\)， Lean 证得 \(N=0\)、分母为 0、\(\langle u,u\rangle_L=0\)；包括 \(x=y\) 的重合情形（`qdist_self_of_onSheet` 证明 \(q(x,x)=1\)），但此处不反推证明 \(q=1\Rightarrow x=y\)。实现若使用这些量，必须在 \(r_x≤\epsilon_r\) 或 \(q≤1+\epsilon_q\) 时返回未定义/无效，而不能依赖 `0/0=0`。
+
+**4. 近原点半角与安全半径。** 对候选尺度参数 \(K>0\)，对半空间半径 \(r>0\) 定义
+\[
+A(r)=\arcsin\!\left(\min\left\{1,\frac{2K}{\sqrt c\,r}\right\}\right),
+\]
+并显式补充 \(A(0)=\pi/2\) 作为钳制后的连续延拓。Lean 证明 \(r≥0\) 时 \(0≤A(r)≤\pi/2\)，且 \(r_1≤r_2\) 时 \(A(r_2)≤A(r_1)\)（原点为最大端点）；当 \(0<r≤2K/\sqrt c\) 时 \(A(r)=\pi/2\)，而原点由单独定理得到同一值。因此近原点不是“锥变窄”，而是**锥退化为半空间/角度饱和**，角度无法再提供区分。若 \(0<a_{\max}<\pi/2\)，定义
+\[
+r_{\rm safe}=\frac{2K}{\sqrt c\,\sin a_{\max}},\qquad r≥r_{\rm safe}\ \Longrightarrow\ A(r)≤a_{\max}.
+\]
+\(a_{\max}=0\) 不在定理内，且 \(\sin a_{\max}\to0^+\) 时所需半径发散。这里只证给定 \(K\) 的函数阈值，不证明 \(K\) 的语义、最优值、数值估计或训练收益。
+
+**5. 平行传输：公式等距与失效前提。** 这里只把下式称为“代数平行传输公式”；Lean 证明其切向性和 Lorentz 等距，不证明联络、测地线或全局平行传输的存在唯一性。对 \(q>1\)，使用
+\[
+T_{x\to y}(u)=u+\frac{c\langle y,u\rangle_L}{q+1}(x+y),\qquad q=-c\langle x,y\rangle_L.
+\]
+在 \(c\neq0\)、\(\langle y,y\rangle_L=-1/c\) 等已列前提下，任意输入的结果满足 \(\langle y,T(u)\rangle_L=0\)；若另有 \(x,y\) 的叶面恒等式且 \(u,v\in T_x\)，则
+\[
+\langle T(u),T(v)\rangle_L=\langle u,v\rangle_L.
+\]
+所以**平行传输本身不是失效点**。失效的是：(i) 未把不同基点的向量统一到同一坐标系便直接相加、平均或构造协方差；(ii) 丢掉 \(u\in T_x\) 前提却仍声称保范数；(iii) 把公式用于 \(c=0\) 或 \(q=-1\) 等域外情形。\(c=0\) 与 \(c(x_t^2-X)=1\) 矛盾，\(q+1=0\) 则使该公式分母为零；\(q>1\) 明确排除它。
+
+**6. 移动参考点与非切输入的显式反例。** 取 \(c=1,d=2\)，\(x=(\sinh a,0,\cosh a)\)、\(y=(0,\sinh b,\cosh b)\)，径向切向量为 \(u=(\cosh a,0,\sinh a)\)、\(v=(0,\cosh b,\sinh b)\)。Lean 证明 \(u\in T_x\)、\(v\in T_y\)，但 \(b>0\) 时 \(v\notin T_x\)，且 \(\langle x,v\rangle_L=-\cosh a\sinh b\neq0\)。进一步，对任意 \(u\in T_x\)，未传输的 \(u+v\notin T_x\)。在 \(a=b=\log2\) 时，空间坐标点积为 0，而 Lorentz 内积为 \(-9/16\)。故不能把不同基点的 ambient/切坐标直接拼接为同一个均值或 Gram 矩阵。另取 \(x=O,y\) 的 \(q=5/4\)、非切输入 \(u=x\)，传输前后 \(\langle u,u\rangle_L=-1\)，而 \(\langle T(u),T(u)\rangle_L=1/9\)；这不与切输入等距定理矛盾，只说明前提不可省略。
+
+**7. Lean、统计与 GPU 边界。** `Encoder/LorentzConeTransport.lean` 已注册到 `LeanMath.lean`，单文件无警告通过，`lake build LeanMath` 全量成功；关键定理包括 `radial_chord_angle_cos_eq_extCos`、`extNum_sq_le_den_sq`、`extCos_abs_le_one`、`extNum/extDen` 的原点与 \(q=1\) 退化、`halfAperture_*`、`safeRadius`、`transport_tangent`、`transport_preserves_lorentz`、`untransported_add_not_tangent_at_pointX` 与 `transport_non_tangent_norm_counterexample`。没有 `sorry`/`admit`/新增 `axiom`。本节不涉及 token 行、\(n\)、W/B、EMA、DDP、checkpoint 或梯度累积，也没有 B=1 训练稳定性、resume 或 GPU 性能结论。未来若实现逐点几何，单点对为 \(O(d)\)、全部点对朴素为 \(O(B^2d)\)，近原点/近 \(q=1\) 的 fp32/bf16 稳定性、epsilon、clamp、可微性和三档显存吞吐均须单独测试；不得把本节实数等式当作已可训练的锥损失或语义蕴含证明。
+
+<a id="sec-2.2.16-c126"></a>
+**C126. 固定原点切空间谱矩与 Fréchet 均值区别（DEV；Lean 有限命题已过；未实现训练）。** 本节承接双曲几何分诊，不修改当前欧氏 \(Z\)、M̄、损失或默认配置。取曲率 \(-1\) 的 Lorentz 平面 \(\mathbb H^2\) 仅用于反例；一般 \(d,c>0\) 的固定原点切空间定义见前一轮方案。关键纪律是：**先把所有点映射到同一个 \(T_O\mathbb H\)，再使用欧氏矩代数；不能把这些公式直接用于流形均值、移动参考点、平行传输坐标、EMA 混合矩阵或 Lorentz ambient 坐标。**
+
+**固定坐标的谱与秩。** 令 \(u_{gj}=\Log_O z_{gj}\in\mathbb R^d\)，\(N_g>0\)、\(N=\sum_gN_g\)，\(\mu_g\) 与 \(\mu\) 为算术均值。复用既有 \(W=\sum_{g,j}(u_{gj}-\mu_g)(u_{gj}-\mu_g)^\top\)、\(B=\sum_gN_g(\mu_g-\mu)(\mu_g-\mu)^\top\) 和 \(C=\sum_{g,j}(u_{gj}-\mu)(u_{gj}-\mu)^\top\)，则 \(C=W+B\)，且 \(\operatorname{rank}W≤\min(d,N-G)\)、\(\operatorname{rank}B≤G-1\)（非空组）。这些结论来自 `GroupedDispersion` 与 `RankDeficiencyMemory`，C126 只作 `u=Log_O z` 的实例化，不声称 Log 映射保持欧氏距离或协方差。固定 \(O\) 时 Chan 合并与 EMA 仍是同一向量空间中的代数；更换 \(O\) 后不得直接拼接旧矩。
+
+**PR 边界。** 若 \(T=\operatorname{tr}\Sigma\)、\(S=\|\Sigma\|_F^2\)，则 \(\operatorname{PR}=T^2/S\)。对 \(a>0\)，\(T(a\Sigma)=aT\)、\(S(a\Sigma)=a^2S\)，故 PR 不变。Lean 另证四维 \(\Sigma=\epsilon I\) 时 PR=4 而 \(T=4\epsilon\)。所以 PR 不能替代迹/std/escape 能量约束，也不能把高 PR 解释为已排除低能量塌缩。
+
+**切空间算术均值不是 Fréchet 均值：显式反例。** 在 \(\mathbb H^2\) 中用 \(q(p,x)=-\langle p,x\rangle_L=\cosh d(p,x)\)。令 \(L_2=\log2\)，\(x,y\) 的径向参数均为 \(10L_2\)、方向分别为 \((3/5,4/5)\) 与 \((3/5,-4/5)\)，\(t\) 的径向参数为 \(6L_2\)、方向 \((1,0)\)，\(m\) 的径向参数为 \(L_2\)、方向 \((1,0)\)。由 \(\Log_O(\hyper(k,v))=kv\)，\(x,y\) 的第一坐标均为 \(6L_2\)、第二坐标互为相反数，所以其固定原点切空间算术均值正是 \(t\)。但精确有理双曲函数值给出 \(q(m,x)<q(t,x)\)，并由对称性得到 \(d(m,x)=d(m,y)\)、\(d(t,x)=d(t,y)\)，从而
+\[
+E(m)=\frac{d(m,x)^2+d(m,y)^2}{2}<E(t).
+\]
+因此 \(t\) 不满足全局两样本 Fréchet 最小化条件。这里没有证明一般 Fréchet 均值的存在性、唯一性、迭代算法或闭式；也没有证明所有切空间均值在所有数据上都不同。结论仅是：**在这个合法两点配置上，二者确实不同**，故不能把 \(\Log_O\) 后的算术均值称为流形 Fréchet 均值。
+
+**Lean 证据与未覆盖项。** `Encoder/TangentSpectralFrechet.lean` 已通过 `lake env lean` 单文件检查，并注册到 `LeanMath.lean`；定理包括 `tangent_total_eq_within_add_between`、`tangent_within_rank_le`、`tangent_between_rank_le`、`pr_scale_invariant`、`pr_does_not_control_trace`、`log_hyper`、`qdist_hyper`、`q_m_lt_q_t`、`tangent_mean_not_frechet_mean`、`directionCos_scale_pos`、`entailHinge_nonneg`、`entailHinge_zero_iff` 与 `entailHingeSq_zero_iff`。没有 `sorry`/`axiom` 占位。尚未形式化：一般维数/曲率的 Log 公式与近原点数值稳定性、任意流形 Fréchet 均值定理、Chan/EMA 的跨参考点状态迁移、传递闭包或非蕴含负例语义。C128 已补一般 \(c,d\) 的外角/切向恒等式、近原点半角、平行传输等距及“未传输坐标不能直接相加”的反例，但没有补 Log 公式或跨参考点 EMA 的精确迁移算子。**因此蕴含损失目前仍只是数学提案，不能声称 Lean 已验证。** 下一步若实现锥目标，需单独完成损失零集/梯度与 CPU 数值边界测试；几何分诊仍按预注册的欧氏/距离/角度/锥对照，不直接改生产 \(Z\) 或 M̄。
+
+<a id="sec-2.2.16-c124"></a>
+**C124. 序列均值子空间目标的 INVALID 与记忆规则（DEV 契约；Lean 阈值已过；固定秩/完整 Chan 记忆尚未实现；adaptive 精确行 FIFO 见 C127）。** 承接 C118。这里的 \(G\) 只表示**非空、完整、等权序列均值 \(m_g\) 的个数**，不是有效 token 行数 \(N\)、图像 patch 数或 microbatch 数；\(r\) 是固定目标秩/投影维数，\(d\) 是共同 Z 维数。规则适用于 sequence-mean/between 协方差及其随机投影 \(P^\top\Sigma_PP\)，不适用于 `token_global`（秩帽 \(N-1\)）或 `token_within`（秩帽 \(N-G\)）。若使用序列加权 between \(C_B\)，还必须另行保留 \(n_g\)、全局均值和 Chan 项，不能直接套用等权 \(C_P\)。
+
+**1. 两层有效性，禁止混同。** 对 \(G>0\)，等权均值的中心化未缩放 Gram 满足
+\[
+\operatorname{rank}C_P\le q_{\rm alg}:=\min(d,G-1).
+\]
+因此“矩阵数值可计算”与“固定 \(r\) 维目标有效”分开：
+
+- `DESCRIPTIVE_OK`：\(G\ge1\)、均值/协方差有限、\(T=\operatorname{tr}\Sigma>0\)。此时可记录 \(G,q_{\rm alg},r_{\rm report}=\min(r,q_{\rm alg})\)、PR/top1/rank99 与负谱；即使 \(G≤r\) 也可描述低秩谱，但必须同时报告 `rank99/r`、`rank99/q_alg` 和 `rank_cap_reached=true`，不得称为 \(r\) 维满秩健康。
+- `TARGET_VALID`：固定秩目标要求
+  \[
+  \boxed{2≤r≤\min(d,G-1)\quad\Longleftrightarrow\quad 2≤r≤d,\ r+1≤G.}
+  \]
+  \(r≥2\) 是现有 PR 铰链至少需要两个方向的额外条件；\(r≤G-1\) 是代数可达条件，不是独立样本充分性或统计显著性。
+- `INVALID_RANK_CAP`：\(r>q_{\rm alg}\)。损失必须精确旁路为连接当前输入/参数的零，不得把 \(r\) 静默改成更小值后仍按固定 \(r\) 记录；`loss_active=0`、`reason=INVALID_RANK_CAP`、`G,r,q_alg` 必须写入 info/stats。
+- `INVALID_G_LT_2`：\(G<2\)（包括严格 B=1/g=1 的每步窗口）；`q_alg=0`。`INVALID_TARGET_RANK`：配置 \(r<2\) 或 \(r>d\)，应在配置校验阶段拒绝，而不是训练中悄悄截断。
+- `INVALID_ZERO_TRACE`：\(G≥2\)、秩帽足够但 \(T≤\epsilon\) 或非有限；不得 clamp \(T\) 后制造健康 PR，也不得把零损失称为健康。`INVALID_NONFINITE`：任一参与行非有限；返回连通零只限于该诊断/损失项，不是全训练 NaN 恢复。
+
+当多个条件同时不满足时，reason 优先级固定为：`INVALID_TARGET_RANK`（配置）→ `INVALID_MEMORY_ABSENT/INCOMPLETE/PROJECTION_MISMATCH/STALE/WARMUP`（记忆）→ `INVALID_NONFINITE` → `INVALID_G_LT_2` → `INVALID_RANK_CAP` → `INVALID_ZERO_TRACE`；全部通过才是 `TARGET_VALID`。`DESCRIPTIVE_OK` 是独立的观测状态，可与任一 target 跳过原因并存；`q_alg=0` 时不计算 `rank99/q_alg` 等比值。
+
+**2. 自适应秩是显式不同模式。** 若配置 `rank_mode="adaptive"`，可令
+\[
+q=\min(r_{\max},d,G-1),
+\]
+并将目标中的 \(r\) 替换为 \(q\)；只有 \(q≥2\) 且 \(T>0\) 时激活。此时 \(G≤r_{\max}\) 不再必然无效，但必须记录 `rank_mode=adaptive`、`r_max`、`q` 和 `q+1≤G`，不能宣称仍是固定 \(r_{\max}\) 维目标。C103 的现有实现使用 \(r=\min(d,G-1)\)，实质上是 adaptive 模式并额外要求 \(r≥2\)；本契约不追溯改变其数值、默认关闭状态或历史报告，只要求未来日志补齐 reason code 与两种 rank 的区别。
+
+**3. window 记忆：只用于本 optimizer step，不跨 step。** 对 B=1/g=4，第 \(k\) 个 microbatch 只可读取本 step 先前块 detach 的序列均值 \(H_k\)，当前块 \(K_k\) 保留梯度；\(G_k=|H_k|+|K_k|\)，逐块重新计算等权均值/协方差。每 step 开始清空，optimizer step 后不保留，resume 从空 window 开始，不恢复上一 step 的临时行。当前块为空、全 pad 或无完整序列时不得增加 \(G\)；完整序列不得跨 microbatch/rank 拼接。DDP 首轮保持 rank-local，不跨 rank 收集均值或乘 world size。前缀统计不是完整 \(G=gB\) 窗口的统计，报告必须记录每个 active prefix 的 \(G,q\)，不能只看 step 末最后一块。
+
+**4. 跨 step 记忆：只能使用独立的有限行/精确 Chan 状态。** 若未来要在严格 B=1/g=1 或 \(G<r+1\) 时提供更多序列，必须显式启用新的 `sequence_mean_bank`，不能默认延长 C103 的 window。其最小状态按模态和投影/空间身份保存：
+\[
+(G,\ \mu_P,\ C_P,\ \mathcal Q,\ \text{step},\ \text{last_update_step},\ \text{oldest_update_step},\ \text{complete}),
+\]
+其中 \(G\) 为整数序列数，\(\mu_P,C_P=\sum_g(m_g-\mu)(m_g-\mu)^\top\) 为等权未缩放均值和 Gram；\(\mathcal Q\) 的每项为 `(detach(m_g), update_step)`，并据此维护 `oldest_update_step`，`step`/`last_update_step` 用于 resume 一致性。所有 step 均指 optimizer step，不是 microbatch 序号。新行在 backward 后 detach 入库；当前步参与损失的历史行全部 detach，只有当前块可微。
+
+- **容量与陈旧度先于目标有效性。** 设 `G_min=r+1`、`G_max` 为预先声明的容量，`max_age_steps` 为最大允许年龄。只有 \(G≥G_min\)、所有必需状态 `complete=True`、投影身份/维度匹配，且 `current_step−oldest_update_step≤max_age_steps` 时才允许固定 \(r\) 目标。超龄行必须先从 FIFO 精确淘汰并重算 \(G,\mu,C\)；淘汰后 \(G<G_min\) 则返回 `INVALID_MEMORY_WARMUP`。无法精确淘汰/重建且继续保留旧行时返回 `STALE_MEMORY`，不得只看 `last_update_step` 掩盖最旧行。其他失败返回 `INCOMPLETE_MEMORY` 或 `PROJECTION_MISMATCH`。不能用旧 step 数伪装成当前独立样本，也不能因历史 \(G\) 足够而忽略分布漂移。
+- **精确合并。** 两个不相交有限行集合用 Chan 合并：\(G=G_1+G_2\)，\(\mu=(G_1\mu_1+G_2\mu_2)/G\)，\(C=C_1+C_2+\frac{G_1G_2}{G}(\mu_1-\mu_2)(\mu_1-\mu_2)^\top\)。丢弃 FIFO 最旧行时也必须用精确减法/重建，不得直接把 EMA 衰减后的 \(C\) 当成剩余行 Gram；若无法证明精确移除，就在每次丢弃后从保留行重算，或将整个 bank 标记为 `APPROXIMATE_HISTORY` 并禁止固定秩/无偏解释。
+- **resume。** 若启用并保存该 bank，必须持久化整数 \(G,\mu,C\)、FIFO、step/age、投影身份、容量和 `complete`；加载时校验 schema、维度、有限性、\(0≤G≤G_max\)、FIFO 长度与 \(G\) 一致。旧 checkpoint 没有该字段时状态为 `ABSENT`，从空开始并返回 `INVALID_MEMORY_ABSENT`，不得用现有 token 总矩 \(C\)、W/G 或 EMA 状态反推等权序列均值。若不保存，则 resume 后只能冷启动，且本 step 不得沿用旧 \(G\) 解锁目标。
+- **不跨 rank 隐式合并。** 若未来支持 DDP，必须在同一时刻 gather 完整序列均值并明确 \(G\) 是 global 还是 rank-local；不能先各 rank 计数再假定行独立，也不能重复计入 FIFO。
+
+**5. EMA 不是有限 \(G\) 记忆。** `ema_fast/slow` 的 \(N_\alpha,G_\alpha\) 是指数加权的分数计数，\(C_\alpha,W_\alpha,B_\alpha\) 是历史混合矩阵，不是某个有限序列集合的精确等权 Gram。禁止 `int(G_alpha)`、`ceil` 或 `round` 后套用 \(r+1≤G\)，也禁止从 EMA-B 的秩或负谱反推当前 \(q_{\rm alg}\)。EMA 只能用于漂移/健康诊断；若要作为训练输入，需另立数学提案，明确加权目标的有效秩、尺度、陈旧度、梯度和恢复语义，并重新过 Lean/实验门禁。
+
+**6. 梯度、尺度与验收边界。** 即使 `TARGET_VALID`，也只说明存在足够的代数方向，不保证当前编码器参数梯度非零、token 独立、估计低方差、跨模态对应或反塌缩。历史行 detach 使当前块梯度只经当前均值和当前中心化项回传；\(G\) 很小、长度相关或均值漂移大时，协方差仍是高方差描述。任何实现都必须记录逐模态 `G,q_alg,r,mode,reason,T`、有效/跳过 microbatch 数和 memory age，并验证 B=1/g=1（window 必旁路；只有显式启用且预热的跨 step bank 可激活）、B=1/g=4 前缀、空/全 pad、零迹、非有限、FIFO 丢弃/恢复、旧 ckpt 缺字段、DDP 未支持时显式失败。Lean `SequenceMeanMemoryContract.lean` 已证 \(2≤r≤\min(d,G-1)\) 的等价阈值、\(G≤r\) 无效、\(r<G\) 及 \(G=4,r=16\) 反例、\(G=17,r=16\) 与 \(G=4,q=3\) 可满足；不证明 Chan/FIFO/autograd/EMA/统计独立性/收敛或收益。
+
+<a id="sec-2.2.16-c127"></a>
+**C127. adaptive C103 的精确序列均值行 FIFO（DEV；Lean/CPU 已过，默认关闭；只做短预检，未证明收益）。** 这是 C124 第2–4节的一个**有限范围实现**，不是完整固定秩契约，也不是 C103 百步失败配方的延长或调权。离线可行性审计先读取 C118 的固定 checkpoint eval 特征，在容量 \(C\in\{4,8,16,32\}\)、stride4 的伪 FIFO 中得到：\(G=32\) 时 rank99 中位约27–29、仍接近 \(G-1\) 秩帽，文本 top1 energy 约0.31–0.38；不同容量/窗口的谱可计算，但该数据流不是 optimizer step，不能推断训练陈旧性、 encoder drift、独立样本充分性或配对收益。
+
+**1. 目标窗口与梯度。** 对模态 \(m\)，每条有效序列产生一个 masked mean \(u_{m,b}\in\mathbb R^d\)。在第 \(t\) 个 optimizer step 的第 \(k\) 个 microbatch，令 \(K\) 为当前块有效行数、\(H\) 为允许读取的已提交历史与本 step 更早 detach 前缀行数，实际窗口 \(G=K+H\)。仍使用 C103 的等权
+\[
+\mu_P=\frac1G\sum_{j=1}^G u_j,\qquad
+C_P=\sum_j(u_j-\mu_P)(u_j-\mu_P)^\top,\qquad \Sigma_P=C_P/G,
+\]
+以及 adaptive 秩 \(q_{\rm alg}=\min(d,\max(G-1,0))\)、\(r=q_{\rm alg}\)（测试外部 `r_cap` 只可额外缩小 \(r\)，不改变 \(q_{\rm alg}\) 的记录）和
+\[
+L_P=\begin{cases}
+[S/T^2-1/r]_+^2,&r\ge2,\ T>\epsilon,\ \text{所有行有限},\\
+0,&\text{其他已声明的无效条件}.
+\end{cases}
+\]
+当前块 \(u_{j}\) 保留梯度；所有已提交行与本 step 更早行 detach。由于 \(\mu_P\) 与 \(C_P\) 对整个 \(H\cup K\) 重新计算，当前块的梯度包含其对均值和所有中心化行的影响；历史行只是常数。它不是“只对当前行各自去均值”的损失，也不是完整 \(G=gB\) 窗口在 step 末的一次反向。
+
+**2. 行级容量与当前块不可分割。** `pooled_mean_pr_memory_capacity=C` 按**序列行**计数，而非按 microbatch 块数计数。若 \(K\le C\)，只保留最新的 \(H_{\rm use}\le C-K\) 行历史，故 \(G\le C\)；历史顺序为“已提交 FIFO 的旧→新，再本 step 前缀的旧→新”，尾部截断保留最新行。若 \(K>C\)，不拆分、不丢弃可微当前块，而令 \(H_{\rm use}=0\)、\(G=K>C\)，并记录 `capacity_overflow=K-C`。因此“容量是硬上限”只在 \(K\le C\) 时成立；B>1 或单个有效块超过 C 时必须读 overflow，不能仍声称 \(G\le C\)。optimizer step 完成后，pending 的所有当前行一次性合并并传到 CPU；任一坐标非有限的行不进入持久 FIFO，并由 `invalid_committed` 计数，本 step 临时前缀与 C103 的本项连通零/原因码行为不变。有限行随后按行裁剪到最新 C 行；未成功执行到提交点的 microbatch 不入库。这里“成功”指训练循环已执行 `optimizer.step()`；实现没有检查所有 optimizer 的内部跳过/溢出状态，若未来加入会跳过更新的 optimizer，必须把提交绑定到真实更新成功标志。
+
+**3. 年龄、eval 与 resume。** 每行保存自己的整数 update step \(s_j\)。若 `max_age_steps=A>0`，在当前 step \(t\) 仅保留 \(t-s_j\le A\) 的行；\(A=0\) 表示不额外按年龄淘汰，但容量仍生效。年龄淘汰只在训练前向发生；eval/forward-only 读取同一份已提交历史的临时副本，不淘汰、不写 pending、不读取本 step 临时前缀，也不把描述性谱加入 total。恢复时校验 schema、维度、行数与 step 单调/不晚于 resume step；非空状态的 max-age 必须一致，显式容量覆盖允许保留最新行并缩容，扩容则等待新行。旧 checkpoint 缺字段且旧容量为0时允许显式开启并从空 FIFO 冷启动；旧容量>0却缺状态则拒绝恢复。空的关闭状态允许首次启用。**当前实现不保存 \(\mu_P,C_P,\mathcal Q,complete\)，也不做 Chan 合并或精确减法**；它在每次损失中从保留的精确行重算 \(G,\mu,C\)，所以没有 EMA 分数计数、近似删除或 Chan 漂移，但代价是 \(O(Gd^2)\) 的 Gram 重算与 \(O(Cd)\) CPU 状态。
+
+**4. Lean 与明确不证明的内容。** `SequenceMeanFifo.lean` 证明抽象自然数序列的：逐行 append 后大小不超过 C、非空容量增长、满队连续 step 的年龄上界、`maxAge≥C−1` 时新鲜、step gap 可使实际首行更旧；新增 `appendMany` 的 `appendMany_eq_min`/容量界，以及 `K≤C` 时 `windowSize≤C`、`K>C` 时不使用历史且 `G=K`。这些只是容量/年龄簿记，不证明真实时间戳恢复、行独立、同分布、encoder 漂移有界、Gram/PR 统计充分、autograd 正确、DDP 合并、优化稳定、语义配对或训练收益。DDP 首版显式拒绝；未定义跨 rank 去重、全局 \(G\) 或同步时刻。三档共用实现，无新增可训练参数或 GPU 算子；0.3B/d=256、C=16 时每模态持久状态至多16×256个 fp32 数（约16 KiB），但 checkpoint 以逐行 `[1,d]` block 保存，Python 对象和序列化开销另计；每 microbatch 的主要计算仍是 \(G\times d\) 中心化与 \(d\times d\) Gram，不能把“小状态”误解为零额外算力。1B/更大 C/B 需重新测显存、步时与磁盘。
+
+**5. 验证范围与百步 A/B 裁决。** CPU 覆盖行级容量、B>1 多行时间戳、尾部截断设备一致、K>C overflow、eval 不淘汰、g=1 预热后跨 step 激活、g=4 前缀、年龄淘汰、空/非空恢复、缩容、旧 ckpt 冷启动、缺失非空状态拒绝、维度/配置校验、非有限行过滤和保存只含已提交行。最终437项 CPU 测试与 Lean 全量 build 通过；0.3B/B=1/g=4 的短预检及 checkpoint 恢复确认 G=16、满窗淘汰和跨进程恢复。
+
+2026-12-09 随后在**当前代码**完成同 C66-LIF 初始化、seed42、C92 Entities 训练流的 C103 window-only 与 C127 C=16/A=10 两臂100步对照（B=1/g=4，w=0.1）。两臂 loss/grad 有限；后50步 loss 中位7.258→7.236、grad1.795→1.732、步时≈5.88→5.91 s，但 PR 贡献中位0.000220→0.000780。该增加同时来自更多微批激活与更大窗口，不是纯协方差窗口消融。held-out 8组 CE32 margin 的配对 bootstrap 区间全部跨0，source16 两协议也跨0；pooled i2t 0/32→1/32、t2i 1/32不变，五窗 region 无稳定改善且 positive−negative 仍全负；文本序列均值 PR6.726→5.896、top1 0.314→0.366，图像 PR/rank99 基本不变。故**不转默认、不扫 C/A/w、不延长、不扩大 B**；只否定此单初始化/seed 的百步配方，不否定所有跨 step 记忆、长度校正、固定秩或其他谱目标。A=10 未在本实验形成约束（oldest age=4），未检验长程 drift；训练数据流也不是逐样本严格复放。详见 [C130 报告](../experiments/2026-12-09_c130-sequence-fifo-ab/README.md)。
+
 <a id="sec-2.2.16-c118"></a>
 **C118. 固定随机子空间谱势的可估计性审计（DEV；纯只读；暂不实现训练目标）。** Sub-JEPA 建议把高斯约束从高维 ambient space 移到多个随机低维子空间。为检验它是否适合当前 B=1/g=4、文本短且强相关的 token 流，C118 在 C66-LIF/GELU step100、Flickr eval seed123 的连续64对上，固定 skip0/32、每窗32对、chunk G=4、\(r=4/8/16\) 和三个 QR 投影种子，分别计算 token_global、token_within 与 sequence_mean 的 PR/top1/rank99/PSD 审计；没有训练、改 M̄ 或按指标选择投影。
 

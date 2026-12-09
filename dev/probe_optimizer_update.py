@@ -380,6 +380,23 @@ class AdamDirectionAccumulator:
                     abs(item["dot_with_g"]) / absolute_dot_sum)
         if len(shares) == len(terms) and abs(total_dot) > 1e-20:
             total["projection_shares_sum"] = sum(shares)
+        no_old_direction = (1.0 - self.beta1) * g * scale
+        no_old_stats = stats(no_old_direction)
+        total["zero_old_momentum_contribution"] = {
+            **no_old_stats,
+            "norm_ratio_to_baseline_predicted_direction": (
+                no_old_stats["norm"] / float(direction.double().norm())
+                if float(direction.double().norm()) > 1e-20 else None),
+            "delta_cos_to_g_vs_baseline": (
+                no_old_stats["cos_to_g"] - total["cos_to_g"]
+                if no_old_stats["cos_to_g"] is not None
+                and total["cos_to_g"] is not None else None),
+            "precision_boundary": (
+                "Sets only beta1*m_old to zero while retaining v_t, state-step "
+                "bias corrections and current g. This is NOT an Adam reset: a "
+                "real reset also changes step, v and bias correction. No optimizer "
+                "state or training trajectory is modified by this analytic field."),
+        }
         if actual_update is not None:
             delta = actual_update.detach().double().cpu().reshape(-1)
             gd = g.double()

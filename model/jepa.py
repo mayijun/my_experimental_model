@@ -285,8 +285,14 @@ class MultimodalJEPA(nn.Module):
         # C111：本 step 先前 microbatch 的 detach 图像块，最多保留配置要求的数量。
         self._cross_ms_images = []
         # C103：本 optimizer step 更早 microbatch 的 detach 序列均值。
-        # 不进入 M̄、DDP、state_dict 或 checkpoint resume。
+        # 不进入 M̄、DDP 或模型 state_dict；C127 已提交 FIFO 单独落盘。
         self._pooled_mean_pr_rows = {"image": [], "text": []}
+        from model.sequence_mean_bank import SequenceMeanFIFO
+        self.sequence_mean_memory = SequenceMeanFIFO(
+            getattr(cfg, "pooled_mean_pr_memory_capacity", 0),
+            getattr(cfg, "pooled_mean_pr_memory_max_age", 0),
+            row_dim=int(getattr(cfg, "dim", 0)))
+        self._sequence_mean_pending = {"image": [], "text": []}
         self._native_pool_teachers = None
         self.stat_predictors = None
         _sp_w = float(getattr(cfg, "stat_pred_weight", 0.0) or 0.0)
@@ -353,9 +359,18 @@ class MultimodalJEPA(nn.Module):
         self._cross_cf_prev_image = None
         self._cross_ms_images = []
         self._pooled_mean_pr_rows = {"image": [], "text": []}
+        self._sequence_mean_pending = {"image": [], "text": []}
         self._native_pool_teachers = None
         if self._native_pool_pending is not None:
             self._native_pool_pending = {}
+
+    def commit_sequence_mean_memory(self, step):
+        """Commit this optimizer step's detached means after a successful update."""
+        if not self.sequence_mean_memory.enabled:
+            self._sequence_mean_pending = {"image": [], "text": []}
+            return
+        self.sequence_mean_memory.commit(self._sequence_mean_pending, step)
+        self._sequence_mean_pending = {"image": [], "text": []}
 
     def commit_native_pool_means(self):
         """optimizer step 后提交本 step 的 pooled 均值（C43，DEV §2.2.16-c43）。

@@ -71,6 +71,22 @@ class OptimizerUpdateProbeTests(unittest.TestCase):
                             ((0.999 * v + 0.001 * g.square()).sqrt() + 1e-8), g)),
             places=5)
 
+    def test_zero_old_momentum_counterfactual_direction_and_norm(self):
+        acc = AdamDirectionAccumulator(beta1=0.9, beta2=0.999)
+        # Old momentum opposes g and dominates the baseline direction.
+        m = torch.tensor([-10.0, -10.0])
+        v = torch.ones(2)
+        g = torch.tensor([1.0, 1.0])
+        acc.add(m_old=m, v_old=v, total_g=g, components={})
+        out = acc.result()
+        cf = out["zero_old_momentum_contribution"]
+        self.assertLess(out["cos_to_g"], 0.0)
+        self.assertGreater(cf["cos_to_g"], 0.999)
+        self.assertGreater(cf["norm_ratio_to_baseline_predicted_direction"], 0.0)
+        self.assertGreater(cf["delta_cos_to_g_vs_baseline"], 1.0)
+        self.assertIn("NOT an Adam reset", cf["precision_boundary"])
+        self.assertLess(out["reconstruction_relative_l2"], 1e-6)
+
     def test_adam_direction_per_parameter_bias_correction(self):
         acc = AdamDirectionAccumulator(beta1=0.9, beta2=0.999)
         m = torch.zeros(3)

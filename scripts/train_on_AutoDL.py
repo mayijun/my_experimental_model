@@ -850,6 +850,8 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--token-pos-spectral-weight", getattr(args, "token_pos_spectral_weight", None)),
         ("--pooled-mean-pr-weight", getattr(args, "pooled_mean_pr_weight", None)),
         ("--pooled-mean-pr-eps", getattr(args, "pooled_mean_pr_eps", None)),
+        ("--pooled-mean-pr-memory-capacity", getattr(args, "pooled_mean_pr_memory_capacity", None)),
+        ("--pooled-mean-pr-memory-max-age", getattr(args, "pooled_mean_pr_memory_max_age", None)),
         ("--paired-hsic-weight", getattr(args, "paired_hsic_weight", None)),
         ("--paired-hsic-sigma", getattr(args, "paired_hsic_sigma", None)),
         ("--paired-hsic-min-pairs", getattr(args, "paired_hsic_min_pairs", None)),
@@ -1086,6 +1088,8 @@ def parse_args():
     p.add_argument("--token-pos-spectral-weight", type=float, default=None)
     p.add_argument("--pooled-mean-pr-weight", type=float, default=None)
     p.add_argument("--pooled-mean-pr-eps", type=float, default=None)
+    p.add_argument("--pooled-mean-pr-memory-capacity", type=int, default=None)
+    p.add_argument("--pooled-mean-pr-memory-max-age", type=int, default=None)
     p.add_argument("--token-trace-norm-weight", type=float, default=None)
     p.add_argument("--token-mpr-weight", type=float, default=None)
     p.add_argument("--token-mpr-r-cap", type=int, default=None)

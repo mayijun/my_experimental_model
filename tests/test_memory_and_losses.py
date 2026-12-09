@@ -1073,6 +1073,30 @@ class RecordingWriter:
 
 
 class TrainLoopDiagnosticsTests(unittest.TestCase):
+    def test_logging_scalar_batch_conversion_preserves_order_and_values(self):
+        from training.train import train
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=16,
+            patch_size=8, flow_heads=2, flow_depth=1, psi_enabled=False,
+            anchor_frozen=False, cross_mask=False, flow_enabled=False,
+            score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+        )
+        model = MultimodalJEPA(cfg, 11)
+        samples = iter([(torch.randn(1, 3, 16, 16),
+                         torch.tensor([[1, 4, 0, 0]])) for _ in range(4)])
+        writer = RecordingWriter()
+        # Exercise the real nested converter through a one-step B=1 run; the
+        # mapping contains many CPU scalar tensors plus Evidence values.
+        train(model, lambda: next(samples), pad_id=0, mask_id=10,
+              device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+              writer=writer, max_grad_norm=1.0, grad_accum=1, diag_every=1,
+              schedule_steps=1)
+        self.assertIn(("train/loss", 1), writer.scalars)
+        self.assertIn(("train/grad_norm", 1), writer.scalars)
+        self.assertIn(("train/loss_contrib_sum", 1), writer.scalars)
+
     def test_window_contributions_group_norms_and_text_stats(self):
         from training.train import train
 

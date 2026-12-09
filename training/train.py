@@ -443,6 +443,11 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
     model.train()
     raw = _unwrap(model)
     cfg = raw.cfg
+    if getattr(raw, "sequence_mean_memory", None) is not None \
+            and raw.sequence_mean_memory.enabled \
+            and dist.is_available() and dist.is_initialized():
+        raise ValueError("C127 sequence-mean FIFO 首版仅支持 world_size=1；"
+                         "DDP 的跨 rank 行合并尚未定义")
     # §3.4.2 指标动态门控：仅 dynamic_gating=True 时构建（False 时零开销旁路，逐字等价旧行为）。
     tracker = (
         StationarityTracker(cfg.curriculum_stationary_window)
@@ -475,16 +480,23 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             else:
                 expanded[k] = v
         mapping = expanded
-        keys = list(mapping)
-        tensor_keys = [k for k in keys if torch.is_tensor(mapping[k])]
+        all_keys = list(mapping)
+        tensor_keys = [k for k in all_keys if torch.is_tensor(mapping[k])]
         if not tensor_keys:
-            return {k: mapping[k] for k in keys}
-        # 诊断字典可能同时含 get_total_norm([]) 的 CPU 零与 CUDA 标量；日志归约
-        # 本来就要同步回主机，统一在 CPU stack，避免不必要的设备一致性假设。
-        stacked = torch.stack([
-            mapping[k].detach().float().reshape(()).cpu() for k in tensor_keys])
-        values = stacked.tolist()
-        out = {k: mapping[k] for k in keys if k not in tensor_keys}
+            return {k: mapping[k] for k in all_keys}
+        # 同一设备的标量先在设备侧 stack，再一次性传回主机，避免逐字段
+        # CPU 复制造成大量小同步。CPU/CUDA 标量分组处理；数值与顺序不变。
+        values_by_key = {}
+        device_groups = {}
+        for k in tensor_keys:
+            t = mapping[k].detach().float().reshape(())
+            device_groups.setdefault(t.device, []).append(k)
+        for device, group_keys in device_groups.items():
+            flat = torch.stack([mapping[k].detach().float().reshape(()) for k in group_keys])
+            for k, value in zip(group_keys, flat.cpu().tolist()):
+                values_by_key[k] = value
+        values = [values_by_key[k] for k in tensor_keys]
+        out = {k: mapping[k] for k in all_keys if k not in set(tensor_keys)}
         out.update({k: v for k, v in zip(tensor_keys, values)})
         return out
 
@@ -745,6 +757,14 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             if max_grad_norm > 0 or writer is not None else None
         )
         optimizer.step()
+        raw.commit_sequence_mean_memory(step)
+        if writer is not None and getattr(raw, "sequence_mean_memory", None) is not None \
+                and raw.sequence_mean_memory.enabled and full_diagnostics:
+            for _mod in ("image", "text"):
+                stats[f"pooled_mean_pr_capacity_evicted_{_mod}"] = int(
+                    raw.sequence_mean_memory.last_capacity_evicted[_mod])
+                stats[f"pooled_mean_pr_invalid_committed_{_mod}"] = int(
+                    raw.sequence_mean_memory.last_invalid_rows[_mod])
         raw.commit_native_pool_means()
         if response_after is not None and rank == 0:
             import json
@@ -1038,6 +1058,13 @@ def apply_c111_resume_overrides(cfg, args):
         value = getattr(args, name, None)
         if value is not None:
             setattr(cfg, name, float(value))
+    # C127 是可在旧 ckpt 上显式开启的实验开关；None 保留 resume cfg。
+    for name in ("pooled_mean_pr_weight", "pooled_mean_pr_eps",
+                 "pooled_mean_pr_memory_capacity",
+                 "pooled_mean_pr_memory_max_age"):
+        value = getattr(args, name, None)
+        if value is not None:
+            setattr(cfg, name, value)
     if getattr(args, "image_recon_reduction", None) is not None:
         cfg.image_recon_reduction = args.image_recon_reduction
     if getattr(args, "rgb_normalization", None) is not None:
@@ -1051,6 +1078,40 @@ def apply_c111_resume_overrides(cfg, args):
         cfg.rgb_stats_source = str(rgb_stats.get("source", ""))
         cfg.rgb_stats_sha256 = str(rgb_stats.get("sha256", ""))
     return cfg
+
+
+def restore_sequence_mean_memory_from_blob(bank, resume_blob, current_step=None):
+    """Restore exact rows; never silently lose a nonempty enabled FIFO.
+
+    Missing state is allowed only for a pre-C127/zero-capacity checkpoint.
+    An empty schema-v1 state may accompany an explicit first enable.  Capacity
+    overrides may keep the newest rows when shrinking; max-age must match.
+    """
+    sequence_state = resume_blob.get("sequence_mean_memory")
+    ckpt_cfg = resume_blob.get("cfg") or {}
+    if hasattr(ckpt_cfg, "__dict__"):
+        ckpt_cfg = vars(ckpt_cfg)
+    ckpt_capacity = int(ckpt_cfg.get("pooled_mean_pr_memory_capacity", 0) or 0)
+    if not sequence_state:
+        if ckpt_capacity > 0:
+            raise RuntimeError(
+                "曾启用 pooled_mean_pr_memory_capacity 的 resume 缺少 "
+                "sequence_mean_memory；拒绝静默从空 FIFO 续训")
+        print("[C127] checkpoint 无 sequence_mean_memory；"
+              "本次按显式配置从空 FIFO 冷启动，不恢复历史序列行")
+        return
+    saved_rows = sequence_state.get("rows") or {}
+    nonempty = any(len(saved_rows.get(mod, [])) for mod in ("image", "text"))
+    # Capacity overrides intentionally keep the newest rows when shrinking.
+    # A previously disabled/empty bank has no age semantics to preserve.
+    bank.load_state_dict(
+        sequence_state, strict_capacity=False,
+        strict_max_age=nonempty or ckpt_capacity > 0)
+    if current_step is not None and nonempty:
+        newest = max(step for values in bank.steps.values() for step in values)
+        if newest > int(current_step):
+            raise RuntimeError(
+                f"FIFO newest update step {newest} > resume step {current_step}")
 
 
 def resolve_resume_micro_step(resume_blob, cfg):
@@ -1091,6 +1152,8 @@ def save_checkpoint(path, model, cfg, vocab_size, tokenizer_meta=None, save_dtyp
     # C43 的 pooled EMA 是统计量而非可训练权重：bf16 存档也保留 fp32。
     # 增量记忆 M̄ 的矩以 fp32 单独落盘（不参与 _cast_floating，统计量需精度），resume 时恢复。
     memory_bank_state = model.memory_bank.state_dict() if hasattr(model, "memory_bank") else None
+    sequence_mean_state = (model.sequence_mean_memory.state_dict()
+                           if hasattr(model, "sequence_mean_memory") else None)
     optimizer_state = optimizer.state_dict() if optimizer is not None else None
     flow_optimizer_state = flow_optimizer.state_dict() if flow_optimizer is not None else None
     if save_dtype == "bf16":
@@ -1135,6 +1198,7 @@ def save_checkpoint(path, model, cfg, vocab_size, tokenizer_meta=None, save_dtyp
             "global_micro_step": global_micro_step,
             "rng_state": rng_state,
             "memory_bank": memory_bank_state,
+            "sequence_mean_memory": sequence_mean_state,
         },
         path,
     )
@@ -1357,6 +1421,10 @@ def main():
     parser.add_argument("--pooled-mean-pr-weight", type=float, default=None,
                         help="C103：等权序列均值前缀窗口 PR 铰链；G<3/零迹旁路，默认0")
     parser.add_argument("--pooled-mean-pr-eps", type=float, default=None)
+    parser.add_argument("--pooled-mean-pr-memory-capacity", type=int, default=None,
+                        help="C127：跨step序列均值FIFO容量；0=旧step内前缀，仅单rank")
+    parser.add_argument("--pooled-mean-pr-memory-max-age", type=int, default=None,
+                        help="C127：历史行最大step年龄；0=不额外按年龄淘汰")
     parser.add_argument("--token-pos-spectral-weight", type=float, default=None,
                         help="按内容位置跨 microbatch 中心化的 pooled 谱；ν=N-Q，默认 0")
     parser.add_argument("--token-within-pr-weight", type=float, default=None,
@@ -1657,6 +1725,8 @@ def main():
         token_within_weight=args.token_within_weight,
         pooled_mean_pr_weight=args.pooled_mean_pr_weight,
         pooled_mean_pr_eps=args.pooled_mean_pr_eps,
+        pooled_mean_pr_memory_capacity=args.pooled_mean_pr_memory_capacity,
+        pooled_mean_pr_memory_max_age=args.pooled_mean_pr_memory_max_age,
         token_pos_spectral_weight=args.token_pos_spectral_weight,
         token_within_pr_weight=args.token_within_pr_weight,
         token_pos_pr_weight=args.token_pos_pr_weight,
@@ -2060,6 +2130,12 @@ def main():
                 "请显式移除 checkpoint 的 memory_bank 后作为新训练运行，而不是 resume。")
         raw.memory_bank.load_state_dict(memory_state)
         raw.memory_bank.to(device)
+        if raw.sequence_mean_memory.enabled:
+            restore_sequence_mean_memory_from_blob(
+                raw.sequence_mean_memory, resume_blob, current_step=start_step)
+    if raw.sequence_mean_memory.enabled and dist.is_available() and dist.is_initialized():
+        raise ValueError("C127 sequence-mean FIFO 首版仅支持 world_size=1；"
+                         "请关闭 distributed 或 pooled_mean_pr_memory_capacity")
 
     # —— torch.compile 训练热路径（不改变数学，仅算子融合加速）——
     # 默认取 cfg.compile（config 默认 True，CUDA 生产开）；CPU 设备守卫自动关，
