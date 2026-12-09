@@ -10,6 +10,8 @@ import math
 import torch
 import torch.nn as nn
 
+from model.cumulative_memory import moment_autocast_disabled
+
 
 def coordinate_indices(rank, device=None):
     return torch.triu_indices(rank, rank, offset=0, device=device)
@@ -28,13 +30,14 @@ def projected_covariance_stats(z, valid, projection):
     if q.ndim != 2 or q.size(0) != z.size(-1):
         raise ValueError("projection must have shape [d,r]")
     valid = valid.to(device=z.device, dtype=torch.bool)
-    u = z.float() @ q
-    v = valid.to(u.dtype).unsqueeze(-1)
-    n = valid.sum(dim=1)
-    safe_n = n.clamp_min(1).to(u.dtype)
-    mean = (u * v).sum(dim=1) / safe_n.unsqueeze(-1)
-    centered = (u - mean.unsqueeze(1)) * v
-    cov = torch.einsum("bld,ble->bde", centered, centered) / safe_n.view(-1, 1, 1)
+    with moment_autocast_disabled(z.device):
+        u = z.float() @ q
+        v = valid.to(u.dtype).unsqueeze(-1)
+        n = valid.sum(dim=1)
+        safe_n = n.clamp_min(1).to(u.dtype)
+        mean = (u * v).sum(dim=1) / safe_n.unsqueeze(-1)
+        centered = (u - mean.unsqueeze(1)) * v
+        cov = torch.einsum("bld,ble->bde", centered, centered) / safe_n.view(-1, 1, 1)
     rows, cols = coordinate_indices(q.size(1), z.device)
     return cov[:, rows, cols], mean, n
 

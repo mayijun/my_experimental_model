@@ -24,6 +24,8 @@
 由 train.py 显式在 checkpoint 的 ``memory_bank`` 键下以 fp32 落盘 / 恢复。
 """
 
+from contextlib import nullcontext
+
 import torch
 
 
@@ -39,7 +41,26 @@ class IncompleteHigherMomentsError(ValueError):
 
 __all__ = ["CumulativeMemoryBank", "IncompleteHigherMomentsError", "aggregate",
            "chan_merge", "chan_merge_higher", "var_from_moments", "cov_from_moments",
-           "gauss_from_moments", "spectral_from_moments", "higher_order_from_moments"]
+           "gauss_from_moments", "spectral_from_moments", "higher_order_from_moments",
+           "moment_autocast_disabled", "moment_matmul"]
+
+
+def moment_autocast_disabled(device):
+    """Disable CUDA/CPU low-precision autocast for moment formulas.
+
+    CPU autocast also casts fp32 matmul/einsum to bf16 in supported builds.
+    Explicit fp64 arithmetic remains under the same disabled context.
+    """
+    if device.type in ("cuda", "cpu"):
+        return torch.autocast(device_type=device.type, enabled=False)
+    return nullcontext()
+
+
+def moment_matmul(a, b):
+    """Matmul for moment statistics; disable autocast and preserve fp64."""
+    dtype = torch.float64 if a.dtype == torch.float64 or b.dtype == torch.float64 else torch.float32
+    with moment_autocast_disabled(a.device):
+        return a.to(dtype) @ b.to(dtype)
 
 
 def aggregate(x):
@@ -55,19 +76,25 @@ def aggregate(x):
     x = x.reshape(-1, x.size(-1))
     xf = x.float()
     n = torch.tensor(float(xf.size(0)), device=x.device, dtype=torch.float32)
-    if xf.size(0) == 0:
-        # 空当前块仍需参与 DDP all_gather/Chan 合并；返回连接 x 的精确零矩，
-        # 不计算 mean（NaN），也不伪造 n=1 的零向量。
-        zero = xf.sum() * 0.0
-        d = xf.size(-1)
-        return (n, zero.expand(d), zero.expand(d, d),
-                zero.expand(d), zero.expand(d))
-    mu = xf.mean(dim=0)
-    xc = xf - mu
-    C = xc.t() @ xc
-    M3 = (xc * xc * xc).sum(dim=0)
-    M4 = (xc * xc * xc * xc).sum(dim=0)
-    return n, mu, C, M3, M4
+    # C119: CUDA autocast also casts fp32 matmul inputs to bf16.  The previous
+    # xc.t() @ xc therefore returned bf16 C during real training, despite xf.
+    # Disable autocast for the moment/Gram section while preserving autograd
+    # to the original x.  The separate W/B helper preserves its explicit
+    # fp64 reference path; aggregate itself remains fp32 by contract.
+    with moment_autocast_disabled(x.device):
+        if xf.size(0) == 0:
+            # 空当前块仍需参与 DDP all_gather/Chan 合并；返回连接 x 的精确零矩，
+            # 不计算 mean（NaN），也不伪造 n=1 的零向量。
+            zero = xf.sum() * 0.0
+            d = xf.size(-1)
+            return (n, zero.expand(d), zero.expand(d, d),
+                    zero.expand(d), zero.expand(d))
+        mu = xf.mean(dim=0)
+        xc = xf - mu
+        C = moment_matmul(xc.t(), xc)
+        M3 = (xc * xc * xc).sum(dim=0).float()
+        M4 = (xc * xc * xc * xc).sum(dim=0).float()
+    return n, mu.float(), C, M3, M4
 
 
 def chan_merge(ns, mus, Cs, nb, mub, Cb):
@@ -76,12 +103,19 @@ def chan_merge(ns, mus, Cs, nb, mub, Cb):
     对应 math.md §2.2.14.1 (M1d)：C = Cs + Cb + (ns·nb/n)·δδᵀ，δ = μs − μb。
     不做 detach，梯度按输入透传——调用方负责把历史侧 detach。
     """
-    n = ns + nb
-    denom = n.clamp_min(torch.tensor(1.0, device=n.device, dtype=n.dtype))
-    mu = (ns * mus + nb * mub) / denom
-    delta = mus - mub                              # [D]
-    cross = (ns * nb / denom) * (delta.unsqueeze(1) * delta.unsqueeze(0))  # δδᵀ [D,D]
-    C = Cs + Cb + cross
+    ctx = moment_autocast_disabled(ns.device)
+    dtype = torch.float64 if any(t.dtype == torch.float64 for t in (ns, mus, Cs, nb, mub, Cb)) else torch.float32
+    with ctx:
+        ns, nb = ns.to(dtype), nb.to(dtype)
+        n = ns + nb
+        denom = n.clamp_min(torch.tensor(1.0, device=n.device, dtype=n.dtype))
+        mus, mub = mus.to(dtype), mub.to(dtype)
+        Cs, Cb = Cs.to(dtype), Cb.to(dtype)
+        mu = (ns * mus + nb * mub) / denom
+        delta = mus - mub                          # [D]
+        cross = (ns * nb / denom) * moment_matmul(
+            delta.unsqueeze(1), delta.unsqueeze(0))  # δδᵀ [D,D]
+        C = Cs + Cb + cross
     return n, mu, C
 
 
@@ -101,19 +135,24 @@ def chan_merge_higher(ns, mus, Cs, M3s, M4s, nb, mub, Cb, M3b, M4b):
     任一侧 n=0 时该侧 M2/M3/M4=0，公式逐字退化为另一侧（安全）。
     """
     n, mu, C = chan_merge(ns, mus, Cs, nb, mub, Cb)
-    denom = n.clamp_min(torch.tensor(1.0, device=n.device, dtype=n.dtype))
-    delta = mus - mub                              # [D]
-    M2s = Cs.diagonal()                            # [D] 边际二阶求和
-    M2b = Cb.diagonal()
-    d2 = delta * delta
-    M3 = (M3s + M3b
-          + (3.0 * delta / denom) * (nb * M2s - ns * M2b)
-          + d2 * delta * ns * nb * (nb - ns) / (denom * denom))
-    ns2, nb2 = ns * ns, nb * nb
-    M4 = (M4s + M4b
-          + (4.0 * delta / denom) * (nb * M3s - ns * M3b)
-          + (6.0 * d2 / (denom * denom)) * (nb2 * M2s + ns2 * M2b)
-          + d2 * d2 * ns * nb * (ns2 - ns * nb + nb2) / (denom * denom * denom))
+    with moment_autocast_disabled(n.device):
+        dtype = n.dtype
+        denom = n.clamp_min(torch.tensor(1.0, device=n.device, dtype=dtype))
+        delta = mus.to(dtype) - mub.to(dtype)      # [D]
+        M2s = Cs.to(dtype).diagonal()             # [D] 边际二阶求和
+        M2b = Cb.to(dtype).diagonal()
+        M3s, M3b = M3s.to(dtype), M3b.to(dtype)
+        M4s, M4b = M4s.to(dtype), M4b.to(dtype)
+        ns, nb = ns.to(dtype), nb.to(dtype)
+        d2 = delta * delta
+        M3 = (M3s + M3b
+              + (3.0 * delta / denom) * (nb * M2s - ns * M2b)
+              + d2 * delta * ns * nb * (nb - ns) / (denom * denom))
+        ns2, nb2 = ns * ns, nb * nb
+        M4 = (M4s + M4b
+              + (4.0 * delta / denom) * (nb * M3s - ns * M3b)
+              + (6.0 * d2 / (denom * denom)) * (nb2 * M2s + ns2 * M2b)
+              + d2 * d2 * ns * nb * (ns2 - ns * nb + nb2) / (denom * denom * denom))
     return n, mu, C, M3, M4
 
 
@@ -124,12 +163,19 @@ def _ema_merge(ne, mue, Ce, nb, mub, Cb, alpha):
     if alpha >= 1.0 or ne.item() == 0:
         return nb.clone(), mub.clone(), Cb.clone()
     wa = 1.0 - alpha
-    n = wa * ne + alpha * nb
-    denom = n.clamp_min(torch.tensor(1.0, device=n.device, dtype=n.dtype))
-    mu = (wa * ne * mue + alpha * nb * mub) / denom
-    delta = mue - mub
-    cross = (wa * alpha * ne * nb / denom) * (delta.unsqueeze(1) * delta.unsqueeze(0))
-    C = wa * Ce + alpha * Cb + cross
+    dtype = torch.float64 if any(t.dtype == torch.float64 for t in (ne, mue, Ce, nb, mub, Cb)) else torch.float32
+    ctx = moment_autocast_disabled(ne.device)
+    with ctx:
+        ne, nb = ne.to(dtype), nb.to(dtype)
+        mue, mub = mue.to(dtype), mub.to(dtype)
+        Ce, Cb = Ce.to(dtype), Cb.to(dtype)
+        n = wa * ne + alpha * nb
+        denom = n.clamp_min(torch.tensor(1.0, device=n.device, dtype=dtype))
+        mu = (wa * ne * mue + alpha * nb * mub) / denom
+        delta = mue - mub
+        cross = (wa * alpha * ne * nb / denom) * moment_matmul(
+            delta.unsqueeze(1), delta.unsqueeze(0))
+        C = wa * Ce + alpha * Cb + cross
     return n, mu, C
 
 

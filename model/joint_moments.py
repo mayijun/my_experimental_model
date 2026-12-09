@@ -16,6 +16,8 @@ from typing import Dict
 
 import torch
 
+from model.cumulative_memory import moment_autocast_disabled, moment_matmul
+
 
 @dataclass
 class JointCrossMoments:
@@ -90,17 +92,20 @@ def aggregate_joint(image_rows: torch.Tensor, text_rows: torch.Tensor) -> JointC
             # sum(dim=0) preserves [d_i]/[d_t] for an empty row dimension.
             mu_i=xi.sum(dim=0),
             mu_t=xt.sum(dim=0),
-            c_ii=xi.t() @ xi,
-            c_it=xi.t() @ xt,
-            c_tt=xt.t() @ xt,
+            c_ii=moment_matmul(xi.t(), xi),
+            c_it=moment_matmul(xi.t(), xt),
+            c_tt=moment_matmul(xt.t(), xt),
         )
-    mu_i = xi.mean(dim=0)
-    mu_t = xt.mean(dim=0)
-    ci = xi - mu_i
-    ct = xt - mu_t
+    with moment_autocast_disabled(xi.device):
+        mu_i = xi.mean(dim=0)
+        mu_t = xt.mean(dim=0)
+        ci = xi - mu_i
+        ct = xt - mu_t
     return JointCrossMoments(
         n=n, mu_i=mu_i, mu_t=mu_t,
-        c_ii=ci.t() @ ci, c_it=ci.t() @ ct, c_tt=ct.t() @ ct,
+        c_ii=moment_matmul(ci.t(), ci),
+        c_it=moment_matmul(ci.t(), ct),
+        c_tt=moment_matmul(ct.t(), ct),
     )
 
 

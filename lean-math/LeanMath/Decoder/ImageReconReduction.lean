@@ -1,7 +1,7 @@
 import Mathlib
 
 /-!
-C119: finite image-reconstruction reduction and fixed RGB affine normalization.
+C120: finite image-reconstruction reduction and fixed RGB affine normalization.
 
 For `N` scalar outputs, `pixelMse` divides the squared error sum by `N`.  For
 `L` patch positions and `P` output channels per position, `patchSumMean`

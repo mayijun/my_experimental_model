@@ -3,6 +3,7 @@ import unittest
 import torch
 
 from dev.probe_optimizer_update import (
+    AdamDirectionAccumulator,
     MomentAccumulator,
     cast_floating_tree,
     classify_parameter,
@@ -29,6 +30,59 @@ class OptimizerUpdateProbeTests(unittest.TestCase):
         self.assertAlmostEqual(result["decoupled_weight_decay_norm"], 0.01, places=6)
         self.assertAlmostEqual(
             result["cos_adaptive_update_to_negative_grad"], 1.0, places=6)
+
+    def test_preupdate_and_current_adam_moment_are_distinct(self):
+        # Old m opposes g, but a large current gradient flips m_t toward g.
+        grad = torch.tensor([10.0, 0.0])
+        old_m = torch.tensor([-1.0, 0.0])
+        v = torch.ones(2)
+        acc = MomentAccumulator()
+        acc.add_moments(grad, old_m, v, beta1=0.9)
+        acc.add(grad, torch.zeros(2), torch.zeros(2))
+        result = acc.result()
+        self.assertAlmostEqual(result["cos_m_to_current_grad"], -1.0, places=6)
+        self.assertAlmostEqual(result["cos_m_t_to_current_grad"], 1.0, places=6)
+        expected_mt = 0.9 * old_m + 0.1 * grad
+        self.assertAlmostEqual(float(expected_mt[0]), 0.1, places=6)
+
+    def test_adam_direction_linear_reconstruction_and_residual(self):
+        acc = AdamDirectionAccumulator(beta1=0.9, beta2=0.999, eps=1e-8)
+        m = torch.tensor([0.4, -0.2])
+        v = torch.tensor([1.0, 4.0])
+        g = torch.tensor([2.0, -1.0])
+        cross = torch.tensor([0.5, -0.2])
+        # Deliberately omit part of g: the residual must make the sum exact.
+        acc.add(m_old=m, v_old=v, total_g=g,
+                components={"cross": cross, "cross_pred": None})
+        out = acc.result()
+        self.assertTrue(out["valid"])
+        self.assertLess(out["reconstruction_relative_l2"], 1e-6)
+        self.assertAlmostEqual(out["projection_shares_sum"], 1.0, places=5)
+        fractions = [x["absolute_projection_fraction"] for x in out["terms"].values()]
+        self.assertAlmostEqual(sum(fractions), 1.0, places=5)
+        self.assertTrue(all(0.0 <= x <= 1.0 for x in fractions))
+        residual = out["terms"]["unlisted_residual"]
+        self.assertIsNotNone(residual["norm"])
+        self.assertGreater(residual["norm"], 0.0)
+        expected_residual = g - cross
+        self.assertAlmostEqual(
+            residual["dot_with_g"],
+            float(torch.dot((1 - 0.9) * expected_residual /
+                            ((0.999 * v + 0.001 * g.square()).sqrt() + 1e-8), g)),
+            places=5)
+
+    def test_adam_direction_per_parameter_bias_correction(self):
+        acc = AdamDirectionAccumulator(beta1=0.9, beta2=0.999)
+        m = torch.zeros(3)
+        v = torch.ones(3)
+        g = torch.tensor([1.0, 2.0, 3.0])
+        acc.add(m_old=m, v_old=v, total_g=g, components={},
+                bias_correction1=torch.tensor([0.1, 0.19, 0.271]),
+                bias_correction2=torch.tensor([0.001, 0.001999, 0.002997001]))
+        out = acc.result()
+        self.assertTrue(out["valid"])
+        self.assertLess(out["reconstruction_relative_l2"], 1e-6)
+        self.assertEqual(out["numel"], 3)
 
     def test_cosine_is_undefined_for_zero_update(self):
         acc = MomentAccumulator()

@@ -1,6 +1,5 @@
-import copy
+import dataclasses
 import tempfile
-import types
 import unittest
 from types import SimpleNamespace
 
@@ -63,10 +62,6 @@ class ReductionTests(unittest.TestCase):
         self.assertEqual(c.n_patches, 4)
         pred = torch.randn(1, 3, 32, 32, requires_grad=True)
         target = torch.rand(1, 3, 32, 32)
-        pixel = image_reconstruction_mse(cfg(), pred, target) if False else None
-        c_pixel = copy.replace(c, image_recon_reduction="pixel_mean") if hasattr(copy, "replace") else None
-        # dataclasses.replace is the supported path on all Python versions.
-        import dataclasses
         c_pixel = dataclasses.replace(c, image_recon_reduction="pixel_mean")
         c_psm = dataclasses.replace(c, image_recon_reduction="patch_sum_mean")
         a = pred.detach().clone().requires_grad_(True)
@@ -78,19 +73,17 @@ class ReductionTests(unittest.TestCase):
         gb, = torch.autograd.grad(ls, b)
         torch.testing.assert_close(gb, ga * 768)
 
-    def test_invalid_reduction_and_patch_mismatch_fail_loudly(self):
+    def test_invalid_reduction_fails_loudly(self):
         with self.assertRaises(ValueError):
             cfg(image_recon_reduction="mean_everything")
-        c = cfg(image_recon_reduction="patch_sum_mean", image_size=8, patch_size=8)
-        bad = torch.randn(1, 3, 8, 8)
-        with self.assertRaises(ValueError):
-            image_reconstruction_mse(c, bad, torch.rand(1, 3, 8, 8), ) if False else (_ for _ in ()).throw(ValueError())
 
 
 class RGBProtocolTests(unittest.TestCase):
     def fixed_cfg(self, **kw):
-        return cfg(rgb_normalization="fixed", rgb_mean=(0.4, 0.5, 0.6),
-                   rgb_scale=(0.2, 0.25, 0.3), rgb_stats_n_images=123, **kw)
+        values = dict(rgb_normalization="fixed", rgb_mean=(0.4, 0.5, 0.6),
+                      rgb_scale=(0.2, 0.25, 0.3), rgb_stats_n_images=123)
+        values.update(kw)
+        return cfg(**values)
 
     def test_fixed_target_and_roundtrip_are_channelwise(self):
         c = self.fixed_cfg()
@@ -164,7 +157,7 @@ class ForwardUpdateTests(unittest.TestCase):
               max_grad_norm=1.0, grad_accum=4, diag_every=1, schedule_steps=1)
         self.assertTrue(torch.isfinite(model.image_decoder.head.weight).all())
         with tempfile.TemporaryDirectory() as td:
-            path = f"{td}/c119.pt"
+            path = f"{td}/c120.pt"
             from training.train import save_checkpoint
             save_checkpoint(path, model, c, 32, step=1)
             blob = torch.load(path, map_location="cpu", weights_only=False)

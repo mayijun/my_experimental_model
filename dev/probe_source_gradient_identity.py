@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""C97: source-swap sensitivity of text cross-CE gradients (read-only).
+"""C97/C120: source-swap sensitivity of cross-modal reconstruction gradients.
 
-For one fixed text query, target set and context encoding, compute gradients of
-the same scalar CE under own image Z, another image Z and zero attention.
-All source Z blocks are detached by default, so g_own-g_other isolates the
-source-conditioned reader/decoder/query path rather than image-encoder
-gradients.  No optimizer step, EMA/M-bar update or checkpoint write occurs.
+For text CE, one fixed text query, target set and context encoding is evaluated
+under own image Z, another image Z and zero attention.  With
+``--objective image_mse``, one fixed all-mask image query and target image is
+evaluated under own/other TEXT source Z and zero ``img_from_txt`` attention.
+Source Z blocks are detached by default; ``--detach-source 0`` retains the
+source encoder graph.  No optimizer step, EMA/M-bar update or checkpoint write.
 
 Metrics are sensitivity diagnostics, not pairing accuracy, InfoNCE gradients,
 semantic correctness or a counterfactual training update.
@@ -31,6 +32,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from data_prepare.hf_datasets import mixture_iterator  # noqa: E402
 from dev.common.ckpt import build_model, load_blob, text_content_mask  # noqa: E402
 from training.losses import text_reconstruction_loss  # noqa: E402
+from training.losses import block_mask_patches, mask_patches  # noqa: E402
+from model.image_recon import image_reconstruction_mse  # noqa: E402
 
 
 def cosine(a: torch.Tensor, b: torch.Tensor) -> float | None:
@@ -181,6 +184,8 @@ def parameter_groups(model) -> dict[str, list]:
     groups = {
         "all_trainable": unique,
         "txt_from_img_reader": take(("txt_from_img.",)),
+        "img_from_txt_reader": take(("img_from_txt.",)),
+        "image_decoder": take(("image_decoder.",)),
         "text_decoder": take(("text_decoder.",)),
         "text_online_head": take(("text_online.head.",)),
         "text_online_core": take(("text_online.core.", "text_online.trunk.")),
@@ -214,6 +219,10 @@ def main(argv=None) -> int:
                     help="1=no source-encoder gradient (default); 0 retains source graph")
     ap.add_argument("--source-kind", choices=["image", "text_oracle"], default="image",
                     help="text_oracle uses clean text Z including answers; diagnostic upper bound only")
+    ap.add_argument("--objective", choices=("text_ce", "image_mse"), default="text_ce",
+                    help="text CE (original C97) or image reconstruction MSE (C119)")
+    ap.add_argument("--image-query", choices=("all_mask", "random_mask"), default="all_mask")
+    ap.add_argument("--image-mask-ratio", type=float, default=0.5)
     ap.add_argument("--window", type=int, default=1,
                     help="number of valid B=1 microbatches per accumulated diagnostic window")
     ap.add_argument("--output", required=True)
@@ -268,18 +277,36 @@ def main(argv=None) -> int:
         content = text_content_mask(ids, tok, pad_id)
         qpos = content.to(torch.long).cumsum(1) - 1
         replaced = content & ((qpos[0] % 2 == 1)) & (content.sum() >= 4)
-        if int(replaced.sum()) == 0:
+        if args.objective == "text_ce" and int(replaced.sum()) == 0:
             continue
         masked = ids.clone()
         masked[replaced] = mask_id
         if args.all_mask_query:
             masked[valid] = mask_id
 
+        image_query = None
+        image_query_valid = None
+        image_mask = None
+        if args.objective == "image_mse":
+            if args.image_query == "all_mask":
+                image_mask = torch.ones(1, cfg.n_patches, dtype=torch.bool, device=device)
+            else:
+                image_mask = mask_patches(
+                    1, cfg.n_patches, args.image_mask_ratio, device)
+            image_query, image_query_valid = model.image_online(img, mask=image_mask)
+
         # Image tokens have a fixed patch grid; other-source changes do not also
         # change source length, though image statistics/scene remain confounds.
-        context = model.text_online(masked, pad_id=pad_id)[0]
+        context = (model.text_online(masked, pad_id=pad_id)[0]
+                   if args.objective == "text_ce" else None)
 
-        def encode_source(image):
+        def encode_source(image, text_ids=None):
+            if args.objective == "image_mse":
+                if args.detach_source:
+                    with torch.no_grad():
+                        z, v = model.text_online(text_ids, pad_id=pad_id)
+                    return z.detach(), v
+                return model.text_online(text_ids, pad_id=pad_id)
             if args.detach_source:
                 with torch.no_grad():
                     z, v = model.image_online(image)
@@ -287,7 +314,10 @@ def main(argv=None) -> int:
             z, v = model.image_online(image)
             return z, v
 
-        if args.source_kind == "text_oracle":
+        if args.objective == "image_mse":
+            own_z, own_v = encode_source(None, ids)
+            other_z, other_v = encode_source(None, other_ids)
+        elif args.source_kind == "text_oracle":
             # Deliberate answer-leaking oracle: own/other clean text states.
             # Never use this path as a trainable cross-modal objective.
             with torch.no_grad():
@@ -299,6 +329,22 @@ def main(argv=None) -> int:
             other_z, other_v = encode_source(other_img)
 
         def conditional(source_z, source_valid, zero=False):
+            if args.objective == "image_mse":
+                q_len = image_query.size(1)
+                if zero:
+                    with mock.patch.object(
+                            model.img_from_txt, "_attend",
+                            return_value=source_z.new_zeros(1, q_len, cfg.dim)):
+                        read = model.img_from_txt(
+                            image_query, source_z, q_valid=image_query_valid,
+                            source_valid=source_valid)
+                else:
+                    read = model.img_from_txt(
+                        image_query, source_z, q_valid=image_query_valid,
+                        source_valid=source_valid)
+                pred = model.image_decoder(read, valid=image_query_valid)
+                loss = image_reconstruction_mse(cfg, pred, img)
+                return loss, None
             if zero:
                 with mock.patch.object(
                         model.txt_from_img, "_attend",
@@ -331,11 +377,11 @@ def main(argv=None) -> int:
                                      allow_unused=True)
             grads[name] = gs
             # The target score shares the CE graph but is a different scalar;
-            # retain the graph for the other source losses, not for a second
-            # backward through this same scalar.
-            score_grads[name] = torch.autograd.grad(
-                target_scores[name], all_params, retain_graph=True,
-                allow_unused=True)
+            # image MSE has no target-logit score and skips this second pass.
+            if args.objective == "text_ce":
+                score_grads[name] = torch.autograd.grad(
+                    target_scores[name], all_params, retain_graph=True,
+                    allow_unused=True)
 
         group_stats = {}
         group_vectors = {}
@@ -344,16 +390,17 @@ def main(argv=None) -> int:
                 name: flatten_group_gradients(rows, grads, pindex, name)
                 for name in ("own", "other", "zero")
             }
-            score_vectors = {
+            score_vectors = ({
                 name: flatten_group_gradients(rows, score_grads, pindex, name)
                 for name in ("own", "other")
-            }
+            } if args.objective == "text_ce" else {})
             group_vectors[group] = vectors
             group_stats[group] = pair_metrics(vectors["own"], vectors["other"],
                                               vectors["zero"])
-            group_stats[group]["target_score_direction"] = direction_metrics(
-                vectors["own"], vectors["other"],
-                score_vectors["own"], score_vectors["other"])
+            if args.objective == "text_ce":
+                group_stats[group]["target_score_direction"] = direction_metrics(
+                    vectors["own"], vectors["other"],
+                    score_vectors["own"], score_vectors["other"])
             accumulate_vectors(window_accum[group], vectors)
             accumulate_vectors(score_window_accum[group], score_vectors)
             if group_stats[group].get("available"):
@@ -362,18 +409,29 @@ def main(argv=None) -> int:
         window_indices.append(index)
         record = {
             "index": index, "source": source, "other_source": other_source,
-            "n_text_valid": int(valid.sum()), "n_ce": int(replaced.sum()),
-            "ce": {k: float(v.detach()) for k, v in losses.items()},
-            "target_score": {k: float(v.detach()) for k, v in target_scores.items()},
-            "target_score_other_minus_own": float(
-                target_scores["other"].detach() - target_scores["own"].detach()),
+            "n_text_valid": int(valid.sum()),
+            "n_ce": int(replaced.sum()) if args.objective == "text_ce" else None,
+            "objective": args.objective,
+            "image_query": args.image_query if args.objective == "image_mse" else None,
+            "image_mask_changed": (int(image_mask.sum().detach().cpu())
+                                    if image_mask is not None else None),
+            "losses": {k: float(v.detach()) for k, v in losses.items()},
+            "ce": ({k: float(v.detach()) for k, v in losses.items()}
+                    if args.objective == "text_ce" else None),
+            "mse": ({k: float(v.detach()) for k, v in losses.items()}
+                     if args.objective == "image_mse" else None),
+            "target_score": ({k: float(v.detach()) for k, v in target_scores.items()}
+                             if args.objective == "text_ce" else None),
+            "target_score_other_minus_own": (float(
+                target_scores["other"].detach() - target_scores["own"].detach())
+                if args.objective == "text_ce" else None),
             "delta_other_minus_own": float(losses["other"].detach() - losses["own"].detach()),
             "delta_zero_minus_own": float(losses["zero"].detach() - losses["own"].detach()),
             "groups": group_stats,
         }
         records.append(record)
         core = group_stats["all_trainable"]
-        print(json.dumps({"index": index, "ce": record["ce"],
+        print(json.dumps({"index": index, "losses": record["losses"],
                           "swap_relative": core.get("swap_relative_to_mean_norm"),
                           "swap_over_general": core.get("swap_over_general_source"),
                           "own_other_cos": core.get("own_other_cos")}), flush=True)
@@ -392,10 +450,11 @@ def main(argv=None) -> int:
                     window_diff_norms[group])
                 stats["sample_diff_norm_sum"] = float(
                     sum(window_diff_norms[group]))
-                score_averaged = averaged_vectors(score_window_accum[group], count)
-                stats["target_score_direction"] = direction_metrics(
-                    averaged["own"], averaged["other"],
-                    score_averaged["own"], score_averaged["other"])
+                if args.objective == "text_ce":
+                    score_averaged = averaged_vectors(score_window_accum[group], count)
+                    stats["target_score_direction"] = direction_metrics(
+                        averaged["own"], averaged["other"],
+                        score_averaged["own"], score_averaged["other"])
                 stats["microbatch_count"] = count
                 window_stats[group] = stats
             windows.append({
@@ -421,6 +480,10 @@ def main(argv=None) -> int:
         "ckpt": args.ckpt, "step": blob.get("step"),
         "split": args.split, "seed": args.seed, "skip": args.skip,
         "mask_seed": args.mask_seed, "all_mask_query": args.all_mask_query,
+        "objective": args.objective, "image_query": args.image_query,
+        "image_mask_ratio": args.image_mask_ratio,
+        "image_recon_reduction": getattr(cfg, "image_recon_reduction", "pixel_mean"),
+        "rgb_normalization": getattr(cfg, "rgb_normalization", "none"),
         "decoder_valid": args.decoder_valid, "detach_source": bool(args.detach_source),
         "source_kind": args.source_kind,
         "samples_requested": args.samples, "samples_used": len(records),

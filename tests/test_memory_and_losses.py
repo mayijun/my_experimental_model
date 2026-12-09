@@ -18,6 +18,8 @@ from training.losses import text_reconstruction_loss
 from model.cumulative_memory import (
     CumulativeMemoryBank,
     aggregate,
+    moment_matmul,
+    chan_merge,
     chan_merge_higher,
     higher_order_from_moments,
     higher_order_target,
@@ -46,6 +48,8 @@ from training.losses import (
     valid_token_rows,
     token_within_between,
     position_centered_diagnostics,
+    gram_anchor_loss,
+    pooled_mean_pr_term,
     paired_hsic_loss,
     paired_contrastive_loss,
 )
@@ -213,6 +217,57 @@ class MemoryTests(unittest.TestCase):
         moments[2].sum().backward()
         self.assertIsNotNone(x.grad)
         self.assertEqual(x.grad.dtype, torch.bfloat16)
+
+    def test_moment_matmul_keeps_fp32_inputs_and_gradient(self):
+        a = torch.randn(5, 4, dtype=torch.bfloat16, requires_grad=True)
+        b = torch.randn(4, 3, dtype=torch.bfloat16, requires_grad=True)
+        out = moment_matmul(a, b)
+        self.assertEqual(out.dtype, torch.float32)
+        expected = a.float() @ b.float()
+        torch.testing.assert_close(out, expected)
+        out.sum().backward()
+        self.assertEqual(a.grad.dtype, torch.bfloat16)
+        self.assertEqual(b.grad.dtype, torch.bfloat16)
+
+    def test_chan_merge_cross_term_matches_fp64_on_large_mean_shift(self):
+        torch.manual_seed(119)
+        a = torch.randn(32, 8)
+        b = torch.randn(24, 8) + torch.tensor([12.0, -7.0, 3.0, 0.5, 9.0, -4.0, 2.0, 1.0])
+        left = aggregate(a)
+        right = aggregate(b)
+        merged = chan_merge(*left[:3], *right[:3])
+        direct = aggregate(torch.cat([a, b], 0))
+        self.assertEqual(merged[2].dtype, torch.float32)
+        torch.testing.assert_close(merged[0], direct[0])
+        torch.testing.assert_close(merged[1], direct[1], atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(merged[2], direct[2], atol=2e-3, rtol=2e-5)
+        n64, mu64, C64 = chan_merge(
+            *[t.double() for t in left[:3]], *[t.double() for t in right[:3]])
+        self.assertEqual(n64.dtype, torch.float64)
+        self.assertEqual(mu64.dtype, torch.float64)
+        self.assertEqual(C64.dtype, torch.float64)
+
+    def test_within_between_fp32_under_bf16_input(self):
+        torch.manual_seed(119)
+        z = torch.randn(2, 12, 16, dtype=torch.bfloat16) * 3.0 + 5.0
+        valid = torch.ones(2, 12, dtype=torch.bool)
+        out = token_within_between(z, valid)
+        self.assertEqual(out["Cw"].dtype, torch.float32)
+        self.assertEqual(out["Cb"].dtype, torch.float32)
+        total = aggregate(z.reshape(-1, 16))[2]
+        torch.testing.assert_close(out["Cw"] + out["Cb"], total, atol=0.05, rtol=1e-4)
+
+    def test_moments_keep_fp32_inside_cpu_autocast(self):
+        torch.manual_seed(121)
+        a = torch.randn(24, 8) * 4.0 + 9.0
+        b = torch.randn(16, 8) * 3.0 - 7.0
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            left, right = aggregate(a), aggregate(b)
+            merged = chan_merge(*left[:3], *right[:3])
+        self.assertEqual(left[2].dtype, torch.float32)
+        self.assertEqual(merged[2].dtype, torch.float32)
+        direct = aggregate(torch.cat([a, b]))[2]
+        self.assertLess(float((merged[2] - direct).abs().max()), 2e-3)
 
     def test_legacy_ema_state_is_rejected_without_higher_evidence(self):
         bank = CumulativeMemoryBank(self.cfg)
@@ -677,6 +732,51 @@ class MemoryTests(unittest.TestCase):
         self.assertFalse(unknown["within_valid"])
         self.assertIsNone(unknown["W"])
         self.assertIsNone(unknown["B"])
+
+
+class AutocastSecondOrderLossTests(unittest.TestCase):
+    def test_gram_anchor_fp32_and_gradient_inside_autocast(self):
+        torch.manual_seed(121)
+        z = torch.randn(1, 12, 8) * 3.0 + 4.0
+        anchor = torch.randn(1, 12, 8)
+        valid = torch.ones(1, 12, dtype=torch.bool)
+        z_auto = z.clone().requires_grad_(True)
+        z_ref = z.clone().requires_grad_(True)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            loss = gram_anchor_loss(z_auto, anchor, valid=valid)
+        ref = gram_anchor_loss(z_ref, anchor, valid=valid)
+        self.assertEqual(loss.dtype, torch.float32)
+        torch.testing.assert_close(loss, ref, atol=1e-6, rtol=1e-6)
+        loss.backward()
+        ref.backward()
+        self.assertIsNotNone(z_auto.grad)
+        torch.testing.assert_close(z_auto.grad, z_ref.grad, atol=1e-6, rtol=1e-5)
+
+    def test_position_chan_cross_term_fp32_inside_autocast(self):
+        torch.manual_seed(121)
+        first = torch.randn(1, 4, 8) * 5.0 + 8.0
+        second = torch.randn(1, 4, 8) * 3.0 - 6.0
+        valid = torch.ones(1, 4, dtype=torch.bool)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            pos1 = position_centered_diagnostics(first, valid, None)
+            pos2 = position_centered_diagnostics(second, valid, pos1["state"])
+        ref1 = position_centered_diagnostics(first, valid, None)
+        ref2 = position_centered_diagnostics(second, valid, ref1["state"])
+        self.assertEqual(pos2["W"].dtype, torch.float32)
+        torch.testing.assert_close(pos2["W"], ref2["W"], atol=1e-3, rtol=1e-5)
+        self.assertTrue(torch.isfinite(pos2["total_trace"]))
+
+    def test_pooled_mean_pr_gram_fp32_inside_autocast(self):
+        torch.manual_seed(121)
+        history = [torch.randn(2, 8) * 4.0 + 3.0]
+        current = torch.randn(2, 8, requires_grad=True)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            loss, info = pooled_mean_pr_term(history, current)
+        self.assertEqual(loss.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        self.assertIsNotNone(current.grad)
+        self.assertTrue(torch.isfinite(current.grad).all())
 
 
 class ContentPositionAndPaddingTests(unittest.TestCase):

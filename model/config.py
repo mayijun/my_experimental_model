@@ -61,10 +61,10 @@ class MJEPAConfig:
     jepa_weight: float = 1.0
     recon_weight: float = 1.0
     cross_weight: float = 0.5   # 硬对齐（双向重建）权重。
-    # C119：图像重建失真归约。pixel_mean=旧 F.mse_loss（对 B*C*H*W 平均）；
+    # C120：图像重建失真归约。pixel_mean=旧 F.mse_loss（对 B*C*H*W 平均）；
     # patch_sum_mean=每个图像 token 的 p^2*C 个通道求和，再对 B*L 平均。
     image_recon_reduction: str = "pixel_mean"
-    # C119：none=decoder 输出原始 [0,1] 像素；fixed=decoder 输出固定训练集
+    # C120：none=decoder 输出原始 [0,1] 像素；fixed=decoder 输出固定训练集
     # 仿射标准化坐标。只影响图像重建目标/输出解释，不在线归一化编码器输入。
     rgb_normalization: str = "none"
     rgb_mean: tuple[float, ...] = ()

@@ -1153,6 +1153,10 @@ $$n_A(\mu_A-\mu)(\mu_A-\mu)^\top+n_B(\mu_B-\mu)(\mu_B-\mu)^\top=\frac{n_A n_B(n_
 
 即 (M1d)。逐元素看：(★) 的 $(p,q)$ 元是标量交叉中心矩的分组分解，$p=q$ 时退化为标量方差的中心平移（`sum_sq_shift_center` / `law_total_variance` 的内核），故 M1d 是 `m1_batch_welford` 的双线性推广，标量版是其对角特例。前提仅需 $A,B$ 非空（$n_A,n_B>0\Rightarrow N\neq0$），不引入量化或离散瓶颈，保持 $Z$ 连续契约。
 
+**C119–C121 数值实现边界（2026-12-09）。** Lean 的 M1d/M2 是实数精确代数，不证明浮点近似、PSD 数值误差或 CUDA kernel 行为。真实训练处于 bf16 autocast 时，仅把输入 `.float()` 不足以保证 fp32 Gram：旧实现的 `xc.t() @ xc` 与 δδᵀ 会被 autocast 重新降为 bf16，使保存的 $C$ 实际为 bf16。C119 已在 `aggregate`、Chan/EMA 合并和 W/B Gram 的矩阵乘法处禁用 autocast；`aggregate` 保持 fp32，W/B 显式 fp64 参照路径保留。C121 把同一执行边界扩展到逐样本 Gram 锚 $\Gamma=XX^\top$、位置内 $W_q$ 与 Chan 均值差交叉项、C103 pooled 均值 Gram、C80 固定投影协方差，以及 C8/C9/C10/C17 的可启用协方差路径；C93 联合矩的 DEV 聚合也使用同一 helper。普通 attention/reader/CE/InfoNCE logits 不属于二阶矩统计，未被一并改为 fp32。上述修改不改变相应实数公式、归一化分母、rank cap、detach、空集旁路或自定义固定特征基梯度。
+
+真实 C66-LIF/Flickr eval 的 8 个 B=1 样本中，旧 Gram 锚相对 fp64 的输入梯度 L2 差中位数为图像约 $3.29\times10^{-3}$、文本约 $1.49\times10^{-2}$；修复后 autocast 与显式 fp32 参照的前向/梯度差为 0，相对 fp64 的中位数分别约 $1.36\times10^{-7}$、$5.48\times10^{-7}$。两个 4 样本位置窗口的旧 $W$ 相对 fp64 差约 $1.8\times10^{-3}$，并出现图像约 $-2.6\sim-2.8\times10^{-4}$、文本约 $-0.7\sim-1.5\times10^{-3}$ 的最小特征值；修复后 $W$ 相对 fp64 差约 $10^{-7}$，但文本仍有约 $-2.2\sim-3.7\times10^{-8}$ 的近零负特征值，fp64 也有约 $-10^{-16}$ 的舍入噪声。故只能宣称消除了已定位的 autocast 降精度，**不保证 $C/W$ 严格 PSD、不消除 fp32 舍入或秩亏造成的近零负特征值，也不把 EMA 的 $C_\alpha-W_\alpha$ 变成真实有限组间 Gram**。旧 ckpt 的 EMA 历史和已记录的历史诊断是在旧精度下形成的，resume 或重读日志不会追溯重算；只有新计算按修复后的路径执行。B 诊断若除以 $G$，表示按序列数归一化的观察量，而 $C-W$ 本身使用 token 数 $n_g$ 加权，两种迹/谱不可混称。C121 的小样本精度对照不证明训练收益、语义配对、收敛或反塌缩改善，也不把历史 PR/rank99 的微小变化重新解释为机制效应。
+
 **梯度语义（关键）。** 与 BatchNorm / 现有 AC buffer 同语义：**统计量跨样本共享、梯度只回传当前样本的贡献**——$\bar M$ 的历史部分 `detach`，当前 microbatch 对 $\mu,C$ 的贡献带梯度。这保证 $\bar M$ 不破坏反传（命题 M2 已证：`m2_grad_wrt_mB2` / `m2_grad_wrt_mB`，推广 `AcBufferH.law_total_variance` 到跨 step）。
 
 **长短期分层（双时间常数）。** 单一 $\bar M$ 会在「及时发现塌缩」（要快）与「抗单 batch 噪声」（要慢）之间矛盾。维护两份：

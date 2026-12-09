@@ -45,6 +45,20 @@ class StatPrimitiveTests(unittest.TestCase):
         self.assertEqual(n1.item(), 1)
         self.assertTrue(torch.equal(one, torch.zeros_like(one)))
 
+    def test_projection_covariance_fp32_inside_cpu_autocast(self):
+        torch.manual_seed(121)
+        q = torch.randn(8, 4)
+        z = torch.randn(2, 6, 8) * 3.0 + 5.0
+        valid = torch.ones(2, 6, dtype=torch.bool)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            stats, mean, n = projected_covariance_stats(z, valid, q)
+        expected, expected_mean, expected_n = projected_covariance_stats(z, valid, q)
+        self.assertEqual(stats.dtype, torch.float32)
+        self.assertEqual(mean.dtype, torch.float32)
+        torch.testing.assert_close(stats, expected, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(mean, expected_mean)
+        torch.testing.assert_close(n, expected_n)
+
     def test_hidden_input_erasure_does_not_depend_on_hidden_values(self):
         predictor = StatBlockPredictor(rank=2, hidden_dim=8)
         seen = []

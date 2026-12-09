@@ -38,6 +38,8 @@ from model.cumulative_memory import (
     minimum_pr_spectral_from_moments,
     correlation_spectral_from_moments,
     std_from_moments,
+    moment_autocast_disabled,
+    moment_matmul,
 )
 
 
@@ -391,7 +393,7 @@ def token_ipr_evidence(tokens, eps=1e-12):
         return Evidence.invalid("NON_FINITE_CENTERED_TRACE", n=n)
     if float(energy.cpu()) <= eps:
         return Evidence.invalid("ZERO_CENTERED_TRACE", n=n)
-    G = (zs @ zs.t()) / float(n)
+    G = moment_matmul(zs, zs.t()) / float(n)
     ipr = ((G * G).sum() / (G.diagonal().sum() ** 2)).item()
     if not math.isfinite(ipr):
         return Evidence.invalid("NON_FINITE_IPR", n=n)
@@ -422,10 +424,16 @@ def gram_anchor_loss(z_s, z_t, max_tokens=0, valid=None):
         if max_tokens and max_tokens > 0 and n > max_tokens:
             keep = torch.randperm(n, device=z_s.device)[:max_tokens]
             idx = idx[keep]
-        xs = F.normalize(z_s[b, idx], dim=-1)
-        xg = F.normalize(z_t[b, idx], dim=-1)
-        gs = xs @ xs.t()
-        gg = xg @ xg.t()
+        stat_dtype = (torch.float64
+                      if z_s.dtype == torch.float64 or z_t.dtype == torch.float64
+                      else torch.float32)
+        xs = F.normalize(z_s[b, idx].to(stat_dtype), dim=-1)
+        xg = F.normalize(z_t[b, idx].to(stat_dtype), dim=-1)
+        # C121: this is a second-order Gram statistic, not an attention logit.
+        # Keep its matmuls fp32 under CUDA/CPU autocast; explicit fp64 inputs
+        # are preserved by moment_matmul for numerical reference tests.
+        gs = moment_matmul(xs, xs.t())
+        gg = moment_matmul(xg, xg.t())
         losses.append(F.mse_loss(gs, gg))
     if not losses:
         return z_s.sum() * 0.0
@@ -584,7 +592,7 @@ def whitened_anchor_projection_loss(z, anchor, valid=None, *, rho=0.01,
                     or not bool(torch.isfinite(ag).all().cpu())):
                 mark("nonfinite", n)
                 continue
-            cov_a = ag.t().matmul(ag.float()) / float(n)
+            cov_a = moment_matmul(ag.t(), ag) / float(n)
             cov_a = (0.5 * (cov_a + cov_a.t())).float()
             evals_all, evecs_all = torch.linalg.eigh(cov_a)
             if not bool(torch.isfinite(evals_all).all().cpu()):
@@ -680,7 +688,7 @@ def sequence_energy_gated_pr_loss(z, valid=None, r_cap=4, energy_low=0.01,
     d = int(z.size(-1))
     # 先按序列掩码清零，再合并所有合格序列的 centered rows。
     rows = (rz * eligible.view(-1, 1, 1).to(rz.dtype)).reshape(-1, d)
-    cov = rows.t().matmul(rows) / nr.clamp_min(1.0)
+    cov = moment_matmul(rows.t(), rows) / nr.clamp_min(1.0)
     cov = 0.5 * (cov + cov.t())
     trace = cov.diagonal().sum()
     frob = cov.square().sum()
@@ -841,7 +849,7 @@ def anchor_spectral_interpolation_loss(z, anchor, valid=None, *, r_cap=16,
             if ea < min_anchor_energy:
                 mark("anchor_low_energy", n)
                 excluded = True
-            cov_a = ag.t().matmul(ag.float()) / float(n)
+            cov_a = moment_matmul(ag.t(), ag) / float(n)
             cov_a = (0.5 * (cov_a + cov_a.t())).float()
             ev_a = torch.linalg.eigvalsh(cov_a).clamp_min(0).flip(0).float()
             ta = float(ev_a.sum().cpu())
@@ -925,7 +933,7 @@ def anchor_spectral_interpolation_loss(z, anchor, valid=None, *, r_cap=16,
         return zero, info
     for g, n, r, beta, ea, ta, r99 in selected:
         zg = rz[g]
-        cov_z = zg.t().matmul(zg.float()) / float(n)
+        cov_z = moment_matmul(zg.t(), zg) / float(n)
         cov_z = (0.5 * (cov_z + cov_z.t())).float()
         seq_loss, eig_info = _topr_eigen_loss_fixed_basis(cov_z, beta, d, eps)
         online_traces.append(eig_info["trace"])
@@ -1014,7 +1022,7 @@ def weak_direction_floor_loss(z, valid=None, *, alpha=0.02, r_cap=16,
                 mark("rank_cap_lt_2", n)
                 continue
             zg = rz[g]
-            cov = zg.t().matmul(zg.float()) / float(n)
+            cov = moment_matmul(zg.t(), zg) / float(n)
             cov = (0.5 * (cov + cov.t())).float()
             trace = float(cov.diagonal().sum().cpu())
             if not math.isfinite(trace):
@@ -1039,7 +1047,7 @@ def weak_direction_floor_loss(z, valid=None, *, alpha=0.02, r_cap=16,
     stats = []
     for g, n, r in selected:
         zg = rz[g]
-        cov = zg.t().matmul(zg.float()) / float(n)
+        cov = moment_matmul(zg.t(), zg) / float(n)
         cov = (0.5 * (cov + cov.t())).float()
         all_evals, evecs = torch.linalg.eigh(cov.detach())
         evals = all_evals.flip(0)[:r]
@@ -1337,6 +1345,14 @@ def covariance_rank_diagnostics(n, C):
     return top1, pr_frac
 
 
+def _fp32_gram(a, b):
+    """Gram matmul with autocast disabled; preserve explicit float64 tests."""
+    ctx = (torch.autocast(device_type="cuda", enabled=False)
+           if a.is_cuda else nullcontext())
+    with ctx:
+        return a @ b
+
+
 def token_within_between(tokens, valid_mask=None, eps=1e-8):
     """按样本序列分解未缩放 token 离差：C_total=C_within+C_between。
 
@@ -1364,16 +1380,21 @@ def token_within_between(tokens, valid_mask=None, eps=1e-8):
     # 与 M̄ aggregate 一致：bf16/fp16 token 先转 fp32，避免逐序列均值与 Gram
     # 在低精度下产生不可忽略的 C≠W+B 误差；float64 数值测试保留精度。
     xf = tokens if tokens.dtype == torch.float64 else tokens.float()
-    mask = valid_mask.unsqueeze(-1).to(xf.dtype)
-    counts_f = counts.to(xf.dtype)
-    means = (xf * mask).sum(dim=1) / counts_f.clamp_min(1.0).unsqueeze(-1)
-    centered = (xf - means.unsqueeze(1)) * mask
-    Cw = centered.reshape(-1, d).t() @ centered.reshape(-1, d)
-    n_total = counts.sum()
-    global_mean = ((means * counts_f.unsqueeze(-1)).sum(dim=0)
-                   / counts_f.sum().clamp_min(1.0))
-    delta = means - global_mean
-    Cb = ((delta * counts_f.unsqueeze(-1)).t() @ delta)
+    # C119: training runs inside CUDA bf16 autocast, which would otherwise
+    # execute these fp32 Gram matmuls in bf16 and return bf16 Cw/Cb.
+    with moment_autocast_disabled(tokens.device):
+        mask = valid_mask.unsqueeze(-1).to(xf.dtype)
+        counts_f = counts.to(xf.dtype)
+        means = (xf * mask).sum(dim=1) / counts_f.clamp_min(1.0).unsqueeze(-1)
+        centered = (xf - means.unsqueeze(1)) * mask
+        Cw = _fp32_gram(centered.reshape(-1, d).t(),
+                        centered.reshape(-1, d))
+        n_total = counts.sum()
+        global_mean = ((means * counts_f.unsqueeze(-1)).sum(dim=0)
+                       / counts_f.sum().clamp_min(1.0))
+        delta = means - global_mean
+        weighted_delta = delta * counts_f.unsqueeze(-1)
+        Cb = _fp32_gram(weighted_delta.t(), delta)
     return {"n": int(n_total.detach().cpu()), "g": int(tokens.size(0)),
             "Cw": Cw, "Cb": Cb, "counts": counts,
             "means": means, "global_mean": global_mean}
@@ -1422,32 +1443,35 @@ def position_centered_diagnostics(tokens, valid, state=None, differentiable=Fals
     # 先在当前 microbatch 内按 q 精确聚合；q 是内容序号，不是物理下标。
     n_new = torch.zeros(length, device=tokens.device, dtype=torch.float32)
     n_new.scatter_add_(0, q.reshape(-1), valid.reshape(-1).to(torch.float32))
-    mask_f = valid.unsqueeze(-1).to(xf.dtype)
-    sums = torch.zeros(length, d, device=tokens.device, dtype=xf.dtype)
-    sums.index_add_(0, q.reshape(-1), (xf * mask_f).reshape(-1, d))
-    mu_new = sums / n_new.clamp_min(1.0).unsqueeze(-1)
-    centered = (xf - mu_new[q]) * mask_f
-    W_new = centered.reshape(-1, d).t() @ centered.reshape(-1, d)
+    with moment_autocast_disabled(xf.device):
+        mask_f = valid.unsqueeze(-1).to(xf.dtype)
+        sums = torch.zeros(length, d, device=tokens.device, dtype=xf.dtype)
+        sums.index_add_(0, q.reshape(-1), (xf * mask_f).reshape(-1, d))
+        mu_new = sums / n_new.clamp_min(1.0).unsqueeze(-1)
+        centered = (xf - mu_new[q]) * mask_f
+        rows = centered.reshape(-1, d)
+        W_new = moment_matmul(rows.t(), rows)
 
-    # 不同 microbatch 的物理长度可能不同；缺失的内容槽按零计数补齐。
-    common_len = max(int(n_old.numel()), length)
-    if n_old.numel() < common_len:
-        pad = common_len - n_old.numel()
-        n_old = F.pad(n_old, (0, pad))
-        mu_old = F.pad(mu_old, (0, 0, 0, pad))
-    if n_new.numel() < common_len:
-        pad = common_len - n_new.numel()
-        n_new = F.pad(n_new, (0, pad))
-        mu_new = F.pad(mu_new, (0, 0, 0, pad))
+        # 不同 microbatch 的物理长度可能不同；缺失的内容槽按零计数补齐。
+        common_len = max(int(n_old.numel()), length)
+        if n_old.numel() < common_len:
+            pad = common_len - n_old.numel()
+            n_old = F.pad(n_old, (0, pad))
+            mu_old = F.pad(mu_old, (0, 0, 0, pad))
+        if n_new.numel() < common_len:
+            pad = common_len - n_new.numel()
+            n_new = F.pad(n_new, (0, pad))
+            mu_new = F.pad(mu_new, (0, 0, 0, pad))
 
-    n_total = n_old + n_new
-    denom = n_total.clamp_min(1.0)
-    mu_total = (n_old.unsqueeze(-1) * mu_old
-                + n_new.unsqueeze(-1) * mu_new) / denom.unsqueeze(-1)
-    delta = mu_old - mu_new
-    cross = torch.einsum("q,qi,qj->ij", n_old * n_new / denom, delta, delta)
-    W_total = W_old + W_new + cross
-    sum_sq_total = sum_sq_old + (xf * mask_f).square().sum()
+        n_total = n_old + n_new
+        denom = n_total.clamp_min(1.0)
+        mu_total = (n_old.unsqueeze(-1) * mu_old
+                    + n_new.unsqueeze(-1) * mu_new) / denom.unsqueeze(-1)
+        delta = mu_old - mu_new
+        cross = torch.einsum(
+            "q,qi,qj->ij", n_old * n_new / denom, delta, delta)
+        W_total = W_old + W_new + cross
+        sum_sq_total = sum_sq_old + (xf * mask_f).square().sum()
     # 状态不持有跨 microbatch 的 autograd 图；当前调用的 W_total 仍可微。
     state.update(n=n_total.detach(), mu=mu_total.detach(),
                  W=W_total.detach(), sum_sq=sum_sq_total.detach())
@@ -1762,7 +1786,7 @@ def pooled_mean_pr_term(history, current, eps=1e-12, r_cap=None):
     if g < 2 or r < 2:
         return zero, info
     centered = x - x.mean(dim=0, keepdim=True)
-    c = centered.t() @ centered
+    c = moment_matmul(centered.t(), centered)
     n = x.new_tensor(float(g))
     loss, pr_info = minimum_pr_spectral_from_moments(
         n, c, r_cap=r if r_cap is None else int(r_cap), eps=float(eps))

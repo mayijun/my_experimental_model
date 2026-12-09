@@ -149,16 +149,25 @@ class MomentAccumulator:
         self.dotmg = 0.0
         self.sqprecond = 0.0
         self.dotprecondg = 0.0
+        self.sqmt = 0.0
+        self.dotmtg = 0.0
+        self.sqmtprecond = 0.0
+        self.dotmtprecondg = 0.0
         self.moment_parameters = 0
         self.finite = True
 
-    def add_moments(self, grad, m, v, eps=1e-8):
+    def add_moments(self, grad, m, v, eps=1e-8, beta1=0.9):
         g = grad.detach().float().reshape(-1)
         mf = m.detach().float().reshape(-1)
         vf = v.detach().float().reshape(-1)
         u = mf / (vf.sqrt() + eps)
+        # Adam's update at this step uses m_t=beta1*m_{t-1}+(1-beta1)*g_t,
+        # not the restored pre-update m alone.  Keep both geometries separate.
+        mt = beta1 * mf + (1.0 - beta1) * g
+        ut = mt / (vf.sqrt() + eps)
         if not (torch.isfinite(mf).all() and torch.isfinite(vf).all()
-                and torch.isfinite(u).all()):
+                and torch.isfinite(u).all() and torch.isfinite(mt).all()
+                and torch.isfinite(ut).all()):
             self.finite = False
             return
         self.moment_parameters += g.numel()
@@ -166,6 +175,10 @@ class MomentAccumulator:
         self.dotmg += float(torch.dot(mf, g))
         self.sqprecond += float(torch.dot(u, u))
         self.dotprecondg += float(torch.dot(u, g))
+        self.sqmt += float(torch.dot(mt, mt))
+        self.dotmtg += float(torch.dot(mt, g))
+        self.sqmtprecond += float(torch.dot(ut, ut))
+        self.dotmtprecondg += float(torch.dot(ut, g))
 
     def add(self, grad, delta8, deltaf, decay=None):
         g = grad.detach().float().reshape(-1)
@@ -231,10 +244,162 @@ class MomentAccumulator:
             "cos_m_over_sqrt_v_to_current_grad": (
                 self.dotprecondg / (sqrt(self.sqprecond) * gn)
                 if self.sqprecond > 1e-24 and gn > 1e-12 else None),
+            "cos_m_t_to_current_grad": (
+                self.dotmtg / (sqrt(self.sqmt) * gn)
+                if self.sqmt > 1e-24 and gn > 1e-12 else None),
+            "cos_m_t_over_sqrt_v_to_current_grad": (
+                self.dotmtprecondg / (sqrt(self.sqmtprecond) * gn)
+                if self.sqmtprecond > 1e-24 and gn > 1e-12 else None),
+            "m_t_formula": "m_t=beta1*m_{t-1}+(1-beta1)*g_t, using the clipped replay g",
             "moment_direction_boundary": (
-                "m,v are restored before this update; m/sqrt(v) omits bias correction "
-                "and the epsilon placement is diagnostic only, not the exact Adam step"),
+                "m,v are restored before this update; m_{t-1} and m_t are reported "
+                "separately. m/sqrt(v) omits bias correction and the epsilon placement "
+                "is diagnostic only, not the exact Adam step"),
         }
+
+
+class AdamDirectionAccumulator:
+    """Linear decomposition of one replay window under a fixed Adam denominator.
+
+    All vectors are concatenated over the same parameters.  ``total_g`` must be
+    the clipped gradient actually presented to the optimizer; component vectors
+    must already include the same global clipping factor.  The residual captures
+    weighted losses not listed in COMPONENT_KEYS and any unavailable component.
+    """
+
+    def __init__(self, *, beta1=0.9, beta2=0.999, eps=1e-8,
+                 bias_correction1=1.0, bias_correction2=1.0):
+        self.beta1 = float(beta1)
+        self.beta2 = float(beta2)
+        self.eps = float(eps)
+        self.bc1 = float(bias_correction1)
+        self.bc2 = float(bias_correction2)
+        self.m_old = []
+        self.v_old = []
+        self.g = []
+        self.pieces = {}
+        self.bc1_parts = []
+        self.bc2_parts = []
+        self._direction = None
+        self._g = None
+
+    def add(self, *, m_old, v_old, total_g, components,
+            bias_correction1=None, bias_correction2=None):
+        m_old = m_old.detach().float().cpu().reshape(-1)
+        v_old = v_old.detach().float().cpu().reshape(-1)
+        total_g = total_g.detach().float().cpu().reshape(-1)
+        if not (m_old.numel() == v_old.numel() == total_g.numel()):
+            raise ValueError("Adam direction vectors must have matching numel")
+        bc1 = (torch.full_like(total_g, self.bc1) if bias_correction1 is None
+               else torch.as_tensor(bias_correction1, dtype=torch.float32).reshape(-1))
+        bc2 = (torch.full_like(total_g, self.bc2) if bias_correction2 is None
+               else torch.as_tensor(bias_correction2, dtype=torch.float32).reshape(-1))
+        if bc1.numel() == 1:
+            bc1 = bc1.expand_as(total_g)
+        if bc2.numel() == 1:
+            bc2 = bc2.expand_as(total_g)
+        if bc1.numel() != total_g.numel() or bc2.numel() != total_g.numel():
+            raise ValueError("bias correction must be scalar or match parameter numel")
+        self.bc1_parts.append(bc1)
+        self.bc2_parts.append(bc2)
+        self.m_old.append(m_old)
+        self.v_old.append(v_old)
+        self.g.append(total_g)
+        for key, value in components.items():
+            if value is None:
+                value = torch.zeros_like(total_g)
+            value = value.detach().float().cpu().reshape(-1)
+            if value.numel() != total_g.numel():
+                raise ValueError(f"component {key} has wrong numel")
+            self.pieces.setdefault(key, []).append(value)
+
+    def result(self, actual_update=None):
+        if not self.g:
+            return {"valid": False, "reason": "no_parameters"}
+        m_old = torch.cat(self.m_old)
+        v_old = torch.cat(self.v_old)
+        g = torch.cat(self.g)
+        bc1 = torch.cat(self.bc1_parts)
+        bc2 = torch.cat(self.bc2_parts)
+        components = {key: torch.cat(values) for key, values in self.pieces.items()}
+        listed = torch.stack(list(components.values())).sum(0) if components else torch.zeros_like(g)
+        components["unlisted_residual"] = g - listed
+        v_t = self.beta2 * v_old + (1.0 - self.beta2) * g.square()
+        # torch AdamW uses m_hat=m_t/bc1 and v_hat=v_t/bc2.  Per-parameter
+        # state steps can differ, so retain one positive scale per coordinate.
+        denom = (v_t.sqrt() / bc2.sqrt() + self.eps)
+        scale = 1.0 / (bc1 * denom)
+        old_contribution = self.beta1 * m_old * scale
+        current_factor = (1.0 - self.beta1) * scale
+        terms = {"old_momentum": old_contribution}
+        for key, value in components.items():
+            terms[key] = current_factor * value
+
+        def stats(x):
+            x = x.double()
+            gd = g.double()
+            norm = float(x.norm())
+            dot_g = float(torch.dot(x, gd))
+            return {"norm": norm, "dot_with_g": dot_g,
+                    "cos_to_g": dot_g / (norm * float(g.norm()))
+                    if norm > 1e-20 and float(g.norm()) > 1e-20 else None}
+
+        direction = torch.stack(list(terms.values())).sum(0)
+        expected = (self.beta1 * m_old + (1.0 - self.beta1) * g) * scale
+        reconstruction = float((direction - expected).norm())
+        total = stats(direction)
+        total.update({
+            "valid": bool(torch.isfinite(direction).all() and torch.isfinite(v_t).all()),
+            "numel": int(g.numel()),
+            "grad_norm": float(g.norm()),
+            "reconstruction_abs_l2": reconstruction,
+            "reconstruction_relative_l2": reconstruction / max(float(expected.norm()), 1e-30),
+            "projection_shares_sum": None,
+            "terms": {},
+            "boundary": (
+                "Fixed v_t and bias-corrected coordinate scaling; additive linear "
+                "diagnostic, not independent optimizer steps, causal attribution, "
+                "exact 8-bit kernel arithmetic or a weight-tuning recommendation"),
+        })
+        shares = []
+        absolute_dot_sum = 0.0
+        total_dot = float(torch.dot(direction, g))
+        for key, value in terms.items():
+            item = stats(value)
+            item["dot_with_total_direction"] = float(torch.dot(value, direction))
+            item["projection_share_of_total_dot_g"] = (
+                item["dot_with_g"] / total_dot if abs(total_dot) > 1e-20 else None)
+            item["absolute_projection_fraction"] = None
+            total["terms"][key] = item
+            absolute_dot_sum += abs(item["dot_with_g"])
+            if item["projection_share_of_total_dot_g"] is not None:
+                shares.append(item["projection_share_of_total_dot_g"])
+        if absolute_dot_sum > 1e-20:
+            for item in total["terms"].values():
+                item["absolute_projection_fraction"] = (
+                    abs(item["dot_with_g"]) / absolute_dot_sum)
+        if len(shares) == len(terms) and abs(total_dot) > 1e-20:
+            total["projection_shares_sum"] = sum(shares)
+        if actual_update is not None:
+            delta = actual_update.detach().double().cpu().reshape(-1)
+            gd = g.double()
+            pred = direction.double()
+            if delta.numel() == pred.numel():
+                dn, gn, pn = delta.norm(), gd.norm(), pred.norm()
+                total["actual_update"] = {
+                    "norm": float(dn),
+                    "cos_to_negative_grad": (
+                        float(torch.dot(-delta, gd) / (dn * gn))
+                        if dn > 1e-20 and gn > 1e-20 else None),
+                    "cos_predicted_ascent_to_actual_delta": (
+                        float(torch.dot(pred, delta) / (pn * dn))
+                        if pn > 1e-20 and dn > 1e-20 else None),
+                    "cos_predicted_descent_to_actual_delta": (
+                        float(torch.dot(-pred, delta) / (pn * dn))
+                        if pn > 1e-20 and dn > 1e-20 else None),
+                    "weight_decay_included": True,
+                }
+        return total
 
 
 def dequantize_state_moments(state):
@@ -487,15 +652,26 @@ def main(argv=None):
             original_reader_vectors[category] = torch.cat([
                 grads[p].detach().float().reshape(-1).cpu() for p in params])
     moment_vectors = {}
+    direction_accumulators = {}
+    reader_offsets = {}
+    group_by_param = {p: group for group in optimizer8.param_groups
+                      for p in group["params"]}
     if a.component_gradients:
         for category, params in reader_params.items():
             pieces = []
+            offset = 0
             for p in params:
                 state = optimizer32.state.get(p)
                 if state is None:
                     raise RuntimeError(f"missing restored moment for {category} component analysis")
                 pieces.append(state["exp_avg"].detach().float().reshape(-1).cpu())
+                reader_offsets[(category, p)] = (offset, p.numel())
+                offset += p.numel()
             moment_vectors[category] = torch.cat(pieces)
+            group = group_by_param[params[0]]
+            direction_accumulators[category] = AdamDirectionAccumulator(
+                beta1=float(group["betas"][0]), beta2=float(group["betas"][1]),
+                eps=float(group["eps"]))
     categories = {}
     tensor_accumulators = {}
     param_records = []
@@ -504,23 +680,62 @@ def main(argv=None):
         return classify_parameter(names.get(id(p), "?"), shared_ids, id(p))
 
     group_eps_by_param = {}
+    group_beta1_by_param = {}
+    group_beta2_by_param = {}
     for group in optimizer8.param_groups:
         for p in group["params"]:
             group_eps_by_param[p] = float(group["eps"])
+            group_beta1_by_param[p] = float(group["betas"][0])
+            group_beta2_by_param[p] = float(group["betas"][1])
 
     # Moment geometry must be measured before either optimizer updates m/v in place.
-    for p, grad in grads.items():
+    # Component decomposition also includes reader params with a zero current
+    # grad so its vector layout matches the full reader and residual accounting.
+    moment_params = list(grads)
+    if a.component_gradients:
+        for params in reader_params.values():
+            moment_params.extend(p for p in params if p not in grads)
+    for p in moment_params:
+        grad = grads.get(p)
         category = category_for(p)
-        acc = categories.setdefault(category, MomentAccumulator())
         state32 = optimizer32.state.get(p)
-        if state32 is not None:
-            acc.add_moments(grad, state32["exp_avg"], state32["exp_avg_sq"],
-                            group_eps_by_param[p])
+        if grad is not None:
+            acc = categories.setdefault(category, MomentAccumulator())
+            if state32 is not None:
+                acc.add_moments(grad, state32["exp_avg"], state32["exp_avg_sq"],
+                                group_eps_by_param[p],
+                                beta1=group_beta1_by_param[p])
+        if (a.component_gradients and category in direction_accumulators
+                and state32 is not None and grad is not None):
+            components = {}
+            current_grad = grad
+            for key in COMPONENT_KEYS:
+                vectors = component_vectors.get((category, key), [])
+                active = [v for v in vectors if v is not None]
+                if not active:
+                    components[key] = None
+                    continue
+                # Component vectors were accumulated on CPU with the 1/g divisor.
+                # Their sum is clipped once here, matching total p.grad.
+                start, n = reader_offsets[(category, p)]
+                pieces = [vector[start:start + n] for vector in active]
+                components[key] = torch.stack(pieces).sum(0) * clip_coef
+            state_step = state32.get("step", 0)
+            step_value = (float(state_step.reshape(()).item()) + 1.0
+                          if torch.is_tensor(state_step) else float(state_step) + 1.0)
+            # The optimizer increments step before computing bias correction.
+            bc1 = 1.0 - group_beta1_by_param[p] ** step_value
+            bc2 = 1.0 - group_beta2_by_param[p] ** step_value
+            direction_accumulators[category].add(
+                m_old=state32["exp_avg"], v_old=state32["exp_avg_sq"],
+                total_g=current_grad.reshape(-1).cpu(), components=components,
+                bias_correction1=bc1, bias_correction2=bc2)
         if a.per_tensor:
             one = MomentAccumulator()
             if state32 is not None:
                 one.add_moments(grad, state32["exp_avg"], state32["exp_avg_sq"],
-                                group_eps_by_param[p])
+                                group_eps_by_param[p],
+                                beta1=group_beta1_by_param[p])
             tensor_accumulators[p] = one
 
     # First obtain the fp32-Adam delta, then restore parameters and run native 8-bit.
@@ -541,11 +756,15 @@ def main(argv=None):
             group_lr_by_param[p] = float(group["lr"])
             group_wd_by_param[p] = float(group["weight_decay"])
 
+    actual_reader_deltas = {}
     for p, grad in grads.items():
         d8 = p.detach() - before[p]
         df = delta_fp[p]
         decay = -before[p] * group_lr_by_param[p] * group_wd_by_param[p]
         category = category_for(p)
+        if category in direction_accumulators:
+            actual_reader_deltas.setdefault(category, []).append(
+                d8.detach().float().reshape(-1).cpu())
         categories[category].add(grad, d8, df, decay)
         if a.per_tensor:
             one = tensor_accumulators[p]
@@ -632,15 +851,23 @@ def main(argv=None):
                     record["cos_m_to_cross_plus_pred"] = cosine(m, both)
                     record["cross_plus_pred_norm"] = float(both.norm())
                 per_microbatch.append(record)
+            actual_delta = (torch.cat(actual_reader_deltas[category])
+                            if category in actual_reader_deltas else None)
+            adam_direction = direction_accumulators[category].result(actual_delta)
+            if adam_direction.get("valid"):
+                adam_direction["actual_update_note"] = (
+                    "predicted direction is pre-LR fixed-v/v_t diagnostic; actual "
+                    "delta also contains lr, decoupled decay and 8-bit arithmetic")
             component_summary[category] = {
                 "total_gradient_norm": float(total_g.norm()),
                 "cos_m_to_total_gradient": cosine(m, total_g),
                 "components": components,
                 "per_microbatch": per_microbatch,
                 "cross_decomposition": cross,
+                "adam_direction_decomposition": adam_direction,
                 "boundary": ("weighted loss contribution gradients, not unweighted parts; "
-                             "sum of components may differ from total only by unlisted "
-                             "active terms; m is pre-update and clip coefficient is global"),
+                             "unlisted_residual makes the sum exact over recorded reader "
+                             "parameters; m is pre-update and clip coefficient is global"),
             }
 
     group_lrs = []

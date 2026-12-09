@@ -172,6 +172,7 @@
 
 | 文件 | 内容 |
 |------|------|
+| `LeanMath/Decoder/ImageReconReduction.lean` | [DEV §2.2.16 C120](../math/dev.md#sec-2.2.16-c120)：有限标量平方误差的 `pixelMse`/`patchSumMean` 归约、\(N=LP\) 时的 \(P\) 倍值与导数关系、固定非零仿射归一化导数。只覆盖有限代数；不证真实张量布局、训练集统计代表性、最佳尺度、Adam 均衡、源信息、语义、收敛或训练收益 |
 | `LeanMath/Decoder/Retraction.lean` | §4.1.7 黎曼流匹配 GPU 友好近似：retraction 公理与一阶一致、欧氏 retraction 退化特例、投影 retraction 幂等核心、低秩度量 `rank(JᵀJ) ≤ min(\|𝒱\|, d)` |
 
 ## 形式化结果 ↔ math.md 命题对照
