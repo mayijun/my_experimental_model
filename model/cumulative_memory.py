@@ -845,11 +845,13 @@ class CumulativeMemoryBank:
         if float(n.detach()) == 0.0:
             return None
         if not self._within_known(ent, scale):
-            return {"n": n.detach(), "g": None, "W": None, "B": None,
+            return {"n": n.detach(), "mu": ent[f"{scale}_mu"].detach(),
+                    "g": None, "W": None, "B": None,
                     "C": C.detach(), "within_valid": False}
         W = ent[f"{scale}_W"].detach()
         G = ent[f"{scale}_G"].detach()
-        return {"n": n.detach(), "g": G, "W": W, "B": C.detach() - W,
+        return {"n": n.detach(), "mu": ent[f"{scale}_mu"].detach(),
+                "g": G, "W": W, "B": C.detach() - W,
                 "C": C.detach(), "within_valid": True}
 
     # ---------- Calib-R：校准集刷新 ----------

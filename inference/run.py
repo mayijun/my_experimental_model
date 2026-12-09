@@ -14,6 +14,7 @@ from data_prepare.synthetic import CharTokenizer
 from model import MultimodalJEPA
 from model.config import config_from_checkpoint
 from model.flow import cached_projection, euler_sample
+from model.image_recon import denormalize_image
 from training.losses import mask_patches, block_mask_patches
 
 
@@ -63,7 +64,7 @@ def encode_text(model, ids, pad_id=None):
 def text_to_image(model, ids, pad_id=None):
     """文本 id → 共享 Z → 图像 [B,C,H,W]。"""
     z, valid = encode_text(model, ids, pad_id=pad_id)
-    return model.image_decoder(z, valid=valid)
+    return denormalize_image(model.cfg, model.image_decoder(z, valid=valid), clamp=True)
 
 
 @torch.no_grad()
@@ -111,7 +112,7 @@ def generate_image(model, n_samples, n_steps, solver="euler"):
         model._flow_projection_cache = cache
     proj = cached_projection(cache, model.image_decoder, model.image_decoder.head.weight)
     z_1 = euler_sample(model.velocity, z_0, n_steps, projection=proj, solver=solver)
-    return model.image_decoder(z_1)  # [n, C, H, W]
+    return denormalize_image(model.cfg, model.image_decoder(z_1), clamp=True)
 
 
 @torch.no_grad()
@@ -146,7 +147,7 @@ def conditional_generate(model, source, n_steps, *, modality, pad_id=None,
     z_1 = euler_sample(model.velocity, z_0, n_steps,
                        projection=proj, solver=solver, c=c, source_valid=source_valid)
     if target == "image":
-        return model.image_decoder(z_1)
+        return denormalize_image(model.cfg, model.image_decoder(z_1), clamp=True)
     return sample_logits(model.text_decoder(z_1), temperature)
 
 
@@ -174,7 +175,8 @@ def predict_masked_image(model, image, mask_ratio, block_mask=False):
     img_pred = model.predictor(img_ctx)
     # 被掩位置→预测；可见位置→保留干净编码（预测器在掩码上下文上对可见位的输出不可靠）
     z_complete = torch.where(mask.unsqueeze(-1), img_pred, img_tokens)
-    return model.image_decoder(z_complete, valid=valid_i), mask
+    decoded = model.image_decoder(z_complete, valid=valid_i)
+    return denormalize_image(cfg, decoded, clamp=True), mask
 
 
 @torch.no_grad()

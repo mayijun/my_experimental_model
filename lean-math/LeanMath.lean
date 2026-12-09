@@ -102,6 +102,7 @@ import LeanMath.Encoder.ZeroAttentionUtility
 import LeanMath.Encoder.NativePoolerDistill
 import LeanMath.Encoder.NativePoolerResidual
 import LeanMath.Encoder.MultiSourceRanking
+import LeanMath.Encoder.CrossDecoderGradProjection
 import LeanMath.Encoder.NativeTokenDistill
 import LeanMath.Encoder.DecoderValidProtocol
 import LeanMath.Encoder.CrossPredictionRouting
@@ -135,4 +136,5 @@ import LeanMath.Reasoning.CurriculumDynamicGating
 import LeanMath.Reasoning.StreamingFeedback
 
 -- 阶段三·解码 / 生成
+import LeanMath.Decoder.ImageReconReduction
 import LeanMath.Decoder.Retraction

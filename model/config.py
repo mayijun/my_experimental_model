@@ -61,6 +61,17 @@ class MJEPAConfig:
     jepa_weight: float = 1.0
     recon_weight: float = 1.0
     cross_weight: float = 0.5   # 硬对齐（双向重建）权重。
+    # C119：图像重建失真归约。pixel_mean=旧 F.mse_loss（对 B*C*H*W 平均）；
+    # patch_sum_mean=每个图像 token 的 p^2*C 个通道求和，再对 B*L 平均。
+    image_recon_reduction: str = "pixel_mean"
+    # C119：none=decoder 输出原始 [0,1] 像素；fixed=decoder 输出固定训练集
+    # 仿射标准化坐标。只影响图像重建目标/输出解释，不在线归一化编码器输入。
+    rgb_normalization: str = "none"
+    rgb_mean: tuple[float, ...] = ()
+    rgb_scale: tuple[float, ...] = ()
+    rgb_stats_n_images: int = 0
+    rgb_stats_source: str = ""
+    rgb_stats_sha256: str = ""
     # C96：文本 target 的跨模态 CE 独立权重；None=沿用 cross_weight（旧行为）。
     # 图像 target 的 cross-MSE 始终使用 cross_weight。仅用于尺度/稳定性实验。
     cross_txt_weight: float | None = None
@@ -79,6 +90,9 @@ class MJEPAConfig:
     # C47：跨模态文本 decoder 是否接收目标 valid（内容位置/pad 隔离）。
     # 默认 False 保持历史训练路径；不改变 CE 目标集合，只改变 decoder 表示。
     cross_text_decoder_valid: bool = False
+    # C117：仅投影跨模态文本 CE 对 text_decoder 参数的梯度；0=旧行为，1=完全阻断。
+    # 不 detach reader 输入，也不影响自重建或其他损失的 decoder 梯度。
+    cross_text_decoder_grad_block: float = 0.0
     # other-source 反事实 CE 排序；other 分支 stop-gradient，B=1/g=1 无历史时旁路。
     cross_cf_weight: float = 0.0
     cross_cf_margin: float = 0.1
@@ -530,6 +544,17 @@ def validate_cross_modal_config(cfg, require_content_ids=True):
             raise ValueError("cross_txt_q_adapter_steps 必须 >= 1")
         if not math.isfinite(gamma) or gamma <= 0.0:
             raise ValueError("cross_txt_q_adapter_gamma 必须为正有限数")
+    from model.image_recon import validate_image_recon_config
+    validate_image_recon_config(cfg)
+    grad_block = float(getattr(cfg, "cross_text_decoder_grad_block", 0.0) or 0.0)
+    if not math.isfinite(grad_block) or grad_block not in (0.0, 1.0):
+        raise ValueError("cross_text_decoder_grad_block 仅支持 0（旧行为）或 1（完全阻断）")
+    if grad_block == 1.0:
+        auxiliary = ("cross_cf_weight", "cross_target_logit_weight",
+                     "cross_ms_weight", "cross_zero_util_weight")
+        if any(float(getattr(cfg, name, 0.0) or 0.0) > 0.0 for name in auxiliary):
+            raise ValueError(
+                "C117 仅投影主 cross_txt CE；暂不与 C1/C25/C100/C111 辅助 CE 同开")
     ms_w = float(getattr(cfg, "cross_ms_weight", 0.0) or 0.0)
     if not math.isfinite(ms_w) or ms_w < 0.0:
         raise ValueError("cross_ms_weight 必须为有限非负数")

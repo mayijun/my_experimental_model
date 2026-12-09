@@ -41,6 +41,7 @@ from training.losses import (
     anchor_spectral_interpolation_loss,
     weak_direction_floor_loss,
     covariance_rank_diagnostics,
+    covariance_rank_evidence,
     token_ipr_evidence,
     valid_token_rows,
     token_within_between,
@@ -99,6 +100,91 @@ class MemoryTests(unittest.TestCase):
         self.assertAlmostEqual(float(ent["ema_slow_n"]), 2.0 * 0.99, places=5)
         torch.testing.assert_close(ent["ema_fast_mu"], old_mu)
         torch.testing.assert_close(ent["ema_fast_C"], old_C * 0.9)
+
+    def test_ema_alpha_one_is_instant_and_saved_ema_resume_matches(self):
+        cfg = build_config("tiny", mbar_ema_alpha=1.0,
+                           mbar_ema_fast_alpha=1.0, mbar_ema_slow_alpha=1.0)
+        bank = CumulativeMemoryBank(cfg)
+        first = torch.tensor([[1.0, 0.0], [-1.0, 0.0]])
+        second = torch.tensor([[3.0, 2.0], [1.0, 0.0]])
+        bank.observe("text", "token", first)
+        bank.commit_step_ema()
+        bank.reset_window()
+        bank.observe("text", "token", second)
+        bank.commit_step_ema()
+        ent = bank.state_dict()
+        for scale in ("ema_fast", "ema_slow"):
+            self.assertAlmostEqual(float(ent[f"text::token::{scale}_n"]), 2.0)
+            torch.testing.assert_close(
+                ent[f"text::token::{scale}_mu"], second.mean(0))
+            centered = second - second.mean(0)
+            torch.testing.assert_close(
+                ent[f"text::token::{scale}_C"], centered.t() @ centered)
+        restored = CumulativeMemoryBank(cfg)
+        restored.load_state_dict(bank.state_dict())
+        for scale in ("ema_fast", "ema_slow"):
+            for field in ("n", "mu", "C", "W", "G"):
+                key = f"text::token::{scale}_{field}"
+                torch.testing.assert_close(restored.state_dict()[key], ent[key])
+
+    def test_synthetic_drift_ema_lag_forgetting_and_psd(self):
+        bank = CumulativeMemoryBank(self.cfg)
+        d = 2
+        stable = torch.tensor([[[1.0, 0.0], [-1.0, 0.0]],
+                               [[0.0, 1.0], [0.0, -1.0]]])
+        shifted = stable * 0.25 + torch.tensor([8.0, -3.0])
+        for _ in range(30):
+            decomp = token_within_between(stable)
+            bank.observe("image", "token", stable.reshape(-1, d),
+                         within=(decomp["Cw"], decomp["g"]))
+            bank.commit_step_ema()
+            bank.reset_window()
+        fast_before = bank.query_sequence_decomposition("image", "token", "ema_fast")
+        slow_before = bank.query_sequence_decomposition("image", "token", "ema_slow")
+        fast_errors, slow_errors = [], []
+        for _ in range(12):
+            decomp = token_within_between(shifted)
+            bank.observe("image", "token", shifted.reshape(-1, d),
+                         within=(decomp["Cw"], decomp["g"]))
+            bank.commit_step_ema()
+            bank.reset_window()
+            fast = bank.query_sequence_decomposition("image", "token", "ema_fast")
+            slow = bank.query_sequence_decomposition("image", "token", "ema_slow")
+            fast_errors.append(float((fast["mu"] - shifted.mean(0)).norm()))
+            slow_errors.append(float((slow["mu"] - shifted.mean(0)).norm()))
+            for item in (fast, slow):
+                self.assertTrue(torch.isfinite(item["C"]).all())
+                eigenvalues = torch.linalg.eigvalsh(
+                    0.5 * (item["C"] + item["C"].t()))
+                self.assertGreaterEqual(float(eigenvalues.min()), -1e-5)
+                self.assertAlmostEqual(
+                    float((item["W"] + item["B"] - item["C"]).abs().max()),
+                    0.0, places=5)
+        self.assertLess(fast_errors[-1], slow_errors[-1])
+        self.assertLess(fast_errors[-1], fast_errors[0])
+        self.assertGreater(slow_errors[-1], fast_errors[-1])
+        self.assertGreater(float(slow_before["n"]), 0.0)
+
+        # 完全没有 observe 的 step 不产生 pending 更新，EMA 不变。
+        before = {k: v.clone() for k, v in bank.state_dict().items()
+                  if "ema_" in k}
+        bank.commit_step_ema()
+        after = bank.state_dict()
+        for key, value in before.items():
+            torch.testing.assert_close(after[key], value)
+
+        # 空块按 (1-alpha) 遗忘 N/C，均值不变；不增加伪样本。
+        old_fast = bank.query_sequence_decomposition("image", "token", "ema_fast")
+        old_n = float(old_fast["n"])
+        old_mu = old_fast["mu"].clone()
+        old_C = old_fast["C"].clone()
+        bank.observe("image", "token", torch.empty(0, d),
+                     within=(torch.zeros(d, d), 0))
+        bank.commit_step_ema()
+        forgotten = bank.query_sequence_decomposition("image", "token", "ema_fast")
+        self.assertAlmostEqual(float(forgotten["n"]), 0.9 * old_n, places=4)
+        torch.testing.assert_close(forgotten["mu"], old_mu)
+        torch.testing.assert_close(forgotten["C"], 0.9 * old_C)
 
     def test_chan_merge_includes_between_group_covariance(self):
         a = aggregate(torch.tensor([[-1.0], [-1.0]]))
@@ -815,6 +901,47 @@ class SmallBatchDiagnosticsTests(unittest.TestCase):
             self.assertEqual(evidence.n, 1)
             self.assertEqual(evidence.reason, "INSUFFICIENT_N_LT_2")
 
+    def test_within_rank_cap_uses_n_minus_g_not_global_n_minus_one(self):
+        n = torch.tensor(6.0)
+        C = torch.eye(4)
+        default = covariance_rank_evidence(n, C)
+        within = covariance_rank_evidence(n, C, rank_cap=3)
+        self.assertEqual(default["r"], 4)
+        self.assertEqual(within["r"], 3)
+        self.assertEqual(default["rank99"], 4)
+        # The cap changes only the reported rank bound, not PR/top1/rank99 values.
+        self.assertAlmostEqual(default["pr_over_d"].value,
+                                within["pr_over_d"].value, places=6)
+        self.assertEqual(default["rank99"], within["rank99"])
+        fractional = covariance_rank_evidence(
+            torch.tensor(0.5), C, rank_cap=4, exact_count=False)
+        self.assertEqual(fractional["pr_over_d"].value, 1.0)
+        self.assertIsNone(fractional["pr_over_d"].n)
+        insufficient = covariance_rank_evidence(n, C, rank_cap=0)
+        self.assertEqual(insufficient["r"], 0)
+
+    def test_mbar_spectrum_audit_matches_training_pr_and_psd_flags(self):
+        from dev.common.stats import covariance_spectrum
+
+        n = torch.tensor(4.0)
+        eye = torch.eye(4)
+        train_top1, train_pr = covariance_rank_diagnostics(n, 4.0 * eye)
+        audit = covariance_spectrum(4.0 * eye, n)
+        self.assertAlmostEqual(audit["pr_over_d"], float(train_pr), places=6)
+        self.assertAlmostEqual(audit["top1_energy"], float(train_top1), places=6)
+        self.assertEqual(audit["rank99"], 4)
+        self.assertEqual(audit["psd_negative_count_above_tolerance"], 0)
+        rank_one = torch.diag(torch.tensor([4.0, 0.0, 0.0, 0.0]))
+        audit = covariance_spectrum(rank_one, n)
+        self.assertAlmostEqual(audit["pr_over_d"], 0.25, places=6)
+        self.assertEqual(audit["rank99"], 1)
+        indefinite = torch.diag(torch.tensor([2.0, -1.0, 0.0, 0.0]))
+        audit = covariance_spectrum(indefinite, n)
+        self.assertEqual(audit["psd_negative_count_above_tolerance"], 1)
+        zero = covariance_spectrum(torch.zeros(4, 4), n)
+        self.assertFalse(zero["valid"])
+        self.assertIsNone(zero["pr_over_d"])
+
     def test_eval_does_not_publish_stale_history_sequence_evidence(self):
         cfg = build_config(
             "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
@@ -886,6 +1013,19 @@ class TrainLoopDiagnosticsTests(unittest.TestCase):
         self.assertIn(("train/mbar_seq_window_text_g", 1), writer.scalars)
         self.assertAlmostEqual(value("train/mbar_seq_window_image_g"), 2.0)
         self.assertAlmostEqual(value("train/mbar_seq_window_text_g"), 2.0)
+        self.assertAlmostEqual(value("train/mbar_final_window_image_n"), 8.0)
+        self.assertAlmostEqual(value("train/mbar_final_window_image_g"), 2.0)
+        self.assertAlmostEqual(value("train/mbar_final_window_image_nu"), 6.0)
+        self.assertAlmostEqual(value("train/mbar_final_window_image_within_rank_cap"), 6.0)
+        self.assertAlmostEqual(value("train/mbar_final_window_text_n"), 6.0)
+        self.assertAlmostEqual(value("train/mbar_final_window_text_g"), 2.0)
+        self.assertAlmostEqual(value("train/mbar_final_window_text_nu"), 4.0)
+        self.assertAlmostEqual(value("train/mbar_final_window_text_within_rank_cap"), 4.0)
+        self.assertIn(("train/mbar_final_window_text_total_rank99", 1), writer.scalars)
+        self.assertIn(("train/mbar_final_window_text_within_rank99", 1), writer.scalars)
+        self.assertIn(("train/mbar_final_window_text_between_rank99", 1), writer.scalars)
+        self.assertIn(("train/mbar_final_window_text_std_mean", 1), writer.scalars)
+        self.assertIn(("train/mbar_final_window_text_mu_l2", 1), writer.scalars)
         self.assertAlmostEqual(value("train/token_pos_img_n"), 8.0)
         self.assertAlmostEqual(value("train/token_pos_img_l2"), 4.0)
         self.assertAlmostEqual(value("train/token_pos_txt_n"), 6.0)
@@ -931,6 +1071,60 @@ class TrainLoopDiagnosticsTests(unittest.TestCase):
         self.assertAlmostEqual(groups["new"]["lr"], 1e-4)
         self.assertAlmostEqual(groups["new_decoder"]["lr"], 1e-4)
         self.assertAlmostEqual(groups["shared"]["lr"], 1e-5)
+
+
+class TargetGradientCutTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            share_trunk=True,
+        )
+        self.model = MultimodalJEPA(self.cfg, 32)
+        self.model.eval()
+
+    def test_target_parameters_are_disjoint_from_trainable_online_parameters(self):
+        online_ids = {id(p) for p in self.model.parameters() if p.requires_grad}
+        target_modules = [self.model.image_target, self.model.text_target,
+                          self.model.shared_target]
+        target_ids = {id(p) for module in target_modules for p in module.parameters()}
+        self.assertFalse(online_ids & target_ids)
+        self.assertIsNot(self.model.shared_target, self.model.shared_online)
+        for module in target_modules:
+            self.assertTrue(all(not p.requires_grad for p in module.parameters()))
+
+    def test_target_output_has_no_graph_and_shared_core_leak_test_can_fail(self):
+        img = torch.randn(1, 3, 8, 8)
+        online_core = [p for p in self.model.shared_online.parameters()
+                       if p.requires_grad]
+        with torch.no_grad():
+            actual, _ = self.model.image_target(img)
+        self.assertFalse(actual.requires_grad)
+        self.assertIsNone(actual.grad_fn)
+
+        # Positive control: deliberately reconnect target.core to the trainable
+        # online trunk.  The same probe must detect a nonzero leakage gradient.
+        with mock.patch.object(self.model.image_target, "core", self.model.shared_online):
+            with torch.enable_grad():
+                leaked, _ = self.model.image_target(img)
+                self.assertTrue(leaked.requires_grad)
+                probe = torch.randn_like(leaked)
+                grads = torch.autograd.grad(
+                    (leaked.float() * probe.float()).sum(),
+                    online_core, allow_unused=True)
+        self.assertTrue(any(g is not None and torch.count_nonzero(g) > 0
+                            for g in grads))
+
+        # Restored production wiring must not expose that path even when autograd
+        # is explicitly enabled around the target forward.
+        with torch.enable_grad():
+            restored, _ = self.model.image_target(img)
+        self.assertFalse(restored.requires_grad)
+        self.assertIsNone(restored.grad_fn)
 
 
 class CrossModalLeakageTests(unittest.TestCase):

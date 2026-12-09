@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from model.encoder import masked_token_mean
+from model.image_recon import denormalize_image, image_reconstruction_mse
 
 
 @torch.no_grad()
@@ -56,8 +57,17 @@ def evaluate(model, images, caption_ids, captions, tokenizer, device, num=16, pa
     print(f"\n=== 跨模态 token 集合检索（{k} 对；未经集合匹配训练）===")
     print(f"  图像→文本 top-1 = {i2t*100:.1f}% | 文本→图像 top-1 = {t2i*100:.1f}%")
     print("\n=== 重建误差（越低越好）===")
-    print(f"  图像自重建 MSE = {F.mse_loss(img_self, img).item():.4f} | "
-          f"文本→图像 MSE = {F.mse_loss(img_cross, img).item():.4f}")
+    self_protocol = image_reconstruction_mse(model.cfg, img_self, img).item()
+    cross_protocol = image_reconstruction_mse(model.cfg, img_cross, img).item()
+    self_pixels = F.mse_loss(
+        denormalize_image(model.cfg, img_self), img).item()
+    cross_pixels = F.mse_loss(
+        denormalize_image(model.cfg, img_cross), img).item()
+    print(f"  图像自重建 MSE（训练协议）= {self_protocol:.4f} | "
+          f"文本→图像 MSE（训练协议）= {cross_protocol:.4f}")
+    if model.cfg.rgb_normalization == "fixed":
+        print(f"  图像自重建 MSE（原像素）= {self_pixels:.4f} | "
+              f"文本→图像 MSE（原像素）= {cross_pixels:.4f}")
     print("\n=== 样例（真值 / 文本自重建 / 图像→文本）===")
     for i in range(min(4, k)):
         truth = captions[idx[i].item()]

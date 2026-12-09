@@ -127,7 +127,7 @@ class MultiSourceForwardTests(unittest.TestCase):
 
     def test_first_bypass_second_active_and_single_gate(self):
         total, parts, stats, contrib, weighted = self._run()
-        self.assertEqual(float(parts["cross_ms"]), 0.0)
+        self.assertEqual(float(parts["cross_ms"].detach()), 0.0)
         self.assertEqual(stats["cross_ms_sources"], 0)
         total, parts, stats, contrib, weighted = self._run()
         self.assertEqual(stats["cross_ms_sources"], 1)
@@ -151,6 +151,31 @@ class MultiSourceForwardTests(unittest.TestCase):
             cross_ms_weight=None, cross_ms_max_sources=None,
             cross_ms_other_detach=None))
         self.assertEqual(cfg.cross_ms_weight, 0.05)
+
+    def test_resume_performance_and_frontend_overrides_preserve_none(self):
+        from types import SimpleNamespace
+        from training.train import apply_c111_resume_overrides
+        cfg = tiny_cfg(grad_checkpoint=True,
+                       token_frontend_center_anchor_weight=0.0,
+                       token_frontend_center_anchor_img_weight=0.1)
+        args = SimpleNamespace(
+            cross_ms_weight=None, cross_ms_max_sources=None,
+            cross_ms_other_detach=None, grad_checkpoint=False,
+            token_frontend_center_anchor_weight=0.1,
+            token_frontend_center_anchor_img_weight=0.0)
+        apply_c111_resume_overrides(cfg, args)
+        self.assertFalse(cfg.grad_checkpoint)
+        self.assertEqual(cfg.token_frontend_center_anchor_weight, 0.1)
+        self.assertEqual(cfg.token_frontend_center_anchor_img_weight, 0.0)
+
+        apply_c111_resume_overrides(cfg, SimpleNamespace(
+            cross_ms_weight=None, cross_ms_max_sources=None,
+            cross_ms_other_detach=None, grad_checkpoint=None,
+            token_frontend_center_anchor_weight=None,
+            token_frontend_center_anchor_img_weight=None))
+        self.assertFalse(cfg.grad_checkpoint)
+        self.assertEqual(cfg.token_frontend_center_anchor_weight, 0.1)
+        self.assertEqual(cfg.token_frontend_center_anchor_img_weight, 0.0)
 
     def test_b1_g4_update_save_restore_and_g1_bypass(self):
         from training.train import save_checkpoint, train

@@ -41,6 +41,7 @@ from model.representation import update_target
 from training.losses import (
     block_mask_patches,
     cosine_loss,
+    covariance_rank_evidence,
     curriculum_stage,
     mask_patches,
     mask_text,
@@ -642,6 +643,57 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                         micro_max.setdefault(k, []).append(v.reshape(()))
             stats_window.update(stats)
         stats = stats_window
+        # Final exact window statistics after the last observe. Existing
+        # token_std_*/rank_r tags intentionally remain last-microbatch values.
+        if writer is not None and full_diagnostics and hasattr(raw, "memory_bank"):
+            for mod in ("image", "text"):
+                decomp = raw.memory_bank.query_sequence_decomposition(mod, "token", "window")
+                if decomp is None:
+                    continue
+                prefix = f"mbar_final_window_{mod}"
+                n_tensor = decomp["n"]
+                c_matrix = decomp["C"]
+                n_value = float(n_tensor.detach().cpu())
+                d_value = int(c_matrix.size(0))
+                stats[f"{prefix}_n"] = n_value
+                stats[f"{prefix}_mu_l2"] = float(
+                    decomp["mu"].detach().norm().cpu())
+                sigma = (c_matrix.diagonal() / n_tensor.clamp_min(1.0)).clamp_min(0.0).sqrt()
+                stats[f"{prefix}_std_mean"] = float(sigma.mean().cpu())
+                stats[f"{prefix}_trace_over_d"] = float(
+                    c_matrix.diagonal().sum().detach().cpu()
+                    / max(n_value, 1.0) / d_value)
+
+                def _record_spectrum(name, matrix, count, cap):
+                    rank = covariance_rank_evidence(count, matrix, rank_cap=cap)
+                    if rank["pr_over_d"].value is not None:
+                        stats[f"{prefix}_{name}_pr_over_d"] = rank["pr_over_d"].value
+                        stats[f"{prefix}_{name}_top1_energy"] = rank["top1"].value
+                    if rank["rank99"] is not None:
+                        stats[f"{prefix}_{name}_rank99"] = rank["rank99"]
+                    stats[f"{prefix}_{name}_rank_cap"] = rank["r"]
+
+                _record_spectrum("total", c_matrix, n_tensor,
+                                 min(max(int(n_value) - 1, 0), d_value))
+                if not decomp.get("within_valid", False):
+                    stats[f"{prefix}_within_valid"] = 0.0
+                    continue
+                g_value = float(decomp["g"].detach().cpu())
+                nu_value = n_value - g_value
+                stats[f"{prefix}_g"] = g_value
+                stats[f"{prefix}_nu"] = nu_value
+                stats[f"{prefix}_within_valid"] = 1.0
+                within_cap = min(max(int(nu_value), 0), d_value)
+                between_cap = min(max(int(g_value) - 1, 0), d_value)
+                stats[f"{prefix}_within_rank_cap"] = within_cap
+                stats[f"{prefix}_between_rank_cap"] = between_cap
+                _record_spectrum("within", decomp["W"], n_tensor, within_cap)
+                _record_spectrum("between", decomp["B"], decomp["g"], between_cap)
+                tr_c = c_matrix.diagonal().sum().clamp_min(1e-12)
+                stats[f"{prefix}_within_trace_frac"] = float(
+                    decomp["W"].diagonal().sum() / tr_c)
+                stats[f"{prefix}_between_trace_frac"] = float(
+                    decomp["B"].diagonal().sum() / tr_c)
         loss = agg_loss / micro_count
         parts = {k: v / micro_count for k, v in parts_sum.items()}
         # C7-N 能量只在 N_Q>0 的 microbatch 有定义；缺失不能按 0 参与均值。
@@ -964,13 +1016,40 @@ def apply_c70_resume_query_mode(cfg, cli_query_mode):
 
 
 def apply_c111_resume_overrides(cfg, args):
-    """C111: source-ranking loss switches do not alter parameter shapes."""
+    """Apply explicit resume overrides that cannot change parameter shapes.
+
+    C111 added the source-ranking scalars.  C115 found that grad checkpointing
+    and C78 frontend-anchor weights were also silently replaced by checkpoint
+    cfg even though their CLI defaults are tri-state/None.  ``None`` preserves
+    the restored value; an explicit False/0 must still override it.
+    """
     if getattr(args, "cross_ms_weight", None) is not None:
         cfg.cross_ms_weight = args.cross_ms_weight
     if getattr(args, "cross_ms_max_sources", None) is not None:
         cfg.cross_ms_max_sources = args.cross_ms_max_sources
     if getattr(args, "cross_ms_other_detach", None) is not None:
         cfg.cross_ms_other_detach = args.cross_ms_other_detach
+    if getattr(args, "grad_checkpoint", None) is not None:
+        cfg.grad_checkpoint = bool(args.grad_checkpoint)
+    if getattr(args, "cross_text_decoder_grad_block", None) is not None:
+        cfg.cross_text_decoder_grad_block = float(args.cross_text_decoder_grad_block)
+    for name in ("token_frontend_center_anchor_weight",
+                 "token_frontend_center_anchor_img_weight"):
+        value = getattr(args, name, None)
+        if value is not None:
+            setattr(cfg, name, float(value))
+    if getattr(args, "image_recon_reduction", None) is not None:
+        cfg.image_recon_reduction = args.image_recon_reduction
+    if getattr(args, "rgb_normalization", None) is not None:
+        cfg.rgb_normalization = args.rgb_normalization
+    rgb_stats = getattr(args, "_rgb_stats", None)
+    if rgb_stats:
+        cfg.rgb_normalization = "fixed"
+        cfg.rgb_mean = tuple(rgb_stats.get("mean", ()))
+        cfg.rgb_scale = tuple(rgb_stats.get("scale", ()))
+        cfg.rgb_stats_n_images = int(rgb_stats.get("n_images", 0) or 0)
+        cfg.rgb_stats_source = str(rgb_stats.get("source", ""))
+        cfg.rgb_stats_sha256 = str(rgb_stats.get("sha256", ""))
     return cfg
 
 
@@ -1163,6 +1242,8 @@ def main():
                         help="C52：dense 跨模态 CE 排除 tokenizer 特殊/句界 ID；默认关闭")
     parser.add_argument("--cross-text-decoder-valid", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="C47：跨模态文本 decoder 接收目标 valid（内容位置/pad 隔离）；默认关闭")
+    parser.add_argument("--cross-text-decoder-grad-block", type=float, default=None,
+                        help="C117：0=旧行为，1=跨模态文本CE不更新decoder参数；自重建不受影响")
     parser.add_argument("--cross-cf-weight", type=float, default=None,
                         help="other-source 反事实 CE 排序权重；other 分支 detach，默认 0")
     parser.add_argument("--cross-cf-margin", type=float, default=None)
@@ -1216,6 +1297,12 @@ def main():
                         help="图像/文本跨模态重建基础权重（默认 None→cfg=0.5；文本未单独覆盖时两者相同）")
     parser.add_argument("--cross-txt-weight", type=float, default=None,
                         help="C96：仅文本 target 跨模态 CE 的独立权重；None→沿用 cross-weight")
+    parser.add_argument("--image-recon-reduction", choices=("pixel_mean", "patch_sum_mean"),
+                        default=None, help="C119：图像重建 MSE 归约；None=沿用 cfg/ckpt")
+    parser.add_argument("--rgb-normalization", choices=("none", "fixed"), default=None,
+                        help="C119：图像 decoder 输出坐标协议；None=沿用 cfg/ckpt")
+    parser.add_argument("--rgb-stats-file", type=str, default=None,
+                        help="C119：训练集固定 RGB 统计 JSON（mean/scale/n_images/source/sha256）")
     parser.add_argument("--jepa-weight", type=float, default=None,
                         help="JEPA 总权重（默认 None→cfg=1.0）")
     parser.add_argument("--stat-pred-weight", type=float, default=None,
@@ -1520,6 +1607,13 @@ def main():
         _restore_rng(resume_blob["rng_state"])
 
     image_size = args.image_size or (data_cfg or {}).get("image_size")
+    rgb_stats = None
+    if args.rgb_stats_file:
+        with open(args.rgb_stats_file, encoding="utf-8") as f:
+            rgb_stats = json.load(f)
+        if not isinstance(rgb_stats, dict):
+            raise ValueError("--rgb-stats-file 必须包含 JSON object")
+    args._rgb_stats = rgb_stats
     cfg = build_config(
         args.preset,
         image_size=image_size,
@@ -1636,6 +1730,7 @@ def main():
         cross_text_dense_ce=args.cross_text_dense_ce,
         cross_text_content_only_ce=args.cross_text_content_only_ce,
         cross_text_decoder_valid=args.cross_text_decoder_valid,
+        cross_text_decoder_grad_block=args.cross_text_decoder_grad_block,
         cross_cf_weight=args.cross_cf_weight,
         cross_cf_margin=args.cross_cf_margin,
         cross_cf_other_detach=args.cross_cf_other_detach,
@@ -1667,6 +1762,13 @@ def main():
         recon_weight=args.recon_weight,
         cross_weight=args.cross_weight,
         cross_txt_weight=args.cross_txt_weight,
+        image_recon_reduction=args.image_recon_reduction,
+        rgb_normalization=(args.rgb_normalization or ("fixed" if rgb_stats else None)),
+        rgb_mean=tuple(rgb_stats.get("mean", ())) if rgb_stats else (),
+        rgb_scale=tuple(rgb_stats.get("scale", ())) if rgb_stats else (),
+        rgb_stats_n_images=(int(rgb_stats.get("n_images", 0) or 0) if rgb_stats else 0),
+        rgb_stats_source=(str(rgb_stats.get("source", "")) if rgb_stats else ""),
+        rgb_stats_sha256=(str(rgb_stats.get("sha256", "")) if rgb_stats else ""),
         jepa_weight=args.jepa_weight,
         cross_pred_center_weight=args.cross_pred_center_weight,
         cross_pred_center_eps=args.cross_pred_center_eps,
@@ -1784,6 +1886,7 @@ def main():
         cfg.text_embedding_init = "random"
         cfg.text_embedding_init_path = ""
         cfg.text_embedding_projection = "random_orthogonal"
+        validate_cross_modal_config(cfg, require_content_ids=False)
     # —— 主干 SSM 选择性扫描后端（math.md §3.7.4）：显式 CLI >（fresh auto）> ckpt/fresh 默认 ——
     # ssm_selective 是结构开关（换 SSM 层类）：resume 时默认沿用 ckpt（旧 ckpt 缺省 False → 逐字旧行为）；
     # fresh 未显式传时 auto = CUDA 且 backbone∈{mamba,hybrid}。ssm_spec_weight 是纯损失标量，resume 可覆盖。

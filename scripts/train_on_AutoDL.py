@@ -817,6 +817,10 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--cross-text-dense-ce", getattr(args, "cross_text_dense_ce", None)),
         ("--cross-text-content-only-ce", getattr(args, "cross_text_content_only_ce", None)),
         ("--cross-text-decoder-valid", getattr(args, "cross_text_decoder_valid", None)),
+        ("--cross-text-decoder-grad-block", getattr(args, "cross_text_decoder_grad_block", None)),
+        ("--image-recon-reduction", getattr(args, "image_recon_reduction", None)),
+        ("--rgb-normalization", getattr(args, "rgb_normalization", None)),
+        ("--rgb-stats-file", getattr(args, "rgb_stats_file", None)),
         ("--cross-cf-weight", getattr(args, "cross_cf_weight", None)),
         ("--cross-cf-margin", getattr(args, "cross_cf_margin", None)),
         ("--cross-cf-other-detach", getattr(args, "cross_cf_other_detach", None)),
@@ -1045,6 +1049,11 @@ def parse_args():
                    help="C52：dense 跨模态 CE 排除 tokenizer 特殊/句界 ID")
     p.add_argument("--cross-text-decoder-valid", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                    help="C47：跨模态文本 decoder 接收目标 valid；默认关闭")
+    p.add_argument("--cross-text-decoder-grad-block", type=float, default=None,
+                   help="C117：1=跨模态文本CE不更新decoder参数，0=旧行为")
+    p.add_argument("--image-recon-reduction", choices=["pixel_mean", "patch_sum_mean"], default=None)
+    p.add_argument("--rgb-normalization", choices=["none", "fixed"], default=None)
+    p.add_argument("--rgb-stats-file", default=None)
     p.add_argument("--cross-cf-weight", type=float, default=None)
     p.add_argument("--cross-cf-margin", type=float, default=None)
     p.add_argument("--cross-cf-other-detach",

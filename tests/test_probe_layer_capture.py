@@ -10,7 +10,7 @@ from model.jepa import MultimodalJEPA
 from dev.probe_retrieval_target import append_layer_pools, capture_encoder_layers
 from dev.probe_crossmodal_ridge import fit_ridge, retrieval_metrics
 from dev.probe_crossmodal_candidates import permute_image_patches, select_source_bank
-from dev.probe_fixed_pair_fit import summarize_ce_matrix
+from dev.probe_fixed_pair_fit import summarize_ce_matrix, training_source_index
 from dev.common.reader import scale_reader_query_residual
 from model.representation import CrossModalReader
 from dev.probe_region_phrase import (
@@ -42,6 +42,21 @@ class ProbeLayerCaptureTests(unittest.TestCase):
         self.assertTrue(all(len(r["ces"]) == 3 for r in out["records"]))
         with self.assertRaises(ValueError):
             summarize_ce_matrix(torch.zeros(1, 1))
+
+    def test_fixed_pair_training_source_rotation_is_explicit_and_not_query_swap(self):
+        self.assertEqual([training_source_index(i, 4) for i in range(4)], [0, 1, 2, 3])
+        self.assertEqual(
+            [training_source_index(i, 4, "rotated_other", 1) for i in range(4)],
+            [1, 2, 3, 0])
+        self.assertEqual(
+            [training_source_index(i, 4, "rotated_other", 3) for i in range(4)],
+            [3, 0, 1, 2])
+        with self.assertRaises(ValueError):
+            training_source_index(0, 1, "rotated_other")
+        with self.assertRaises(ValueError):
+            training_source_index(0, 4, "rotated_other", 0)
+        with self.assertRaises(ValueError):
+            training_source_index(0, 4, "rotated_other", 4)
 
     def test_shared_trunk_captures_each_modality_separately_and_removes_hooks(self):
         cfg = build_config(

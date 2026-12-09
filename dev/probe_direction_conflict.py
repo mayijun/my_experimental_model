@@ -13,6 +13,12 @@ Direction notation is *target modality*:
 The four reconstructed scalar values are checked against ``parts`` from the
 actual training loss path before gradients are accepted.  No optimizer step,
 history commit or semantic-pairing claim is made.
+
+``--memory-mode window`` keeps M-bar observations across the requested B=1
+microbatches and reports the accumulated optimizer-window gradient geometry.
+This is the relevant mode for a future shared-core route correction.  The
+default ``independent`` mode restores M-bar before every microbatch and keeps
+the original C72/C95 per-sample protocol.
 """
 import argparse
 import hashlib
@@ -136,10 +142,89 @@ def _hash_mask(mask):
     return hashlib.sha256(mask.detach().cpu().contiguous().numpy().tobytes()).hexdigest()
 
 
+def summarize_window_routes(window):
+    """C118 decision rule for one accumulated B=1 x g optimizer window.
+
+    This is descriptive triage, not a convergence or routing-benefit theorem.
+    ``cos_ce`` is the primary pre-clip geometry; ``cos_combined`` additionally
+    includes each direction's cross-prediction term for comparison with C95.
+    """
+    ce = window["shared_core"]["ce"]
+    combined = window["shared_core"]["combined"]
+    return {
+        "window_index": window["window_index"],
+        "split": window["split"],
+        "skip": window["skip"],
+        "cos_ce": ce["cos"],
+        "ratio_ce_i2t_over_t2i": ce["norm_ratio_i2t_over_t2i"],
+        "cos_combined": combined["cos"],
+        "ratio_combined_i2t_over_t2i": combined["norm_ratio_i2t_over_t2i"],
+    }
+
+
+def aggregate_window_routes(windows):
+    rows = [summarize_window_routes(window) for window in windows]
+
+    def aggregate_key(key):
+        values = [row[key] for row in rows if row[key] is not None]
+        if not values:
+            return {"n": 0, "median": None, "min": None, "max": None,
+                    "negative": 0, "by_split": {}}
+        ordered = sorted(values)
+        middle = len(ordered) // 2
+        median = (ordered[middle] if len(ordered) % 2 else
+                  0.5 * (ordered[middle - 1] + ordered[middle]))
+        by_split = {}
+        for split in sorted({row["split"] for row in rows}):
+            subset = [row[key] for row in rows
+                      if row["split"] == split and row[key] is not None]
+            by_split[split] = {
+                "n": len(subset),
+                "negative": sum(value < 0.0 for value in subset),
+                "median": sorted(subset)[len(subset) // 2] if subset else None,
+            }
+        return {"n": len(values), "median": median,
+                "min": min(values), "max": max(values),
+                "negative": sum(value < 0.0 for value in values),
+                "by_split": by_split}
+
+    ce = aggregate_key("cos_ce")
+    negative_total = ce["negative"]
+    train = ce["by_split"].get("train", {})
+    eval_ = ce["by_split"].get("eval", {})
+    median_ok = ce["median"] is not None and ce["median"] <= -0.10
+    split_ok = all(item.get("n", 0) >= 4 and
+                   item.get("negative", 0) >= 3
+                   for item in (train, eval_))
+    if ce["n"] < 8:
+        decision = "INCONCLUSIVE_INSUFFICIENT_WINDOWS"
+    elif negative_total >= 6 and median_ok and split_ok:
+        decision = "ALTERNATE_JUSTIFIED_FOR_MATH_GATE"
+    else:
+        decision = "NO_ALTERNATE_OR_PROJECT_EVIDENCE"
+    return {
+        "decision": decision,
+        "preregistered_rule": {
+            "negative_ce_windows_at_least": 6,
+            "total_windows": 8,
+            "median_ce_cos_at_most": -0.10,
+            "each_split_negative_at_least": 3,
+            "each_split_windows": 4,
+            "norm_imbalance_is_not_projection_evidence": True,
+        },
+        "ce_cos": ce,
+        "combined_cos": aggregate_key("cos_combined"),
+        "rows": rows,
+        "scope": ("Pre-clip shared_online vectors accumulated over B=1 microbatches "
+                  "with 1/g scaling and continuous M-bar observations. No Adam update, "
+                  "semantic pairing, convergence or benefit from routing is implied."),
+    }
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("ckpt")
-    ap.add_argument("manifest")
+    ap.add_argument("ckpt", nargs="?")
+    ap.add_argument("manifest", nargs="?")
     ap.add_argument("--microbatches", type=int, default=4)
     ap.add_argument("--skip", type=int, default=0)
     ap.add_argument("--seed", type=int, default=123, help="data stream seed")
@@ -147,8 +232,31 @@ def main(argv=None):
                     help="Torch RNG seed; sample index is added for repeatable distinct masks")
     ap.add_argument("--step", type=int, default=100)
     ap.add_argument("--total-steps", type=int, default=100)
+    ap.add_argument("--split", choices=("train", "eval"), default="eval")
+    ap.add_argument("--memory-mode", choices=("independent", "window"), default="independent",
+                    help="independent restores M-bar per microbatch; window accumulates one optimizer step")
+    ap.add_argument("--window-index", type=int, default=0)
+    ap.add_argument("--aggregate-dir",
+                    help="aggregate all result JSON files in this directory instead of running a checkpoint")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
+    if a.aggregate_dir:
+        windows = []
+        for path in sorted(Path(a.aggregate_dir).glob("*.json")):
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and payload.get("window"):
+                windows.append(payload["window"])
+        if not windows:
+            raise SystemExit(f"no result JSON with window found in {a.aggregate_dir}")
+        summary = aggregate_window_routes(windows)
+        summary["input_dir"] = str(a.aggregate_dir)
+        summary["window_count"] = len(windows)
+        Path(a.output).write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print(json.dumps({k: summary[k] for k in
+                          ("decision", "window_count", "ce_cos", "combined_cos")}, indent=2))
+        return 0
+    if not a.ckpt or not a.manifest:
+        ap.error("ckpt and manifest are required unless --aggregate-dir is used")
     if not torch.cuda.is_available():
         raise SystemExit("需要 CUDA；模型按 bf16 加载，梯度统计转 fp32")
     if a.microbatches < 1:
@@ -157,17 +265,39 @@ def main(argv=None):
     device = torch.device("cuda")
     blob = load_blob(a.ckpt)
     cfg, tok, model = build_model(blob, device, eval_mode=False)
-    model.to(dtype=torch.bfloat16).eval()
+    model.to(dtype=torch.bfloat16)
+    # Independent mode retains the original eval/no-current-M-bar protocol.
+    # Window mode must execute the training observe path; otherwise its claimed
+    # continuous g=4 memory statistics would silently not accumulate.
+    model.train() if a.memory_mode == "window" else model.eval()
     raw = model
     pad_id, mask_id = tok.pad_id, tok.mask_id
     man = json.loads(Path(a.manifest).read_text(encoding="utf-8"))
-    gen = mixture_iterator(man["eval"], tok, pad_id, cfg.text_len, cfg.image_size,
+    gen = mixture_iterator(man[a.split], tok, pad_id, cfg.text_len, cfg.image_size,
                           seed=a.seed, shuffle_buffer=0, include_source=True, augment=False)
     for _ in range(a.skip):
         next(gen)
     groups = _groups(raw)
     all_params = [p for _, p in groups["all_trainable"]]
     pindex = {id(p): i for i, p in enumerate(all_params)}
+
+    online_trainable_ids = {id(p) for p in raw.parameters() if p.requires_grad}
+    target_modules = [raw.image_target, raw.text_target]
+    if raw.shared_target is not None:
+        target_modules.append(raw.shared_target)
+    target_param_ids = {id(p) for module in target_modules
+                        for p in module.parameters()}
+    target_cut = {
+        "trainable_online_and_target_param_intersection":
+            len(online_trainable_ids & target_param_ids),
+        "shared_target_is_distinct_module": (
+            raw.shared_target is not raw.shared_online
+            if raw.shared_online is not None else None),
+        "target_outputs_checked_with_grad_fn": 0,
+        "target_outputs_with_grad_fn": 0,
+    }
+    if target_cut["trainable_online_and_target_param_intersection"] != 0:
+        raise RuntimeError("target/online trainable parameter ownership intersection is nonempty")
     i2t_gate, t2i_gate = direction_gates(cfg, a.step, a.total_steps)
     cp_weight = float(cfg.cross_mask_weight)
     recon_weight = float(cfg.cross_weight)
@@ -205,14 +335,22 @@ def main(argv=None):
 
     records = []
     memory_restoration = []
-    for sample_index in range(a.microbatches):
+    window_accum = {}
+    window_memory_n = {}
+    initial_memory = snapshot_memory()
+    if a.memory_mode == "window":
+        raw._reset_ac_buffer()
+        raw.zero_grad(set_to_none=True)
+    try:
+      for sample_index in range(a.microbatches):
         img, ids, source = next(gen)
         img = img.unsqueeze(0).to(device, dtype=torch.bfloat16)
         ids = torch.as_tensor(ids).unsqueeze(0).to(device)
         torch.manual_seed(a.mask_seed + sample_index)
         torch.cuda.manual_seed_all(a.mask_seed + sample_index)
-        raw.zero_grad(set_to_none=True)
-        memory_before = snapshot_memory()
+        if a.memory_mode == "independent":
+            raw.zero_grad(set_to_none=True)
+        memory_before = snapshot_memory() if a.memory_mode == "independent" else None
 
         predictor_outputs, target_outputs = [], []
         reader_outputs = {"img_from_txt": [], "txt_from_img": []}
@@ -222,7 +360,11 @@ def main(argv=None):
             predictor_outputs.append(output)
 
         def target_hook(_m, _i, output):
-            target_outputs.append(output[0] if isinstance(output, tuple) else output)
+            tensor = output[0] if isinstance(output, tuple) else output
+            target_outputs.append(tensor)
+            target_cut["target_outputs_checked_with_grad_fn"] += 1
+            if tensor.grad_fn is not None or tensor.requires_grad:
+                target_cut["target_outputs_with_grad_fn"] += 1
 
         def reader_hook(name):
             def hook(_m, _i, output):
@@ -337,23 +479,26 @@ def main(argv=None):
             for group_name, group_params in groups.items():
                 if group_name == "all_trainable":
                     continue
-                def combine(cp_key, rec_key, gate):
-                    cv = component_vectors[(cp_key, group_name)]
+
+                def combine(cp_key, rec_key, gate, include_cp=True):
+                    cv = component_vectors[(cp_key, group_name)] if include_cp else None
                     rv = component_vectors[(rec_key, group_name)]
                     if cv is None and rv is None:
                         return None
-                    size = cv.numel() if cv is not None else rv.numel()
+                    size = (cv if cv is not None else rv).numel()
                     out = torch.zeros(size, dtype=torch.float32)
                     if cv is not None:
                         out += cp_weight * gate * cv
                     if rv is not None:
                         # rec_t is the text-target CE; rec_i is image-target MSE.
-                        weight = txt_recon_weight if cp_key == "cp_t" else recon_weight
+                        weight = txt_recon_weight if rec_key == "rec_t" else recon_weight
                         out += weight * gate * rv
                     return out
 
                 i2t = combine("cp_t", "rec_t", i2t_gate)
                 t2i = combine("cp_i", "rec_i", t2i_gate)
+                ce_i2t = combine("cp_t", "rec_t", i2t_gate, include_cp=False)
+                ce_t2i = combine("cp_i", "rec_i", t2i_gate, include_cp=False)
                 sample_groups[group_name] = {
                     "n_parameters": sum(p.numel() for _, p in group_params),
                     "component_norms": {
@@ -363,6 +508,9 @@ def main(argv=None):
                     "i2t_norm": float(i2t.norm()) if i2t is not None else None,
                     "t2i_norm": float(t2i.norm()) if t2i is not None else None,
                     "direction_cos": _cos(i2t, t2i),
+                    "ce_i2t_norm": float(ce_i2t.norm()) if ce_i2t is not None else None,
+                    "ce_t2i_norm": float(ce_t2i.norm()) if ce_t2i is not None else None,
+                    "ce_direction_cos": _cos(ce_i2t, ce_t2i),
                     "cp_cos": _cos(component_vectors[("cp_t", group_name)],
                                    component_vectors[("cp_i", group_name)]),
                     "recon_cos": _cos(component_vectors[("rec_t", group_name)],
@@ -374,6 +522,15 @@ def main(argv=None):
                         component_vectors[("cp_i", group_name)],
                         component_vectors[("rec_i", group_name)]),
                 }
+                if group_name == "shared_core" and a.memory_mode == "window":
+                    for route, vector in (("ce_i2t", ce_i2t), ("ce_t2i", ce_t2i),
+                                          ("combined_i2t", i2t), ("combined_t2i", t2i)):
+                        if vector is not None:
+                            scaled = vector / a.microbatches
+                            if route not in window_accum:
+                                window_accum[route] = scaled.clone()
+                            else:
+                                window_accum[route].add_(scaled)
 
             mask_summary = {}
             for call in mask_calls:
@@ -389,12 +546,23 @@ def main(argv=None):
                 "component_validation_max_abs_diff": max_abs_diff,
                 "groups": sample_groups,
             }
+            if a.memory_mode == "window":
+                for modality in ("image", "text"):
+                    entry = raw.memory_bank._entries.get((modality, "token"))
+                    if entry is not None:
+                        n_value = float(entry["window_n"].detach().cpu())
+                        previous = window_memory_n.get(modality, 0.0)
+                        if n_value < previous:
+                            raise RuntimeError(
+                                f"{modality} window_n reset inside g={a.microbatches} accumulation")
+                        window_memory_n[modality] = n_value
             records.append(record)
             print(json.dumps({"sample": sample_index, "components": record["components"],
                               "shared_core": sample_groups["shared_core"]}, indent=2), flush=True)
             del total, parts, grads, component_vectors
         finally:
-            memory_restoration.append(bool(restore_memory(memory_before)))
+            if a.memory_mode == "independent":
+                memory_restoration.append(bool(restore_memory(memory_before)))
             loss_mod.text_reconstruction_loss = originals["text_reconstruction_loss"]
             loss_mod.block_mask_patches = originals["block_mask_patches"]
             loss_mod.mask_patches = originals["mask_patches"]
@@ -402,12 +570,47 @@ def main(argv=None):
             for handle in handles:
                 handle.remove()
             raw.zero_grad(set_to_none=True)
+    finally:
+        if a.memory_mode == "window":
+            memory_restoration.append(bool(restore_memory(initial_memory)))
+
+    window = None
+    if a.memory_mode == "window":
+        def route_stats(i_key, t_key):
+            i = window_accum.get(i_key)
+            t = window_accum.get(t_key)
+            ni = float(i.norm()) if i is not None else None
+            nt = float(t.norm()) if t is not None else None
+            return {
+                "i2t_norm": ni,
+                "t2i_norm": nt,
+                "norm_ratio_i2t_over_t2i": (
+                    ni / nt if ni is not None and nt not in (None, 0.0) else None),
+                "cos": _cos(i, t),
+                "scaling": f"sum of {a.microbatches} per-microbatch vectors / {a.microbatches}",
+                "parameter_set": "shared_online only; aliases deduplicated by module construction",
+            }
+
+        window = {
+            "window_index": a.window_index,
+            "split": a.split,
+            "skip": a.skip,
+            "microbatches": a.microbatches,
+            "memory_mode": a.memory_mode,
+            "window_memory_n": window_memory_n,
+            "memory_restored": bool(memory_restoration and memory_restoration[-1]),
+            "shared_core": {
+                "ce": route_stats("ce_i2t", "ce_t2i"),
+                "combined": route_stats("combined_i2t", "combined_t2i"),
+            },
+        }
 
     result = {
         "schema": "p0_direction_conflict_v1",
         "ckpt": a.ckpt,
         "checkpoint_step": step_of(blob),
         "seed_data": a.seed, "skip": a.skip, "mask_seed": a.mask_seed,
+        "split": a.split, "memory_mode": a.memory_mode,
         "step": a.step, "total_steps": a.total_steps,
         "pac_gates": {"i2t_text": i2t_gate, "t2i_image": t2i_gate},
         "weights": {"cross_mask_weight": cp_weight, "cross_weight": recon_weight,
@@ -420,15 +623,24 @@ def main(argv=None):
             "cross_txt": "text target from image source; CE on configured replaced/content targets",
             "not_symmetric_ce": "T2I reconstruction is continuous image MSE, not text-style CE",
         },
-        "scope": ("B=1 real eval microbatches; four autograd scalar gradients per sample; "
-                  "no optimizer step; memory entries snapshotted and restored in finally, "
-                  "pending EMA untouched and no EMA commit; no checkpoint write; "
-                  "no Adam update attribution; cosine is not convergence, causality or semantic pairing evidence"),
+        "scope": (f"B=1 real {a.split} microbatches; four autograd scalar gradients per sample; "
+                  f"memory_mode={a.memory_mode}; no optimizer step; memory entries snapshotted "
+                  "and restored in finally, pending EMA untouched and no EMA commit; no checkpoint "
+                  "write; no Adam update attribution; cosine is not convergence, causality or "
+                  "semantic pairing evidence"),
         "agd_triage": summarize_agd(records),
         "memory_restoration_verified": all(memory_restoration),
         "memory_restoration_per_sample": memory_restoration,
+        "window": window,
         "samples": records,
     }
+    if a.memory_mode == "window" and window is not None and not window["memory_restored"]:
+        raise RuntimeError("M-bar window snapshot restoration failed; refusing to label audit valid")
+    if (target_cut["trainable_online_and_target_param_intersection"] != 0
+            or target_cut["target_outputs_with_grad_fn"] != 0
+            or target_cut["target_outputs_checked_with_grad_fn"] != 2 * a.microbatches):
+        raise RuntimeError(f"target gradient-cut verification failed: {target_cut}")
+    result["target_cut"] = target_cut
     Path(a.output).write_text(json.dumps(result, indent=2), encoding="utf-8")
     print("AGD_TRIAGE", json.dumps(result["agd_triage"], indent=2), flush=True)
     return 0

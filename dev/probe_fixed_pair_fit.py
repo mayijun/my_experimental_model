@@ -29,6 +29,17 @@ from dev.probe_retrieval_target import spectrum_rows  # noqa: E402
 from training.losses import maybe_autocast, token_within_between  # noqa: E402
 
 
+def training_source_index(query_index, n, mode="own", offset=1):
+    """Source paired with a training query; evaluation still uses all pairs."""
+    if mode == "own":
+        return query_index
+    if mode != "rotated_other":
+        raise ValueError(f"unknown train source mode: {mode}")
+    if n < 2 or not 1 <= offset < n:
+        raise ValueError("rotated_other requires n>=2 and 1<=offset<n")
+    return (query_index + offset) % n
+
+
 def summarize_ce_matrix(ce):
     """Summarize lower-is-better candidate CE; diagonal is the own pair."""
     ce = ce.float()
@@ -63,7 +74,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("ckpt")
     ap.add_argument("manifest")
-    ap.add_argument("--scope", choices=["reader_decoder", "full"], required=True)
+    ap.add_argument("--scope", choices=["reader_decoder", "reader", "decoder", "full"],
+                    required=True)
     ap.add_argument("--fit-split", choices=["train", "eval"], default="train")
     ap.add_argument("--eval-split", choices=["train", "eval"], default="train")
     ap.add_argument("--fit-samples", type=int, default=16)
@@ -79,6 +91,10 @@ def main(argv=None):
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--eval-every", type=int, default=10)
+    ap.add_argument("--train-source-mode", choices=["own", "rotated_other"],
+                    default="own", help="training-only source pairing; candidate "
+                    "evaluation remains the full own/other matrix")
+    ap.add_argument("--rotated-offset", type=int, default=1)
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
     if not torch.cuda.is_available():
@@ -91,18 +107,28 @@ def main(argv=None):
     cfg, tok, model = build_model(blob, device, eval_mode=True)
     model.to(dtype=torch.bfloat16)
     model.eval()
-    if a.scope == "reader_decoder":
+    if a.scope in ("reader_decoder", "reader", "decoder"):
         for p in model.parameters():
             p.requires_grad_(False)
-        for module in (model.txt_from_img, model.text_decoder):
+        modules = {
+            "reader": (model.txt_from_img,),
+            "decoder": (model.text_decoder,),
+            "reader_decoder": (model.txt_from_img, model.text_decoder),
+        }[a.scope]
+        for module in modules:
             for p in module.parameters():
                 p.requires_grad_(True)
-        groups = [
-            {"params": [p for p in model.txt_from_img.parameters() if p.requires_grad],
-             "lr": a.reader_lr},
-            {"params": [p for p in model.text_decoder.parameters() if p.requires_grad],
-             "lr": a.decoder_lr},
-        ]
+        groups = []
+        if a.scope in ("reader_decoder", "reader"):
+            groups.append({
+                "params": [p for p in model.txt_from_img.parameters() if p.requires_grad],
+                "lr": a.reader_lr,
+            })
+        if a.scope in ("reader_decoder", "decoder"):
+            groups.append({
+                "params": [p for p in model.text_decoder.parameters() if p.requires_grad],
+                "lr": a.decoder_lr,
+            })
     else:
         # Keep the C18/C53 freeze decisions restored from this checkpoint.
         groups = [{"params": [p for p in model.parameters() if p.requires_grad],
@@ -150,13 +176,21 @@ def main(argv=None):
     fit = load_items(a.fit_split, a.fit_samples, 0)
     unseen = load_items(a.eval_split, a.eval_samples, a.eval_skip)
 
-    def encode(item, grad):
+    def encode_image(item, grad):
         context = torch.enable_grad() if grad else torch.no_grad()
         with context, maybe_autocast(device):
-            zi, vi = model.image_online(item["image"])
+            return model.image_online(item["image"])
+
+    def encode_query(item, grad):
+        context = torch.enable_grad() if grad else torch.no_grad()
+        with context, maybe_autocast(device):
             masked = item["ids"].clone()
             masked[item["valid"]] = mask_id
-            q, qv = model.text_online(masked, pad_id=pad_id)
+            return model.text_online(masked, pad_id=pad_id)
+
+    def encode(item, grad):
+        zi, vi = encode_image(item, grad)
+        q, qv = encode_query(item, grad)
         return zi, vi, q, qv
 
     def ce_from_encoded(query, source):
@@ -253,16 +287,30 @@ def main(argv=None):
 
     micro_cursor = 0
     train_ce_history = []
+    train_pair_log = []
     for update in range(1, a.updates + 1):
         optimizer.zero_grad(set_to_none=True)
         losses = []
         for _ in range(a.accum):
-            item = fit[micro_cursor % len(fit)]
+            query_index = micro_cursor % len(fit)
+            item = fit[query_index]
+            source_index = training_source_index(
+                query_index, len(fit), a.train_source_mode, a.rotated_offset)
+            source_item = fit[source_index]
             micro_cursor += 1
-            zi, vi, q, qv = encode(item, grad=True)
+            # Query/text encoding and source/image encoding are separate so a
+            # rotated training source cannot silently replace the query too.
+            zi, vi, _, _ = encode(source_item, grad=True)
+            _, _, q, qv = encode(item, grad=True)
             query = {"ids": item["ids"], "valid": item["valid"],
                      "target": item["target"], "q": q, "qv": qv}
             source = {"z": zi, "vi": vi}
+            train_pair_log.append({
+                "update": update, "micro": micro_cursor,
+                "query_index": query_index, "source_index": source_index,
+                "query_image_id": item["image_id"],
+                "source_image_id": source_item["image_id"],
+            })
             loss = ce_from_encoded(query, source) / float(a.accum)
             if not torch.isfinite(loss):
                 raise RuntimeError(f"non-finite CE at update {update}")
@@ -298,8 +346,9 @@ def main(argv=None):
             "fit_samples": a.fit_samples, "eval_samples": a.eval_samples,
             "eval_skip": a.eval_skip, "data_seed": a.data_seed,
             "updates": a.updates, "microbatch_B": 1, "grad_accum": a.accum,
-            "optimizer": "AdamW", "reader_lr": a.reader_lr,
-            "decoder_lr": a.decoder_lr if a.scope == "reader_decoder" else None,
+            "optimizer": "AdamW",
+            "reader_lr": a.reader_lr if a.scope in ("reader_decoder", "reader") else None,
+            "decoder_lr": a.decoder_lr if a.scope in ("reader_decoder", "decoder") else None,
             "lr": a.lr if a.scope == "full" else None,
             "weight_decay": a.weight_decay, "grad_clip": a.grad_clip,
             "query": "all valid text positions replaced by mask_id",
@@ -307,12 +356,17 @@ def main(argv=None):
             "decoder_valid": True, "model_mode": "eval with gradients enabled",
             "candidate_matrix": "read-only counterfactual source substitutions; not training B",
             "fit_order": "cyclic fixed list; four microbatches per update",
+            "train_source_mode": a.train_source_mode,
+            "rotated_offset": a.rotated_offset,
+            "train_pair_semantics": "query index selects text; source index selects image; "
+                                    "candidate evaluation always scores the full matrix",
         },
         "trainable_parameters": sum(p.numel() for p in trainable),
         "initial_trainable_parameters_total": sum(
             p.numel() for p in model.parameters() if p.requires_grad),
         "elapsed_seconds": time.time() - start_time,
         "train_own_ce_per_update": train_ce_history,
+        "train_pairs": train_pair_log,
         "trace": trace,
         "boundary": ("Fixed-window fit measures optimization/memorization only. "
                      "Unseen samples come from a separate stream position, not an "

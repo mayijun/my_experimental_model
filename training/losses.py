@@ -16,6 +16,10 @@ from model.flow import (
     score_anchor_loss,
 )
 from model.encoder import content_position_ids, masked_token_mean
+from model.image_recon import (
+    image_reconstruction_mse,
+    normalize_image_target,
+)
 from model.stat_prediction import (
     masked_stat_prediction_loss,
     projected_covariance_stats,
@@ -114,8 +118,44 @@ def mask_text(ids, mask_id, ratio, device, pad_id=None):
     return out
 
 
+def text_decoder_cross_forward(decoder, tokens, grad_block=0.0, **kwargs):
+    """Run the same text decoder while projecting its parameter gradients.
+
+    ``grad_block=0`` preserves the ordinary module call exactly.  At 1, all
+    decoder parameters are detached only for this forward; gradients to the
+    input ``tokens`` and other upstream tensors remain connected.  Buffers are
+    shared and are not treated as trainable parameters.
+    """
+    if grad_block == 0.0:
+        return decoder(tokens, **kwargs)
+    if grad_block != 1.0:
+        raise ValueError("grad_block only supports 0 or 1")
+    from torch.func import functional_call
+    # Keep the same requires_grad metadata as the original parameters.  With
+    # activation checkpointing, a detached False leaf changes recomputation's
+    # early-stop boundary and can make saved-tensor metadata disagree.  The
+    # temporary leaf may receive grads, but the original parameter does not.
+    params = {name: value.detach().requires_grad_(value.requires_grad)
+              for name, value in decoder.named_parameters()}
+    buffers = {name: value for name, value in decoder.named_buffers()}
+    return functional_call(decoder, (params, buffers), (tokens,), kwargs)
+
+
+def text_decoder_head_forward(decoder, hidden, grad_block=0.0):
+    """Sparse LM head; at block=1 detach only its weight/bias, not hidden."""
+    if grad_block == 0.0:
+        return decoder.head(hidden)
+    if grad_block != 1.0:
+        raise ValueError("grad_block only supports 0 or 1")
+    weight = decoder.head.weight.detach().requires_grad_(decoder.head.weight.requires_grad)
+    bias = decoder.head.bias
+    if bias is not None:
+        bias = bias.detach().requires_grad_(bias.requires_grad)
+    return F.linear(hidden, weight, bias)
+
+
 def text_reconstruction_loss(decoder, tokens, target_ids, pad_id, source_is_text=False,
-                             valid=None, loss_valid=None):
+                             valid=None, loss_valid=None, decoder_grad_block=0.0):
     """文本逐位置 CE 的稀疏实现：默认只为非 pad 位置计算大词表 logits。
 
     返回 ``(loss, valid_logits, valid_mask)``。``valid_mask`` 是实际参与 CE 的
@@ -132,11 +172,14 @@ def text_reconstruction_loss(decoder, tokens, target_ids, pad_id, source_is_text
     ce_valid = target_valid if loss_valid is None else (
         target_valid & loss_valid.to(device=target_ids.device, dtype=torch.bool))
     if source_is_text or valid is not None:
-        h = decoder(tokens, return_logits=False, valid=source_valid)
+        h = text_decoder_cross_forward(
+            decoder, tokens, grad_block=decoder_grad_block,
+            return_logits=False, valid=source_valid)
     else:
-        h = decoder(tokens, return_logits=False)
+        h = text_decoder_cross_forward(
+            decoder, tokens, grad_block=decoder_grad_block, return_logits=False)
     valid_h = h[ce_valid]
-    logits = decoder.head(valid_h)
+    logits = text_decoder_head_forward(decoder, valid_h, decoder_grad_block)
     if valid_h.numel() == 0:
         zero = logits.sum() * 0.0 + h.sum() * 0.0
         return zero, logits, ce_valid
@@ -1834,10 +1877,12 @@ def multi_source_ranking_loss(reader, decoder, query_z, target_ids, ce_valid,
 
     ``source_blocks`` is a sequence of detached ``(image_z, image_valid)`` with
     the same batch shape as ``query_z``.  All candidate CEs use the identical
-    query, targets and CE mask.  Source Z is always detached; when
-    ``other_detach`` is false, the shared query/reader/decoder still receive
-    other-branch gradients.  Empty history or empty targets returns an exact
-    zero connected to ``query_z``.  No semantic-negative or top1 guarantee.
+    query, targets and CE mask.  Each block contributes ONE mean CE over all
+    valid rows/target positions; B>1 is therefore block-level, not a per-query
+    listwise loss.  Source Z is always detached; when ``other_detach`` is false,
+    the shared query/reader/decoder still receive other-branch gradients.
+    Empty history or empty targets returns an exact zero connected to
+    ``query_z``.  No semantic-negative or top1 guarantee.
     """
     zero = query_z.sum() * 0.0
     info = {"valid": False, "sources": 0, "own_ce": None, "other_ce": None,
@@ -2038,25 +2083,55 @@ def _position_spectral_term(model, mod, tokens, valid, dim, pos=None):
     return loss, info, pos
 
 
-def covariance_rank_evidence(n, C):
-    """有效谱几何 + 可估计秩；零迹/非有限输入为 INVALID。"""
+def covariance_rank_evidence(n, C, rank_cap=None, *, exact_count=True):
+    """有效谱几何 + 可估计秩；零迹/非有限输入为 INVALID。
+
+    ``rank_cap`` 只覆盖诊断报告中的有限样本秩上界。例如精确 window 的 W
+    应传 ``N-G``，不能用全局 ``N-1``。它不改变 PR/top1/rank99 的数值或损失。
+    ``exact_count=False`` 用于 EMA 的分数加权计数：不把 N/G 截断成整数样本数，
+    也不套用 n>=2 的独立样本门槛；所得 PR/rank99 仅描述历史混合矩阵。
+    """
     from evaluation.evidence import Evidence
 
-    n_int = int(float(n.detach().cpu()))
-    r = min(max(n_int - 1, 0), int(C.size(0)))
-    if n_int < 2:
+    n_value = float(n.detach().cpu())
+    n_int = int(n_value) if exact_count else None
+    if rank_cap is not None:
+        default_cap = int(rank_cap)
+    elif exact_count:
+        default_cap = max(int(n_value) - 1, 0)
+    else:
+        default_cap = int(C.size(0))
+    r = min(max(default_cap, 0), int(C.size(0)))
+    if exact_count and n_int < 2:
         return {"top1": Evidence.unavailable("INSUFFICIENT_N", n=n_int),
                 "pr_over_d": Evidence.unavailable("INSUFFICIENT_N", n=n_int),
-                "r": r}
+                "rank99": None, "r": r}
     if not torch.isfinite(C).all():
         bad = Evidence.invalid("NON_FINITE_COVARIANCE", n=n_int)
-        return {"top1": bad, "pr_over_d": bad, "r": r}
-    top1, pr = covariance_rank_diagnostics(n, C)
+        return {"top1": bad, "pr_over_d": bad, "rank99": None, "r": r}
+    cov = C.detach().float() / n.detach().float().clamp_min(1.0)
+    cov = 0.5 * (cov + cov.t())
+    eigenvalues = torch.linalg.eigvalsh(cov).flip(0)
+    total = cov.diagonal().sum().clamp_min(0.0)
+    frob_sq = cov.square().sum().clamp_min(torch.finfo(cov.dtype).tiny)
+    tiny = torch.finfo(cov.dtype).tiny
+    valid_spectrum = (bool(torch.isfinite(eigenvalues).all())
+                      and float(total.cpu()) > tiny
+                      and float(frob_sq.cpu()) > tiny)
+    if not valid_spectrum:
+        bad = Evidence.invalid("ZERO_TRACE_OR_INVALID_SPECTRUM", n=n_int)
+        return {"top1": bad, "pr_over_d": bad, "rank99": None, "r": r}
+    top1 = eigenvalues[0].clamp_min(0.0) / total
+    # 与 covariance_rank_diagnostics 完全一致：PR 用矩阵 Frobenius 平方，
+    # 不对特征值先 clamp；rank99 才使用非负谱能量。
+    pr = total.square() / frob_sq / float(C.size(0))
     if not (math.isfinite(float(top1)) and math.isfinite(float(pr))):
         bad = Evidence.invalid("ZERO_TRACE_OR_INVALID_SPECTRUM", n=n_int)
-        return {"top1": bad, "pr_over_d": bad, "r": r}
+        return {"top1": bad, "pr_over_d": bad, "rank99": None, "r": r}
+    rank99 = int((eigenvalues.cumsum(0) < 0.99 * total).sum().item() + 1)
     return {"top1": Evidence.valid(top1, n=n_int),
-            "pr_over_d": Evidence.valid(pr, n=n_int), "r": r}
+            "pr_over_d": Evidence.valid(pr, n=n_int),
+            "rank99": min(rank99, int(C.size(0))), "r": r}
 
 
 def region_target_jepa_loss(model, img, txt, img_tgt, region_meta, pad_id, device):
@@ -2331,7 +2406,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
 
     # —— 解码：自重建（文本保持全部非 pad 目标）——
     img_self = model.image_decoder(img_tokens, valid=valid_i)
-    recon_img_self = F.mse_loss(img_self, img)
+    recon_img_self = image_reconstruction_mse(cfg, img_self, img)
     recon_txt_self, txt_self_logits, txt_valid = text_reconstruction_loss(
         model.text_decoder, txt_tokens, txt, pad_id, source_is_text=True,
         valid=valid_t,
@@ -2347,8 +2422,11 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         patch = int(cfg.vision_patch)
         pred_patches = F.unfold(
             img_ctx_self, kernel_size=patch, stride=patch).transpose(1, 2)
+        # C14 是仅被掩 patch 的元素均方；固定 RGB 时只仿射标准化目标，
+        # 不把全图 patch_sum_mean 错套到这个 masked-only 辅助项。
+        ctx_target = normalize_image_target(cfg, img)
         target_patches = F.unfold(
-            img, kernel_size=patch, stride=patch).transpose(1, 2)
+            ctx_target, kernel_size=patch, stride=patch).transpose(1, 2)
         ctx_recon_i = masked_mse(
             pred_patches, target_patches, valid=img_mask & valid_i)
         ctx_recon_t, _, _ = text_reconstruction_loss(
@@ -2365,7 +2443,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     img_cross_z = model.img_from_txt(
         img_cross_q, txt_tokens, q_valid=valid_i, source_valid=valid_t)
     img_cross = model.image_decoder(img_cross_z, valid=valid_i)
-    recon_img_cross = F.mse_loss(img_cross, img)
+    recon_img_cross = image_reconstruction_mse(cfg, img_cross, img)
     # 文本：以文本位置为 q，读取图像 token；CE 仅监督原 token 确实被 mask 替换、
     # 且仍是非 pad 目标的位置，避免直接复制干净答案造成泄漏。
     txt_cross_ctx = txt_ctx
@@ -2389,10 +2467,13 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         # 只过滤跨模态 CE 的目标位置；自重建、JEPA 与 cross_pred 的 valid 不变。
         cross_ce_targets = cross_ce_targets & ~torch.isin(txt, special_ids)
     _cross_decoder_valid = bool(getattr(cfg, "cross_text_decoder_valid", False))
+    _cross_decoder_grad_block = float(
+        getattr(cfg, "cross_text_decoder_grad_block", 0.0) or 0.0)
     recon_txt_cross, cross_logits, cross_ce_valid = text_reconstruction_loss(
         model.text_decoder, txt_cross_z, txt, pad_id,
         source_is_text=False, valid=valid_t if _cross_decoder_valid else None,
         loss_valid=cross_ce_targets,
+        decoder_grad_block=_cross_decoder_grad_block,
     )
     cross_cf_loss = torch.zeros((), device=device)
     cf_info = {"valid": False, "own_ce": None, "other_ce": None, "x": None}
@@ -3237,7 +3318,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         # 0 张量，0*gate(0)≡0；不构建计算图 ⇒ 反向也不遍历该分支）。S3 门控开启后照常计算。
         if gates["psi_change"] > 0:
             img_gen = model.image_decoder(img_ctx_star, valid=valid_i)
-            psi_gen_i = F.mse_loss(img_gen, img)
+            psi_gen_i = image_reconstruction_mse(cfg, img_gen, img)
             psi_gen_t, _, _ = text_reconstruction_loss(
                 model.text_decoder, txt_ctx_star, txt, pad_id, source_is_text=True,
                 valid=valid_t,
@@ -3901,44 +3982,53 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                                 n=int(n_value))
                             continue
                         g_value = float(decomp["g"].detach().cpu())
+                        nu_value = n_value - g_value
                         stats[f"{prefix}_n"] = n_value
                         stats[f"{prefix}_g"] = g_value
+                        stats[f"{prefix}_within_nu"] = nu_value
                         stats[f"{prefix}_mean_len"] = n_value / max(g_value, 1.0)
-                        if n_value >= 2:
-                            count = int(n_value) if scale == "window" else None
-                            rank_w = covariance_rank_evidence(decomp["n"], decomp["W"])
+                        exact_count = scale == "window"
+                        d_value = int(decomp["W"].size(0))
+                        if scale == "window":
+                            stats[f"{prefix}_within_rank_cap"] = min(
+                                max(int(n_value - g_value), 0), d_value)
+                            stats[f"{prefix}_between_rank_cap"] = min(
+                                max(int(g_value) - 1, 0), d_value)
+                        if n_value >= 2 or not exact_count:
+                            # Exact disjoint sequences give rank(W) <= N-G. EMA N/G
+                            # are fractional mixture counts, so only the matrix-height
+                            # bound d is valid there, not a fabricated integer N-G.
+                            w_cap = (stats[f"{prefix}_within_rank_cap"]
+                                     if scale == "window" else d_value)
+                            rank_w = covariance_rank_evidence(
+                                decomp["n"], decomp["W"], rank_cap=w_cap,
+                                exact_count=exact_count)
                             stats[f"{prefix}_within_pr_over_d"] = rank_w["pr_over_d"]
                             stats[f"{prefix}_within_top1_energy"] = rank_w["top1"]
-                            if scale != "window":
-                                # EMA 的 N 是分数有效计数，不能截断成真实样本数。
-                                stats[f"{prefix}_within_pr_over_d"] = Evidence.valid(
-                                    rank_w["pr_over_d"].value, n=count)
-                                stats[f"{prefix}_within_top1_energy"] = Evidence.valid(
-                                    rank_w["top1"].value, n=count)
+                            if rank_w["rank99"] is not None:
+                                stats[f"{prefix}_within_rank99"] = rank_w["rank99"]
                             stats[f"{prefix}_within_trace_frac"] = (
                                 decomp["W"].diagonal().sum()
                                 / decomp["C"].diagonal().sum().clamp_min(1e-12))
                         else:
                             stats[f"{prefix}_within_pr_over_d"] = Evidence.unavailable(
-                                "INSUFFICIENT_N_LT_2",
-                                n=int(n_value) if scale == "window" else None)
-                        if g_value >= 2.0:
-                            count = int(g_value) if scale == "window" else None
-                            rank_b = covariance_rank_evidence(decomp["g"], decomp["B"])
+                                "INSUFFICIENT_N_LT_2", n=int(n_value))
+                        if g_value >= 2.0 or not exact_count:
+                            b_cap = (stats[f"{prefix}_between_rank_cap"]
+                                     if scale == "window" else d_value)
+                            rank_b = covariance_rank_evidence(
+                                decomp["g"], decomp["B"], rank_cap=b_cap,
+                                exact_count=exact_count)
                             stats[f"{prefix}_between_pr_over_d"] = rank_b["pr_over_d"]
                             stats[f"{prefix}_between_top1_energy"] = rank_b["top1"]
-                            if scale != "window":
-                                stats[f"{prefix}_between_pr_over_d"] = Evidence.valid(
-                                    rank_b["pr_over_d"].value, n=count)
-                                stats[f"{prefix}_between_top1_energy"] = Evidence.valid(
-                                    rank_b["top1"].value, n=count)
+                            if rank_b["rank99"] is not None:
+                                stats[f"{prefix}_between_rank99"] = rank_b["rank99"]
                             stats[f"{prefix}_between_trace_frac"] = (
                                 decomp["B"].diagonal().sum()
                                 / decomp["C"].diagonal().sum().clamp_min(1e-12))
                         else:
                             stats[f"{prefix}_between_pr_over_d"] = Evidence.unavailable(
-                                "INSUFFICIENT_SEQUENCES_G_LT_2",
-                                n=int(g_value) if scale == "window" else None)
+                                "INSUFFICIENT_SEQUENCES_G_LT_2", n=int(g_value))
 
     # M̄ 的 slow 方差赤字与 fast−slow 漂移只在其消费者启用时记录：Adapt-M5 读取
     # adapt_gate_space，M̄ Δ 课程门控读取 token；完整逐空间状态可用 dev/diag_mbar.py
