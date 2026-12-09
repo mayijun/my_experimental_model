@@ -86,6 +86,11 @@ class MJEPAConfig:
     # C100：只约束正确 token 的 own-other 平均 logit 差，不含 logsumexp；默认 0。
     # 复用 cross_cf_margin / cross_cf_other_detach 与上一 microbatch 源。
     cross_target_logit_weight: float = 0.0
+    # C111：同 step 多源 logistic CE ranking；只使用先前 microbatch 的图像 Z。
+    # 源 Z 始终 detach；False 保留 other 分支的共享 query/reader/decoder 梯度。
+    cross_ms_weight: float = 0.0
+    cross_ms_max_sources: int = 3
+    cross_ms_other_detach: bool = False
     # C25：own CE 相对 detached zero-attention 基线的 source utility margin。
     # 不需要跨 batch 负源，B=1/g=1 有定义；不证明样本特异性或 grounding。
     cross_zero_util_weight: float = 0.0
@@ -525,6 +530,11 @@ def validate_cross_modal_config(cfg, require_content_ids=True):
             raise ValueError("cross_txt_q_adapter_steps 必须 >= 1")
         if not math.isfinite(gamma) or gamma <= 0.0:
             raise ValueError("cross_txt_q_adapter_gamma 必须为正有限数")
+    ms_w = float(getattr(cfg, "cross_ms_weight", 0.0) or 0.0)
+    if not math.isfinite(ms_w) or ms_w < 0.0:
+        raise ValueError("cross_ms_weight 必须为有限非负数")
+    if int(getattr(cfg, "cross_ms_max_sources", 3)) < 1:
+        raise ValueError("cross_ms_max_sources 必须 >=1")
     if getattr(cfg, "cross_text_content_only_ce", False):
         if not getattr(cfg, "cross_text_dense_ce", False):
             raise ValueError("cross_text_content_only_ce=True 要求 cross_text_dense_ce=True")

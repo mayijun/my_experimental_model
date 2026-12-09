@@ -101,6 +101,7 @@ import LeanMath.Encoder.AlternatingFreeze
 import LeanMath.Encoder.ZeroAttentionUtility
 import LeanMath.Encoder.NativePoolerDistill
 import LeanMath.Encoder.NativePoolerResidual
+import LeanMath.Encoder.MultiSourceRanking
 import LeanMath.Encoder.NativeTokenDistill
 import LeanMath.Encoder.DecoderValidProtocol
 import LeanMath.Encoder.CrossPredictionRouting

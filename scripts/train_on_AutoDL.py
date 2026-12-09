@@ -821,6 +821,9 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--cross-cf-margin", getattr(args, "cross_cf_margin", None)),
         ("--cross-cf-other-detach", getattr(args, "cross_cf_other_detach", None)),
         ("--cross-target-logit-weight", getattr(args, "cross_target_logit_weight", None)),
+        ("--cross-ms-weight", getattr(args, "cross_ms_weight", None)),
+        ("--cross-ms-max-sources", getattr(args, "cross_ms_max_sources", None)),
+        ("--cross-ms-other-detach", getattr(args, "cross_ms_other_detach", None)),
         ("--cross-zero-util-weight", getattr(args, "cross_zero_util_weight", None)),
         ("--cross-zero-util-margin", getattr(args, "cross_zero_util_margin", None)),
         ("--cross-txt-reader", getattr(args, "cross_txt_reader", None)),
@@ -1047,6 +1050,10 @@ def parse_args():
     p.add_argument("--cross-cf-other-detach",
                    type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     p.add_argument("--cross-target-logit-weight", type=float, default=None)
+    p.add_argument("--cross-ms-weight", type=float, default=None)
+    p.add_argument("--cross-ms-max-sources", type=int, default=None)
+    p.add_argument("--cross-ms-other-detach",
+                   type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     p.add_argument("--cross-zero-util-weight", type=float, default=None)
     p.add_argument("--cross-zero-util-margin", type=float, default=None)
     p.add_argument("--cross-txt-reader", choices=["attention", "relation_field"], default=None)

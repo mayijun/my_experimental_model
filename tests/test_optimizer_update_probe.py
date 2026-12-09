@@ -7,6 +7,8 @@ from dev.probe_optimizer_update import (
     cast_floating_tree,
     classify_parameter,
     make_fp32_adamw_from_bnb,
+    reader_parameter_names,
+    subtract_reader_components,
 )
 
 
@@ -53,6 +55,30 @@ class OptimizerUpdateProbeTests(unittest.TestCase):
                          "img_from_txt_reader")
         self.assertEqual(classify_parameter("text_decoder.head.weight", set(), 3),
                          "text_decoder")
+
+    def test_reader_name_mapping_and_component_subtraction_offsets(self):
+        first = torch.nn.Parameter(torch.ones(2, 2), requires_grad=True)
+        second = torch.nn.Parameter(torch.ones(3), requires_grad=True)
+        named = [
+            ("txt_from_img.qkv.weight", first),
+            ("txt_from_img.out.bias", second),
+            ("text_decoder.weight", torch.nn.Parameter(torch.ones(1))),
+        ]
+        readers = reader_parameter_names(iter(named))
+        self.assertEqual(readers["txt_from_img_reader"], [first, second])
+        first.grad = torch.full((2, 2), 5.0)
+        second.grad = torch.full((3,), 7.0)
+        # Two microbatches, each already scaled by 1/g=1/2; summed subtraction
+        # is [0.5,0.5,0.5,0.5,1,1,1].
+        vectors = [
+            torch.tensor([0.25, 0.25, 0.25, 0.25, 0.5, 0.5, 0.5]),
+            torch.tensor([0.25, 0.25, 0.25, 0.25, 0.5, 0.5, 0.5]),
+        ]
+        components = {("txt_from_img_reader", "cross_pred"): vectors}
+        subtract_reader_components(
+            readers, components, ("cross_pred",), torch.device("cpu"))
+        torch.testing.assert_close(first.grad, torch.full((2, 2), 4.5))
+        torch.testing.assert_close(second.grad, torch.full((3,), 6.0))
 
     def test_fp32_state_copy_happens_before_gradient_exists(self):
         p = torch.nn.Parameter(torch.tensor([1.0, -2.0]))

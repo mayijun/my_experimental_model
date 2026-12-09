@@ -1827,6 +1827,78 @@ def counterfactual_source_ranking_loss(reader, decoder, query_z, target_ids, ce_
     return loss, info
 
 
+def multi_source_ranking_loss(reader, decoder, query_z, target_ids, ce_valid,
+                             own_ce, source_blocks, pad_id=0, query_valid=None,
+                             decoder_valid=False, other_detach=False):
+    """C111: logistic ranking over multiple same-query cross-encoder CEs.
+
+    ``source_blocks`` is a sequence of detached ``(image_z, image_valid)`` with
+    the same batch shape as ``query_z``.  All candidate CEs use the identical
+    query, targets and CE mask.  Source Z is always detached; when
+    ``other_detach`` is false, the shared query/reader/decoder still receive
+    other-branch gradients.  Empty history or empty targets returns an exact
+    zero connected to ``query_z``.  No semantic-negative or top1 guarantee.
+    """
+    zero = query_z.sum() * 0.0
+    info = {"valid": False, "sources": 0, "own_ce": None, "other_ce": None,
+            "max_violation": None, "own_weight": None, "other_weights": None}
+    valid_blocks = []
+    if int(ce_valid.sum().detach().cpu()) == 0:
+        return zero, info
+    for source_z, source_valid in source_blocks:
+        if source_z.ndim != 3 or source_z.size(0) != query_z.size(0):
+            continue
+        if source_z.size(1) == 0 or source_z.size(2) != query_z.size(2):
+            continue
+        valid_blocks.append((source_z.detach(),
+                              None if source_valid is None else source_valid.detach()))
+    if not valid_blocks:
+        return zero, info
+
+    other_ces = []
+    for source_z, source_valid in valid_blocks:
+        other_query = query_z.detach() if other_detach else query_z
+        if other_detach:
+            with torch.no_grad():
+                other_ce, _, other_mask = text_reconstruction_loss(
+                    decoder, reader(other_query, source_z, q_valid=query_valid,
+                                    source_valid=source_valid),
+                    target_ids, pad_id=pad_id, source_is_text=False,
+                    valid=query_valid if decoder_valid else None,
+                    loss_valid=ce_valid)
+        else:
+            other_ce, _, other_mask = text_reconstruction_loss(
+                decoder, reader(other_query, source_z, q_valid=query_valid,
+                                source_valid=source_valid),
+                target_ids, pad_id=pad_id, source_is_text=False,
+                valid=query_valid if decoder_valid else None,
+                loss_valid=ce_valid)
+        if int(other_mask.sum()) == 0:
+            continue
+        other_ces.append(other_ce)
+    if not other_ces:
+        return zero, info
+
+    other = torch.stack([ce.detach() for ce in other_ces]).float()
+    # fp32 log-sum-exp; casts preserve gradients to the original CE graphs.
+    connected_x = torch.stack([own_ce.float() - ce.float() for ce in other_ces])
+    connected_loss = torch.logsumexp(
+        torch.cat([connected_x.new_zeros(1), connected_x]), dim=0)
+    with torch.no_grad():
+        x = connected_x.detach()
+        exp_x = torch.exp(x)
+        z = 1.0 + exp_x.sum()
+        own_weight = exp_x.sum() / z
+        other_weights = exp_x / z
+        info.update(valid=True, sources=len(other_ces),
+                    own_ce=float(own_ce.detach()),
+                    other_ce=float(other.mean()),
+                    max_violation=float(x.max()),
+                    own_weight=float(own_weight),
+                    other_weights=[float(v) for v in other_weights])
+    return connected_loss, info
+
+
 def target_logit_source_margin_loss(reader, decoder, query_z, target_ids, ce_valid,
                                     own_logits, other_z, other_valid, margin,
                                     other_detach=True, pad_id=0,
@@ -2326,11 +2398,24 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     cf_info = {"valid": False, "own_ce": None, "other_ce": None, "x": None}
     target_logit_loss = torch.zeros((), device=device)
     tl_info = {"valid": False, "own_score": None, "other_score": None, "x": None}
+    cross_ms_loss = torch.zeros((), device=device)
+    ms_info = {"valid": False, "sources": 0, "own_weight": None,
+               "other_weights": None, "max_violation": None}
     zero_util_loss = torch.zeros((), device=device)
     zero_util_info = {"valid": False, "own_ce": None, "zero_ce": None, "x": None}
     _zero_util_w = float(getattr(cfg, "cross_zero_util_weight", 0.0) or 0.0)
     _cf_w = float(getattr(cfg, "cross_cf_weight", 0.0) or 0.0)
     _tl_w = float(getattr(cfg, "cross_target_logit_weight", 0.0) or 0.0)
+    _ms_w = float(getattr(cfg, "cross_ms_weight", 0.0) or 0.0)
+    if _ms_w > 0.0 and model.training:
+        history = getattr(model, "_cross_ms_images", None) or []
+        cross_ms_loss, ms_info = multi_source_ranking_loss(
+            model.txt_from_img, model.text_decoder, txt_cross_ctx, txt,
+            cross_ce_valid, recon_txt_cross, history, pad_id=pad_id,
+            query_valid=valid_t, decoder_valid=_cross_decoder_valid,
+            other_detach=bool(getattr(cfg, "cross_ms_other_detach", False)))
+        max_sources = max(1, int(getattr(cfg, "cross_ms_max_sources", 3)))
+        model._cross_ms_images = (history + [(img_tokens.detach(), valid_i.detach())])[-max_sources:]
     if (_cf_w > 0.0 or _tl_w > 0.0) and model.training:
         prev = getattr(model, "_cross_cf_prev_image", None)
         if batch > 1:
@@ -2668,6 +2753,15 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             stats["cross_cf_own_ce"] = cf_info["own_ce"]
             stats["cross_cf_other_ce"] = cf_info["other_ce"]
             stats["cross_cf_violation"] = cf_info["x"]
+        stats["cross_ms_valid"] = int(ms_info["valid"])
+        stats["cross_ms_sources"] = int(ms_info["sources"])
+        if ms_info["valid"]:
+            stats["cross_ms_own_weight"] = ms_info["own_weight"]
+            other_weights = ms_info["other_weights"] or []
+            if other_weights:
+                stats["cross_ms_other_weight_mean"] = sum(other_weights) / len(other_weights)
+                stats["cross_ms_other_weight_max"] = max(other_weights)
+            stats["cross_ms_max_violation"] = ms_info["max_violation"]
         stats["target_logit_valid"] = int(tl_info["valid"])
         if tl_info["valid"]:
             stats["target_logit_own_score"] = tl_info["own_score"]
@@ -3220,6 +3314,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                           else cfg.cross_weight) * text_gate * recon_txt_cross),
         "cross_cf": _cf_w * text_gate * cross_cf_loss,
         "target_logit": _tl_w * text_gate * target_logit_loss,
+        "cross_ms": _ms_w * text_gate * cross_ms_loss,
         "cross_zero_util": _zero_util_w * zero_util_loss,
         "native_pool": _np_w * native_pool_loss,
         "native_pool_residual": _np_rw * native_pool_residual_loss,
@@ -3323,6 +3418,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["cross_center"]
         + base["cross_cf"]
         + base["target_logit"]
+        + base["cross_ms"]
         + text_gate * base["cross_zero_util"]
         + base["native_pool"]
         + base["native_pool_residual"]
@@ -3350,6 +3446,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "cross_img": recon_img_cross, "cross_txt": recon_txt_cross,
         "cross_cf": cross_cf_loss,
         "target_logit": target_logit_loss,
+        "cross_ms": cross_ms_loss,
         "cross_zero_util": zero_util_loss,
         "native_pool": native_pool_loss,
         "native_pool_residual": native_pool_residual_loss,
@@ -3871,6 +3968,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             "cross_cf": 1.0,
             # base["target_logit"] 与 C1 一样已经乘过文本门，不得二次门控。
             "target_logit": 1.0,
+            "cross_ms": 1.0,
             "cross_zero_util": text_gate,
             "native_pool": 1.0,
             "native_pool_residual": 1.0,

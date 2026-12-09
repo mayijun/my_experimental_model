@@ -3886,6 +3886,78 @@ L_P=\begin{cases}
 
 **边界：**仅1个 ckpt、2个更新窗口、8个 eval 样本和固定 mask；post-step100 参数不能精确重建历史第100步，旧 ckpt 也无 `global_micro_step`（legacy 不读它）。这不是长期优化轨迹、独立 seed、DDP/resume、其他 step 或语义配对证明，不证明历史动量是唯一原因，也不授权清动量、换优化器、调 lr/weight decay 或扫参。fp32 臂只比较同一反量化历史的一步，不证明长期轨迹等价。初版因 backward 前以 `grad is None` 跳过状态复制而得到 `states_loaded=0` 的假差异，已作废并加非空/数量校验与5项回归；全量360项 CPU 测试通过。未改生产模型/损失，故无新 Lean 命题。详见 [C106 报告](../experiments/2026-12-09_c106-optimizer-update/README.md)。
 
+<a id="sec-2.2.16-c108"></a>
+**C108. 同 step 多窗口实际 Adam 更新复核（DEV；纯只读；无新目标/Lean/默认变更）。** C106 的两个 LIF 窗口不足以区分稳定现象与单批偶然。C108 对 C66-LIF/GELU step100 各取 skip=0/32/64/96 四个 Flickr eval 窗口，每窗4个 B=1 样本，从同一 checkpoint 独立重放 update101；完整 total、M̄、优化器状态、PAC LR 与裁剪口径不变，窗口间不继承参数或矩。C76 step2 预检另作 skip0/32 的早期独立探索，不与 C66 组成时间序列。
+
+`txt_from_img` 的结果为：LIF 四窗 \(\cos(m,\bar g)\) 中位−0.4395、范围−0.5019～−0.4003，\(\cos(u_8,-\bar g)\) 中位+0.0381、范围−0.0437～+0.0701，四窗 \(|c|<0.1\)；GELU 的 \(m\) 中位−0.2618、范围−0.3879～−0.0181，更新中位+0.0755、范围+0.0333～+0.1319，3/4窗 \(|c|<0.1\)。C76 step2 两窗的 \(m\) 余弦为+0.545/+0.493、更新余弦为+0.400/+0.396。8bit/fp32 Adam 在同梯度同历史下仍近似一致，最小更新余弦≈0.99999991、最大相对 L2≈3.98e−5；权重衰减占 C66 更新范数约0.2%，不是主要全局来源。其他类别中 shared 更新余弦中位≈+0.177、`img_from_txt`≈+0.272、text decoder≈+0.027；类别拼接余弦不是逐张量平均或因果分解。
+
+**裁决与边界。** 这支持“C66 step100 的多个 eval 窗口中重复出现历史反向和低更新对齐”，不支持跨 step 持续、Adam 损坏、历史动量唯一因果、长期轨迹或清动量/调 lr 收益。只有同一 step 的可用 ckpt，多窗口不是跨 step 轨迹；C76 是不同 run 的早期点。JSON 未保存完整梯度向量，不能严格离线重放同梯度 \(m=0\)；任何重置/消融都必须重新前向并另立协议。并行 C107 旧分量分解的裁剪系数混用，不用于本结论。C102 四个原始 JSON 显示固定16对40步 reader/full top1仍只有4–5/3–5（/16），未见流 top1≤1，故也不能称“已充分拟合、只差泛化”。下一步先统一裁剪口径定位活跃损失项/参数并寻找不同 step 证据，不直接改优化器。详见 [C108 报告](../experiments/2026-12-09_c108-optimizer-update-windows/README.md)。
+
+<a id="sec-2.2.16-c109"></a>
+**C109. 活跃损失项 × 参数路径归因（DEV；纯只读；无新目标/Lean/默认变更）。** C108 只定位到 `txt_from_img` 总梯度与历史 \(m\) 的方向问题。C109 在 C66-LIF/GELU step100 的 skip0/32/64/96 四个 eval 窗口中，按 `weighted` 的实际标量（已含权重、PAC/课程/DDP gate）分别求梯度，覆盖两 reader 的 Q/K/V、attention-out/norm、MLP、Q-adapter 与 shared core。每窗 B=1/g=4、独立恢复、全局裁剪1.0；总梯度与余弦为裁剪前口径。QKV weight/bias 分段偏移和同路径多参数分别累计，避免把不同形状或参数对象混加。
+
+**有限结果。** `txt_from_img` 的活跃项只有 `cross` 与 `cross_pred`：attention-out 四窗中位 raw norm，LIF 为0.0882/0.0317、GELU为0.0463/0.0230；`cross` 的范数/总范数中位约0.97/0.95，`cross_pred`约0.35/0.47。LIF 两项在 QKV-V/out/MLP/adapter 的 \(\cos(m,g)\) 均4/4为负；GELU `cross_pred` 均4/4为负，`cross` 在 out 为3/4负、adapter 仅1/4负。`img_from_txt` 几乎全由 `cross_pred` 驱动：out 中位 norm≈0.0095、share≈0.99、\(\cos(m,g)\)≈+0.30/+0.29，`cross` share仅0.06/0.08。shared core 则由 token_spectral、align_higher、cross、escape、psi_h_var、recon 等共同贡献；token_spectral 范数中位约0.306/0.307，但与 \(m\) 余弦约+0.020/+0.004。
+
+**边界与裁决。** attention-out 上 \(\cos(g_{\rm cross},g_{\rm total}-g_{\rm cross})\) 中位仅−0.104（LIF）/−0.149（GELU），QKV-V/MLP 更近0且变号，不支持“cross 与 cross-pred 强烈直接抵消”。历史 \(m\) 不能拆成当前各损失的历史贡献；`||g_k||/||g_total||` 可因抵消超过1，不是更新贡献百分比。C109 与 C108 总范数在2%内对账，reader 分量相对残差≤0.23%、shared≤1.5%，weighted_sum−total 最大标量差0.00195，不把这些数值误差命名为新损失。仅同 step、eval、两 checkpoint，未覆盖 text decoder、全部 encoder、train 分布、不同 step、DDP 或长期 Adam。下一步先检验 train 窗口和不同 step，不据此删损失、调权、清动量或跑新百步。详见 [C109 报告](../experiments/2026-12-09_c109-loss-path-attribution/README.md)。
+
+<a id="sec-2.2.16-c107"></a>
+**C107. Adam 历史动量冲突定位与一次性清零反事实（DEV；只读诊断+100步双臂；不转默认）。** 承接 C106：在 C66-LIF step100 的多个 train/eval 反事实窗口中，`txt_from_img` 更新前 \(m\) 与当前裁剪总梯度余弦约 −0.38 至 −0.52；16 个连续 train 微批的累积值约 −0.468，cross-CE/cross-pred 分别有15/16、16/16 个逐块余弦为负。GELU 与主 qkv/out/mlp/norm 也有类似现象，不是 Q-LIF 适配器独有。但直接 \(\cos(g_{\rm cross},g_{\rm cp})\) 修正口径后仅约 −0.16/−0.19，**不支持两目标强烈互相抵消**；早期 −0.83 至 −0.98 来自重复乘裁剪系数，已撤回。旧组件映射还曾耗尽生成器使 img reader 为空，故 img 组件/reader-only 反事实不采用。
+
+**干预与边界。** 从同一 step100 续训到200，B=1/g=4、seed42、schedule100、Flickr-only，control 恢复 AdamW8bit，reset 仅删除 optimizer；model/M̄/target/anchor/RNG 初始化逐张量相同。数据流 shuffle 游标不能由 RNG 精确恢复，所以不是100步逐样本配对。两臂 step101 loss/grad 相同（优化器不影响当次前向），首次更新后分叉。reset 的111–200 loss 中位≈7.015，control≈6.803；cross_txt≈5.177/5.017，grad 中位≈1.718/1.772，均无 NaN/OOM。固定 held-out：pooled i2t/t2i 两臂均1/32；online rank99 图163→161、文56→56、dead=0；五窗 region positive−negative 均负。8组 CE32 中唯一配对 bootstrap 区间不跨0的是 skip0/no-valid/allmask，reset−control margin≈−0.00249、95%CI约[−0.00502,−0.00011]（恶化），其余与 source16 区间跨0。reset 的 zero-attention−own CE 增至约+0.057/+0.124且14/16为正，但 other−own 仍负，只说明一般源响应改变，不是正确身份或配对改善。
+
+裁决：**不清动量、不设周期性重置、不扫 lr/重置频率，也不据此实施去共模、投影或动态降权**。仅否定此 checkpoint 的一次性全状态清零短训配方，不排除部分重置、其他 step/seed/数据顺序或更长训练；不区分 \(m,v\)、bias correction 与 step 的作用。未改生产模型/损失，无新 Lean 命题；探针新增数据/组件参数化、状态校验与6项专项测试。详见 [C107 报告](../experiments/2026-12-09_c107-moment-reset/README.md)。
+
+<a id="sec-2.2.16-c110"></a>
+**C110. train 窗口损失路径稳定性（DEV；纯只读；无新目标/Lean/默认变更）。** C109 仅在 eval 四窗定位路径。C110 保持 checkpoint、探针、mask、skip、B=1/g=4、PAC/课程步号和裁剪口径不变，只把数据流改为 Flickr-only train（`shuffle_buffer=0,augment=False`）；这不是历史训练 batch、增强、游标或 RNG 的精确重放。
+
+LIF 的 `txt_from_img` cross/cross_pred 在 QKV-V、attention-out、MLP、Q-adapter 均 **4/4** 窗 \(\cos(m,g)<0\)；attention-out 的中位分别为−0.375/−0.225（eval −0.415/−0.219），QKV-V 为−0.321/−0.268，MLP为−0.389/−0.275，adapter为−0.531/−0.301。GELU cross_pred 也在四路径4/4为负，但 cross 在 attention-out/QKV-V 仅2/4、MLP/adapter 3/4为负；skip32 在 out/QKV-V 约+0.36，故 cross-CE 必须标为窗口敏感。`img_from_txt` cross_pred 在 train/eval 均占约0.98–0.99且4/4与 \(m\) 同向（LIF/GELU train 中位+0.294/+0.290）。shared core 总 \(m\) 余弦中位约+0.007/−0.006；token_spectral 范数中位约0.420/0.404但只与 \(m\) 弱同向，其他项共同决定总梯度。
+
+train 全模型 preclip≈1.63–1.86、clip≈0.529–0.612，报告分量范数均为裁剪前；scalar gap≤0.00146、分量相对残差≤1.85%，无显著漏项。`cos(cross,total-cross)` 的 attention-out 中位为−0.228（LIF）/−0.139（GELU），仍不支持强烈直接抵消。结论只覆盖同 step100、两变体、4个train窗，不证明跨 step、独立 seed、DDP、长期 Adam 或干预收益；不授权删项、调权、清动量。C107 的一次性 Adam reset 百步对照也未显示配对/谱/region收益，不重复该配方。详见 [C110 报告](../experiments/2026-12-09_c110-train-loss-path-stability/README.md)。
+
+<a id="sec-2.2.16-c111"></a>
+**C111. 同 step 多源 cross-encoder logistic ranking（DEV；先推导/Lean，默认关闭，未训练）。** C21/CF 只比较一个 other；C107 的完整候选矩阵显示，失败样本常有多个 other CE 低于 own，平均 other−own 会掩盖这一结构。C111 检验的窄假设是：把同 optimizer step 已见的至多 \(K\) 个 detached 图像源都纳入 ranking，是否比单 other 更直接地约束“多个错误源优于 own”的违反量。它不是 InfoNCE：每个分数仍是同一文本 query、同一目标 token 集合上的完整 cross-encoder CE，而不是 pooled 点积；也不把 other 审核为语义负例。
+
+**定义。** 对当前 microbatch 的一条/一批文本，令 \(L_o\) 为 own 图像源的加权平均目标 CE，\(L_a\) 为第 \(a\) 个历史图像源在**同一 query/target/mask** 下的 CE，\(a=1,\dots,K\)，\(K\ge1\)。定义
+\[
+x_a=L_o-L_a,\qquad
+\boxed{\mathcal L_{\rm MS}(L_o;\{L_a\})=\log\!\left(1+\sum_{a=1}^K e^{x_a}\right).}
+\]
+可选非负 margin 时 \(x_a=m+L_o-L_a\)；首轮固定 \(m=0\)，避免同时扫 margin。\(K=1\) 时 \(\mathcal L_{\rm MS}=\operatorname{softplus}(L_o-L_a)\)，与 C21 的 \(m=0\) 标量形式一致（C21 默认 \(m=0.1\)，不能混称数值相同）。对有限 \(x_a\)，\(1+\sum e^{x_a}>1\)，故损失严格正；每个 \(e^{x_a}>0\)。它不是“至少一个 other 更好”的概率，也不是 top1 可微替代；\(L_o<\min_a L_a\) 只表示 own 优于所有已采样 other，损失仍大于0。
+
+**导数与 detach 边界。** 令 \(Z=1+\sum_b e^{x_b}\)，则
+\[
+\frac{\partial\mathcal L_{\rm MS}}{\partial L_o}
+=\frac{\sum_a e^{x_a}}{Z}\in(0,1),\qquad
+\frac{\partial\mathcal L_{\rm MS}}{\partial L_a}
+=-\frac{e^{x_a}}{Z}.
+\]
+若 other 分支与源 Z 均 detach，则 \(L_a\) 是常数，实际只对 own 反传，且
+\[
+\nabla_\theta\mathcal L_{\rm MS}
+=\frac{\sum_a e^{x_a}}{Z}\nabla_\theta L_o.
+\]
+此时它**不是**直接对 wrong-source 参数做排序更新，也不保证不同候选产生独立梯度方向；多源只改变 own-CE 梯度相对于其他损失的标量权重。权重随 \(\sum_a e^{L_o-L_a}\) 增大，且单个大违反会主导，但不证明最优 \(K\)、温度、泛化或 top1 改善。若 `other_detach=False`，共享 query/reader/decoder 还会收到各 other 分支梯度；由于 \(\partial\mathcal L/\partial L_a<0\)，梯度下降对共享参数的更新含 \(+\eta(e^{x_a}/Z)\nabla_\theta L_a\)，即**提高错误源 CE**，与降低 own CE 共同形成排序。这也可能干扰共享 query/decoder，故必须作为独立实验变量记录，不能把两种模式的梯度混称。首个完整 listwise 实验采用 `other_detach=False`、源 Z detach；detach 模式只用于测试“仅 own 加权”的退化边界，不拿它冒充完整多源排序。
+
+**小 batch、状态与代价。** B=1、g=1 时首块没有历史 other，必须返回连接 own query/reader 的精确零，且不调用 other reader/decoder；g=4 时只使用本 step 先前 microbatch 的图像 Z/valid，窗口开始清空、step 结束不保留，故 resume 不恢复临时源。每块最多保留 \(K\) 个历史源；若 B>1，候选数按实际批次行展开，不能把同一 batch 的高维 patch/token 当多个独立图像。DDP 首轮保持 rank-local，不跨 rank 收集源、不乘 world size。计算代价为每个实际 other 源一次 reader+decoder 目标前向，约 \(K\) 份额外条件解码；只计算 CE 目标位置，不保存大 logits。0.3B/d=256、K≤3、B=1 时峰值激活主要来自 K 次串行/分批 other 前向；实现应复用已有 query 与 target，不增加图像/文本塔前向，不引入队列、量化或推理依赖。三档共用同一实现；1B+ 与更大 B 必须重新测显存和吞吐，不能把 K=3 的开销称为可忽略。
+
+**替代构造与停止条件。** 单 other/平均 other 成本低但会掩盖多个违反；max-hard-negative 只关注最大违反且对噪声/近似重复敏感；完整 32 候选矩阵训练成本过高且当前没有审核负例；pooled InfoNCE 又回到已验证较弱的全局相似度路径。故先检验 K≤3 的平滑多源 CE，不扫 K、margin、温度或权重。若 CPU 有限代数/梯度测试、B=1/g=1 旁路或 g=4 更新恢复失败，停止；若真实数据百步没有跨窗口 CE/source/pooled/region 改善、训练不稳定或额外解码开销不可接受，不转默认。即使损失下降，也只说明已采样 source 排序变化，不证明语义对应、反塌缩或检索泛化。
+
+<a id="sec-2.2.16-c112"></a>
+**C112. 全可训练参数路径的活跃损失归因（DEV；纯只读；无新目标/Lean/默认变更）。** C109/C110 只覆盖 reader/shared。C112 在 C66-LIF/GELU step100 的 train skip0/32 四窗中补全 text/image decoder backbone/output-head/position、text/image head、predictor、flow velocity 与 other；保持 B=1/g=4、weighted 标量、1/g 累加和裁剪前余弦。无主 optimizer 状态的参数不参与历史 \(m\) 几何，predictor 与 velocity 分桶。
+
+text decoder output-head 的 L2 中位为1.4925（LIF）/1.4604（GELU），其中 recon≈0.872/0.872、cross≈0.656/0.618；但该路径有65,792,000个参数，RMS仅≈1.84e−4/1.80e−4，低于 image/text head（约5.7e−4–8.7e−4）及 `txt_from_img` attention-out（约4.3e−4/2.8e−4）。output-head 总梯度与 \(m\) 余弦中位为+0.122/+0.070，recon/cross多为弱正；backbone总余弦≈+0.107/+0.130。故“text decoder L2大”不能直接写成异常强梯度或历史动量对抗。
+
+其他路径呈分化：`txt_from_img` attention-out L2≈0.110/0.072、总 \(m\) 余弦≈−0.467/−0.033，仍是最明显的反向位置；`img_from_txt`≈0.010且cross_pred同向。predictor LIF≈−0.084而GELU≈+0.213。image decoder output-head≈−0.340/−0.272，backbone却≈+0.234/+0.480。image head L2≈0.446/0.429，token_spectral范数≈0.643/0.595并与align_higher/escape/psi_h_var共同存在；shared core总 \(m\) 近0。
+
+**边界。** 仅每arm两个train窗口；L2/RMS不是Adam更新范数，`||g_k||/||g_total||`不是贡献百分比，历史 \(m\) 不能按当前损失拆分。weighted-total标量差≤9.77e−4、分量相对残差≤1.78%。结果不支持单一“损失×路径”解释，也不授权调权、删项、负系数/GRL、清动量或跨step推断。下一步若继续，只能提出更具体的decoder层或image头/主干假设，否则停止扩展归因。详见 [C112 报告](../experiments/2026-12-09_c112-full-path-loss-attribution/README.md)。
+
+<a id="sec-2.2.16-c114"></a>
+**C114. \(\bar M\) window 历史合并 on/off 百步 A/B（DEV；单 seed；未识别短训收益，不转默认变更）。** 此前只有矩合并/梯度/恢复正确性，没有严格 on/off 训练对照。C114 从 C66-LIF step100 续训到200，B=1/g=4、seed42、schedule100、Flickr-only；control 保留完整 M̄，off 仅把 `mbar_enabled=False` 并换成合法空 bank，模型/优化器/RNG/target/anchor 不变。resume 以 ckpt cfg 为准，未改生产代码。off 的 observe 返回当前 microbatch 矩，不合并 window/calib，也不积累 EMA；故本实验不单独识别 EMA、W/G/B、calib 或 window 内某一块的贡献。
+
+两臂均稳定完成，step111–200 loss 中位≈6.798/6.800（on/off）、grad≈1.759/1.808、cross_txt≈4.992/4.996。固定 held-out：pooled i2t/t2i 均1/32；online rank99 图163/164、文58/56，dead=0；五窗 region 均负。CE32 八组 on−off margin 六组为负，但所有配对 bootstrap CI 跨0，top1 有增有减；source16 on−off margin 点估计为正而两协议 CI 跨0，other-worse仅8–9/16。on 的训练 `token_rank_r`/std 因合并更多 token 行而与 off 不同口径，不能当作 held-out 秩优势。
+
+**边界。** 未检测到收益不等于证明无用或应删除；只覆盖该初始化、100步、单 seed、g=4 与固定小样本探针，不排除更长训练、其他 step/seed、DDP、持续漂移或单独 EMA/W-G 干预。数据流 shuffle 游标不能精确恢复，因此不是逐样本配对训练；无新损失/Lean/默认开关变化。详见 [C114 报告](../experiments/2026-12-09_c114-mbar-ab/README.md)。
+
 <a id="sec-2.2.16-c100"></a>
 **C100. 目标 logit 差的 other-source margin（DEV；Lean/CPU 已过，100步未通过，不转默认/不扫参）。** C99 显示 CE 差可分解为 \(d_L=d_A-d_S\)，且当前样本中归一化项方向与 \(d_S\) 多相反。一个可证伪的直接推论是：若目的只是提高正确 token 的 own−other logit 差，可在现有 C1 other-source 反事实框架中去掉 logsumexp 项，只约束 \(S_o-S_a\)。这不是从 C99 证明出的“最优修复”，只是由该观察触发的候选；不得声称它会改善候选图检索、语义对应、反塌缩或收敛。
 

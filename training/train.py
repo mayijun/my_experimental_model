@@ -963,6 +963,17 @@ def apply_c70_resume_query_mode(cfg, cli_query_mode):
     return cfg
 
 
+def apply_c111_resume_overrides(cfg, args):
+    """C111: source-ranking loss switches do not alter parameter shapes."""
+    if getattr(args, "cross_ms_weight", None) is not None:
+        cfg.cross_ms_weight = args.cross_ms_weight
+    if getattr(args, "cross_ms_max_sources", None) is not None:
+        cfg.cross_ms_max_sources = args.cross_ms_max_sources
+    if getattr(args, "cross_ms_other_detach", None) is not None:
+        cfg.cross_ms_other_detach = args.cross_ms_other_detach
+    return cfg
+
+
 def resolve_resume_micro_step(resume_blob, cfg):
     """C70：恢复全局 microbatch 相位；旧 legacy checkpoint 可由 step*g 推导。"""
     if resume_blob is None:
@@ -1160,6 +1171,11 @@ def main():
                         help="1=other 分支 stop-gradient（默认）；0=保留完整 own-other 差分梯度")
     parser.add_argument("--cross-target-logit-weight", type=float, default=None,
                         help="C100：正确 token own-other 平均 logit margin 权重；默认 0")
+    parser.add_argument("--cross-ms-weight", type=float, default=None,
+                        help="C111：同 step 多源 logistic CE ranking 权重；默认 0")
+    parser.add_argument("--cross-ms-max-sources", type=int, default=None)
+    parser.add_argument("--cross-ms-other-detach",
+                        type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     parser.add_argument("--cross-zero-util-weight", type=float, default=None,
                         help="C25：own CE 相对 detached zero-attention 基线的 utility 权重，默认 0")
     parser.add_argument("--cross-zero-util-margin", type=float, default=None)
@@ -1624,6 +1640,9 @@ def main():
         cross_cf_margin=args.cross_cf_margin,
         cross_cf_other_detach=args.cross_cf_other_detach,
         cross_target_logit_weight=args.cross_target_logit_weight,
+        cross_ms_weight=args.cross_ms_weight,
+        cross_ms_max_sources=args.cross_ms_max_sources,
+        cross_ms_other_detach=args.cross_ms_other_detach,
         cross_zero_util_weight=args.cross_zero_util_weight,
         cross_zero_util_margin=args.cross_zero_util_margin,
         cross_txt_reader=args.cross_txt_reader,
@@ -1722,6 +1741,7 @@ def main():
             if args.cross_pred_loss not in ("cosine", "l1"):
                 raise ValueError("cross_pred_loss 只支持 cosine|l1")
             cfg.cross_pred_loss = args.cross_pred_loss
+        cfg = apply_c111_resume_overrides(cfg, args)
         # 纯损失标量 / 布尔开关不影响权重形状，resume 时允许 CLI 覆盖对照。
         # 反塌缩逃逸损失（math.md §2.2.8.3）：旧 ckpt 里 weight=0，对照需可开
         if args.escape_loss_weight is not None:

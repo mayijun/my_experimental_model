@@ -45,6 +45,12 @@ CATEGORIES = (
     "image_input_frontend", "text_input_frontend", "other_trainable",
 )
 
+COMPONENT_KEYS = (
+    "cross", "cross_pred", "recon", "jepa", "token_spectral", "escape_loss",
+    "align_higher", "gram_anchor", "token_center_anchor",
+    "token_frontend_center_anchor", "native_pool", "native_pool_residual",
+)
+
 
 def cast_floating_tree(value, dtype=torch.float32):
     """Match training resume: all saved floating optimizer state is fp32."""
@@ -56,6 +62,44 @@ def cast_floating_tree(value, dtype=torch.float32):
         converted = [cast_floating_tree(v, dtype) for v in value]
         return type(value)(converted) if isinstance(value, tuple) else converted
     return value
+
+
+def reader_parameter_names(named_parameters):
+    """Return trainable reader params in stable module order (no ID/name inversion)."""
+    named_parameters = list(named_parameters)
+    return {
+        category: [p for name, p in named_parameters
+                   if name.startswith(prefix) and p.requires_grad]
+        for category, prefix in (
+            ("img_from_txt_reader", "img_from_txt."),
+            ("txt_from_img_reader", "txt_from_img."),
+        )
+    }
+
+
+def subtract_reader_components(reader_params, component_vectors, keys, device):
+    """Subtract summed 1/g component gradients using full parameter offsets.
+
+    Vectors must include zeros for parameters unused by a component. This is a
+    reader-only counterfactual, not a whole-model weighted-loss ablation.
+    """
+    for category, params in reader_params.items():
+        for key in keys:
+            vectors = component_vectors.get((category, key), [])
+            active = [v for v in vectors if v is not None]
+            if not active:
+                continue
+            total = torch.stack(active).sum(0).to(device=device)
+            expected = sum(p.numel() for p in params)
+            if total.numel() != expected:
+                raise ValueError(
+                    f"{category}/{key} has {total.numel()} values for {expected} parameters")
+            offset = 0
+            for p in params:
+                n = p.numel()
+                if p.grad is not None:
+                    p.grad.sub_(total[offset:offset + n].reshape(p.shape))
+                offset += n
 
 
 def classify_parameter(name, shared_ids, param_id):
@@ -277,7 +321,22 @@ def main(argv=None):
     ap.add_argument("--max-grad-norm", type=float, default=1.0)
     ap.add_argument("--output", required=True)
     ap.add_argument("--per-tensor", action="store_true")
+    ap.add_argument("--component-gradients", action="store_true",
+                    help="also retain each microbatch graph and attribute weighted "
+                         "loss components for the two readers; diagnostic only")
+    ap.add_argument("--counterfactual-remove", default="",
+                    help="comma-separated weighted components to subtract from the "
+                         "accumulated gradient before clipping and both optimizer steps; "
+                         "requires --component-gradients and affects all parameters only "
+                         "when components were collected for them (currently readers)")
     a = ap.parse_args(argv)
+    removed_components = tuple(x.strip() for x in a.counterfactual_remove.split(",")
+                               if x.strip())
+    if removed_components and not a.component_gradients:
+        raise SystemExit("--counterfactual-remove requires --component-gradients")
+    unknown = sorted(set(removed_components) - set(COMPONENT_KEYS))
+    if unknown:
+        raise SystemExit(f"unknown counterfactual components: {unknown}")
     if not torch.cuda.is_available():
         raise SystemExit("需要 CUDA 与 bitsandbytes；本工具比较 GPU 8-bit optimizer")
     if a.microbatches < 1:
@@ -338,6 +397,12 @@ def main(argv=None):
 
     raw._reset_ac_buffer()
     micro_records = []
+    component_vectors = {}
+    reader_params = reader_parameter_names(raw.named_parameters())
+    if a.component_gradients:
+        for category, params in reader_params.items():
+            for key in COMPONENT_KEYS:
+                component_vectors[(category, key)] = []
     micro_base = blob.get("global_micro_step")
     micro_index_known = micro_base is not None
     if micro_base is None:
@@ -355,13 +420,43 @@ def main(argv=None):
         torch.manual_seed(a.mask_seed + micro_index)
         torch.cuda.manual_seed_all(a.mask_seed + micro_index)
         with maybe_autocast(device):
-            loss, _parts, _stats = raw(
-                img, ids, pad_id=tok.pad_id, mask_id=tok.mask_id,
-                step=a.step, total_steps=a.total_steps, diagnostics=False,
-                global_micro_step=int(micro_base) + micro_index)
+            if a.component_gradients:
+                loss, _parts, _stats, _contrib, weighted = raw(
+                    img, ids, pad_id=tok.pad_id, mask_id=tok.mask_id,
+                    step=a.step, total_steps=a.total_steps, diagnostics=False,
+                    return_contrib=True, return_weighted=True,
+                    global_micro_step=int(micro_base) + micro_index)
+            else:
+                loss, _parts, _stats = raw(
+                    img, ids, pad_id=tok.pad_id, mask_id=tok.mask_id,
+                    step=a.step, total_steps=a.total_steps, diagnostics=False,
+                    global_micro_step=int(micro_base) + micro_index)
+        if a.component_gradients:
+            for category, params in reader_params.items():
+                for key in COMPONENT_KEYS:
+                    value = weighted.get(key)
+                    if value is None or not value.requires_grad:
+                        component_vectors[(category, key)].append(None)
+                        continue
+                    gs = torch.autograd.grad(
+                        value / a.microbatches, params, retain_graph=True,
+                        allow_unused=True)
+                    pieces = [
+                        (g.detach().float().reshape(-1) if g is not None
+                         else torch.zeros(p.numel(), dtype=torch.float32))
+                        for p, g in zip(params, gs)
+                    ]
+                    component_vectors[(category, key)].append(
+                        torch.cat(pieces).cpu())
         (loss / a.microbatches).backward()
         micro_records.append({"micro": micro_index, "loss": float(loss.detach()),
                               "source": str(source) if source is not None else None})
+
+    if removed_components:
+        # Reader-only intervention: component gradients were collected only for
+        # these parameters. Do not pretend this is a whole-model loss ablation.
+        subtract_reader_components(
+            reader_params, component_vectors, removed_components, device)
 
     preclip_norm = float(torch.nn.utils.get_total_norm(
         [p.grad for p in trainable if p.grad is not None], norm_type=2.0).detach())
@@ -386,6 +481,21 @@ def main(argv=None):
             f"{len(missing_active)} parameters have gradients but no restored Adam state; "
             f"first names={missing_active[:5]}")
     before = {p: p.detach().clone() for p in grads}
+    original_reader_vectors = {}
+    if a.component_gradients:
+        for category, params in reader_params.items():
+            original_reader_vectors[category] = torch.cat([
+                grads[p].detach().float().reshape(-1).cpu() for p in params])
+    moment_vectors = {}
+    if a.component_gradients:
+        for category, params in reader_params.items():
+            pieces = []
+            for p in params:
+                state = optimizer32.state.get(p)
+                if state is None:
+                    raise RuntimeError(f"missing restored moment for {category} component analysis")
+                pieces.append(state["exp_avg"].detach().float().reshape(-1).cpu())
+            moment_vectors[category] = torch.cat(pieces)
     categories = {}
     tensor_accumulators = {}
     param_records = []
@@ -453,6 +563,86 @@ def main(argv=None):
             })
             param_records.append(result)
 
+    component_summary = {}
+    if a.component_gradients:
+        for category, params in reader_params.items():
+            # ``grads`` was cloned after clip_grad_norm_ scaled p.grad. Component
+            # vectors below are raw 1/g-scaled gradients and get clip_coef once.
+            total_pieces = [grads[p].detach().float().reshape(-1).cpu() for p in params]
+            total_g = torch.cat(total_pieces)
+            m = moment_vectors[category]
+
+            def cosine(x, y):
+                nx, ny = float(x.norm()), float(y.norm())
+                return float(torch.dot(x, y) / (nx * ny)) if nx > 1e-12 and ny > 1e-12 else None
+
+            components = {}
+            for key in COMPONENT_KEYS:
+                vectors = component_vectors.get((category, key), [])
+                active = [v for v in vectors if v is not None]
+                if not active:
+                    components[key] = None
+                    continue
+                # Sum the already 1/g-scaled microbatch gradients, then apply the
+                # same global clipping coefficient as the real accumulated gradient.
+                dim = active[0].numel()
+                if any(v.numel() != dim for v in active):
+                    raise RuntimeError(f"component shape mismatch for {category}/{key}")
+                g = torch.stack(vectors).sum(dim=0) * clip_coef
+                components[key] = {
+                    "norm": float(g.norm()),
+                    "cos_to_total_gradient": cosine(g, total_g),
+                    "cos_m_to_component_gradient": cosine(m, g),
+                    "microbatches_with_gradient": len(active),
+                }
+            cross = None
+            if components.get("cross") is not None:
+                cross_vectors = [v for v in component_vectors[(category, "cross")]
+                                 if v is not None]
+                cross_g = torch.stack(cross_vectors).sum(0) * clip_coef
+                rest = original_reader_vectors[category] - cross_g
+                cross_pred_g = None
+                if components.get("cross_pred") is not None:
+                    cp_vectors = [v for v in component_vectors[(category, "cross_pred")]
+                                  if v is not None]
+                    cross_pred_g = torch.stack(cp_vectors).sum(0) * clip_coef
+                cross = {
+                    "rest_norm": float(rest.norm()),
+                    "cos_cross_to_rest_gradient": cosine(cross_g, rest),
+                    "cos_cross_to_cross_pred_gradient": (
+                        cosine(cross_g, cross_pred_g) if cross_pred_g is not None else None),
+                    "cos_m_to_total_minus_cross": cosine(m, rest),
+                    "cos_rest_to_total_gradient": cosine(rest, total_g),
+                    "cross_gradient_norm": float(cross_g.norm()),
+                }
+            per_microbatch = []
+            for micro_index in range(a.microbatches):
+                record = {"micro": micro_index}
+                for key in ("cross", "cross_pred"):
+                    vectors = component_vectors.get((category, key), [])
+                    vec = vectors[micro_index] if micro_index < len(vectors) else None
+                    record[f"cos_m_to_{key}"] = (
+                        cosine(m, vec) if vec is not None else None)
+                cv = component_vectors.get((category, "cross"), [])
+                pv = component_vectors.get((category, "cross_pred"), [])
+                if (micro_index < len(cv) and micro_index < len(pv)
+                        and cv[micro_index] is not None
+                        and pv[micro_index] is not None):
+                    both = cv[micro_index] + pv[micro_index]
+                    record["cos_m_to_cross_plus_pred"] = cosine(m, both)
+                    record["cross_plus_pred_norm"] = float(both.norm())
+                per_microbatch.append(record)
+            component_summary[category] = {
+                "total_gradient_norm": float(total_g.norm()),
+                "cos_m_to_total_gradient": cosine(m, total_g),
+                "components": components,
+                "per_microbatch": per_microbatch,
+                "cross_decomposition": cross,
+                "boundary": ("weighted loss contribution gradients, not unweighted parts; "
+                             "sum of components may differ from total only by unlisted "
+                             "active terms; m is pre-update and clip coefficient is global"),
+            }
+
     group_lrs = []
     for index, group in enumerate(optimizer8.param_groups):
         group_lrs.append({"index": index, "name": group.get("name"),
@@ -501,6 +691,13 @@ def main(argv=None):
         "torch_version": torch.__version__,
         "group_lrs": group_lrs,
         "microbatches_records": micro_records,
+        "component_attribution": component_summary,
+        "counterfactual_removed_components_reader_only": list(removed_components),
+        "counterfactual_scope": (
+            "Only reader parameter gradients are altered before global clipping; "
+            "decoder/shared/encoder gradients and all loss forward values are unchanged. "
+            "This is not a full-model loss-weight ablation or a training run."
+            if removed_components else None),
         "categories": {key: categories[key].result()
                        for key in CATEGORIES if key in categories},
         "parameters": param_records,
