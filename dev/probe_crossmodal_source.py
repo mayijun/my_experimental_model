@@ -42,6 +42,8 @@ def main(argv=None):
                    help="CE 评估全部有效文本位置，而非固定奇数内容位置")
     p.add_argument("--token-breakdown", action="store_true",
                    help="额外按非特殊内容词/特殊token汇总逐位置CE；只影响诊断输出")
+    p.add_argument("--token-records", action="store_true",
+                   help="保存每个目标位置的own/other/zero CE、位置、token id与内容标记；需同时--token-breakdown")
     p.add_argument("--attention-gains", type=float, nargs="+", default=[],
                    help="只读缩放 _attend 原始输出；会被后续 LayerNorm 基本抵消，用于验证尺度不变性")
     p.add_argument("--residual-gains", type=float, nargs="+", default=[],
@@ -52,6 +54,8 @@ def main(argv=None):
                    help="额外把干净 online 文本 Z 直接送入 text_decoder（绕过 reader/query）")
     p.add_argument("--decoder-valid", action="store_true",
                    help="C47：own/other/zero 文本 decoder 接收目标 valid；默认保持历史 no-valid 训练路径")
+    p.add_argument("--decoder-fp32", action="store_true",
+                   help="仅将text_decoder权重/输入转fp32；编码器/reader仍bf16，用于评分精度审计")
     p.add_argument("--source-kind", choices=["image", "text"], default="image",
                    help="image=正常图像源；text=干净文本 Z 的 oracle 通路上限，不是可训练跨模态方案")
     p.add_argument("--seed", type=int, default=123)
@@ -62,12 +66,16 @@ def main(argv=None):
                    help="eval=manifest eval（默认）；train=manifest train（训练分布探针，不等于已记忆样本）")
     p.add_argument("--output", required=True)
     args = p.parse_args(argv)
+    if args.token_records and not args.token_breakdown:
+        p.error("--token-records requires --token-breakdown")
 
     if not torch.cuda.is_available():
         raise SystemExit("该探针需要 CUDA（checkpoint 按 bf16 加载）")
     device = torch.device("cuda")
     model, cfg, tokenizer = load_checkpoint(args.ckpt, device)
     model.eval()
+    if args.decoder_fp32:
+        model.text_decoder.float()
     pad_id, mask_id = tokenizer.pad_id, tokenizer.mask_id
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     if args.split not in manifest or not manifest[args.split]:
@@ -83,6 +91,7 @@ def main(argv=None):
     records = []
     direct_text_records = []
     token_breakdown_values = {"content": [], "special": []}
+    token_records = []
     gain_records = {f"attend:{g}": [] for g in args.attention_gains}
     gain_records.update({f"residual:{g}": [] for g in args.residual_gains})
     skipped = 0
@@ -157,7 +166,7 @@ def main(argv=None):
                 _loss, logits, ce_valid = text_reconstruction_loss(
                     model.text_decoder, z, ids, pad_id,
                     source_is_text=False, valid=valid_t if args.decoder_valid else None,
-                    loss_valid=replaced)
+                    loss_valid=replaced, decoder_input_float=args.decoder_fp32)
                 loss = F.cross_entropy(logits.float(), ids[ce_valid])
                 return loss, z, logits, int(ce_valid.sum())
 
@@ -196,6 +205,19 @@ def main(argv=None):
                         "content": replaced & content_t,
                         "special": replaced & ~content_t,
                     }
+                    if args.token_records:
+                        positions = torch.nonzero(replaced[0], as_tuple=False).flatten()
+                        for pos in positions.tolist():
+                            token_records.append({
+                                "index": i, "position": int(pos),
+                                "content_position": int(q[0, pos]),
+                                "token_id": int(ids[0, pos]),
+                                "is_content": bool(content_t[0, pos]),
+                                "valid_length": int(valid_t.sum()),
+                                "own_ce": float(per_token_own[0, pos]),
+                                "other_ce": float(per_token_other[0, pos]),
+                                "zero_attention_ce": float(per_token_zero[0, pos]),
+                            })
                     for group, mask in group_masks.items():
                         count = int(mask.sum())
                         if count:
@@ -339,6 +361,7 @@ def main(argv=None):
         "query_residual_semantics": "x=g*q+norm1(_attend); Q/K/V attention unchanged; g=0 does not zero attention Q",
         "all_valid_targets": bool(args.all_valid_targets),
         "decoder_valid": bool(args.decoder_valid),
+        "decoder_fp32_only": bool(args.decoder_fp32),
         "source_kind": args.source_kind, "seed": args.seed,
         "skip": args.skip, "shuffle_buffer": args.shuffle_buffer,
         "target_rule": ("all_valid" if args.all_valid_targets
@@ -375,6 +398,7 @@ def main(argv=None):
         },
         "by_source": by_source,
         "token_breakdown": token_breakdown,
+        "token_records": token_records,
         "attention_gain_summary": gain_summary,
         "attention_gain_records": gain_records,
         "boundary": ("ORACLE clean-text source, including answer tokens; only an upper-bound "

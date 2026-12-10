@@ -538,6 +538,32 @@ $$\mathrm{IPR}(G) = \frac{\mathrm{tr}(G^2)}{\mathrm{tr}(G)^2} = \sum_i p_i^2.$$
 
 即：在上述理想总体协方差口径下，谱高斯可用**单一损失**统一并严格加强「对角 gauss + 非对角 cov」的二阶分工；Bures 可精确还原，log-det 只能作为“全 1 为零点、低秩无界”的同族正则，不能声称零集相同。
 
+**C149 对生产 clamp 版本的更正（2026-12-10）。** 代码并非直接计算理想的 \(-\sum_i\log\lambda_i\)，而是 \(-\frac1d\sum_i\log\max(\lambda_i,\epsilon)\)。`CovarianceReg.clampedLogDetPenalty_zero_iff_prod_max_eq_one` 证明（\(\epsilon>0\)，无需原谱非负）零损失 iff \(\prod_i\max(\lambda_i,\epsilon)=1\)，不是 \(\prod_i\lambda_i=1\)。`clampedLogDet_zero_with_original_det_zero` 进一步给出 \(0<\epsilon\le1\) 的二维谱 \((0,\epsilon^{-1})\)：原行列式为 0，clamp-logdet 却为 0；生产函数测试也确认该点大特征值方向仍有非零梯度、零特征值方向位于常数 clamp 区。因此不能把“零损失”写成“排除零空间 / \(\det\Sigma=1\) / 驻点 / 极小值”，也不能把理想式的 \(\lambda\to0^+\) 无界性归给生产 clamp 版。对 bures，`clampedBuresPenalty_sum_zero_iff` 给出完整有限维分类（\(d>0\)）：\(0<\epsilon<1\) 时零集仍为全 1；\(\epsilon=1\) 时所有 \(\lambda_i\le1\) 均为零，\(\epsilon>1\) 时无零点；`clampedBuresPenalty_zero_iff_all_one_of_lt_one` 是 \(0<\epsilon<1\) 的专用形式。上述只是有限标量谱恒等式，不证明矩阵特征值桥梁、eigh 次梯度、编码器参数梯度、优化稳定性或训练收益。
+
+**C152. 非中心化二阶矩谱不能普遍提供常数点一阶逃逸（DEV；二维 Lean witness 已过，不实现训练项）。** 动机是 centered \(C\) 在精确常数 token 上的一阶扰动为零。对 \(n>0\) 的单个有限 token 块 \(X=(x_i)\)，令 \(\mu=n^{-1}\sum_i x_i\)、\(C=\sum_i(x_i-\mu)(x_i-\mu)^\top\)，定义原始二阶矩阵与候选损失
+\[
+Q=\frac Cn+\mu\mu^\top=\frac1n\sum_i x_ix_i^\top,\qquad
+L_Q=\frac1d\|Q-I\|_F^2\quad(d>0).
+\]
+它复用现有 \((n,\mu,C)\)，无需新 M̄ 槽位，Frobenius 路径 GPU 友善；但目标是 **raw second moment \(I\)**，不是“ centered \(C=I\) 且 \(\mu=0\)”。例如 \(n=d=2\)，两行 \(x_1=(1,1),x_2=(1,-1)\) 给出 \(\mu=(1,0)\)、\(C/n=e_2e_2^\top\)、\(Q=I\)。所以 \(L_Q=0\) 时仍可有非零均值和秩 1 centered 协方差，不能沿用 centered gauss 的零集解释。
+
+考虑常数表示 \(x_i(0)=c\) 和任意一阶方向 \(V_i\)，令 \(x_i(t)=c+tV_i\)、\(\bar V=n^{-1}\sum_iV_i\)。由 centered 协方差的二次扰动公式，
+\[
+\mu(t)=c+t\bar V,\qquad C(t)=t^2C(V),
+\]
+故 \(C'(0)=0\)，且
+\[
+Q'(0)=\bar V c^\top+c\bar V^\top.
+\]
+直接展开 Frobenius 内积得到
+\[
+\boxed{\left.\frac{dL_Q}{dt}\right|_{t=0}
+=\frac4d(\|c\|_2^2-1)\,c^\top\bar V.}
+\]
+因此（一般公式为代数推导，并经 \(n=3,d=4\) float64 自动微分抽查，**尚未完成一般 \(n,d\) Lean 证明**）：(i) \(c=0\) 或 \(\|c\|=1\) 时，对**任意** \(V_i\) 的一阶导数都为零，即使 \(d>1\) 的单位秩 1 常数矩阵 \(cc^\top\neq I\)、\(L_Q>0\)；(ii) 其他 \(c\) 也只有公共均值路径，不能在精确常数块内直接制造样本间差异；(iii) \(c^\top\bar V=0\) 时同样为零。这里的 \(V_i\) 是任意表示扰动，不是已证明的编码器参数方向；公式本身是 \(dL_Q/dt\)，在单位范数点对任意 \(V_i\) 为零，故不是“矩阵算子非零但参数梯度未知”的同一弱结论。它**不覆盖**含 detach 历史的 Chan 合并、EMA、其他 \(Q\) 目标、非精确常数的部分低秩、高阶 / score / 冻结锚，也不证明训练收敛或一般参数梯度为零。
+
+替代比较：直接维护 \(\sum_i x_ix_i^\top\) 与使用 \(C/n+\mu\mu^\top\) 在同一公式下等价，无需额外存储；另加均值范数锚只会保留公共均值通道，且同样不能创造样本内变化；继续使用 centered 谱则已有明确的常数点一阶盲区。`UncenteredSpectral.lean` 已形式化两个二维事实：`rawQ_identity_with_nonzero_mean` / `rawQ_identity_but_centered_cov_not_identity`，以及 `rawGauss_unit_rank_one_constant_path_deriv_zero`（\(n=1,d=2,c=(1,0)\)、任意 \(a,b\)，损失值 \(1/2\) 的一阶导数为 0）；它**没有**形式化上述一般 \(n,d\) 公式或 \(c=0\) 的一般命题。基于这些 witness 与一般推导，**不把 \(L_Q\) 作为“常数塌缩逃逸”机制接入训练，不扫权重 / 目标，也不跑远程百步实验**。这不是否定 raw second moment 在其他目标或非精确塌缩状态下的一切可能用途；若重新提出，必须给出不同于上述单位范数常数点的新前提、零集和梯度命题。
+
 **❌ 不能替代（有限 batch 反例在 Lean 中构造）：**
 
 | 机制 | 不能替代的原因 | Lean 反例 / 依据 |
@@ -549,16 +575,16 @@ $$\mathrm{IPR}(G) = \frac{\mathrm{tr}(G^2)}{\mathrm{tr}(G)^2} = \sum_i p_i^2.$$
 
 > **关键结论**：谱势族是「**对象 = 表征协方差谱、目标 = 点 $\{1\}$**」这一格内的最一般形式；超出这一格（换对象、换目标集、换阶数）的机制，它无法替代。
 
-**候选 2.2.11.2-L：log-square 近零谱势（尚未启用）。** 2026-12-05 的 0.3B GPU 短训中，图像 token 中心化协方差出现单一主方向与大量近零特征值；同一 checkpoint 上的只读探针显示 gauss 对 Z 的梯度范数约 $10^{-4}$，而 log-square 在 $\epsilon=10^{-4}$ 时约 $10^{-1}$。这只是当前 batch 的数值证据，不是一般梯度下界或训练效果证明。候选定义为
+**候选 2.2.11.2-L：log-square 近零谱势（已接线但默认关闭；曾做短训）。** 2026-12-05 的 0.3B GPU 短训中，图像 token 中心化协方差出现单一主方向与大量近零特征值；同一 checkpoint 上的只读探针显示 gauss 对 Z 的梯度范数约 $10^{-4}$，而 log-square 在 $\epsilon=10^{-4}$ 时约 $10^{-1}$。这只是当前 batch 的数值证据，不是一般梯度下界或训练效果证明。候选定义为
 
 \[
 \rho_\epsilon(\lambda)=\bigl(\log\max(\lambda,\epsilon)\bigr)^2,\qquad
 L_{\log^2}=\frac1d\sum_i\rho_\epsilon(\lambda_i),\quad \epsilon>0.
 \]
 
-对 $\lambda>\epsilon>0$，$\rho\ge0$，且 $\rho=0\iff\lambda=1$；导数为 $2\log\lambda/\lambda$，在 $0<\lambda<1$ 时为负、$\lambda>1$ 时为正。因此它对 $0<\lambda\ll1$ 的谱扰动比 $(\lambda-1)^2$ 更敏感。$\lambda\le\epsilon$ 时采用 clamp 常数，**该区域对 $\lambda$ 的梯度为零**；实现不得把 clamp 区描述成持续推开零空间的保证。重根处特征向量不唯一，eigvalsh 次梯度、历史 M̄ detach、当前块梯度局部性及编码器 Jacobian 仍需分别核对。即使 $L=0$，也只说明经验二阶谱为 $I$，不证明样本独立、语义对齐、高阶健康或泛化改善。
+对 $\lambda>\epsilon>0$，$\rho\ge0$，且 $\rho=0\iff\lambda=1$；导数为 $2\log\lambda/\lambda$，在 $0<\lambda<1$ 时为负、$\lambda>1$ 时为正。因此它对 $0<\lambda\ll1$ 的谱扰动比 $(\lambda-1)^2$ 更敏感。$\lambda\le\epsilon$ 时采用 clamp 常数，**该区域对 $\lambda$ 的梯度为零**；实现不得把 clamp 区描述成持续推开零空间的保证。重根处特征向量不唯一，eigvalsh 次梯度、历史 M̄ detach、当前块梯度局部性及编码器 Jacobian 仍需分别核对。当 $0<\epsilon<1$ 时，即使 $L=0$ 也只说明经验二阶谱为 $I$，不证明样本独立、语义对齐、高阶健康或泛化改善；$\epsilon=1$ 的零集更大，见下条 C149 分类。
 
-Lean `SpectralLogBarrier` 已证明上述非负、零点、导数符号、正谱导数比较和 clamp 内部零导数；未形式化 eigh 反向、重根或编码器参数梯度。2026-12-05 的 0.3B/100 步 GPU 短训中，`logsq eps=1e-4, w=0.02` 将图像 top-1 能量约 0.95 降至 0.30、IPR 约 0.90 降至 0.18，但 JEPA/cross-pred 上升、协方差向少数大方向集中，检索仍接近随机；降权并继续训练未恢复预测表现。因此**不把它转为默认或已验证的稳定对齐机制**，只保留 `spectral_reg="logsq"` 实验开关。该结果不证明一般训练无效，也不证明导数或零集命题错误；只说明本次短程配置没有建立稳定对齐。
+Lean `SpectralLogBarrier` 已证明上述非负、理想正谱零点、导数符号、正谱导数比较和 clamp 内部零导数；C149 另证 clamp 后的完整零点分类（`clampLogSquareρ_eq_zero_iff`、`clampedLogSquareSum_eq_zero_iff`，后者要求 \(d>0\)）：\(0<\epsilon<1\) 时全和为零 iff 所有 \(\lambda_i=1\)，\(\epsilon=1\) 时 iff 所有 \(\lambda_i\le1\)，\(\epsilon>1\) 时无零点。未形式化 eigh 反向、重根或编码器参数梯度。2026-12-05 的 0.3B/100 步 GPU 短训曾报告图像 top-1 能量约 0.95 降至 0.30、IPR 约 0.90 降至 0.18，但 JEPA/cross-pred 上升、协方差向少数大方向集中，检索仍接近随机；降权并继续训练未恢复预测表现。**C149 复核协议后撤回其中“训练使用 eps=1e-4”的标记**：该提交的训练调用没有传 eps，`spectral_from_moments` 默认一直为 \(10^{-6}\)，当时也没有 cfg/CLI 字段；\(10^{-4}\) 只在只读梯度探针中使用。远程 `/root/tf-logs` 的现存脚本/日志也未检出可复核的 `logsq` eps 命令，故不能把该百步结果归为 \(10^{-4}\) 配方，也不能在没有原始命令/产物时进一步断言每次远程运行的实际取值。现在新增 `spectral_eps`（默认 \(10^{-6}\)）并贯通训练/恢复/启动器，未来实验必须在 cfg 与报告中记录实际值。该结果**不把 logsq 转为默认或已验证的稳定对齐机制**，只保留实验开关。该结果不证明一般训练无效，也不证明导数或零集命题错误；只说明本次短程配置没有建立稳定对齐。
 
 **候选 2.2.14.21-W：序列内 rank-adaptive 谱势。** 全局 \(C\) 混合了 \(C_w\) 与 \(C_b\)。2026-12-05 的 0.3B 探针显示，基线图像序列内平均能量仅约 \(4\times10^{-4}\)，而未中心化序列均值贡献了几乎全部总能量；因此全局 \(C/n=I\) 可能主要约束共同均值，而非位置变化。对第 \(g\) 条长度为 \(n_g\) 的有效序列，令 \(C_g=\sum_\ell(z_{g\ell}-\bar z_g)(z_{g\ell}-\bar z_g)^\top\)，\(C_w=\sum_gC_g\)。各 \(C_g\) 的秩至多 \(\min(d,n_g-1)\)，故 \(C_w\) 的秩至多
 \[
@@ -1010,6 +1036,14 @@ GPU 短程实验至少覆盖固定数据顺序与相同全局 batch 的对照，
 6. **训练前只读预检**：仍应先用现有参数化探针在保留 checkpoint 上比较全局/W/q 的 \(T,q_\sigma,\mathrm{PR},r_{\max}\) 与实际 \(Z/\theta\) 梯度，优先选择“有非均匀弱谱且当前残差非零”的对象。本轮没有运行新的 GPU 训练，也没有 checkpoint 效果结论。
 
 
+**11. C134 百步训练结果（2026-12-09；默认仍 0，未通过）。** 只读预检先在 C66-LIF 的64个 eval 序列上确认文本单序列 \(W\) 的 PR/d≈0.0108、rank99≈8–9、top1≈0.52，\(\sigma_{W,q25}\approx0.116\)；图像 PR/d≈0.047、rank99≈76、\(\sigma_{W,q25}\approx0.323\)。因此选择 \(r_{\rm goal}=8\)、\(\tau_W=0.12\)，并固定 \(g_\sigma=1\)。正式臂在 C130 control（C103 pooled PR \(w=0.1\)、FIFO capacity=0）上只增加 `token_within_pr_weight=0.01`、`token_within_energy_weight=0.01`，其余主要参数不变；C66-LIF step100→新训练100步、0.3B、B=1/g=4、seed42。早期 pooled=0 的错误前缀在 step1 后中止并保留审计，未进入结果。
+
+100步均完成，最终 `global_micro_step=400`，cfg 已回读；文本最小 \(\nu=10\)，故所有 step 容量允许 r=8，但64/64 eval 单序列由 top1>1/√8 可知 PR<8，目标并非“已有部分样本达标”。后50步 PR/energy raw 中位≈0.02054/0.00179，实际贡献≈0.000205/0.0000179；图像 PR 中位数约13.2、多数批次已高于 r_goal=8（故 h=0），且 energy 为0，文本是主要作用侧。within 项经 `escale`，早期文本系数另乘 \(1-p\)：step1/5≈0.065/0.091，名义 w=.01 的有效系数仅≈.00065/.00091；后50步 \(1-p\) 中位≈.498。最终 ckpt 的4个固定样本中，PR text-head/shared-core 梯度 L2 中位≈0.00142/0.00189，约为 recon 同路径的0.9%/1.0%，energy≈0.000241/0.000361；image-head=0，PR 与 total 方向弱且不稳。这是共享权重、PR+energy 联合臂，不是文本专属、两项分离或严格剂量扫描消融。
+
+相对 C130 control，8组 CE32（skip0/32×valid/no-valid×context/allmask）的 paired margin 变化95% bootstrap CI 全部跨0；source16 两协议也跨0，pooled online top1 为 i2t=1/32、t2i=1/32。文本序列均值 PR 6.726→6.508、top1 0.314→0.344，全局 token PR 7.716→7.107；没有整体反塌缩改善。同64例训练前后的单序列 W：文本 PR/d 0.01084→0.01089、rank99 9→8、top1 0.5254→0.5242，trW/N 8.43→10.01、\(\sigma_{W,q25}\) 0.1158→0.1274；能量提高但谱形基本未改善。G=4/32 事后并集的文本 rank99 25→21、68→56，不能当作当前逐 microbatch 损失或跨 step 记忆的效果。
+
+裁决：不转默认、不扫 \(w_{\rm PR}/w_E/r_{\rm goal}/\tau_W\)、不合并 g=4 W 后延长，也不据单 seed 结果否定所有序列内方法。C130 对照不是严格同 RNG 训练复放，C66→C134 前后比较包含全部损失的共同变化；小候选、decoder bf16 精度、相邻 eval 窗口和 token 相关性仍限制推断。完整数据见 [C134 报告](../experiments/2026-12-09_c134-token-within-spectrum/README.md)。
+
 <a id="math-L1518"></a>
 <a id="sec-2.2.12"></a>
 #### 2.2.12 从二阶谱到全分布：核技巧、核均值嵌入与 MMD
@@ -1422,7 +1456,7 @@ $$
 <a id="sec-2.2.13.8"></a>
 ##### 2.2.13.8 核机制下放到 backbone token $Z$：绕过 $\bar M$ 的 S1 可用性（2026-12-03 推导，待 Lean 验证）
 
-> **【实现状态 · 未实现，仅推导；Lean 待证】** 本节证明 §2.2.13.5「核机制在 S1 不可用」的障碍在 backbone token $Z$ 空间**不成立**：token 样本数 $n=B\times N$ 在真实预设（0.3b+）下单图即超过 $d$，可直接对当前 microbatch 的 token 张量构造核 Gram $K^k$，**无需 $\bar M$ 累积、无需 RFF 新存储**，从而在小 batch（$B=1$）下原生支撑核机制（核 MMD / 核谱势），补二阶谱势族覆盖不了的**盲区 2（跨维联合高阶退化 / copula）**。按 AGENTS.md 门禁，本节**只完成推导**；落地前须先补 §2.2.13.8.7 所列 Lean 命题，否定即停止。本节不含任何代码改动。
+> **【实现状态 · 未实现，仅推导；Lean 部分完成，Gaussian MMD 门禁未齐】** 本节证明 §2.2.13.5「核机制在 S1 不可用」的障碍在 backbone token $Z$ 空间**不成立**：token 样本数 $n=B\times N$ 在真实预设（0.3b+）下单图即超过 $d$，可直接对当前 microbatch 的 token 张量构造核 Gram $K^k$，**无需 $\bar M$ 累积、无需 RFF 新存储**，从而在小 batch（$B=1$）下原生支撑核机制（核 MMD / 核谱势），补二阶谱势族覆盖不了的**盲区 2（跨维联合高阶退化 / copula）**。2026-12-10 C145 已补常数 batch 双重居中 Gram 为零及全零谱惩罚两条 Lean；C146 又补有限特征图/线性核 MMD 的均值差平方范数与非负性。§2.2.13.8.7 的高斯目标 MMD 常数正值及 Gaussian/解析目标非负性仍未完成，故**整个机制尚不能进入生产实现**。本节不含生产损失/config 改动。
 
 
 <a id="math-L1864"></a>
@@ -1450,7 +1484,7 @@ token 空间的样本是**摊平后的 token 向量**：$n=B_{\text{eff}}\times 
 | **3b** | 4096 | 768 | 4096 | ✅ |
 | **7b** | 4096 | 1024 | 4096 | ✅ |
 
-> **结论**：0.3b 及以上，**单张图像的 token 数 $N$ 就超过 $d$**。即便 microbatch $B=1$，token 空间 $n=N>d$，线性核 Gram（= 协方差）可满秩、非线性核 Gram 可携带全分布高阶信息——这正是 align 空间 $n=B\ll d$ 做不到的事。
+> **结论**：0.3b 及以上，**单张图像的 token 数 $N$ 就超过 $d$**。即便 microbatch $B=1$，token 空间 $n=N>d$，线性核 Gram 的秩**可以**达到 $d$，非线性核经验 Gram 也**有足够行槽承载**高阶分布差异；这提供了优于 align 空间 $n=B\ll d$ 的采样规模条件。$n\ge d$ **不保证**实际 Gram 满秩、token 独立同分布或所有分布差异均可识别；这些仍取决于数据、核、有效位与数值条件。
 
 
 <a id="math-L1886"></a>
@@ -1502,10 +1536,10 @@ $$\mathbb E_{y\sim\mathcal N(0,I)}k(z,y)=\Big(\tfrac{\sigma^2}{\sigma^2+1}\Big)^
 | regime | 条件 | 行为 |
 |---|---|---|
 | 健康（图像，真实预设） | $n=B\times N\ge d$ | 核机制生效，当前 microbatch 直接算 |
-| 短文本 / pad 重 | 有效 token $n_t<d$ | 秩亏 → 与 align 同病 → **守卫旁路返回 0**（同 `token_spectral` 的 $n<2$ 守卫口径，§2.2.10.6） |
-| tiny / small / base | $N<d$ | 始终秩亏 → 默认关闭，不参与 CPU 冒烟（冒烟用线性核对恢复定理做正确性验证） |
+| 短文本 / pad 重 | 有效 token $n_t<d$ | 协方差秩至多 $n_t-1$，但 $n_t\times n_t$ 核 Gram/MMD 不因此必然无信息；不得仅因 $n_t<d$ 宣布“与 align 同病”或强制零损失。若实现，需按所选核目标另行定义小样本估计偏差、空/单样本守卫与有效性边界 |
+| tiny / small / base | $N<d$ | 协方差秩受 $N$ 限制，但仍可在 CPU 小规模验证核 Gram/MMD 的代数与梯度；不能用这些档验证“$n>d$ 时可能满秩”的规模论断或真实分布收益 |
 
-- **单图内 token 的空间相关性**：同一图像的 $N$ 个 token 非 i.i.d.（空间相关），单图核 Gram 是 $p(z\mid\text{image})$ 的经验估计，非数据集边缘 $p(z)$。但这与现有 `token_spectral`/`var`/`cov` 语义**完全一致**（它们也对同一批摊平 token 算 $C$）；token 核只是把度量从二阶升到全分布，不引入新语义问题。若要更接近边缘 $p(z)$，可跨 microbatch 拼接 detached token（像 AC buffer）——方差优化，非机制成立前提。
+- **单图内 token 的空间相关性**：同一图像的 $N$ 个 token 非 i.i.d.（空间相关），单图核 Gram 是 $p(z\mid\text{image})$ 的经验估计，非数据集边缘 $p(z)$。它与现有 `token_spectral`/`var`/`cov` **共享“当前有效 token 行的经验分布”这一统计单位**，但不意味着核估计与二阶矩有相同收敛速度、有效样本量或总体目标；“全分布”也仅指使用非线性核的分布摘要，不是完备恢复数据分布。若要更接近边缘 $p(z)$，可跨 microbatch 拼接 detached token（像 AC buffer）——方差优化，非机制成立前提。
 
 
 <a id="math-L1932"></a>
@@ -1530,15 +1564,17 @@ $$\mathbb E_{y\sim\mathcal N(0,I)}k(z,y)=\Big(\tfrac{\sigma^2}{\sigma^2+1}\Big)^
 
 **现有 Lean 资产直接可复用**：Gaussian MMD 严格强于二阶已有 `equal_second_order_but_gaussian_mmd2_pos`；`kernelSpectralPenalty` 可复用谱势族的一般零集 / 非负结论；线性核恢复 GSP 有 `linear_gram_covariance_charpoly_same_nonzero`。但 `witness_kernel_spectral_strictly_stronger` **不能**作为核谱势严格强弱的证据，该项仍需新证。
 
-**需要新证**（纯 $\mathbb R$ 代数，本仓库 Lean 可做，无测度论）：
+**需要新证**（第1项与有限样本特征图非负为纯 $\mathbb R$/有限和代数；第2项的解析高斯期望一般需要积分、测度论或已形式化的高斯积分/Fourier 引理，不能预设“无测度论”）：
 
-1. **`kernel_collapse_centered_zero`**：若 $\forall i,\ z_i=z_0$（常数塌缩），则 $K_c^k=0$ 矩阵（双重中心化消去常数核矩阵）→ 核谱势 $=K\rho(0)>0$。短代数证明，复用 `sum_double_centering`（`KernelSpectralPotential.lean` L64）。
-2. **`mmd2_const_vs_gaussian_pos`**：常数样本的 MMD²(·, $\mathcal N(0,I)$) $>0$（实例化 `equal_second_order_but_gaussian_mmd2_pos` 或直接闭式比较）。
-3. **核 MMD 闭式目标非负组合**：$\mathrm{MMD}^2\ge0$（若 lean 中已有 `mmd2_nonneg` 则复用，否则补证自项 − 2 交叉项 + 目标项的非负性）。
+1. **`kernel_collapse_centered_zero`（C145 已证）**：对任意一维核、$n>0$ 与常数 $X_i=z_0$，`kernel_collapse_centered_zero` 证明每个双重居中元素为0，不要求核对称/正定；`kernel_collapse_spectral_penalty` 另证全零输入谱的 $\sum_i\rho(0)=n\rho(0)$。后者以 `lam=0` 为显式前提，**没有**证明“零矩阵的特征值自动全为0”的谱定理桥梁，也没有证明真实 `eigvalsh`/梯度/训练收益。
+2. **`mmd2_const_vs_gaussian_pos`（未完成）**：常数样本的 MMD²(·, $\mathcal N(0,I)$) $>0$。若使用 §2.2.13.8.4 的任意维 RBF 对标准高斯闭式，必须另证相应高斯积分/Fourier 事实；现有一维有限样本 witness 不能替代任意维标准高斯目标。C146 已确认 Mathlib 有一维高斯积分与实 Gaussian MGF，但 RBF 的 \(\exp(-\|z-y\|^2/(2\sigma^2))\) 不是线性指数 MGF；任意维乘积积分/Fourier 推导仍未完成。
+3. **核 MMD 非负（C146 完成有限特征图情形；Gaussian/解析目标未覆盖）**：`kernelMMD2_feature_eq_norm_sq` 证明对任意显式有限维 \(\phi\)，有限样本有偏经验 MMD² 等于 \(\sum_a(\bar\phi_X^a-\bar\phi_Y^a)^2\)，从而 `kernelMMD2_feature_nonneg` 与 `kernelMMD2_lin_nonneg` 成立，要求 \(n,m>0\)。这**不**证明任意核、Gaussian RBF、无限维特征图或“有限 X + 解析高斯目标”的非负组合；通用 `kernelMMD2` 自零也仍不等于一般非负。
+
+**门禁状态（C145/C146）**：第1项与第3项的有限特征图/线性核部分已完成；第2项及 Gaussian/解析目标的非负性未完成，因此不实现 token MMD 或核谱损失、不新增配置。
 
 **保持 prose（与 §2.2.12.5 / §2.2.13.5 同口径，不在本仓库 Lean 证）**：
 - Gaussian RBF 是特征核 ⇒ 均值嵌入单射 ⇒ 匹配核均值 = 匹配全分布（Bochner + Fourier 唯一性）。
-- $n\ge d$ ⇒ 核 Gram 满秩 ⇒ 携带全分布信息（统计采样质量陈述，非纯代数；与「特征核单射」同类）。
+- $n\ge d$ ⇒ 核 Gram 满秩 ⇒ 携带全分布信息（**该蕴含过强，已由 C145 撤回**：\(n\ge d\) 只是秩可达的必要规模条件；实际满秩、谱健康、估计充分性与可区分性须另证。特征核均值嵌入单射是总体分布层面的定理，不推出有限经验 Gram 满秩或有限样本 MMD 可检出任意差异）。
 - $Z$ 连续性（`eigvalsh` 次梯度）——`spectral_from_moments` 已在生产代码用同口径，未单独 Lean 证，保持一致。
 
 
@@ -2564,7 +2600,7 @@ A_r=z_r+(1+\sigma^2)\operatorname{sg}s_\psi(z,\sigma)_r,
 \mathcal L_{\mathrm{SA}}=\operatorname{mean}_{r\in\Omega}(A_r^2),
 \]
 
-其中 \(\Omega\) 是该模态本次输出的全部 \(B,L,d\) 元素，\(|\Omega|=BLd=N\)；图像、文本随后在总损失中分别加权，并非合并成一个 \(N\)。现行函数没有额外的 \(\sigma^2\) 外层权重，也没有接收文本 valid mask，因此 pad 位置默认包含在 \(\Omega\) 中。
+其中默认（`score_valid_mask=False`）的 \(\Omega\) 是该模态本次输出的全部 \(B,L,d\) 元素，\(|\Omega|=BLd=N\)；图像、文本随后在总损失中分别加权，并非合并成一个 \(N\)。默认函数没有额外的 \(\sigma^2\) 外层权重；C151 起可显式开启 valid，此时 \(\Omega_v=\{(b,\ell,j):v_{b\ell}=1\}\)、\(N_v=d\sum_{b\ell}v_{b\ell}\)，见 §7。
 
 对**同一理想 delta/token 分布**，在 \(\sigma>0\) 时平滑 score 为 \(s^*=-(z-\mu)/\sigma^2\)；一维时均值记为 \(\mu\)，多维时第 \(r\) 个坐标的均值记为 \(\mu_r\)。固定评估时的 score，未归一化单坐标损失 \(\ell_r=A_r^2\) 的表示导数为
 
@@ -2615,7 +2651,7 @@ Lean `noisyMeanDeltaAnchor1_hasDerivAt` 验证该式。取有限噪声 \(e=\pm1\
 4. noisy score 不作为确定逃逸主通道；若保留实验，应明确其随机扰动职责、score 近似误差和均值抵消边界，并与输入特定锚分开归因。
 5. 任何候选进入实现前，还需完成多维/实际读出的必要命题、GPU 开销评估，以及 \(B=1,g=1\)、\(g=4\)、\(B=2/4\)、变长 pad、DDP、resume、分布突变和 held-out 语义指标验证。Lean 的局部方向结论不替代这些门禁。
 
-**7. 变长多模态的归一化候选：先保持现状，再做独立消融。** 当前逐元素 mean 为 \(\sum_{b\ell j}A_{b\ell j}^2/(BLd)\)，等价于固定 \(L\) 时各序列先对 \(Ld\) 求均值再对 \(B\) 平均；它不是“漏除 \(B=1\) 因子”，但会让 pad 参与，并使长序列在总和中仍有更大权重。直接改成对 \(L\) 求和、对 \(Bd\) 求均值会把损失放大 \(L\) 倍，属于长度权重与损失尺度变更，不是纯 bug 修复。
+**7. 变长多模态的归一化候选：C151 已实现全局有效元素均值的可选臂；逐序列等权仍未实现。** 默认逐元素 mean 为 \(\sum_{b\ell j}A_{b\ell j}^2/(BLd)\)，等价于固定 \(L\) 时各序列先对 \(Ld\) 求均值再对 \(B\) 平均；它不是“漏除 \(B=1\) 因子”，但会让 pad 参与，并使长序列在总和中仍有更大权重。直接改成对 \(L\) 求和、对 \(Bd\) 求均值会把损失放大 \(L\) 倍，属于长度权重与损失尺度变更，不是纯 bug 修复。
 
 对变长输入，更合理的长期候选是**按模态分别归一化的逐序列有效 token 均值**：
 
@@ -2628,7 +2664,20 @@ n_b=\sum_\ell v_{b\ell}>0,\qquad
 
 空序列不进入 \(B_{\mathrm{valid}}\)，必须显式旁路并报告 INVALID/SKIP，不能除以 0，也不能把全文本无有效位时保留全部 pad 的回退当作有效内容。该口径使每条有效序列等权、排除 pad，并避免文本长度直接放大单序列损失；图像与文本仍分别计算、分别应用 PAC/模态权重。另一种全局有效元素均值 \(\sum_{b\ell j}vA^2/(d\sum_bn_b)\) 则让每个有效 token 等权、长序列总贡献更大，二者不能混用。
 
-在 DDP 下，rank-local 的“逐序列均值再对本地 \(B\) 平均”经 DDP 梯度平均后通常是 **rank 等权**；若要求全局序列等权，需按各 rank 有效序列数加权，若要求全局有效 token 等权，则需 all-reduce \(n_b\) 和平方和。梯度累积还会对各 microbatch 再除以 \(g\)，不同长度/序列数的 microbatch 权重也需明确。上述口径尚未实施或完成 Lean/实验门禁；本次代码补丁只显式保持现行逐元素 mean，不切换到该候选。
+在 DDP 下，rank-local 的“逐序列均值再对本地 \(B\) 平均”经 DDP 梯度平均后通常是 **rank 等权**；若要求全局序列等权，需按各 rank 有效序列数加权，若要求全局有效 token 等权，则需 all-reduce \(n_b\) 和平方和。梯度累积还会对各 microbatch 再除以 \(g\)，不同长度/序列数的 microbatch 权重也需明确。
+
+**C151 实际实施的是另一种全局有效元素口径，而不是上述逐序列等权：**
+
+\[
+\mathcal L_{\mathrm{valid}}
+=\frac{\sum_{b\ell j}v_{b\ell}A_{b\ell j}^2}
+{d\sum_{b\ell}v_{b\ell}},
+\qquad \sum_{b\ell}v_{b\ell}>0,
+\]
+
+空集返回连接预测的零；DSM 与 anchor 共用该归约。开启时还把 target valid 传给 score 主干 self-attention，因此同时改变 pad key 的信息混合，不能把实验差异只归因于分母。默认 `score_valid_mask=False`，旧 checkpoint 同样关闭。`MaskedJepaLoss` 的有效元素均值 / 空集命题支持有限代数边界；真实 attention、autograd 与训练收益由 CPU/GPU 回归和实验检验。
+
+C151 的 C66-LIF/0.3B/B=1/g=4/100 步同初始化对照已完成：两臂稳定，最终 cfg 确认开关分别为 False/True。8 组 CE32 中仅 skip0/novalid/allmask 的 m1−m0 margin 区间为正（约 +0.00296，CI [+0.00060,+0.00581]），其余 7 组跨 0；source16 valid/novalid 的区间也均跨 0。held-out pooled i2t 为 0→1/32、t2i 均 1/32；图像全局 rank99=160 不变，文本 57→55、PR 7.70→6.76、top1 0.256→0.292。故不转默认、不扫权重 / 长度 / 归一化、不延长，也不把单个 CE 窗口或文本 std 变化称为配对 / 反塌缩成功。逐序列等权、DDP 全局 token / 序列加权与 resume 窗口语义仍未实现。详见 [C151 报告](../experiments/2026-12-10_c151-score-valid-mask/README.md)。
 
 **8. 共享编码器时间梯度抵消的验证实验方案（E0–E3 设计；E0 的 C1–C3 标量 sanity 已运行）。** 目的不是只看 `grad_norm`，而是区分“表示梯度为零”“两帧各自有梯度但在共享参数处抵消”“不同参数层行为不同”和“其他损失掩盖了时间项”。理论对照采用帧级独立分支 \(z_0=E_\theta(x_0),z_1=E_\theta(x_1)\)，无跨帧注意力、循环状态或隐式时间依赖；若编码器联合读取整段 clip，应把 \(z_0,z_1\) 看成联合函数的两个输出，不能直接套用 \(J_0,J_1\) 两支公式，需对完整联合 Jacobian 重新推导。
 
@@ -3058,6 +3107,8 @@ V_2=\sum_{g:n_g\ge2}\frac{C_g}{n_g}.
 因此不需要保存两份矩阵；真正需要分别保存的是全部非空序列数 \(G\) 与 \(n_g\ge2\) 的序列数 \(G_2\)。序列等权平均分别是 \(V/G\) 或 \(V_2/G_2\)，二者分母不同。对应 Lean：`seqWeighted_eq_seqWeighted2`、`groupGram_zero_of_le_one`。完整序列不跨块时，\(V\) 与 \(W\) 一样对序列集合可加：`seqWeighted_union`。仅凭 \(W,N,G\) 仍不能恢复 \(V\)；若未来采用该口径，必须新增 \(d\times d\) 状态及相应完整度，不能在旧 checkpoint 上把缺失 \(V\) 补零。
 
 R26.2–R26.4 仍是统计结构与支持量命题，不证明“所有序列均值应当各向同性”，也不改变 [§2.2.14.25](#sec-2.2.14.25) 已给出的当前块梯度公式和常数点零梯度边界。当前持久化 \(W/G\) 仍主要是只读诊断；\(V/V_2\)、新损失和控制器均未实施。
+
+**C135 首次离线 W/V 对照（2026-12-09；不授权实现 V 损失）。** 在 C66-LIF/GELU step100 的64个真实 eval 序列上，对连续 G=1/4/32 分组分别计算 \(W/N\) 与 \(V/G\)。G=4 的16个 chunk 中，文本 PR/d 的 \(V-W\) 中位约 −0.00029（LIF）/−0.00015（GELU），top1 能量中位反而约 +0.011/+0.009，且个别 chunk top1 下降约0.12；图像各序列等长256，故 W=V。G=32 每臂只有2个并集，文本 W rank99 约64–68，但 rank99/\((N-G)\) 仅约0.25–0.27。故没有证据把“长序列 token 加权主导 W”当作当前文本谱集中的主要原因，不新增 V 状态或训练目标。该审计只覆盖保存的 eval 行，不覆盖训练分布、跨 step 漂移、梯度或语义；PR/top1/rank99 不证明配对或反塌缩收益。详见 [C135 报告](../experiments/2026-12-09_c135-sequence-within-v/README.md)。同报告的4例 C66-LIF B=1 梯度预检中，\(w=0.05,r_{\rm goal}=4\) 的 within-PR 只有文本活跃，全可训练梯度 L2 约0.0045–0.0129，但这只是固定权重/样本的当前梯度，不是 Adam 更新、最终窗口或百步效果证据；C134 的独立训练需另行评价。
 
 **4. EMA 不能套用有限并集的 \(n-1\) 秩界。** 一个抽象凸混合 witness 取
 \[
@@ -4178,8 +4229,41 @@ L_P=\begin{cases}
 
 **与对齐指标的关系。** 288组逐序列几何—同 query CE32 的探索性 Spearman 中，PR/d 对 other−own margin 的中位约−0.03、对0-based rank0 约+0.06，方向随臂/窗/种子变化；rank99、top1 energy 与长度也无稳定关系。不能据此声称子空间谱能衡量或预测正确图文对应。由保存的 pooled 特征复算的余弦与历史 C66 在浮点误差内一致，排除了主要编码协议漂移；历史 rank 为1-based，报告严格计数为0-based，不能混用。
 
-**裁决与边界。** 暂不实现“固定一个随机 \(P\) 的谱势百步训练”，不扫描 \(r\)/种子，也不据此否定所有子空间方法。只覆盖两个同构 ckpt、64个 eval 样本和预定三个 \(r\)，不覆盖训练分布、其他 step/seed、多投影平均、长度校正或跨 step 记忆。若继续，必须先区分三种统计单位，规定 \(G\le r\) 时序列均值 INVALID 或合法跨 step 记忆，建立长度/秩帽基线及多 \(P\) 聚合，并在第二数据流复现；任何新损失仍须先推导投影协方差的零集/尺度/梯度边界、Lean 核心命题、B=1/g=4 与固定 held-out 验收。详见 [C118 报告](../experiments/2026-12-09_c118-subspace-audit/README.md)。
+**裁决与边界。** 暂不实现“固定一个随机 \(P\) 的谱势百步训练”，不扫描 \(r\)/种子，也不据此否定所有子空间方法。只覆盖两个同构 ckpt、64个 eval 样本和预定三个 \(r\)，不覆盖训练分布、其他 step/seed、多投影平均、长度校正或跨 step 记忆。若继续，必须先区分三种统计单位，规定 \(G\le r\) 时序列均值 INVALID 或合法跨 step 记忆，建立长度/秩帽基线及多 \(P\) 聚合，并在第二数据流复现；任何新损失仍须先推导投影协方差的零集/尺度/梯度边界、Lean 核心命题、B=1/g=4 与固定 held-out 验收。详见 [C118 报告](../experiments/2026-12-09_c118-subspace-audit/README.md)。后续 C132 用同批真实特征做跨窗口只读反事实：文本长度线性模型仅解释均值能量约17–23%，前两主方向占42–51%；长度/top1/top2 去除提高 PR 但所有 pooled retrieval margin 区间跨0、长度相关跨窗变号，故不提出简单长度残差化或去主方向训练目标，也不把 PR 上升当配对收益；不否定独立 train 参考、非线性/位置/内容校正或 token 级方案，详见 [C132 报告](../experiments/2026-12-09_c132-pooled-confounds/README.md)。
 
+<a id="sec-2.2.16-c139"></a>
+**C139. `token_spectral` 的 PAC 模态门控解耦（DEV；先 Lean，再默认关闭接线；不预设收益）。** C134 日志显示早期文本谱核可高于图像（step5 \(L_T\approx2.19,L_I\approx1.14\)），但默认图像锚定 \(g_T=1-p\approx0.091\)，而 \(g_I=p\approx0.909\)。因此总谱标量仍主要由图像项决定。PAC-off 历史对照同时改变损失门控、new 组 \(3\times\) lr 与 shared 在 S2 的 \(0.1\times\) lr，不能识别这一耦合的独立作用；C139 只检验 `token_spectral` 的组合方式，不重复 PAC 全关实验。
+
+**定义。** 令 \(L_I,L_T\) 为同一 `observe` 返回的 `calib⊕window` 谱核，\(w_s\) 为既有 `token_spectral_weight`，\(\lambda_I,\lambda_T>0\) 为 Adapt-M5 系数（关闭时均为1），\(p\in[0,1]\) 为 `pac_anchor_prob`。旧路径为
+\[
+S_{\rm PAC}=p\lambda_I L_I+(1-p)\lambda_T L_T,\qquad
+L_{\rm tok}=w_s S_{\rm PAC}.
+\]
+新增布尔 `token_spectral_pac_ungated=False`；开启后仅改为
+\[
+\boxed{S_{\rm eq}=\tfrac12(\lambda_I L_I+\lambda_T L_T)},\qquad
+L_{\rm tok}=w_s S_{\rm eq}.
+\]
+其他 `recon/cross/jepa/cross_pred/escape/align_higher/PSI`、PAC 学习率、课程阶段、DDP `world_size`、梯度裁剪、M̄ window/calib 和 resume 均不变；`token_trace*`、`token_mpr`、`token_corr`、within/position/pooled 不隐式跟随此开关。若未来要推广到这些项，必须逐项审查其既有 `escale/mscale/adapt_avg` 契约。
+
+**有限标量命题。** 固定 \(p,\lambda\) 与同一前向，导数对参数是线性的：
+\[
+dS_{\rm PAC}=p\lambda_I dL_I+(1-p)\lambda_T dL_T,\qquad
+dS_{\rm eq}=\tfrac12(\lambda_I dL_I+\lambda_T dL_T).
+\]
+当 \(p=1/2\) 时二者逐值、逐导数相同。对**仅文本侧可训练**且 \(\lambda_T=1\) 的参数（例如文本 head 的特定参数），\(dL_I=0\)，所以
+\[
+dS_{\rm PAC}=(1-p)dL_T,\qquad dS_{\rm eq}=\tfrac12dL_T.
+\]
+\(p<1\) 时新导数等于旧导数的 \(1/[2(1-p)]\) 倍；\(p=1\) 时旧文本导数为0而新导数为 \(dL_T/2\)。对仅图像侧参数，相应系数由 \(p\) 变为 \(1/2\)，在 \(p>1/2\) 时会减小。**对同时接收两路梯度的 shared/core 参数，\(dL_I,dL_T\) 可抵消，不能由标量系数推断其范数、余弦或 Adam 更新必增大。** 梯度裁剪与优化器状态也在后续改变实际更新。
+
+**小 batch、状态与代价。** 开关不新增统计、队列、RNG、前向或 checkpoint 张量；B=1/g=1、B=1/g=4、B>1、空/非有限谱旁路与 DDP 通信顺序不变。历史仍 detach，只有当前块带梯度；各 microbatch 看到的 window 前缀和梯度累积归一化不变。resume 只保存该布尔标量。GPU 代价仅为两个标量的组合，无可测的额外 kernel 需求；三档模型共用同一实现。
+
+**替代构造与停止条件。** 更直接的做法是提高 `token_spectral_weight`，但它同时放大图像与文本；C96 式独立文本权重又引入新的扫描变量。本开关保持总权重 \(w_s\) 不变，只改变模态间相对系数，因此是更窄的单变量检验。也可只给文本谱单独权重，但那会混合“解耦 PAC”和“调总尺度”，留到本假设被独立证据支持后再讨论。若固定 batch 文本参数梯度没有按上述方向变化、B=1 更新不稳定，或百步 held-out CE/source/pooled/谱没有跨窗口改善，则不转默认、不扫 \(p\) 的替代曲线/权重、不延长。即使文本谱或梯度上升，也不能据此声称跨模态配对、语义或整体反塌缩改善。
+
+**Lean 范围。** `PacSpectralGate.lean` 证明 \(p=1/2\) 的恒等、两路导数差分、文本/图像单路 HasDerivAt 与 \(p=1\) 边界；不证明真实 autograd、共享参数梯度、Adam/裁剪、PAC 采样等价性、收敛、DDP、语义或训练收益。
+
+**实现与百步结果（2026-12-10；默认仍 False，不转默认/不扫参）。** 开关已接线并通过5项 CPU 回归、Lean 全量 build 与2步真实 GPU 预检。C66-LIF step5 的4个固定真实 batch 上，ungated/PAC 的文本 head 谱梯度约5.48–5.49×、图像 head≈0.55×，与标量系数一致；但 shared core 和全参数范数降至约0.55–0.57×，验证了“共享两路不可由单路推断”的边界。随后 C130 control 配方、B=1/g=4、seed42、100步、GC=0 的两臂仅该布尔不同：8组 CE32 paired margin 与 source16 两协议的 bootstrap CI 全跨0，pooled 均1/32；held-out 文本序列均值 PR 6.02→8.30、top1 0.362→0.271，全局 token PR 7.75→8.04、rank99 56→59，图像基本不变。故只称局部文本几何改善，不称配对/整体反塌缩成功；不扫 p/权重、不文本专属化、不延长。两臂非严格同 RNG，单 seed/初始化，未做 fp32 完整复评、region、1B/DDP；详见 [C139 报告](../experiments/2026-12-09_c139-spectral-pac-ungate/README.md)。
 <a id="sec-2.2.16-c117"></a>
 **C117. 跨模态文本 CE 的 decoder 参数梯度投影（DEV；Lean/CPU/GPU预检已过，百步未通过，不转默认/不扫参）。** C115 显示固定16对中 decoder-only 可使 own/other CE 同降约3.64 nats，而 reader-only 的 CE 降幅很小却明显改变候选排序；C112 又显示 text decoder output-head 的 recon/cross 梯度并存。一个可证伪的窄假设是：跨模态 CE 对共享文本 decoder 的参数更新主要学习该文本目标的共同先验，可能与自重建/reader 的源排序目标相互干扰；若保留 reader/query 的完整 CE 梯度而只阻断该 loss 对 decoder 参数的更新，是否能让训练更集中于源条件排序。它不是“冻结整个 decoder”：自重建 CE、图像→文本以外的路径、其他损失和优化器状态不受这一投影影响。C32 曾冻结编码器和 decoder、只训练 reader，且没有完整生产 total/M̄/EMA；C117 仍训练其余模型并保留 decoder 自重建，因此不是同一实验，但 C32 未恢复候选排序的历史结果构成明确的先验反证，不承诺收益。
 

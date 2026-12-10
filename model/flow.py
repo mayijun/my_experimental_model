@@ -72,9 +72,9 @@ class DiTBlock(nn.Module):
         self.mlp = nn.Sequential(nn.Linear(dim, hidden), nn.GELU(), nn.Linear(hidden, dim))
         self.adaln = AdaLNZero(dim)
 
-    def forward(self, x, c):
+    def forward(self, x, c, valid=None):
         s1, b1, g1, s2, b2, g2 = (m.unsqueeze(1) for m in self.adaln(c))  # 各 [B, 1, d]
-        h = self.attn(self.norm1(x) * (1.0 + s1) + b1)
+        h = self.attn(self.norm1(x) * (1.0 + s1) + b1, valid=valid)
         x = x + g1 * h
         h = self.mlp(self.norm2(x) * (1.0 + s2) + b2)
         x = x + g2 * h
@@ -135,12 +135,14 @@ class VelocityField(nn.Module):
             nn.init.normal_(self.score_head.weight, std=0.02)
             nn.init.zeros_(self.score_head.bias)
 
-    def _trunk(self, z_t, condition_embedding, c=None, source_valid=None):
+    def _trunk(self, z_t, condition_embedding, c=None, source_valid=None,
+               target_valid=None):
         """共享主干；``condition_embedding`` 由调用方按 t 或 σ 独立编码。
 
         ``c`` 为 [B,Ls,d] 的源 token，``source_valid`` 为其可选 bool mask
         （True=有效）。cross-attention 以 z_t 的 Lq 个 token 为 query，因此
-        Lq 与 Ls 可以不同；不使用 c 的全局池化。
+        Lq 与 Ls 可以不同；不使用 c 的全局池化。``target_valid`` 只屏蔽主干
+        self-attention 的 pad key，不改变 query 形状或条件嵌入。
         """
         cond = None
         if c is not None:
@@ -149,23 +151,27 @@ class VelocityField(nn.Module):
             # AdaLN 的时间向量仍逐 block 调制；源模态逐 token 条件加到初始 h。
             h = z_t if cond is None else z_t + cond
             for blk in self.blocks:
-                h = _ckpt(blk, h, condition_embedding, enabled=self.grad_checkpoint,
-                          training=self.training)
+                h = _ckpt(blk, h, condition_embedding, target_valid,
+                          enabled=self.grad_checkpoint, training=self.training)
             return self.norm(h)
         h = z_t + condition_embedding.unsqueeze(1)  # 时间加法注入 [B, 1, d]
         if cond is not None:
             h = h + cond
         for blk in self.blocks:
-            h = _ckpt(blk, h, enabled=self.grad_checkpoint, training=self.training)
+            h = _ckpt(blk, h, target_valid,
+                      enabled=self.grad_checkpoint, training=self.training)
         return self.norm(h)
 
-    def forward(self, z_t, t, c=None, source_valid=None):
+    def forward(self, z_t, t, c=None, source_valid=None, target_valid=None):
         time_emb = self.time_embed(t)
-        if source_valid is None:
-            return self.head(self._trunk(z_t, time_emb, c))
-        return self.head(self._trunk(z_t, time_emb, c, source_valid=source_valid))
+        if source_valid is None and target_valid is None:
+            h = self._trunk(z_t, time_emb, c)
+        else:
+            h = self._trunk(
+                z_t, time_emb, c, source_valid=source_valid, target_valid=target_valid)
+        return self.head(h)
 
-    def score(self, z_tilde, sigma, c=None, source_valid=None):
+    def score(self, z_tilde, sigma, c=None, source_valid=None, target_valid=None):
         """EBReg 反塌缩 score 场（§2.2.9）：s_ψ(z̃, σ)，与速度头共享主干。
 
         数学根基（Lean `velocity_score_duality`）：OT 直线路径下速度 u 与 score s 满足
@@ -176,10 +182,12 @@ class VelocityField(nn.Module):
         if not self.score_enabled:
             raise RuntimeError("score 头未启用（构造 VelocityField 时需 score_enabled=True）")
         sigma_emb = self.sigma_embed(sigma)
-        if source_valid is None:
+        if source_valid is None and target_valid is None:
+            # 保留旧调用签名，兼容只接受三个位置参数的模块/测试替身。
             h = self._trunk(z_tilde, sigma_emb, c)
         else:
-            h = self._trunk(z_tilde, sigma_emb, c, source_valid=source_valid)
+            h = self._trunk(z_tilde, sigma_emb, c, source_valid=source_valid,
+                            target_valid=target_valid)
         return self.score_head(h)
 
 
@@ -245,31 +253,51 @@ def conditional_flow_loss(velocity, c, z_1, source_valid=None, target_valid=None
     return _flow_mse(v_pred, target, target_valid)
 
 
-def denoising_score_loss(velocity, z, sigma_min=0.01, sigma_max=1.0):
+def _valid_element_mean(value, valid, zero_connected):
+    """Mean over valid [B,L] tokens × d; empty set returns a connected zero."""
+    if valid is None:
+        return value.mean()
+    mask = valid.to(device=value.device, dtype=torch.bool)
+    if mask.shape != value.shape[:2]:
+        raise ValueError(f"valid 形状 {tuple(mask.shape)} 必须匹配 {tuple(value.shape[:2])}")
+    weights = mask.unsqueeze(-1).to(value.dtype)
+    denom = weights.sum() * value.size(-1)
+    masked = (value * weights).sum() / denom.clamp_min(1.0)
+    return torch.where(denom > 0, masked, zero_connected)
+
+
+def denoising_score_loss(velocity, z, sigma_min=0.01, sigma_max=1.0, valid=None):
     """EBReg 去噪 score matching（§2.2.9）：训练 score 头 s_ψ 拟合当前潜分布 Z 的 score。
 
     z̃ = z + σ·ε, ε~N(0,I)，回归 s_ψ(z̃,σ) → -ε/σ（去噪方向），λ(σ)=σ² 加权
     （DSM 标准权重，σ 小时 target=-ε/σ 发散，乘 σ² 后等价于噪声预测 ‖σ·s+ε‖² 数值稳定）。
     z 用 detach：score 网络只学 score 场，encoder 的更新由 score_anchor_loss 单独驱动。
+    给定 valid 时，主干 self-attention 屏蔽无效 key，损失按有效 B·L·d 元素均值；
+    None 保留旧的全元素均值和无 mask 主干调用。
     """
     b, _, _ = z.shape
     device = z.device
     sigma = torch.rand(b, device=device) * (sigma_max - sigma_min) + sigma_min
     eps = torch.randn_like(z)
     z_tilde = z.detach() + sigma.view(b, 1, 1) * eps
-    s_pred = velocity.score(z_tilde, sigma)
+    if valid is None:
+        s_pred = velocity.score(z_tilde, sigma)
+    else:
+        s_pred = velocity.score(z_tilde, sigma, target_valid=valid)
     target = -eps / sigma.view(b, 1, 1)
     weight = (sigma ** 2).view(b, 1, 1)
-    return ((s_pred - target).pow(2) * weight).mean()
+    per_element = (s_pred - target).pow(2) * weight
+    return _valid_element_mean(per_element, valid, s_pred.sum() * 0.0)
 
 
-def score_anchor_loss(z, score_fn, sigma=0.1):
+def score_anchor_loss(z, score_fn, sigma=0.1, valid=None):
     """EBReg 尺度修正锚：mean(z + (1+σ²) s_ψ(z,σ))²，score 网络 stop-gradient。
 
-    归一化口径是对当前模态的全部 ``B*L*d`` 个元素取 mean，而不是逐序列均值、
-    逐 token 求和或只除以 d；当前也不接收 valid mask。因此 B=1 时 N=L*d，
+    默认对当前模态的全部 ``B*L*d`` 个元素取 mean，而不是逐序列均值、
+    逐 token 求和或只除以 d。因此 B=1 且 valid=None 时 N=L*d，
     每个元素的梯度带 1/(L*d) 因子（共享编码器的总参数梯度仍由各元素累加）。
-    改变该口径会改变损失权重，不属于单纯的数值修复。
+    显式传入 valid 时改为只对有效 token 的 ``N_valid*d`` 个元素取均值，并把
+    target valid 传给 score 主干；这是可选的新口径，默认值不改变旧训练权重。
 
     对 Z~N(0,cI) 加独立高斯噪声 σ，平滑分布为 N(0,(c+σ²)I)，最优 score 为
     s*=-z/(c+σ²)。原公式 z+s* 的高斯零点是 c+σ²=1；乘 (1+σ²) 后，理想锚为
@@ -286,10 +314,12 @@ def score_anchor_loss(z, score_fn, sigma=0.1):
     else:
         sigma_scale = sigma_t
     with torch.no_grad():
-        s = score_fn(z, sigma_time)
+        if valid is None:
+            s = score_fn(z, sigma_time)
+        else:
+            s = score_fn(z, sigma_time, target_valid=valid)
     anchor = z + (1.0 + sigma_scale.square()) * s
-    # 显式保持跨 B,L,d 的逐元素 mean；不要把它误改成逐 token 和或有效位均值。
-    return anchor.pow(2).mean()
+    return _valid_element_mean(anchor.pow(2), valid, z.sum() * 0.0)
 
 
 def projection_components(readout_weight, eps=1e-6):

@@ -56,19 +56,19 @@ def associative_scan(a: torch.Tensor, b: torch.Tensor):
     对常数算子（每步相同 (a,b)），result[i] = m^{i+1}，即从 Z^(0) 到 Z^(i+1) 的映射。
     返回 (a_prefix, b_prefix, depth)：a_prefix[i] = a^{i+1}，b_prefix[i] = sum_{j<=i} a^j b。
     """
-    a = a.clone()
-    b = b.clone()
     N = a.shape[0]
+    if N <= 1:
+        # 与旧实现一致：即使没有扫描轮次，也返回独立副本。
+        return a.clone(), b.clone(), 0
     offset = 1
     depth = 0
     while offset < N:
         av, bv = a[offset:], b[offset:]              # 较晚（v）
         au, bu = a[: N - offset], b[: N - offset]    # 较早（u）
-        a_new = a.clone()
-        b_new = b.clone()
-        a_new[offset:] = av * au
-        b_new[offset:] = av * bu + bv
-        a, b = a_new, b_new
+        # cat 保留前 offset 项并构造新后缀，避免 clone + 原地切片赋值
+        # 产生额外 CopySlices 反向节点；仿射复合顺序与数值公式不变。
+        a = torch.cat((a[:offset], av * au), dim=0)
+        b = torch.cat((b[:offset], av * bu + bv), dim=0)
         offset *= 2
         depth += 1
     return a, b, depth

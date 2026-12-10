@@ -617,18 +617,25 @@ class SigLIPTextFrontend(nn.Module):
             self.text.eval()
         return self
 
-    def forward(self, ids, valid):
+    def forward(self, ids, valid, position_ids=None):
         if self.max_length and ids.size(1) > self.max_length:
             raise ValueError(
                 f"SigLIP 文本序列长度 {ids.size(1)} 超过塔位置上限 {self.max_length}；"
                 "请下调 --text-max-len，不能复用旧 LLaDA 预设的 1024。"
             )
         attention_mask = None if self.native_no_mask else valid.to(dtype=torch.long)
+        # 默认保持 HF 塔的物理绝对位置；只有调用方显式提供时才覆盖。此处仅改
+        # 位置编号，不提供 packing 所需的段间 attention mask 或 SSM 状态重置。
+        position_kw = {} if position_ids is None else {"position_ids": position_ids}
         if self.freeze:
             with torch.no_grad():
-                feat = self.text(input_ids=ids, attention_mask=attention_mask).last_hidden_state
+                feat = self.text(
+                    input_ids=ids, attention_mask=attention_mask, **position_kw
+                ).last_hidden_state
         else:
-            feat = self.text(input_ids=ids, attention_mask=attention_mask).last_hidden_state
+            feat = self.text(
+                input_ids=ids, attention_mask=attention_mask, **position_kw
+            ).last_hidden_state
         return self.proj(feat)
 
 
@@ -694,8 +701,9 @@ class TextEncoder(nn.Module):
     def forward(self, ids, pad_id=None, valid=None, position_ids=None):
         """ids ``[B,L]``；``valid=True`` 表示真实内容（mask token 仍有效）。
 
-        给 ``valid``/``pad_id`` 时启用 key mask、SSM pad 隔离，
-        并默认使用内容序号 q 作为位置；全有效时 q 等于 arange(L)。
+        给 ``valid``/``pad_id`` 时启用 key mask、SSM pad 隔离。patch 前端默认
+        使用内容序号 q；SigLIP 前端默认保留预训练塔的物理绝对位置。显式
+        ``position_ids`` 会传给对应位置实现，但它不是 packing 段 id 或段间 mask。
         ``pad_id=None`` 且未给 valid/position_ids 时保留完全旧路径。
         """
         if valid is None and pad_id is not None:
@@ -704,10 +712,16 @@ class TextEncoder(nn.Module):
             valid = valid.to(device=ids.device, dtype=torch.bool)
             if valid.shape != ids.shape:
                 raise ValueError(f"valid 形状 {tuple(valid.shape)} 必须与 ids {tuple(ids.shape)} 相同")
+        if position_ids is not None:
+            position_ids = position_ids.to(device=ids.device, dtype=torch.long)
+            if position_ids.shape != ids.shape:
+                raise ValueError(
+                    f"position_ids 形状 {tuple(position_ids.shape)} 必须与 ids {tuple(ids.shape)} 相同"
+                )
         if self.frontend_name == "siglip2_text":
             if valid is None:
                 valid = torch.ones(ids.shape, dtype=torch.bool, device=ids.device)
-            x = self.patch_embed(ids, valid)
+            x = self.patch_embed(ids, valid, position_ids=position_ids)
             # 预训练塔已有自己的绝对位置；此处不再叠加旧内容位置表。
             h = self.frontend(x, valid=valid)
             z = self.core(self.head(h), valid=valid)
@@ -721,12 +735,6 @@ class TextEncoder(nn.Module):
                 position_ids = content_position_ids(valid)
             else:
                 position_ids = torch.arange(L, device=ids.device).unsqueeze(0).expand_as(ids)
-        else:
-            position_ids = position_ids.to(device=ids.device, dtype=torch.long)
-            if position_ids.shape != ids.shape:
-                raise ValueError(
-                    f"position_ids 形状 {tuple(position_ids.shape)} 必须与 ids {tuple(ids.shape)} 相同"
-                )
         pos = F.embedding(position_ids, self.pos_embed[0])
         if valid is None:
             valid = torch.ones(ids.shape, dtype=torch.bool, device=ids.device)

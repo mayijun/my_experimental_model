@@ -24,10 +24,12 @@ class DummyTextTower(torch.nn.Module):
         self.scale = torch.nn.Parameter(torch.tensor(0.25))
         self.calls = 0
         self.attention_masks = []
+        self.position_ids = []
 
-    def forward(self, input_ids, attention_mask=None):
+    def forward(self, input_ids, attention_mask=None, position_ids=None):
         self.calls += 1
         self.attention_masks.append(attention_mask)
+        self.position_ids.append(position_ids)
         h = self.embed(input_ids) * self.scale
         # 故意让 pad 行也非零，验证下游 valid 屏蔽不是可有可无的。
         h = h + 0.01
@@ -127,8 +129,24 @@ class SigLIPTextEncoderTests(unittest.TestCase):
         z, returned_valid = enc(ids, valid=valid)
         self.assertEqual(tuple(z.shape), (1, 4, 16))
         self.assertTrue(torch.equal(returned_valid, valid))
+        self.assertIsNone(tower.position_ids[-1])
         with self.assertRaises(ValueError):
             enc(torch.zeros(1, 9, dtype=torch.long), valid=torch.ones(1, 9, dtype=torch.bool))
+
+    def test_explicit_position_ids_are_forwarded_not_silently_ignored(self):
+        tower = _load_tower()
+        with patch("transformers.AutoModel.from_pretrained",
+                   return_value=SimpleNamespace(text_model=tower)):
+            enc = TextEncoder(
+                32, 8, 16, heads=4, depth=1, hidden_dim=16,
+                frontend_depth=1, core_depth=0, text_frontend="siglip2_text")
+        ids = torch.tensor([[0, 0, 2, 7, 8, 0, 0, 0]])
+        valid = ids != 0
+        positions = torch.tensor([[0, 0, 0, 1, 2, 0, 0, 0]])
+        enc(ids, valid=valid, position_ids=positions)
+        self.assertTrue(torch.equal(tower.position_ids[-1], positions))
+        with self.assertRaises(ValueError):
+            enc(ids, valid=valid, position_ids=torch.zeros(1, 7, dtype=torch.long))
 
     def test_c57_native_only_mask_switch_and_valid_contract(self):
         tower = _load_tower()

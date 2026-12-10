@@ -226,4 +226,89 @@ theorem equal_second_order_but_gaussian_mmd2_pos :
     linarith
   exact ⟨hsec.1, hsec.2, hpos⟩
 
+/- ======================================================================== -/
+-- 有限维特征图：MMD² = ‖mean φ(X) − mean φ(Y)‖² ≥ 0
+/- ======================================================================== -/
+
+/-- 对显式有限维特征图 φ，核定义为特征向量点积。
+    这覆盖线性核与有限多项式特征；不声称所有正定核都有有限维表示。 -/
+def featureKernel {r : ℕ} (φ : ℝ → Fin r → ℝ) (u v : ℝ) : ℝ :=
+  ∑ a : Fin r, φ u a * φ v a
+
+/-- 有限特征图的经验 MMD² 等于两个经验特征均值之差的平方范数。
+    n,m>0 用于均值分母；不要求 n=m，也不要求 X/Y 同分布。 -/
+theorem kernelMMD2_feature_eq_norm_sq {n m r : ℕ} (hn : 0 < n) (hm : 0 < m)
+    (φ : ℝ → Fin r → ℝ) (X : Fin n → ℝ) (Y : Fin m → ℝ) :
+    kernelMMD2 (featureKernel φ) X Y =
+      ∑ a : Fin r,
+        ((∑ i : Fin n, φ (X i) a) / (n : ℝ)
+          - (∑ j : Fin m, φ (Y j) a) / (m : ℝ)) ^ 2 := by
+  have hn' : (n : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr hn.ne'
+  have hm' : (m : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr hm.ne'
+  simp only [kernelMMD2, featureKernel]
+  -- Exchange the finite feature/sample sums, then expand each squared coordinate.
+  have hswapXX : (∑ i : Fin n, ∑ j : Fin n, ∑ a : Fin r,
+      φ (X i) a * φ (X j) a) =
+      ∑ a : Fin r, ∑ i : Fin n, ∑ j : Fin n, φ (X i) a * φ (X j) a := by
+    rw [Finset.sum_congr rfl (fun _ _ => Finset.sum_comm), Finset.sum_comm]
+  have hswapYY : (∑ i : Fin m, ∑ j : Fin m, ∑ a : Fin r,
+      φ (Y i) a * φ (Y j) a) =
+      ∑ a : Fin r, ∑ i : Fin m, ∑ j : Fin m, φ (Y i) a * φ (Y j) a := by
+    rw [Finset.sum_congr rfl (fun _ _ => Finset.sum_comm), Finset.sum_comm]
+  have hswapXY : (∑ i : Fin n, ∑ j : Fin m, ∑ a : Fin r,
+      φ (X i) a * φ (Y j) a) =
+      ∑ a : Fin r, ∑ i : Fin n, ∑ j : Fin m, φ (X i) a * φ (Y j) a := by
+    rw [Finset.sum_congr rfl (fun _ _ => Finset.sum_comm), Finset.sum_comm]
+  rw [hswapXX, hswapYY, hswapXY]
+  have hxx : ∀ a : Fin r,
+      (∑ i : Fin n, φ (X i) a) * (∑ j : Fin n, φ (X j) a) =
+        ∑ i : Fin n, ∑ j : Fin n, φ (X i) a * φ (X j) a := by
+    intro a; rw [Finset.sum_mul_sum]
+  have hyy : ∀ a : Fin r,
+      (∑ i : Fin m, φ (Y i) a) * (∑ j : Fin m, φ (Y j) a) =
+        ∑ i : Fin m, ∑ j : Fin m, φ (Y i) a * φ (Y j) a := by
+    intro a; rw [Finset.sum_mul_sum]
+  have hxy : ∀ a : Fin r,
+      (∑ i : Fin n, φ (X i) a) * (∑ j : Fin m, φ (Y j) a) =
+        ∑ i : Fin n, ∑ j : Fin m, φ (X i) a * φ (Y j) a := by
+    intro a; rw [Finset.sum_mul_sum]
+  simp only [← hxx, ← hyy, ← hxy]
+  rw [show (∑ a : Fin r, (∑ i : Fin n, φ (X i) a) * (∑ j : Fin n, φ (X j) a)) /
+      ((n : ℝ) * (n : ℝ)) =
+      ∑ a : Fin r, ((∑ i : Fin n, φ (X i) a) * (∑ j : Fin n, φ (X j) a)) /
+        ((n : ℝ) * (n : ℝ)) by rw [Finset.sum_div],
+    show (∑ a : Fin r, (∑ i : Fin m, φ (Y i) a) * (∑ j : Fin m, φ (Y j) a)) /
+      ((m : ℝ) * (m : ℝ)) =
+      ∑ a : Fin r, ((∑ i : Fin m, φ (Y i) a) * (∑ j : Fin m, φ (Y j) a)) /
+        ((m : ℝ) * (m : ℝ)) by rw [Finset.sum_div],
+    show (2 * ∑ a : Fin r, (∑ i : Fin n, φ (X i) a) * (∑ j : Fin m, φ (Y j) a)) /
+      ((n : ℝ) * (m : ℝ)) =
+      ∑ a : Fin r, (2 * (∑ i : Fin n, φ (X i) a) * (∑ j : Fin m, φ (Y j) a)) /
+        ((n : ℝ) * (m : ℝ)) by
+      rw [Finset.mul_sum, Finset.sum_div]
+      apply Finset.sum_congr rfl; intro a _; ring]
+  rw [← Finset.sum_add_distrib, ← Finset.sum_sub_distrib]
+  apply Finset.sum_congr rfl
+  intro a _
+  field_simp [hn', hm']
+  ring
+
+/-- 有限特征图经验 MMD² 非负。 -/
+theorem kernelMMD2_feature_nonneg {n m r : ℕ} (hn : 0 < n) (hm : 0 < m)
+    (φ : ℝ → Fin r → ℝ) (X : Fin n → ℝ) (Y : Fin m → ℝ) :
+    0 ≤ kernelMMD2 (featureKernel φ) X Y := by
+  rw [kernelMMD2_feature_eq_norm_sq hn hm φ X Y]
+  exact Finset.sum_nonneg (fun a _ => sq_nonneg _)
+
+/-- 一维恒等特征图给出线性核，因此有限样本线性 MMD² 非负。
+    这与 `mmd2_lin_eq_mean_dist_sq` 的均值差公式一致，但不涉及 Gaussian。 -/
+theorem kernelMMD2_lin_nonneg {n m : ℕ} (hn : 0 < n) (hm : 0 < m)
+    (X : Fin n → ℝ) (Y : Fin m → ℝ) :
+    0 ≤ kernelMMD2 linKer X Y := by
+  have hk : linKer = featureKernel (r := 1) (fun x _ => x) := by
+    funext u v
+    simp [linKer, featureKernel]
+  rw [hk]
+  exact kernelMMD2_feature_nonneg hn hm (fun x _ => x) X Y
+
 end KernelFullDistribution

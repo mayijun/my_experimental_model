@@ -233,12 +233,14 @@ def spectral_from_moments(n, C, kind="gauss", eps=1e-6):
     """谱势损失 ``mean_i rho(lambda_i(C/n))``（math.md §2.2.10）。
 
     2026-12-04 修正为总体协方差 ``C/n``，与 var/gauss 一致；均值版零集见 Lean
-    ``meanGaussSpectralPenalty_zero_iff_isotropic``。logdet 零点不唯一；
+    ``meanGaussSpectralPenalty_zero_iff_isotropic``。生产 logdet 含 clamp，
+    零点是 prod(max(lambda,eps))=1，不是原谱 det=1；详见 C149 与
+    ``clampedLogDetPenalty_zero_iff_prod_max_eq_one``。
     标量谱导数不等于 X/编码器梯度，训练逃逸仍需单独验证。
 
-    三种 kind：gauss/square 与 bures 对应已验证的谱势；logdet 的零点不唯一。
-    M2 梯度局部性保持：历史矩 detach，当前 block 的梯度按各自路径回传。
-    gauss 走 Frobenius 恒等式，不经 eigvalsh；bures/logdet 仍走特征分解。
+    gauss/square 与理想 bures 对应已验证的谱势；logdet/logsq 的 clamp 区
+    会改变零集或梯度。M2 梯度局部性保持：历史矩 detach，当前 block 的梯度按各自路径回传。
+    gauss 走 Frobenius 恒等式，不经 eigvalsh；bures/logdet/logsq 仍走特征分解。
     d<2 或 n<2 时返回 0，与小 batch 旁路一致。
     """
     d = C.size(0)
@@ -390,11 +392,14 @@ def minimum_pr_spectral_from_moments(n, C, r_cap=32, eps=1e-12):
 
 
 def rank_adaptive_spectral_from_moments(n, C, r=None, eps=1e-12):
-    """在至多 ``r`` 个可估计方向上比较协方差与单位谱（默认关闭的实验目标）。
+    """full gauss 的 r 重标定实验目标，不是特征子空间选择。
 
     令 Σ=C/n、T=tr Σ、S=||Σ||_F²、r=min(max(n-1,0),d)，返回
-    ``(S - 2T + r)/r``。当 r=d 时与 gauss 完全相同；当 r<d 时，它只要求
-    r 个非零特征值为 1，不要求未观测的 d-r 个零特征值变成 1。
+    ``(S - 2T + r)/r``。当 r=d 时与 gauss 完全相同；当 r<d 时，
+    ``L_r=(d/r)L_full+1-d/r``（DEV R26.0，Lean
+    rankAdaptiveSpectralLoss_eq_scaled_full_gauss），对 Σ 的梯度也按 d/r
+    缩放。其显式低秩支撑零集可要求 r 个 1，但不表示实现只约束这些方向，
+    也不表示 r=n-1 等于实际可估计秩或独立样本数。
 
     对任意至多 r 个非零特征值的对称 PSD Σ，有
     ``L_r ≥ (T/r-1)² ≥ 0``；等号要求 S=T=r，即非零谱全为 1。

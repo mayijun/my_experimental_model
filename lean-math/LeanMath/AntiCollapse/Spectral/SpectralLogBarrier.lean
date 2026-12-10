@@ -196,4 +196,84 @@ theorem clampLogSquareρ_eq_constant_of_lt (eps x : ℝ) (hx0 : 0 < x) (hx : x <
     clampLogSquareρ eps x = (Real.log eps) ^ 2 :=
   clampLogSquareρ_eq_constant_of_le eps x hx0 hx.le
 
+/-- `clampLogSquareρ eps x` 的零点分类。要求 `0 < eps`；不要求 `x>0`，
+    因为实现先取 `max x eps`，但负 x 会落入常数 clamp 区。 -/
+theorem clampLogSquareρ_eq_zero_iff (eps x : ℝ) (heps : 0 < eps) :
+    clampLogSquareρ eps x = 0 ↔
+      (eps < 1 ∧ x = 1) ∨ (eps = 1 ∧ x ≤ 1) := by
+  have hdef : clampLogSquareρ eps x = (Real.log (max x eps)) ^ 2 := by
+    unfold clampLogSquareρ
+    by_cases hx : x < eps
+    · simp [hx, max_eq_right hx.le]
+    · simp [hx, max_eq_left (le_of_not_gt hx)]
+  rw [hdef, sq_eq_zero_iff]
+  constructor
+  · intro hlog
+    have hmax1 : max x eps = 1 := by
+      rcases Real.log_eq_zero.mp hlog with (hzero | hone | hneg)
+      · have hpos : 0 < max x eps := lt_max_of_lt_right heps
+        linarith
+      · exact hone
+      · have hpos : 0 < max x eps := lt_max_of_lt_right heps
+        linarith
+    by_cases hx : x ≤ eps
+    · have hmaxeps : max x eps = eps := max_eq_right hx
+      rw [hmaxeps] at hmax1
+      exact Or.inr ⟨hmax1, hx.trans (le_of_eq hmax1)⟩
+    · have hxgt : eps ≤ x := le_of_lt (lt_of_not_ge hx)
+      rw [max_eq_left hxgt] at hmax1
+      exact Or.inl ⟨by linarith, hmax1⟩
+  · rintro (⟨heps1, rfl⟩ | ⟨rfl, hxle⟩)
+    · rw [max_eq_left (le_of_lt heps1), Real.log_one]
+    · rw [max_eq_right hxle]
+      simp
+
+/-- 有限维均值版的逐项零集；这里给出未除 d 的和。 -/
+theorem clampedLogSquareSum_eq_zero_iff {d : ℕ} (hd : 0 < d) (eps : ℝ) (heps : 0 < eps)
+    (lam : Fin d → ℝ) :
+    ∑ i : Fin d, clampLogSquareρ eps (lam i) = 0 ↔
+      if eps = 1 then ∀ i, lam i ≤ 1 else eps < 1 ∧ ∀ i, lam i = 1 := by
+  constructor
+  · intro hsum
+    have hnonneg : ∀ i, 0 ≤ clampLogSquareρ eps (lam i) := by
+      intro i
+      unfold clampLogSquareρ
+      split_ifs <;> exact sq_nonneg _
+    have heach : ∀ i, clampLogSquareρ eps (lam i) = 0 := by
+      intro i
+      have hle : clampLogSquareρ eps (lam i) ≤
+          ∑ j : Fin d, clampLogSquareρ eps (lam j) :=
+        Finset.single_le_sum (fun j _ => hnonneg j) (Finset.mem_univ i)
+      rw [hsum] at hle
+      exact le_antisymm hle (hnonneg i)
+    by_cases he1 : eps = 1
+    · simp only [he1, ite_true]
+      intro i
+      exact ((clampLogSquareρ_eq_zero_iff eps (lam i) heps).mp (heach i)).resolve_left
+        (fun h => h.1.ne he1) |>.2
+    · simp only [he1, ite_false]
+      have heps1 : eps < 1 := by
+        by_contra hnot
+        have hgt : 1 < eps := lt_of_le_of_ne (le_of_not_gt hnot) (Ne.symm he1)
+        have hi : Fin d := ⟨0, hd⟩
+        rcases (clampLogSquareρ_eq_zero_iff eps (lam hi) heps).mp (heach hi) with
+          ⟨hlt, _⟩ | ⟨heq, _⟩
+        · linarith
+        · exact he1 heq
+      exact ⟨heps1, fun i =>
+        ((clampLogSquareρ_eq_zero_iff eps (lam i) heps).mp (heach i)).resolve_right
+          (fun h => he1 h.1) |>.2⟩
+  · intro h
+    apply Finset.sum_eq_zero
+    intro i _
+    by_cases he1 : eps = 1
+    · have hle : ∀ i, lam i ≤ 1 := by
+        simpa only [he1, ite_true] using h
+      exact (clampLogSquareρ_eq_zero_iff eps (lam i) heps).mpr
+        (Or.inr ⟨he1, hle i⟩)
+    · have hlt : eps < 1 ∧ ∀ i, lam i = 1 := by
+        simpa only [he1, ite_false] using h
+      exact (clampLogSquareρ_eq_zero_iff eps (lam i) heps).mpr
+        (Or.inl ⟨hlt.1, hlt.2 i⟩)
+
 end SpectralLogBarrier

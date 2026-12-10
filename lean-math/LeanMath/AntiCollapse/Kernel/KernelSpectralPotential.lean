@@ -316,4 +316,49 @@ theorem witness_second_order_trace_X6_Y_equal :
       witnessX6_variance_one, KernelFullDistribution.witnessY_variance_one]
   <;> norm_num
 
+/- ======================================================================== -/
+-- 7. 常数 batch 的双重居中 Gram 精确为零（§2.2.13.8.7 第1项）
+/- ======================================================================== -/
+
+/-- 若所有样本等于同一个 z0，则任意核的 Gram 每一行均值、全局均值都等于 k z0 z0。
+    因而每个双重居中元素 k₀ − k₀ − k₀ + k₀ = 0。
+    这里只要求 n>0；不要求核对称、正定、连续或为 RBF。 -/
+theorem kernel_collapse_centered_zero (k : ℝ → ℝ → ℝ) {n : ℕ}
+    (X : Fin n → ℝ) (z0 : ℝ) (hn : 0 < n) (hconst : ∀ i, X i = z0) :
+    ∀ i j : Fin n, centeredKernelGram k X i j = 0 := by
+  have hk : ∀ i j, k (X i) (X j) = k z0 z0 := by
+    intro i j
+    rw [hconst i, hconst j]
+  have hrow : ∀ i, rowMean k X i = k z0 z0 := by
+    intro i
+    simp only [rowMean]
+    have hsum : (∑ j : Fin n, k (X i) (X j)) = (n : ℝ) * k z0 z0 := by
+      rw [Finset.sum_congr rfl (fun j _ => hk i j), Finset.sum_const]
+      simp
+    rw [hsum]
+    field_simp [Nat.cast_ne_zero.mpr hn.ne']
+  have hgrand : grandMean k X = k z0 z0 := by
+    simp only [grandMean]
+    have hsum : (∑ i : Fin n, ∑ j : Fin n, k (X i) (X j)) =
+        (n : ℝ) * (n : ℝ) * k z0 z0 := by
+      rw [Finset.sum_congr rfl (fun i _ =>
+        Finset.sum_congr rfl (fun j _ => hk i j))]
+      simp [mul_assoc]
+    rw [hsum]
+    field_simp [Nat.cast_ne_zero.mpr hn.ne']
+  intro i j
+  simp only [centeredKernelGram, kernelGram]
+  rw [hk i j, hrow i, hrow j, hgrand]
+  ring
+
+/-- 常数 batch 的全部核 Gram 特征值取零时，合法谱势的总惩罚为 n·ρ(0)。
+    这里的 lam=0 是谱输入前提，不是由矩阵零自动推导谱定理；矩阵情形的
+    `kernel_collapse_centered_zero` 与谱对角化之间的桥梁保持为外部前提。 -/
+theorem kernel_collapse_spectral_penalty (sp : SpectralAntiCollapse.SpectralPotential)
+    {n : ℕ} :
+    kernelSpectralPenalty sp (fun _ : Fin n => 0) = (n : ℝ) * sp.ρ 0 := by
+  simp only [kernelSpectralPenalty, SpectralAntiCollapse.spectralPenalty]
+  rw [Finset.sum_const, Finset.card_univ, Fintype.card_fin]
+  ring
+
 end KernelSpectralPotential

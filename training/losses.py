@@ -157,7 +157,8 @@ def text_decoder_head_forward(decoder, hidden, grad_block=0.0):
 
 
 def text_reconstruction_loss(decoder, tokens, target_ids, pad_id, source_is_text=False,
-                             valid=None, loss_valid=None, decoder_grad_block=0.0):
+                             valid=None, loss_valid=None, decoder_grad_block=0.0,
+                             decoder_input_float=False):
     """文本逐位置 CE 的稀疏实现：默认只为非 pad 位置计算大词表 logits。
 
     返回 ``(loss, valid_logits, valid_mask)``。``valid_mask`` 是实际参与 CE 的
@@ -173,13 +174,14 @@ def text_reconstruction_loss(decoder, tokens, target_ids, pad_id, source_is_text
         device=target_ids.device, dtype=torch.bool)
     ce_valid = target_valid if loss_valid is None else (
         target_valid & loss_valid.to(device=target_ids.device, dtype=torch.bool))
+    decoder_tokens = tokens.float() if decoder_input_float else tokens
     if source_is_text or valid is not None:
         h = text_decoder_cross_forward(
-            decoder, tokens, grad_block=decoder_grad_block,
+            decoder, decoder_tokens, grad_block=decoder_grad_block,
             return_logits=False, valid=source_valid)
     else:
         h = text_decoder_cross_forward(
-            decoder, tokens, grad_block=decoder_grad_block, return_logits=False)
+            decoder, decoder_tokens, grad_block=decoder_grad_block, return_logits=False)
     valid_h = h[ce_valid]
     logits = text_decoder_head_forward(decoder, valid_h, decoder_grad_block)
     if valid_h.numel() == 0:
@@ -3000,9 +3002,27 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 stats["token_rank_target_valid_img"] = int(_ok_i)
                 stats["token_rank_target_valid_txt"] = int(_ok_t)
         else:
-            _tsp_i = spectral_from_moments(n_tok_i, C_tok_i, _spec_kind)
-            _tsp_t = spectral_from_moments(n_tok_t, C_tok_t, _spec_kind)
-        token_spectral = escale(_tsp_i, _tsp_t)
+            _spec_eps = float(getattr(cfg, "spectral_eps", 1e-6))
+            _tsp_i = spectral_from_moments(n_tok_i, C_tok_i, _spec_kind, eps=_spec_eps)
+            _tsp_t = spectral_from_moments(n_tok_t, C_tok_t, _spec_kind, eps=_spec_eps)
+        if bool(getattr(cfg, "token_spectral_pac_ungated", False)):
+            # C139: preserve Adapt-M5 lambda, but use equal 1/2 modality
+            # coefficients instead of PAC p/(1-p).  This does not affect any
+            # other escale/adapt_avg term or the PAC optimizer schedule.
+            if getattr(cfg, "adapt_gate_enabled", False):
+                token_spectral = 0.5 * (lam_i * _tsp_i + lam_t * _tsp_t)
+            else:
+                token_spectral = 0.5 * (_tsp_i + _tsp_t)
+            if full_diagnostics:
+                stats["token_spectral_pac_ungated"] = 1
+                stats["token_spectral_gate_img"] = 0.5
+                stats["token_spectral_gate_txt"] = 0.5
+        else:
+            token_spectral = escale(_tsp_i, _tsp_t)
+            if full_diagnostics:
+                stats["token_spectral_pac_ungated"] = 0
+                stats["token_spectral_gate_img"] = float(image_gate)
+                stats["token_spectral_gate_txt"] = float(text_gate)
 
     if _trace_w > 0.0:
         token_trace = escale(
@@ -3456,14 +3476,26 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     score_anchor_i = score_anchor_t = torch.zeros((), device=device)
     if (cfg.score_enabled and model.velocity is not None and model.velocity.score_enabled
             and (cfg.score_dsm_weight > 0 or cfg.score_anchor_weight > 0)):
-        score_dsm_i = denoising_score_loss(model.velocity, img_tokens, cfg.score_sigma_min, cfg.score_sigma_max)
-        score_dsm_t = denoising_score_loss(model.velocity, txt_tokens, cfg.score_sigma_min, cfg.score_sigma_max)
+        _score_valid_i = valid_i if getattr(cfg, "score_valid_mask", False) else None
+        _score_valid_t = valid_t if getattr(cfg, "score_valid_mask", False) else None
+        score_dsm_i = denoising_score_loss(
+            model.velocity, img_tokens, cfg.score_sigma_min, cfg.score_sigma_max,
+            valid=_score_valid_i)
+        score_dsm_t = denoising_score_loss(
+            model.velocity, txt_tokens, cfg.score_sigma_min, cfg.score_sigma_max,
+            valid=_score_valid_t)
         # L1 效率：gates["score_anchor"]==0（t<score_anchor_start）时总损失此项乘 0
         # （L637），跳过 score 头前向——损失值与梯度等价（score_anchor_i/t 已初始化为 0）。
         # 门控=1 后照常计算。DSM 不受影响（始终是表征层反塌缩主信号）。
         if gates["score_anchor"] > 0:
-            score_anchor_i = score_anchor_loss(img_tokens, model.velocity.score, cfg.score_anchor_sigma)
-            score_anchor_t = score_anchor_loss(txt_tokens, model.velocity.score, cfg.score_anchor_sigma)
+            score_anchor_i = score_anchor_loss(
+                img_tokens, model.velocity.score, cfg.score_anchor_sigma,
+                valid=_score_valid_i)
+            score_anchor_t = score_anchor_loss(
+                txt_tokens, model.velocity.score, cfg.score_anchor_sigma,
+                valid=_score_valid_t)
+        if full_diagnostics:
+            stats["score_valid_mask"] = int(bool(getattr(cfg, "score_valid_mask", False)))
 
     # —— token IPR 诊断：只在完整诊断步按已采集的 detach token 行估计 ——
     # B=2 时单 microbatch 居中恒为秩 1，IPR≡1 是测量假象；窗口内先前 microbatch 的

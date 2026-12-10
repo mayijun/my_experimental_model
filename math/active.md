@@ -1901,7 +1901,7 @@ def forward(Z0, h, N, eps, m):
 
 **PyTorch 落地要点（`model/scan.py` 多后端分发）。** §3.5 的 $\Psi_h$ 在 `model/operator.py` 的 `PsiLayer` 中实现为「线性骨架 + 残差」算子迭代层；其**渐近段**的仿射幺半群前缀扫描统一走 `model/scan.diagonal_scan`，由配置 `cfg.scan_backend`（`model/config.py`）选择内核。谱夹层 $a\in(\delta,1-\gamma)$ 由 `make_contractive_a` 在扫描前施加，所有后端共享同一数学契约（`lean-math/Reasoning/Affine.lean` 证「递推 = 前缀扫描」，与用哪个内核无关）。按序列长度 / 硬件可选三档：
 
-1. **纯 PyTorch log-depth 扫描**（`backend="torch"`）：`psco.associative_scan` 手写 Hillis-Steele 两趟，零新依赖，CPU+GPU 通用参考；`dim` 小、短序列下完全够用。
+1. **纯 PyTorch log-depth 扫描**（`backend="torch"`）：`psco.associative_scan` 手写 Hillis-Steele，零新依赖，CPU+GPU 通用参考；`dim` 小、短序列下完全够用。C150 将每轮“clone + 原地后缀赋值”改为 `cat(未改前缀, 新后缀)`，不改变下述仿射复合、轮数或因果语义；CPU float64 与 A800 多长度的新旧前向/输入梯度逐位一致，B=1/0.3B/fp32参数+autocast 单 microbatch 两轮 A/B 中位 fwd+bwd 约提速 4.0–6.3%（见 [C150 报告](../experiments/2026-12-10_c150-copy-profile/README.md)）。该实测不覆盖融合核、1B、完整 optimizer step、所有长度或 DDP，也不是新的收敛/反塌缩命题。
 2. **`fla` Triton 融合扫描**（`backend="fla"`）：`fla.ops.hgrn.fused_recurrent_hgrn`，令 $g=\log a,\ x=b$ 精确还原 $o=\exp(g)\odot o+x$，是对角递推最干净的同构核；需 `pyproject.toml` 的 `fla` extra（拉 triton），仅 CUDA。
 3. **`mamba_ssm` 选择性扫描**（`backend="mamba"`）：`mamba_ssm.selective_scan`，用 $A=-1,\ \Delta=-\log a,\ u=b/\Delta$ 编码精确还原（谱夹层上界 $a\le 1-\gamma$ 保证 $\Delta>0$，故 $b/\Delta$ 除法安全）；需 `mamba` extra，仅 CUDA。
 

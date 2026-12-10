@@ -40,7 +40,7 @@
 | `LeanMath/AntiCollapse/SecondOrder/EscapeLoss.lean` | §2.2.8.3 反塌缩逃逸损失（onset-gated hinge）：绕开 `LowVarianceEquilibrium` 的 1560× 陷阱——$\sigma=0$ 处导数 $=-w\lambda\neq0$（P_esc.1，gauss 在此导数为 0）、健康点 $\sigma\ge\tau$ 损失与导数恒 0（P_esc.2，不干扰已收敛流形）、$\lambda=0$ 或 $w=0$ 旁路（P_esc.3）；聚合零集 $\Leftrightarrow$ 所有维度 $\sigma_j\ge\tau$，全塌缩严格为正 |
 | `LeanMath/AntiCollapse/SecondOrder/EBReg.lean` | §2.2.9 EBReg：OT 直线路径速度–分数对偶 $(1-t)\,s=t\,u-z_t$（同一 OT 插值分布的 Flow 速度/score 仿射等价）、C1 OT-t 与高斯平滑 DSM-σ 的有限反例、高斯 score 锚、均匀性两两距离。**对偶不推出 t/σ 共用条件嵌入；最小解耦见 §2.2.14.23** |
 | `LeanMath/AntiCollapse/SecondOrder/IConE.lean` | §2.2.9 IConE：instance anchor 表塌缩 $\Rightarrow$ 多样性距离 $=0$、存在不同实例 $\Rightarrow >0$、anchor 表参数 $n\cdot d$ 严格大于无参数均匀性 |
-| `LeanMath/AntiCollapse/SecondOrder/CovarianceReg.lean` | §2.2.9 全协方差升级：Bures–Wasserstein 惩罚非负 / 零 $\Leftrightarrow\Sigma=I$ / 塌缩 $(\lambda_i=0)$ 时惩罚**值** $\ge 1$（不是“梯度有界”）；log-det 全 $1$ 时 $=0$、下界 $d-\mathrm{tr}(\lambda)$（$\lambda\to 0$ 无界防低秩），并用 `logdet_zero_not_imply_all_one` 证明其零集不唯一（$(2,1/2)$ 也为 0） |
+| `LeanMath/AntiCollapse/SecondOrder/CovarianceReg.lean` | §2.2.9 全协方差升级：理想 Bures 非负 / 零 $\Leftrightarrow\Sigma=I$ / 塌缩值 $\ge1$；理想 log-det 全 $1$ 为 0、零集不唯一且正谱下界 $d-\mathrm{tr}(\lambda)$。C149 另证生产 clamp-logdet 零集为 $\prod\max(\lambda_i,\epsilon)=1$（含原 det=0 的二维反例），以及 $0<\epsilon<1$ 时 clamp-bures 零集仍为全 1；不覆盖 eigh 反向、编码器梯度或训练稳定性 |
 | `LeanMath/AntiCollapse/SecondOrder/Uniformity.lean` | §2.2.9 Wang–Isola 均匀性：均匀性损失塌缩时 $=0$（最大值）、非塌缩时 $<0$；对齐损失塌缩时 $=0$（对齐单独无法检测塌缩，均匀性不可省） |
 | `AllOrdersMoment.lean` / `CumulativeMemory.lean` | §2.2.14 M1–M6、方向 A/C：Welford/Chan 均值、二阶 Gram、三阶/四阶及任意 $k$ 阶中心矩的在线等价、对当前聚合量的梯度局部性、**标量** EMA 包络与收敛、训练–推理解耦、模态正门控、高阶职责分离和多尺度记忆；均为有限批代数，不是随机梯度收敛证明。M3/C1 不覆盖矩阵 Chan-EMA 总协方差或平均标准差 |
 | `JointCrossMoments.lean` | §2.2.14.27 / C93：非对称 \(d_I\times d_T\) 配对交叉中心矩的 Chan 均值漂移恒等式 `cross_chan_merge`（复用 `m1_bilinear_law_total`，不要求两模态同维或 \(u=v\)）与单配对行零块内矩 `crossOn_singleton`。只覆盖有限实数代数；不证明 EMA 全集等价、PSD/SVD、真实配对/mask、autograd、DDP、checkpoint、语义对齐或训练收益 |
@@ -53,7 +53,8 @@
 | `MbarSpaceUnification.lean` | §2.2.14.17–.18（DEV 候选）：gauss 谱 = 对角 gauss + 总体口径非对角 cov 的逐点恒等式；var/escape 不可与 gauss 逐项等价替代；M̄ 历史均值组间项的聚合路径反例；全局 token Gram = 位置内 Gram + 位置均值项；`B=1` 位置内 Gram 恒零；变 `n_l`/空块的逐位置 Chan、token 加权与位置等权合并；总 `W` 不足以恢复位置等权的反例；DDP 多 rank 组间项；`q` 与保序枚举、左右 pad canonical 收集及 packing 身份边界。不证明训练动力学、编码器 pad 不变性、真实 pad/DDP 代码或层级收益 |
 | `SingleSampleAnchors.lean` | §2.2.14.24（DEV / 否定边界）：singleton 居中向量与协方差恒零；输入目标平方误差的一维导数、有限维朝目标路径的严格下降方向；编码器链式法则非零条件与常数编码器零参数梯度反例；纯距离/时间 hinge 在重合点零导数；时间差分目标在 Δ=0、外部目标差分非零时的偏导，以及相同输入/相同参数导数下共享编码器总梯度抵消；理想 delta score 的 stop-gradient 干净锚/加噪锚公式、非零共同均值下的缩放零点，以及 \(e=\pm1\) 有限对称噪声“单次非零、平均抵消”反例。**不证明**真实读出/编码器 Jacobian 非零、学习式 score 收敛、高斯测度期望、PyTorch 梯度、训练稳定性或语义收益；noisy score 不作为原点确定逃逸主通道 |
 | `GroupedDispersion.lean` | §2.2.14.25（DEV / 部分已证）：变长序列的 `C=W+B` 双线性分解；不相交完整序列的 `W/B/C` Chan 合并；自由度求和与无偏口径加权恒等式；`W/B` 对线性 token 路径的一阶方向导数、固定矩阵组合损失链式法则、组内—组均值方向交叉和为零及常数点零导数；单序列 Gram 秩 ≤n−1 与非零 `qI` 的 `d≤n−1` 必要条件；两个 `C/N=1` 而 `W=0` / `B=0` 的有限 witness。跨序列总矩阵秩求和与 between 的 `G−1` 秩界已由下一行 `RankDeficiencyMemory.lean` 补证；仍未覆盖概率期望与相关 token 公式、完整参数梯度、更新响应控制器、训练收敛或收益 |
-| `RankDeficiencyMemory.lean` | [DEV §2.2.14.26 R26.1–R26.5](../math/dev.md#sec-2.2.14.26)：显式特征值支撑上的秩自适应完整零集；跨序列 \(W\) 的 \(\sum_g\min(d,n_g-1)\) 与 \(N-G\) 秩界；变长加权 \(B\) 的 \(G-1\) 秩界；\(V=V_2\) 与完整序列块可加；分数 EMA 计数不能套用有限并集秩界的抽象反例。未连接 PSD 矩阵谱支撑、概率期望、当前参数梯度、实际 EMA Chan 递推或训练收益 |
+| `UncenteredSpectral.lean` | C152 非中心化 \(Q=C/n+\mu\mu^\top\)：二维 raw \(Q=I\) 但均值非零/centered 秩1；单位秩1常数点损失 \(1/2\) 却对任意扰动一阶导数为 0。**一般 \(n,d\) 公式未形式化**；不覆盖历史/EMA/编码器 Jacobian/训练收益，未实现生产损失 |
+| `RankDeficiencyMemory.lean` | [DEV §2.2.14.26 R26.0–R26.5](../math/dev.md#sec-2.2.14.26)：显式特征值支撑上的秩自适应完整零集；跨序列 \(W\) 的 \(\sum_g\min(d,n_g-1)\) 与 \(N-G\) 秩界；变长加权 \(B\) 的 \(G-1\) 秩界；\(V=V_2\) 与完整序列块可加；分数 EMA 计数不能套用有限并集秩界的抽象反例。未连接 PSD 矩阵谱支撑、概率期望、当前参数梯度、实际 EMA Chan 递推或训练收益 |
 | `RFFMeanMemory.lean` | [DEV §2.2.14.26 R26.6–R26.10](../math/dev.md#sec-2.2.14.26)：固定特征映射下不相交子集的非中心均值合并；给定特征导数的单特征平方损失方向导数；具体余弦投影路径导数；余弦特征对不同常数点的碰撞 witness。未形式化高斯相位期望、RFF 近似误差、完整 \(m\) 维梯度、参数 Jacobian、完整分布零集或训练收益 |
 | `DirectionPrototypeMemory.lean` | [DEV §2.2.14.26 R26.11–R26.14](../math/dev.md#sec-2.2.14.26)：固定历史键的相似度路径、单键/多键平方损失方向导数、零残差/零键的零导数，以及 \(x=0,n=1\) 的非零导数 witness。未证明参数梯度非零、满秩更新、历史版本安全、路由学习或语义收益 |
 | `PositionPooledSpectral.lean` | [DEV §2.2.14.18 P8–P11](../math/dev.md#sec-2.2.14.18)：\(N=Q+\nu\)、\(\nu=0\iff n_q\le1\)、逐位置及聚合 Gram 的 \(\operatorname{rank}W\le\sum_q\min(d,n_q-1)\le\min(d,\nu)\)、单观测/空位置 Gram 为零；P10 仅是 V1/V2 的待连接实例。未证明 pooled 期望无偏、逐位置各向同性、矩阵秩到特征值支撑的完整转换、P10 新接口连接、P11 全部导数、参数梯度非零或训练收益 |
@@ -118,6 +119,7 @@
 | `LeanMath/Encoder/NativePoolerDistill.lean` | [DEV §2.2.16 C42](../math/dev.md#sec-2.2.16-c42) / [C56](../math/dev.md#sec-2.2.16-c56)：在抽象余弦 \(c\in[-1,1]\) 前提下证明 \(1-c\in[0,2]\)、\(c=1\) 时零损失、零损失蕴含 \(c=1\) 及有限 \(N>0\) 均值界；C56 另证两行均值等于末位当且仅当另一行也等于末位及有限差异 witness。不证明欧氏 Cauchy–Schwarz、完整向量极小化、真实零向量/eps、HF mask/pad、可表示性、优化可达、检索泛化或反塌缩 |
 | `LeanMath/Encoder/ZeroAttentionUtility.lean` | [DEV §2.2.16 C25](../math/dev.md#sec-2.2.16-c25)：复用 C1 排序代数，证明零 attention 保留 query 残差的标量模型、与全空 source 抑制整个 reader 的区别 witness、margin 前提及等 CE 时 own 导数；不证明真实 reader/decoder、参数梯度非零、样本特异性、收敛或检索收益 |
 | `LeanMath/Encoder/LossWeightScaling.lean` | [DEV §2.2.16](../math/dev.md#sec-2.2.16) C2：损失乘标量后的一维导数缩放、总导数线性分解与非负标量的欧氏范数齐次性；不覆盖 Adam/裁剪/更新方向、多步收敛或训练收益 |
+| `LeanMath/Encoder/PacSpectralGate.lean` | [DEV C139](../math/dev.md#sec-2.2.16-c139)：PAC \(p/(1-p)\) 与等权1/2谱组合在 \(p=1/2\) 恒等、两路差分、文本/图像单路 HasDerivAt 系数及 \(p=1\) 边界；不证明共享参数总梯度、真实 autograd、Adam/裁剪、DDP、收敛、反塌缩或配对收益 |
 | `LeanMath/Encoder/CenteredPrediction.lean` | [DEV §2.2.16 C3](../math/dev.md#sec-2.2.16)：非空有限有效集合上中心化求和为零、常数输入中心化为零；不证明余弦门控、空集合协议、参数梯度非零、语义对应或训练收益 |
 | `LeanMath/Encoder/TextTowerFrontend.lean` | [DEV §2.2.16 C4](../math/dev.md#sec-2.2.16)：detached 塔输出对塔参数为常量、标量投影的链式法则，以及 masked sum 对无效位置取值的无关性；不证明真实 autograd/HF kernel、所有参数梯度非零、pad 隐藏态为零、语义保留、checkpoint 或训练收益 |
 | `LeanMath/Encoder/EmbeddingLowRankInit.lean` | [active §2.2.7](../math/active.md#sec-2.2.7)：`A=U√S,B=√S Rᵀ` 与精确 SVD 列关系下的因子乘积一致、复合等于 `ERRᵀ`，以及 `RᵀR=I` 时对保留列的投影恒等；不证明 SVD 算法/最优性、随机正交坐标投影 `RᵀΩ` 的保距性、语义保留或训练收益 |
@@ -142,7 +144,7 @@
 | `LeanMath/AntiCollapse/SecondOrder/TraceEnergy.lean` | 候选平均能量 hinge \(\max(0,t-1)^2\)：非负、\(t\le1\) 零集、高低区导数；不证明协方差估计、编码器梯度或训练收益。默认关闭 |
 | `LeanMath/AntiCollapse/SecondOrder/TraceNormalizedSpectral.lean` | [DEV §2.2.11.6](../math/dev.md#sec-2.2.11.6)：非负谱、正迹、d>1 时迹归一化谱的尺度不变、非负、均匀谱零值、秩 1 为 1 与 d=2 闭式；一般上界/完整零集逆命题、矩阵特征值接口、导数和训练收益未证。默认关闭 |
 | `LeanMath/AntiCollapse/SecondOrder/CorrelationSpectral.lean` | [DEV §2.2.11.7](../math/dev.md#sec-2.2.11.7)：正方差坐标上相关系数的对角为 1、逐维正尺度不变、非对角平方和非负/零集，以及对称 C 的 m=2 闭式；动态活跃集、浮点协议、导数和训练收益未证。默认关闭 |
-| `LeanMath/AntiCollapse/Spectral/SpectralLogBarrier.lean` | 候选 log-square 谱势：正谱非负/单位谱零点/导数符号与近零导数比较；clamp 内部零导数。不覆盖 eigh 反向、重根、编码器梯度、训练逃逸或语义对齐；GPU 短训未显示稳定收益 |
+| `LeanMath/AntiCollapse/Spectral/SpectralLogBarrier.lean` | 候选 log-square 谱势：正谱非负/单位谱零点/导数符号与近零导数比较；clamp 内部零导数。C149 补 clamp 后完整零集：$0<\epsilon<1$ 时全 1，$\epsilon=1$ 时所有 $\lambda_i\le1$，$\epsilon>1$ 无零点（全和定理要求 $d>0$）。不覆盖 eigh 反向、重根、编码器梯度、训练逃逸或语义对齐；GPU 短训未显示稳定收益 |
 | `LeanMath/AntiCollapse/Spectral/LowerSpectralPotential.lean` | [DEV §2.2.11.8](../math/dev.md#sec-2.2.11.8)：单边低谱势非负、零集为所有 λ≥1、ρ(0)=1、λ≤1 与 gauss 相同、高能侧零惩罚；不证明矩阵/eigh 接口、参数梯度、小 batch 可达性、能量上界、训练稳定或语义收益 |
 | `LeanMath/AntiCollapse/Spectral/WeakDirectionFloor.lean` | [DEV §2.2.16 C10](../math/dev.md#sec-2.2.16-c10)：单侧弱方向 h≥0/零集 λ≥α、h(0)=α、零谱导数 −2、达标区零导数、top1 不进入求和、N≤2 的 rmax 边界及固定基二次型方向导数；另证精确零弱坐标沿零切向的诱导表示路径导数为 0；不证明矩阵到有序特征值接口、特征向量旋转/重根次微分、真实 eigh/autograd、编码器 Jacobian 非零、参数梯度、DDP、收敛、训练或语义收益 |
 | `LeanMath/AntiCollapse/Spectral/MinimumParticipationRatio.lean` | [DEV §2.2.16 C5](../math/dev.md#sec-2.2.16-c5)：非负谱的 T²≤dS、S≤T²、整体正尺度不变、最小 PR 铰链零集 PR≥r、秩 1 在 r>1 时正值、r=1 不施压；不证明动态 r/零迹旁路、矩阵特征值转换、autograd、能量保持、训练收益或 grounding |
@@ -549,9 +551,11 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | 断言 | 定理 | math.md |
 |------|------|---------|
 | Bures–Wasserstein 惩罚 $d_B(\Sigma,I)^2=\sum_i(\sqrt{\lambda_i}-1)^2$ 非负 / 零 $\iff\Sigma=I$ / 塌缩 $(\lambda_i=0)$ 时惩罚值 $\ge1$；**不声称梯度有界**，$\sqrt\lambda$ 在 0 处不可微且 $\lambda\to0^+$ 时导数无界 | `bures_penalty_nonneg` / `bures_penalty_zero_iff_identity` / `bures_penalty_collapse` | §2.2.9 |
-| log-det 惩罚 $-\log\det\Sigma=-\sum_i\log\lambda_i$：全 $1$ 时 $=0$；**零点不唯一**，$(2,1/2)$ 也为 $0$；下界 $d-\mathrm{tr}(\lambda)$（$\lambda_i\to0$ 无界发散，防低秩） | `logdet_penalty_identity` / `logdet_zero_not_imply_all_one` / `logdet_penalty_ge_trace_gap` | §2.2.9 |
+| 理想 log-det 惩罚 $-\log\det\Sigma=-\sum_i\log\lambda_i$：全 $1$ 时 $=0$；**零点不唯一**，$(2,1/2)$ 也为 $0$；正谱下界 $d-\mathrm{tr}(\lambda)$（$\lambda_i\to0^+$ 无界） | `logdet_penalty_identity` / `logdet_zero_not_imply_all_one` / `logdet_penalty_ge_trace_gap` | §2.2.9 |
+| **C149 生产 clamp-logdet**：$-\sum_i\log\max(\lambda_i,\epsilon)$ 的零集是 $\prod_i\max(\lambda_i,\epsilon)=1$；$0<\epsilon\le1$ 时 $(0,\epsilon^{-1})$ 的原 det=0 但损失为 0；不自动是驻点/极小值，也不是防低秩保证 | `clampedLogDetPenalty_zero_iff_prod_max_eq_one` / `clampedLogDet_zero_with_original_det_zero` | §2.2.11.2 |
+| **C149 clamp-bures**：$0<\epsilon<1$ 时零集仍为所有 $\lambda_i=1$；$\epsilon=1$ 扩大为所有 $\lambda_i\le1$，$\epsilon>1$ 无零点（全和定理要求 $d>0$） | `clampedBuresPenalty_sum_zero_iff` / `clampedBuresTerm_eq_zero_iff` / `clampedBuresPenalty_zero_iff_all_one_of_lt_one` | §2.2.11.2 |
 
-关键：VICReg 的方差 + 协方差不能保证 $\Sigma\to I$（可能对角元 $=1$ 但特征值退化低秩）；Bures 是正定度量且塌缩时损失值有界（首选），log-det 在低秩处无界（强正则），但零集包含所有 $\det\Sigma=1$ 的正谱，并非只有 $I$。两者都 per batch 作用于单个 $d\times d$ 矩阵（$O(d^3)$，$d=768$ GPU ~ms），可用 Newton-Schulz 迭代替代 SVD。
+关键：VICReg 的方差 + 协方差不能保证 $\Sigma\to I$（可能对角元 $=1$ 但特征值退化低秩）；理想 Bures 是正定度量且塌缩时损失值有界（首选），理想未 clamp 的 log-det 在 $\lambda_i\to0^+$ 时无界，但零集包含所有 $\det\Sigma=1$ 的正谱，并非只有 $I$。**生产 clamp-logdet 不继承该无界性或 $\det\Sigma=1$ 零集表述，见 C149 新行。** 两者都 per batch 作用于单个 $d\times d$ 矩阵（$O(d^3)$，$d=768$ GPU ~ms），可用 Newton-Schulz 迭代替代 SVD。
 
 ### 21. Wang–Isola 均匀性（§2.2.9）
 
@@ -632,7 +636,10 @@ $\mathbb R$ 内积空间补充 $\rho$ 的**几何**与**率失真优化 / 自适
 | 关键严格不等式：$e^{-9/2}+3e^{-1/2}<4$（仅需 `Real.exp_lt_one_iff`，**无需** Bernoulli 界） | `exp_bound_for_trace` | §2.2.13.2 |
 | **迹区分（非谱势严格强弱）**：二阶归一化线性核迹相同，但 Gaussian **未归一化**迹不同；不能取“迹”作满足唯一零点公理的 ρ，也不能直接比较不同 n 的 `K_c/n` 损失 | `witness_gauss_trace_X_lt_Y` / `witness_kernel_spectral_trace_distinction` | §2.2.13.2 |
 | **同 n=6 检查**：X6 为二点各重复三次；X6/Y 的均值、方差相同，线性核归一化迹相同；Gaussian 归一化迹为 `Y < X6`，方向与原 X2/Y6 未归一化比较不同 | `witnessX6_Y_same_mean_variance` / `witness_second_order_trace_X6_Y_equal` / `witness_gauss_trace_Y_lt_X6` / `witness_normalized_gauss_trace_Y_lt_X6` | §2.2.13.2 |
-| **未证边界**：尚未对具体合法 ρ 计算 `K_c/n` 的实际谱损失，故“核谱势族严格强于二阶 / GSP”不能标记为已证 | — | §2.2.13.2 |
+| **C145 常数塌缩居中**：$n>0$、$X_i=z_0$、任意一维核时 $(K_c)_{ij}=0$，不要求对称/正定 | `kernel_collapse_centered_zero` | §2.2.13.8.7 |
+| **C145 全零谱惩罚**：给定 `lam=0`，`kernelSpectralPenalty sp 0=n·ρ(0)`；不代替矩阵零→谱零的谱定理桥梁 | `kernel_collapse_spectral_penalty` | §2.2.13.8.7 |
+| **C146 有限特征图 MMD**：$n,m>0$ 时经验 MMD² 等于逐坐标特征均值差平方和，因而非负；线性核为一维恒等特征图特例 | `kernelMMD2_feature_eq_norm_sq` / `kernelMMD2_feature_nonneg` / `kernelMMD2_lin_nonneg`（位于 `KernelFullDistribution.lean`） | §2.2.13.8.7 |
+| **未证边界**：尚未对具体合法 ρ 计算 `K_c/n` 的实际谱损失，故“核谱势族严格强于二阶 / GSP”不能标记为已证；§2.2.13.8 的高斯目标 MMD 常数正值及 Gaussian/无限维/解析目标非负性也未完成，整个 token 核机制尚不能进入实现 | — | §2.2.13.2、§2.2.13.8.7 |
 
 与 §2.2.12 的分工：§2.2.12 用 **MMD**（核 Gram 的二次型 = 核均值嵌入距离）证明核机制强于二阶；本节定义**核 Gram 的谱势模板**并证明线性核恢复二阶谱统计，但“具体核谱势严格强于二阶”仍缺同 n、同归一化、具体合法 ρ 的损失 witness，不能沿用旧的 `strictly_stronger` 名称作为结论。两层恢复（迹 + 特征多项式）把「线性核 ⇒ 退化为 GSP」从 prose 落到了 Lean 里。原 X2/Y6 迹不等式只需 `Real.exp_lt_one_iff` + `linarith`；新增 X6/Y6 的反向比较使用了 Bernoulli 下界与 $\exp2>5$ 的有理界。诚实边界：特征核 ⇒ 谱携带全分布信息仍为 prose（Bochner，同问题 4 口径）；核谱势与核 MMD 是全分布的两种不同摘要，互补不互推，都保 $Z$ 连续；GPU 与 GSP 同路径（一次 matmul + 逐元素 op + 一次 eigvalsh），切换核 / $\rho$ 只是 config，三档共用实现。
 

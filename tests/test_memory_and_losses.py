@@ -65,6 +65,49 @@ class MemoryTests(unittest.TestCase):
         self.cfg = build_config("tiny", mbar_ema_fast_alpha=0.1,
                                 mbar_ema_slow_alpha=0.01)
 
+    def test_spectral_eps_config_default_legacy_checkpoint_and_validation(self):
+        from model.config import config_from_checkpoint
+
+        self.assertEqual(build_config("tiny").spectral_eps, 1e-6)
+        legacy = config_from_checkpoint({"dim": 16, "spectral_reg": "logsq"})
+        self.assertEqual(legacy.spectral_eps, 1e-6)
+        for bad in (0.0, -1.0, float("nan"), float("inf")):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    build_config("tiny", spectral_eps=bad)
+        with self.assertRaises(ValueError):
+            build_config("tiny", spectral_reg="not-a-kind")
+
+    def test_forward_losses_passes_configured_spectral_eps(self):
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4,
+            image_size=16, patch_size=8, text_max_len=6,
+            flow_heads=2, flow_depth=1, psi_enabled=False,
+            flow_enabled=False, score_enabled=False,
+            pac_enabled=False, curriculum_enabled=False,
+            spectral_reg="logsq", spectral_eps=1e-4,
+            token_spectral_weight=0.3, escape_loss_weight=0.0,
+            higher_order_weight=0.0, gram_anchor_weight=0.0,
+        )
+        model = MultimodalJEPA(cfg, 11)
+        model.train()
+        calls = []
+        original = losses_mod.spectral_from_moments
+
+        def recording(*args, **kwargs):
+            if kwargs.get("kind") == "logsq" or (len(args) >= 3 and args[2] == "logsq"):
+                calls.append(kwargs.get("eps", original.__defaults__[-1]))
+            return original(*args, **kwargs)
+
+        img = torch.randn(1, 3, 16, 16)
+        txt = torch.tensor([[1, 4, 5, 2, 0, 0]])
+        with mock.patch.object(losses_mod, "spectral_from_moments", side_effect=recording):
+            total, _parts, _stats = model(
+                img, txt, pad_id=0, mask_id=10, step=1, total_steps=10,
+                diagnostics=False)
+        self.assertTrue(torch.isfinite(total))
+        self.assertEqual(calls, [1e-4, 1e-4])
+
     def test_empty_aggregate_and_observe_are_zero_without_nan_or_fake_sample(self):
         bank = CumulativeMemoryBank(self.cfg)
         empty = torch.empty(0, 3, requires_grad=True)
@@ -544,6 +587,26 @@ class MemoryTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(loss))
         self.assertFalse(info["valid"])
 
+    def test_clamped_logdet_zero_level_includes_rank_deficient_spectrum(self):
+        eps = 1e-6
+        n = torch.tensor(4.0)
+        # Sigma=diag(0, eps^-1): original determinant is zero, but both
+        # clamped logs are log(eps) and log(eps^-1), so their sum is zero.
+        sigma = torch.diag(torch.tensor([0.0, 1.0 / eps], dtype=torch.float64))
+        loss = spectral_from_moments(n, n * sigma, kind="logdet", eps=eps)
+        self.assertAlmostEqual(loss.item(), 0.0, places=12)
+        self.assertEqual(torch.linalg.det(sigma).item(), 0.0)
+        sigma_grad = sigma.clone().requires_grad_(True)
+        loss_grad = spectral_from_moments(
+            n, n * sigma_grad, kind="logdet", eps=eps)
+        loss_grad.backward()
+        self.assertTrue(torch.isfinite(sigma_grad.grad).all())
+        # The zero eigenvalue is in the constant clamp region; the large
+        # eigenvalue still has a nonzero derivative. Zero loss is not a
+        # stationary point or proof that the null direction was removed.
+        self.assertEqual(sigma_grad.grad[0, 0].item(), 0.0)
+        self.assertNotEqual(sigma_grad.grad[1, 1].item(), 0.0)
+
     def test_logsq_spectral_finite_zero_at_identity_and_clamped_region(self):
         n = torch.tensor(4.0)
         eye = n * torch.eye(2, dtype=torch.float64)
@@ -838,6 +901,47 @@ class ContentPositionAndPaddingTests(unittest.TestCase):
         source2[0, 3:] += 100.0
         out2 = reader(q, source2, source_valid=source_valid)
         torch.testing.assert_close(out[0], out2[0], atol=1e-6, rtol=1e-6)
+
+    def test_full_b1_forward_backward_with_image4_and_text7_tokens(self):
+        torch.manual_seed(148)
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4,
+            image_size=16, patch_size=8, text_max_len=7,
+            flow_heads=2, flow_depth=1, psi_enabled=False,
+            flow_enabled=False, score_enabled=False,
+            pac_enabled=False, curriculum_enabled=False,
+            token_spectral_weight=0.0, escape_loss_weight=0.0,
+            higher_order_weight=0.0, gram_anchor_weight=0.0,
+        )
+        model = MultimodalJEPA(cfg, 11)
+        model.train()
+        seen = {"img_from_txt": [], "txt_from_img": []}
+
+        def capture(name):
+            def hook(_module, args, _output):
+                seen[name].append((args[0].size(1), args[1].size(1)))
+            return hook
+
+        handles = [
+            model.img_from_txt.register_forward_hook(capture("img_from_txt")),
+            model.txt_from_img.register_forward_hook(capture("txt_from_img")),
+        ]
+        img = torch.randn(1, 3, 16, 16)
+        txt = torch.tensor([[1, 4, 5, 6, 2, 0, 0]])
+        total, _parts, _stats = model(
+            img, txt, pad_id=0, mask_id=10, step=1, total_steps=10,
+            diagnostics=False)
+        for handle in handles:
+            handle.remove()
+        self.assertIn((4, 7), seen["img_from_txt"])
+        self.assertIn((7, 4), seen["txt_from_img"])
+        self.assertTrue(torch.isfinite(total))
+        total.backward()
+        for name in ("img_from_txt", "txt_from_img", "text_decoder"):
+            module = getattr(model, name)
+            grads = [p.grad for p in module.parameters() if p.grad is not None]
+            self.assertTrue(grads, f"{name} 未收到梯度")
+            self.assertTrue(all(torch.isfinite(g).all() for g in grads))
 
     def test_text_decoder_left_right_padding_and_all_pad_finite(self):
         dec = TextDecoder(11, 6, 16, 4, depth=1, backbone="transformer", attn_layers=1)

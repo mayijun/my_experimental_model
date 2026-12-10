@@ -70,12 +70,32 @@ def summarize_ce_matrix(ce):
     }
 
 
+def reader_component_mask(name, tensor_shape, dim, scope):
+    """Boolean trainable-element mask for fused qkv rows and reader modules."""
+    if scope not in ("reader_qk", "reader_vout"):
+        raise ValueError(scope)
+    mask = torch.zeros(tensor_shape, dtype=torch.bool)
+    if name == "qkv.weight" or name == "qkv.bias":
+        rows = tensor_shape[0]
+        if rows != 3 * dim:
+            raise ValueError(f"unexpected qkv shape {tensor_shape}, dim={dim}")
+        start, stop = (0, 2 * dim) if scope == "reader_qk" else (2 * dim, 3 * dim)
+        mask[start:stop] = True
+        return mask
+    if scope == "reader_vout" and name in ("out.weight", "out.bias"):
+        mask[:] = True
+    if scope == "reader_qk" and name.startswith("q_adapter."):
+        mask[:] = True
+    return mask
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("ckpt")
     ap.add_argument("manifest")
-    ap.add_argument("--scope", choices=["reader_decoder", "reader", "decoder", "full"],
-                    required=True)
+    ap.add_argument("--scope", choices=[
+        "reader_decoder", "reader", "decoder", "full", "reader_qk", "reader_vout"],
+        required=True)
     ap.add_argument("--fit-split", choices=["train", "eval"], default="train")
     ap.add_argument("--eval-split", choices=["train", "eval"], default="train")
     ap.add_argument("--fit-samples", type=int, default=16)
@@ -107,7 +127,28 @@ def main(argv=None):
     cfg, tok, model = build_model(blob, device, eval_mode=True)
     model.to(dtype=torch.bfloat16)
     model.eval()
-    if a.scope in ("reader_decoder", "reader", "decoder"):
+    component_masks = {}
+    frozen_component_values = {}
+    component_audit = []
+    if a.scope in ("reader_qk", "reader_vout"):
+        for p in model.parameters():
+            p.requires_grad_(False)
+        reader = model.txt_from_img
+        for name, p in reader.named_parameters():
+            mask = reader_component_mask(name, tuple(p.shape), cfg.dim, a.scope)
+            count = int(mask.sum())
+            if count == 0:
+                continue
+            p.requires_grad_(True)
+            component_masks[p] = mask.to(device=device)
+            if count != p.numel():
+                frozen_component_values[p] = p.detach().clone()
+            component_audit.append({
+                "name": name, "shape": list(p.shape),
+                "trainable_elements": count, "total_elements": p.numel(),
+            })
+        groups = [{"params": [p for p in component_masks], "lr": a.reader_lr}]
+    elif a.scope in ("reader_decoder", "reader", "decoder"):
         for p in model.parameters():
             p.requires_grad_(False)
         modules = {
@@ -316,10 +357,23 @@ def main(argv=None):
                 raise RuntimeError(f"non-finite CE at update {update}")
             loss.backward()
             losses.append(float(loss.detach()) * a.accum)
+        if component_masks:
+            for p, mask in component_masks.items():
+                if p.grad is not None:
+                    p.grad.mul_(mask)
+                else:
+                    # AdamW decoupled decay would otherwise update a selected
+                    # tensor even on a step with no gradient for that tensor.
+                    p.grad = torch.zeros_like(p)
         grad_norm = torch.nn.utils.clip_grad_norm_(trainable, a.grad_clip)
         if not torch.isfinite(grad_norm):
             raise RuntimeError(f"non-finite gradient norm at update {update}")
         optimizer.step()
+        if frozen_component_values:
+            with torch.no_grad():
+                for p, initial in frozen_component_values.items():
+                    mask = component_masks[p]
+                    p.copy_(torch.where(mask, p, initial))
         train_ce_history.append(sum(losses) / len(losses))
         if update % a.eval_every == 0 or update == a.updates:
             fit_eval = evaluate(fit, with_geometry=update == a.updates)
@@ -361,7 +415,11 @@ def main(argv=None):
             "train_pair_semantics": "query index selects text; source index selects image; "
                                     "candidate evaluation always scores the full matrix",
         },
-        "trainable_parameters": sum(p.numel() for p in trainable),
+        "trainable_parameters": (
+            sum(x["trainable_elements"] for x in component_audit)
+            if component_audit else sum(p.numel() for p in trainable)),
+        "selected_tensor_parameters": sum(p.numel() for p in trainable),
+        "component_audit": component_audit,
         "initial_trainable_parameters_total": sum(
             p.numel() for p in model.parameters() if p.requires_grad),
         "elapsed_seconds": time.time() - start_time,

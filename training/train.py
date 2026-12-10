@@ -1398,7 +1398,11 @@ def main():
                         help="图像 block masking（I-JEPA 多块连续掩码；默认开启，传 0 退回逐位置 Bernoulli）")
     parser.add_argument("--block-mask-num", type=int, default=None)          # I-JEPA 式多块掩码的块数
     parser.add_argument("--spectral-reg", type=str, default=None)            # 谱势反塌缩：none|gauss|bures|lower|logdet|logsq；lower=单边低谱（DEV §2.2.11.8，默认 gauss）
+    parser.add_argument("--spectral-eps", type=float, default=None)          # bures/logdet/logsq 特征值 clamp；不传=cfg/旧ckpt 1e-6
     parser.add_argument("--token-spectral-weight", type=float, default=None) # 谱势→有效 token Z；默认 0.3 开启
+    parser.add_argument("--token-spectral-pac-ungated",
+                        type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="C139：仅 token_spectral 改用等权1/2模态系数，不影响PAC学习率/其他损失；不传=ckpt/preset")
     parser.add_argument("--token-trace-weight", type=float, default=None) # 平均谱能量 >1 的 hinge²；0=关闭
     parser.add_argument("--token-trace-norm-weight", type=float, default=None,
                         help="迹归一化相对谱集中惩罚；T<=eps 旁路，默认 0")
@@ -1456,7 +1460,7 @@ def main():
     parser.add_argument("--paired-hsic-min-pairs", type=int, default=None,
                         help="HSIC 最少配对序列数，默认 3")
     parser.add_argument("--spectral-smallbatch-mode", choices=["full", "rank_adaptive"],
-                        default=None, help="full=完整 C/n-I；rank_adaptive=只约束 r=min(n-1,d) 个可估计方向")
+                        default=None, help="full=完整 C/n-I；rank_adaptive=按 r=min(n-1,d) 重标定 full gauss（非特征子空间选择，R26.0）")
     parser.add_argument("--gram-anchor-weight", type=float, default=None)    # 冻结锚点的逐 token Gram 权重
     parser.add_argument("--token-anchor-weight", type=float, default=None,
                         help="逐 token 有效位 MSE 到冻结初始锚；默认 0（DEV C6）")
@@ -1539,6 +1543,8 @@ def main():
                         help="EBReg 反塌缩 score 头（共享 Flow 速度场主干；默认开启，传 0 关闭）")
     parser.add_argument("--score-dsm-weight", type=float, default=None)      # DSM score 训练权重（训 score 头拟合 Z 的 score）
     parser.add_argument("--score-anchor-weight", type=float, default=None)   # score 锚权重（‖z+s‖² 推向 N(0,I)）
+    parser.add_argument("--score-valid-mask", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="C151：score/DSM 屏蔽 pad key 并按有效 token 元素归一化；默认沿用 ckpt/False")
     parser.add_argument("--score-sigma-min", type=float, default=None)       # DSM 噪声尺度下界
     parser.add_argument("--score-sigma-max", type=float, default=None)       # DSM 噪声尺度上界
     parser.add_argument("--score-anchor-sigma", type=float, default=None)    # score 锚平滑评估尺度
@@ -1711,7 +1717,9 @@ def main():
         block_mask=args.block_mask,
         block_mask_num=args.block_mask_num,
         spectral_reg=args.spectral_reg,
+        spectral_eps=getattr(args, "spectral_eps", None),
         token_spectral_weight=args.token_spectral_weight,
+        token_spectral_pac_ungated=args.token_spectral_pac_ungated,
         token_trace_weight=args.token_trace_weight,
         token_trace_norm_weight=args.token_trace_norm_weight,
         token_mpr_weight=args.token_mpr_weight,
@@ -1871,6 +1879,7 @@ def main():
         score_enabled=args.score,
         score_dsm_weight=args.score_dsm_weight,
         score_anchor_weight=args.score_anchor_weight,
+        score_valid_mask=getattr(args, "score_valid_mask", None),
         score_sigma_min=args.score_sigma_min,
         score_sigma_max=args.score_sigma_max,
         score_anchor_sigma=args.score_anchor_sigma,
@@ -1923,8 +1932,14 @@ def main():
         # 谱势反塌缩（math.md §2.2.10）：纯损失标量 + 字符串开关，不影响权重形状，resume 对照需可开
         if args.spectral_reg is not None:
             cfg.spectral_reg = args.spectral_reg
+        if getattr(args, "spectral_eps", None) is not None:
+            cfg.spectral_eps = args.spectral_eps
+        if getattr(args, "score_valid_mask", None) is not None:
+            cfg.score_valid_mask = bool(args.score_valid_mask)
         if args.token_spectral_weight is not None:
             cfg.token_spectral_weight = args.token_spectral_weight
+        if args.token_spectral_pac_ungated is not None:
+            cfg.token_spectral_pac_ungated = bool(args.token_spectral_pac_ungated)
         if args.spectral_smallbatch_mode is not None:
             cfg.spectral_smallbatch_mode = args.spectral_smallbatch_mode
         # 方向 A 边际高阶矩反塌缩（math.md §2.2.14.8）：纯损失标量，不影响权重形状，resume 对照需可开

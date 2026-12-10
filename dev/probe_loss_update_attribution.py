@@ -100,6 +100,10 @@ def main(argv=None):
     ap.add_argument("--update-losses", default="token_center_anchor,recon,cross,jepa,psi_h_var")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                     help="in-memory cfg override for counterfactual replay; repeatable")
+    ap.add_argument("--training-loss-mode", action="store_true",
+                    help="use model.train() and reset step buffers per sample; needed "
+                         "for current-microbatch grouped within-PR/energy losses. No "
+                         "optimizer step or EMA commit is performed")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
     if not torch.cuda.is_available():
@@ -127,7 +131,12 @@ def main(argv=None):
             value = raw_value
         setattr(cfg, key, value)
     model.to(dtype=torch.bfloat16)
-    model.eval()  # no dropout; memory observe still needs explicit no-history handling below
+    if a.training_loss_mode:
+        # Encoder dropout remains as configured; the real training path also
+        # uses train().  Buffers are reset explicitly before every sample.
+        model.train()
+    else:
+        model.eval()  # no dropout; observe uses current-batch stats without history
     raw = model
     pad_id = tok.pad_id
     man = json.loads(Path(a.manifest).read_text(encoding="utf-8"))
@@ -146,8 +155,9 @@ def main(argv=None):
         optimizer.load_state_dict(blob["optimizer"])
     full_norm_losses = {x.strip() for x in a.full_norm_losses.split(",") if x.strip()}
     update_losses = {x.strip() for x in a.update_losses.split(",") if x.strip()}
-    # model.eval() makes observe use current-batch statistics without writing
-    # window/EMA history; clear paired rows to avoid cross-sample state.
+    # Eval mode makes observe use current-batch statistics without writing
+    # window/EMA history.  Train-loss mode resets all step buffers per sample
+    # below; neither mode commits EMA.  Clear paired rows in both modes.
     if hasattr(raw, "_paired_contrast_rows"):
         raw._paired_contrast_rows = []
 
@@ -157,15 +167,19 @@ def main(argv=None):
         img = img.unsqueeze(0).to(device, dtype=torch.bfloat16)
         ids = torch.as_tensor(ids).unsqueeze(0).to(device)
         raw.zero_grad(set_to_none=True)
+        if a.training_loss_mode:
+            raw._reset_ac_buffer()
         with maybe_autocast(device):
             total, parts, stats, contrib, weighted = raw(
                 img, ids, pad_id=pad_id, mask_id=tok.mask_id, step=a.step,
-                total_steps=a.total_steps, diagnostics=False,
+                total_steps=a.total_steps,
+                diagnostics=bool(a.training_loss_mode),
                 return_contrib=True, return_weighted=True)
         keys = [k for k, v in weighted.items() if k in {
             "jepa", "recon", "cross", "cross_pred", "token_spectral",
             "escape_loss", "align_higher", "token_trace_norm", "token_mpr",
-            "token_within", "token_center_anchor",
+            "token_within", "token_within_pr", "token_within_energy",
+            "token_pos_pr", "token_pos_energy", "token_center_anchor",
             "token_center_pr", "token_c9", "token_c10", "token_c17",
             "token_c17_img", "gram_anchor", "psi_readout",
             "native_pool", "native_pool_residual", "native_token",
@@ -312,6 +326,15 @@ def main(argv=None):
             "c17": {key: (float(value.detach().cpu()) if torch.is_tensor(value)
                           else value)
                     for key, value in parts.items() if key.startswith("token_c17_")},
+            "grouped_within": {
+                key: (float(value.detach().cpu()) if torch.is_tensor(value) else value)
+                for key, value in stats.items()
+                if key.startswith("group_within_")},
+            "within_parts": {
+                key: (float(value.detach().cpu()) if torch.is_tensor(value) else value)
+                for key, value in parts.items()
+                if key in {"token_within_pr", "token_within_pr_raw",
+                           "token_within_energy", "token_within_energy_raw"}},
         }
         samples.append(sample)
         print(json.dumps({"sample": sample_index, "loss": sample["total_loss"],
@@ -326,9 +349,13 @@ def main(argv=None):
         "seed": a.seed,
         "samples": a.samples,
         "step": a.step,
-        "scope": ("Replayed B=1 real eval batches; representative parameter gradients "
-                  "and selected full-trainable norms. No optimizer step or historical "
-                  "per-loss Adam decomposition. Cosine is not update causality."),
+        "training_loss_mode": bool(a.training_loss_mode),
+        "scope": ("Replayed B=1 real batches in "
+                  + ("train-loss mode with per-sample reset buffers; no optimizer or "
+                     "EMA step" if a.training_loss_mode else "eval/no-history mode")
+                  + ". Representative parameter gradients and selected full-trainable "
+                  "norms. No optimizer step or historical per-loss Adam decomposition. "
+                  "Cosine is not update causality."),
         "samples_records": samples,
     }
     Path(a.output).write_text(json.dumps(out, indent=2), encoding="utf-8")

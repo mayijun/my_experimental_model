@@ -24,7 +24,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from data_prepare.hf_datasets import mixture_iterator  # noqa: E402
 from inference.run import load_checkpoint  # noqa: E402
 from dev.common.ckpt import text_content_mask  # noqa: E402
-from dev.common.reader import scale_reader_query_residual  # noqa: E402
+from dev.common.reader import (  # noqa: E402
+    attention_target_position_transform,
+    scale_reader_query_residual,
+)
 
 
 def permute_image_patches(image, seed, grid=16):
@@ -88,6 +91,11 @@ def main(argv=None):
                     help="空间置换的每边 patch 数；256 图像/SigLIP 为16")
     ap.add_argument("--query-residual-scale", type=float, default=1.0,
                     help="诊断缩放 reader 残差 q：g 时 x=g*q+norm1(h)；不改变 QKV 中的 Q")
+    ap.add_argument("--attention-position-interventions", nargs="+",
+                    choices=["mean", "shift"], default=[],
+                    help="额外在CE目标位置变换_attend输出；clean始终保留，mean=位置均值，shift=目标位循环移位")
+    ap.add_argument("--attention-position-shift", type=int, default=1,
+                    help="shift模式沿物理位置排序的循环位移量；默认1")
     ap.add_argument("--decoder-fp32", action="store_true",
                     help="仅将 text_decoder 权重/输入转 fp32；编码器和 reader 仍为 bf16，用于评分精度审计")
     ap.add_argument("--decoder-no-valid", action="store_true",
@@ -154,7 +162,8 @@ def main(argv=None):
                 if mode in ("allmask", "uniform_allmask"):
                     masked[valid[i]] = mask_id
                 q, _ = model.text_online(masked, pad_id=pad_id)
-                ces = []
+                interventions = ["none"] + list(a.attention_position_interventions)
+                ces_by_intervention = {name: [] for name in interventions}
                 # Text oracle sources have variable lengths; score one at a
                 # time unless padded/bucketed by a future generic batcher.
                 batch_size = 1 if a.source_kind == "text" else a.candidate_batch
@@ -171,38 +180,57 @@ def main(argv=None):
                         a.image_spatial_permute)
                     zb = torch.cat([item[0] for item in bank], dim=0)
                     zvb = torch.cat([item[1] for item in bank], dim=0)
-                    with scale_reader_query_residual(
-                            model.txt_from_img, a.query_residual_scale):
-                        read = model.txt_from_img(qb, zb, q_valid=vb, source_valid=zvb)
-                    decoder_input = read.float() if a.decoder_fp32 else read
-                    h = model.text_decoder(
-                        decoder_input, return_logits=False,
-                        valid=None if a.decoder_no_valid else vb)
-                    hh = h[targets[i].expand(count, -1)].reshape(count, -1, cfg.dim)
-                    logits = model.text_decoder.head(hh).float()
-                    labels = ids[i][targets[i]].unsqueeze(0).expand(count, -1)
-                    ce = F.cross_entropy(
-                        logits.reshape(-1, logits.size(-1)), labels.reshape(-1),
-                        reduction="none").reshape(count, -1).mean(dim=1)
-                    ces.extend(ce.cpu().tolist())
-                order = sorted(range(len(images)), key=lambda j: ces[j])
-                own = ces[i]
-                other_mean = sum(ces[j] for j in range(len(ces)) if j != i) / (len(ces) - 1)
-                row["modes"][mode] = {
-                    "ce": ces, "own": own, "other_mean": other_mean,
-                    "other_minus_own": other_mean - own,
-                    "own_rank_zero_best": order.index(i),
-                    "top1": order[0] == i,
-                    "top3": i in order[:3],
-                    "top5": i in order[:5],
-                    "predicted_index": order[0],
-                }
+                    for intervention in interventions:
+                        with scale_reader_query_residual(
+                                model.txt_from_img, a.query_residual_scale):
+                            with attention_target_position_transform(
+                                    model.txt_from_img,
+                                    targets[i].expand(count, -1),
+                                    intervention, a.attention_position_shift):
+                                read = model.txt_from_img(
+                                    qb, zb, q_valid=vb, source_valid=zvb)
+                        decoder_input = read.float() if a.decoder_fp32 else read
+                        h = model.text_decoder(
+                            decoder_input, return_logits=False,
+                            valid=None if a.decoder_no_valid else vb)
+                        hh = h[targets[i].expand(count, -1)].reshape(count, -1, cfg.dim)
+                        logits = model.text_decoder.head(hh).float()
+                        labels = ids[i][targets[i]].unsqueeze(0).expand(count, -1)
+                        ce = F.cross_entropy(
+                            logits.reshape(-1, logits.size(-1)), labels.reshape(-1),
+                            reduction="none").reshape(count, -1).mean(dim=1)
+                        ces_by_intervention[intervention].extend(ce.cpu().tolist())
+                mode_result = {}
+                for intervention, ces in ces_by_intervention.items():
+                    order = sorted(range(len(images)), key=lambda j: ces[j])
+                    own = ces[i]
+                    other_mean = (sum(ces[j] for j in range(len(ces)) if j != i)
+                                  / (len(ces) - 1))
+                    mode_result[intervention] = {
+                        "ce": ces, "own": own, "other_mean": other_mean,
+                        "other_minus_own": other_mean - own,
+                        "own_rank_zero_best": order.index(i),
+                        "top1": order[0] == i,
+                        "top3": i in order[:3],
+                        "top5": i in order[:5],
+                        "predicted_index": order[0],
+                    }
+                # Historical clean schema stays at modes[mode]; interventions
+                # are additive and never overwrite it.
+                row["modes"][mode] = mode_result["none"]
+                for intervention in interventions[1:]:
+                    row.setdefault("attention_position_interventions", {})
+                    row["attention_position_interventions"].setdefault(mode, {})[
+                        intervention] = mode_result[intervention]
             records.append(row)
     n = len(records)
     summary = {"ckpt": a.ckpt, "candidates": n, "seed": a.seed, "split": a.split,
                "skip": a.skip, "shuffle_buffer": a.shuffle_buffer,
                "query_residual_scale": float(a.query_residual_scale),
                "query_residual_semantics": "x=g*q+norm1(_attend); Q/K/V attention unchanged; g=0 does not zero attention Q",
+               "attention_position_interventions": list(a.attention_position_interventions),
+               "attention_position_shift": int(a.attention_position_shift),
+               "attention_position_scope": "CE target positions only; _attend output after out and before norm1; context/q residual/MLP unchanged",
                "augment": False, "target_rule": "non_special_content_odd_index",
                "uniform_allmask_requested": bool(a.all_mask_query),
                "decoder_valid": not bool(a.decoder_no_valid),

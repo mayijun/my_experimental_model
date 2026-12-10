@@ -719,6 +719,8 @@ def run_train(args, manifest_path, ckpt, logdir):
         argv += ["--score-dsm-weight", str(args.score_dsm_weight)]
     if args.score_anchor_weight is not None:
         argv += ["--score-anchor-weight", str(args.score_anchor_weight)]
+    if getattr(args, "score_valid_mask", None) is not None:
+        argv += ["--score-valid-mask", "1" if args.score_valid_mask else "0"]
     if args.score_sigma_min is not None:
         argv += ["--score-sigma-min", str(args.score_sigma_min)]
     if args.score_sigma_max is not None:
@@ -761,6 +763,7 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--cross-pred-center-weight", getattr(args, "cross_pred_center_weight", None)),
         ("--cross-pred-center-eps", getattr(args, "cross_pred_center_eps", None)),
         ("--spectral-reg", args.spectral_reg),
+        ("--spectral-eps", getattr(args, "spectral_eps", None)),
         ("--token-trace-norm-weight", getattr(args, "token_trace_norm_weight", None)),
         ("--token-mpr-weight", getattr(args, "token_mpr_weight", None)),
         ("--token-mpr-r-cap", getattr(args, "token_mpr_r_cap", None)),
@@ -997,6 +1000,8 @@ def parse_args():
                    help="DSM score 训练权重（不指定则用 config 默认 0.1）")
     p.add_argument("--score-anchor-weight", type=float, default=None,
                    help="score 锚权重 ‖z+s‖²（不指定则用 config 默认 0.1）")
+    p.add_argument("--score-valid-mask", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                   help="C151：score/DSM 使用 target valid；None 沿用 ckpt/默认 False")
     p.add_argument("--score-sigma-min", type=float, default=None,
                    help="DSM 噪声尺度下界（不指定则用 config 默认 0.01）")
     p.add_argument("--score-sigma-max", type=float, default=None,
@@ -1036,11 +1041,13 @@ def parse_args():
     p.add_argument("--spectral-reg", type=str, default=None,
                    choices=["none", "gauss", "bures", "lower", "logdet", "logsq"],
                    help="谱势反塌缩（默认 None→cfg 默认 gauss 开启；lower=单边低谱实验，DEV §2.2.11.8）")
+    p.add_argument("--spectral-eps", type=float, default=None,
+                   help="bures/logdet/logsq 的特征值 clamp；None→cfg/旧 ckpt 默认 1e-6")
     # —— 方向 A 边际高阶矩（math.md §2.2.14.8，Lean a1–a4 无 sorry）：闭合二阶矩 M6 缺口 ——
     p.add_argument("--higher-order-weight", type=float, default=None,
                    help="M4 峰度残差反塌缩权重 w_higher（不传=config 默认 0.1；0=关）")
     p.add_argument("--spectral-smallbatch-mode", choices=["full", "rank_adaptive"], default=None,
-                   help="full=完整谱目标；rank_adaptive=仅可估计子空间")
+                   help="full=完整谱目标；rank_adaptive=full gauss 的 r 重标定，不是子空间选择（R26.0）")
     p.add_argument("--higher-order-target-mode", choices=["plug_in", "gaussian_plug_in"], default=None)
     p.add_argument("--higher-order-joint-gate", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     p.add_argument("--cross-text-all-mask-query", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,

@@ -48,6 +48,7 @@ import LeanMath.AntiCollapse.SecondOrder.JointCrossMoments
 import LeanMath.AntiCollapse.SecondOrder.PooledSequenceSpectral
 import LeanMath.AntiCollapse.SecondOrder.SequenceMeanMemoryContract
 import LeanMath.AntiCollapse.SecondOrder.SequenceMeanFifo
+import LeanMath.AntiCollapse.SecondOrder.UncenteredSpectral
 
 -- 反塌缩：谱势族推广
 import LeanMath.AntiCollapse.Spectral.SpectralAntiCollapse
@@ -93,6 +94,7 @@ import LeanMath.Encoder.CounterfactualSourceRanking
 import LeanMath.Encoder.TargetLogitMargin
 import LeanMath.Encoder.PairedContrastive
 import LeanMath.Encoder.LossWeightScaling
+import LeanMath.Encoder.PacSpectralGate
 import LeanMath.Encoder.EmbeddingLowRankInit
 import LeanMath.Encoder.FrozenTokenAnchor
 import LeanMath.Encoder.CenteredFrozenAnchor

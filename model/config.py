@@ -174,7 +174,11 @@ class MJEPAConfig:
     # （M2 梯度局部性）。n 是有效 token 行数，不是独立图像样本数。
     # escape_loss 保留作 onset 放大器（用户决策）；spectral_reg="none" 关闭谱势（退回仅 escape+higher+score）。
     spectral_reg: str = "gauss"      # none | gauss | bures | lower | logdet | logsq；lower=单边低谱候选（DEV §2.2.11.8，非默认）
+    spectral_eps: float = 1e-6       # bures/logdet/logsq 的特征值 clamp_min；不影响 gauss/lower/rank_adaptive
     token_spectral_weight: float = 0.3  # 有效 token Z 的谱势权重；不再观察 align/pooled 空间。
+    # C139: only this term replaces PAC p/(1-p) modality gates with 1/2 each;
+    # PAC LR/curriculum and all other loss terms are unchanged.
+    token_spectral_pac_ungated: bool = False
     token_trace_norm_weight: float = 0.0  # 迹归一化相对谱集中惩罚；默认关闭，与幅度项并行。
     token_mpr_weight: float = 0.0         # 最小参与比铰链；PR>=r_cap 后零惩罚，DEV C5.3。
     token_mpr_r_cap: int = 32             # r=min(d,n-1,r_cap)；r<2 或零迹时 valid=0 且零旁路。
@@ -210,7 +214,8 @@ class MJEPAConfig:
     token_group_energy_q0: float = 0.1
     token_group_energy_q1: float = 0.5
     # full：保留完整 d×d gauss（n<d+1 时零集不可达，结构性正损失不是纯训练失败）。
-    # rank_adaptive：实验性 L_r=(||Σ||_F²-2trΣ+r)/r，r=min(n-1,d)，只约束可估计方向。
+    # rank_adaptive：实验性 L_r=(||Σ||_F²-2trΣ+r)/r，r=min(n-1,d)。
+    # 注意 R26.0：它是 full gauss 的仿射重标定，不是只作用于 r 个特征方向。
     spectral_smallbatch_mode: str = "full"
     # —— EMA 方差估计量反塌缩（math.md §2.2.8 命题 9 / P3）——已移除（2026-12-03 架构精简）——
     # align_ema_weight / align_ema_alpha：3B 实测死路（§2.2.8 项目 9），且为谱势族可等价替代项
@@ -409,6 +414,7 @@ class MJEPAConfig:
     score_enabled: bool = True         # 启用 score 头（VelocityField 共享主干双头）
     score_dsm_weight: float = 0.1      # DSM score 训练权重（训 score 头拟合 Z 的 score）
     score_anchor_weight: float = 0.1   # score 锚权重（encoder 反塌缩：‖z+s_ψ(z)‖² 最小化 = 推向 N(0,I)）
+    score_valid_mask: bool = False     # C151：开启后 score/DSM 主干屏蔽 pad key，损失只按有效 B·L·d 元素归一化
     score_sigma_min: float = 0.01      # DSM 噪声尺度下界
     score_sigma_max: float = 1.0       # DSM 噪声尺度上界
     score_anchor_sigma: float = 0.1    # score 锚的平滑评估尺度
@@ -530,6 +536,12 @@ def validate_cross_modal_config(cfg, require_content_ids=True):
         raise ValueError("cross_pred_query_mode 只支持 legacy|ctx|alternate")
     if getattr(cfg, "cross_pred_loss", "cosine") not in ("cosine", "l1"):
         raise ValueError("cross_pred_loss 只支持 cosine|l1")
+    if getattr(cfg, "spectral_reg", "gauss") not in (
+            "none", "gauss", "bures", "lower", "logdet", "logsq"):
+        raise ValueError("spectral_reg 只支持 none|gauss|bures|lower|logdet|logsq")
+    spectral_eps = float(getattr(cfg, "spectral_eps", 1e-6))
+    if not math.isfinite(spectral_eps) or spectral_eps <= 0.0:
+        raise ValueError("spectral_eps 必须为有限正数")
     _sp_enabled = any(float(getattr(cfg, name, 0.0) or 0.0) > 0.0
                       for name in ("stat_pred_weight", "stat_pred_img_weight"))
     for name in ("stat_pred_weight", "stat_pred_img_weight"):

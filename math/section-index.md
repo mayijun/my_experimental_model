@@ -46,7 +46,7 @@
 | <a id="sec-2.2.11.6"></a>[§2.2.11.6](dev.md#sec-2.2.11.6) | 　　　迹归一化谱势：相对能量集中、零迹旁路、梯度尺度与并行幅度约束（默认关闭实验；核心代数已证） | DEV / 混合 |
 | <a id="sec-2.2.11.7"></a>[§2.2.11.7](dev.md#sec-2.2.11.7) | 　　　活跃维相关谱：逐维尺度不变、非对角零集、动态活跃集与小 batch 边界（默认关闭实验；CR1–CR4 已证） | DEV |
 | <a id="sec-2.2.11.8"></a>[§2.2.11.8](dev.md#sec-2.2.11.8) | 　　　单边低谱势：零集为所有 λ≥1、不惩罚高能方向；L8 核心代数已证，30 步未改善尖峰/能量/配对，保持默认 gauss | DEV / 短程否定 |
-| <a id="sec-2.2.11.9"></a>[§2.2.11.9](dev.md#sec-2.2.11.9) | 　　　分组残差谱形：within-W / 位置 q 的固定目标 PR 铰链、可选逐维能量与覆盖门、秩容量、Chan 当前块梯度、一般 rank1/均匀谱零收缩、小 batch/DDP/checkpoint 边界 | DEV / 默认 0 已接线；G9–G11、一般 rank1 左右零收缩、满维均匀 H=0、G13 已 Lean；G2 恒等式等待证，无 GPU 收益证据 |
+| <a id="sec-2.2.11.9"></a>[§2.2.11.9](dev.md#sec-2.2.11.9) | 　　　分组残差谱形：within-W / 位置 q 的固定目标 PR 铰链、可选逐维能量与覆盖门、秩容量、Chan 当前块梯度、一般 rank1/均匀谱零收缩、小 batch/DDP/checkpoint 边界 | DEV / 默认 0 已接线；G9–G11、一般 rank1 左右零收缩、满维均匀 H=0、G13 已 Lean；G2 恒等式等待证；C134 固定 w=.01/r8/τ.12 百步无跨窗口配对/held-out谱收益，不转默认/不扫参 |
 | <a id="math-L1518"></a><a id="sec-2.2.12"></a>[§2.2.12](dev.md#sec-2.2.12) | 　　从二阶谱到全分布：核技巧、核均值嵌入与 MMD | DEV |
 | <a id="math-L1524"></a><a id="sec-2.2.12.1"></a>[§2.2.12.1](dev.md#sec-2.2.12.1) | 　　　为什么协方差只到二阶：它是线性特征图的 Gram | DEV |
 | <a id="math-L1538"></a><a id="sec-2.2.12.2"></a>[§2.2.12.2](dev.md#sec-2.2.12.2) | 　　　推广到全分布：核技巧与核均值嵌入 | DEV |
@@ -69,14 +69,14 @@
 | <a id="math-L1819"></a><a id="sec-2.2.13.6.7"></a>[§2.2.13.6.7](dev.md#sec-2.2.13.6.7) | 　　　　Lean 门禁（待证，落地前必须全部通过） | DEV |
 | <a id="math-L1834"></a><a id="sec-2.2.13.6.8"></a>[§2.2.13.6.8](dev.md#sec-2.2.13.6.8) | 　　　　诚实边界 | DEV |
 | <a id="math-L1841"></a><a id="sec-2.2.13.7"></a>[§2.2.13.7](dev.md#sec-2.2.13.7) | 　　　score_anchor 推广轴总览与待办（backlog 记录，未推导） | DEV |
-| <a id="math-L1860"></a><a id="sec-2.2.13.8"></a>[§2.2.13.8](dev.md#sec-2.2.13.8) | 　　　核机制下放到 backbone token $Z$：绕过 $\bar M$ 的 S1 可用性（2026-12-03 推导，待 Lean 验证） | DEV |
+| <a id="math-L1860"></a><a id="sec-2.2.13.8"></a>[§2.2.13.8](dev.md#sec-2.2.13.8) | 　　　核机制下放到 backbone token $Z$：绕过 $\bar M$ 的 S1 可用性；C145 常数居中 Gram/全零谱 Lean 已过，MMD 非负与高斯目标正值未完成，未实现 | DEV / Lean 部分完成；撤回 n≥d 即满秩/全分布及 n<d 必然无信息的过强说法 |
 | <a id="math-L1864"></a><a id="sec-2.2.13.8.1"></a>[§2.2.13.8.1](dev.md#sec-2.2.13.8.1) | 　　　　问题重述 | DEV |
 | <a id="math-L1870"></a><a id="sec-2.2.13.8.2"></a>[§2.2.13.8.2](dev.md#sec-2.2.13.8.2) | 　　　　关键事实：两个空间的样本数 $n$ 不在一个量级 | DEV |
 | <a id="math-L1886"></a><a id="sec-2.2.13.8.3"></a>[§2.2.13.8.3](dev.md#sec-2.2.13.8.3) | 　　　　绕过路线：不经过 $\bar M$，直接对当前 batch token 算核 Gram | DEV |
 | <a id="math-L1899"></a><a id="sec-2.2.13.8.4"></a>[§2.2.13.8.4](dev.md#sec-2.2.13.8.4) | 　　　　两种损失形式（都直接复用现有 Lean 资产） | DEV |
 | <a id="math-L1919"></a><a id="sec-2.2.13.8.5"></a>[§2.2.13.8.5](dev.md#sec-2.2.13.8.5) | 　　　　小 batch / $B=1$ 行为（S1 可用性的核心） | DEV |
 | <a id="math-L1932"></a><a id="sec-2.2.13.8.6"></a>[§2.2.13.8.6](dev.md#sec-2.2.13.8.6) | 　　　　契约核对（AGENTS.md 门禁逐项） | DEV |
-| <a id="math-L1945"></a><a id="sec-2.2.13.8.7"></a>[§2.2.13.8.7](dev.md#sec-2.2.13.8.7) | 　　　　Lean 门禁（待证，落地前必须全部通过，缺一不可） | DEV |
+| <a id="math-L1945"></a><a id="sec-2.2.13.8.7"></a>[§2.2.13.8.7](dev.md#sec-2.2.13.8.7) | 　　　　Lean 门禁：C145 常数塌缩已证；C146 有限特征图/线性核 MMD 均值差平方与非负已证；高斯常数正值及 Gaussian/解析目标非负仍待证，未齐 | DEV / 不得据此实现 token MMD 或核谱损失 |
 | <a id="math-L1960"></a><a id="sec-2.2.13.8.8"></a>[§2.2.13.8.8](dev.md#sec-2.2.13.8.8) | 　　　　诚实边界 | DEV |
 | <a id="math-L1967"></a><a id="sec-2.2.13.8.9"></a>[§2.2.13.8.9](dev.md#sec-2.2.13.8.9) | 　　　　与现有机制的关系（避免重复计数） | DEV |
 | <a id="math-L1973"></a><a id="sec-2.2.14"></a>[§2.2.14](dev.md#sec-2.2.14) | 　小 batch 与增量学习：累积记忆 $\bar M$ 架构审计与方向 | 混合 |
@@ -115,7 +115,7 @@
 | <a id="sec-2.2.14.21"></a>[§2.2.14.21](active.md#sec-2.2.14.21) | 　　有限样本可达子空间、四阶联合门控、高阶完整度、健康证据与 token within/between | 混合（P0/分解已实施；秩自适应实验项默认关） |
 | <a id="sec-2.2.14.22"></a>[§2.2.14.22](dev.md#sec-2.2.14.22) | 　　Encoder pad 不变、变长 cross-attention 与空 source：反例、条件性证明及文本/reader 接口；完整下游仍 DEV | 混合（文本编码与 reader 接口已实施） |
 | <a id="sec-2.2.14.23"></a>[§2.2.14.23](dev.md#sec-2.2.14.23) | 　　OT 时间 t 与 DSM 噪声 σ：对偶边界、条件解耦、sigma_embed 与 checkpoint 迁移 | 混合（最小实现已落地；收益待实验） |
-| <a id="sec-2.2.14.24"></a>[§2.2.14.24](dev.md#sec-2.2.14.24) | 　　严格 B=1：输入目标/参数雅可比、共享编码器时间梯度抵消、score mean 因子与对称噪声边界、变长归一化候选及验证实验方案（核心代数已 Lean 验证；新损失未实现） | DEV / 混合（含否定用途） |
+| <a id="sec-2.2.14.24"></a>[§2.2.14.24](dev.md#sec-2.2.14.24) | 　　严格 B=1：输入目标/参数雅可比、共享编码器时间梯度抵消、score mean 因子与对称噪声边界、变长归一化候选及验证实验方案；C151 增加默认关闭的全局有效元素均值+score主干target-valid，百步未通过；逐序列等权/DDP加权未实现 | DEV / 混合（含否定用途）；核心代数已 Lean，C151 仅复用有限元素均值命题 |
 | <a id="sec-2.2.14.24-n"></a>[§2.2.14.24-N](archive.md#sec-2.2.14.24-n) | 　　否定：noisy score 的对称噪声平均不能保证原点确定逃逸；不作为主通道实施 | 归档 |
 | <a id="sec-2.2.14.25"></a>[§2.2.14.25](dev.md#sec-2.2.14.25) | 　　分组离差与更新响应：跨块合并、自由度、当前块方向导数/正交性/常数点零梯度、单序列秩界与有限 witness（核心代数已 Lean；window/EMA 只读 W/G/B 诊断已实现；跨组秩求和已由 §2.2.14.26 补证，概率期望、响应控制及收益未证） | DEV / 部分已证 + 只读诊断 |
 | <a id="sec-2.2.14.27"></a>[§2.2.14.27](dev.md#sec-2.2.14.27) | 　　联合模态向量与跨模态二阶矩：已配对二维行的 \(C_{IT}\)、非对称 Chan 合并、加权 EMA、空集/单例、历史 detach 与状态往返；禁止 patch×token 笛卡尔积。C94 五窗口64对 pooled 置换仅 skip64 偏强、后两窗口不复现，长度残差/half-ridge 无一致身份收益；不接入训练，不最大化总能量（J1/J2 已 Lean；未接 M̄/DDP/checkpoint，不证明语义或收益） | DEV / 有限代数已证 + 独立工具 + 只读实证 |
@@ -169,6 +169,17 @@
 | <a id="sec-2.2.16-c126"></a>[§2.2.16 C126](dev.md#sec-2.2.16-c126) | 　　固定 Lorentz 原点切空间 u=Log_O z 的 C=W+B、N-G/G-1 秩界、PR 缩放不变与低能量见证；H² 两点显式反例区分切空间算术均值与全局 Fréchet 均值；方向余弦正径向不变、entail hinge 零集 | DEV / Lean单文件已过并注册；未实现训练。不得把欧氏矩用于移动参考点/流形均值/EMA混合；一般Log/Fréchet、跨参考点EMA迁移、传递闭包、语义负例和收益未证；一般锥角与传输边界见C128。编号避开已用于子空间审计的C118及并行C119–C125 |
 | <a id="sec-2.2.16-c124"></a>[§2.2.16 C124](dev.md#sec-2.2.16-c124) | 　　序列均值目标的DESCRIPTIVE_OK/TARGET_VALID与INVALID原因码；固定r需2≤r≤min(d,G−1)、r+1≤G；adaptive q；window本step前缀；跨step有限行/Chan/FIFO年龄/resume；EMA分数G禁止取整 | DEV / 契约+Lean阈值已过；固定r与完整Chan状态未实现；C127仅实现adaptive精确行FIFO/重算GμC/年龄/resume，不证明独立样本、统计充分性、Chan/autograd/收敛或收益；C103历史行为不追溯改变 |
 | <a id="sec-2.2.16-c127"></a>[§2.2.16 C127](dev.md#sec-2.2.16-c127) | 　　C103 adaptive PR 的跨step精确序列行FIFO；按行容量C、当前块K≤C时G≤C、K>C不拆当前块并记overflow；逐行step年龄、eval只读、提交后落盘、resume；无Chan/EMA分数G/DDP；C130百步同配方A/B | DEV / Lean/437项CPU测试与GPU预检通过，默认0；C130 C16/A10无CE/source/pooled/region稳定收益，文本PR下降，不转默认/不扫参/不延长；只否定单seed配方，不证独立样本、统计充分性、收敛或语义 |
+| <a id="sec-2.2.16-c139"></a>[§2.2.16 C139](dev.md#sec-2.2.16-c139) | 　　仅 `token_spectral` 的 PAC \(p/(1-p)\) 模态门控可替换为等权1/2；Adapt-M5 λ、PAC lr、其他损失、M̄/DDP/resume不变；文本/图像单路导数系数与共享梯度不可推断边界 | DEV / Lean/5项CPU测试/GPU预检已过，默认False；百步8组CE32与source CI全跨0、pooled1/32，文本PR/top1改善但配对未过，不转默认/不扫参/不延长；不证共享梯度增大、Adam、语义或整体反塌缩 |
+| C152（dev §2.2.11.2；[报告](../experiments/2026-12-10_c152-uncentered-spectral/README.md)） | 　　非中心化 \(Q=C/n+\mu\mu^\top\) 的零集与常数路径：raw Q=I 可伴非零均值和 centered 秩1；单位范数常数点一阶零；二维 Lean witness、一般式 float64 抽查 | 候选否定/未实现；一般 \(n,d\) Lean 未完成，不覆盖历史/EMA/Jacobian/部分低秩/训练；Lean build 与链接检查通过，无远程实验 |
+| C150（active §3.7.3；[报告](../experiments/2026-12-10_c150-copy-profile/README.md)） | 　　torch `associative_scan` 每轮以 cat 替代 clone+原地切片；保留仿射复合/深度/N≤1 clone；CPU/A800 前向与输入梯度逐位回归，B1/0.3B 同数据两轮 A/B | 性能；无新数学命题/Lean；fp32+autocast 无诊断/诊断中位约−6.30%/−3.99%，loss不变、峰值 allocated 约+80KB；不覆盖融合核/1B/DDP/完整step/收敛，486项CPU测试通过 |
+| C149（dev §2.2.11.2 生产 clamp 更正；[报告](../experiments/2026-12-10_c149-clamped-spectral-zero-sets/README.md)） | 　　clamp-logdet 精确零集 \(\prod\max(\lambda_i,\epsilon)=1\)、原 det=0 的二维零损失反例；clamp-bures/logsq 的 eps 分区零集；生产函数定点回归 | 数学契约修正；不改公式/默认/权重。零损失不排除零空间、不自动是驻点/极小值，也不证明训练收益；不证 eigh 反向/编码器梯度/收敛。Lean 全量 build、483项CPU测试、链接检查通过，无远程实验 |
+| C148（无新 §编号；[报告](../experiments/2026-12-10_c148-w1-packing-audit/README.md)） | 　　数据/位置/self/cross attention/SSM/pooled/paired/W-G/FIFO/region/flow 的逐 row 前提审计；SigLIP 显式 position_ids 透传与形状校验；B=1、图像4/文本7完整前反向 | 接口修复与边界审计；当前无 packing，valid 不含段 id，不能宣称段间隔离或逐段统计；默认调用不传 position_ids，无新 Lean/损失/远程训练，480项CPU测试通过 |
+| C147（无新 §编号；[报告](../experiments/2026-12-10_c147-step-profile/README.md)） | 　　GC=0单B=1 microbatch前反向、diagnostics开关、CUDA event与profiler、M̄快照恢复及峰值显存口径 | 性能测量；约707/786ms，6次eigh≈50ms；无可安全删除的重复计算，不改诊断/默认；非完整optimizer step，不与C137直接比，无新Lean |
+| C144（无新 §编号；[报告](../experiments/2026-12-10_c144-reader-qk-vout/README.md)） | 　　固定16对仅训练reader Q/K(含Q adapter)或V/out，融合qkv行mask/冻结恢复、40步B1g4、完整候选矩阵与skip32 unseen、逐query bootstrap | 诊断；Q/K非零可训但margin CI跨0，V/out固定集top1/rank较好且margin CI正，两组unseen均无可靠迁移；不证唯一瓶颈、组间显著、泛化/收敛/反塌缩，不做专属lr/冻结/扫参，无新Lean或生产默认 |
+| C143（无新 §编号；[报告](../experiments/2026-12-10_c143-attention-position/README.md)） | 　　仅CE目标位置的attention输出均值/物理顺序循环移位，同query/candidate配对CE、全矩阵L1、rank/top1与clean逐位一致性 | 只读；单ckpt两窗32候选/decoder-fp32，效应约1e−4 nats且跨窗反向、top1不变，无稳定位置利用/排序收益；不证明零信息、因果、均匀池化可替代reader或语义/泛化，不做位置训练/扫参 |
+| C142（无新 §编号；[报告](../experiments/2026-12-10_c142-attention-conditions/README.md)） | 　　reader逐head有效query/source熵、caption内位置差异、跨caption同源/跨源图相似、同V均匀基线与own/non-own bootstrap | 只读；单ckpt两窗32×32，近均匀且跨caption同源cos≈.9992–.9995，own/non-own无稳定差异；不证明逐token零条件、CE/因果/grounding/泛化或均匀池化可替代reader，不做温度/池化/熵正则/新排序损失 |
+| C141（无新 §编号；[报告](../experiments/2026-12-10_c141-reader-source-identity/README.md)） | 　　reader `_attend` pooled 消息的双向 source/query/residual 能量、跨 query LOO 全部源原型、paired 与 nonpaired 细胞 cosine/L2 分类 | 只读；单 ckpt 两窗32候选，source≈99.95–99.96%，paired32/32且nonpaired992/992，仅源身份保留而非配对选择；不证明逐 token 无 query 交互、语义/CE/检索/泛化/反塌缩，无新 Lean 或生产变更 |
+| C140（无新 §编号；[报告](../experiments/2026-12-10_c140-spatial-permutation/README.md)） | 　　仅 own 图16×16 RGB patch 置换、非对角 CE 不变量、bf16/decoder-fp32 配对 rank/CE | 只读；未观察到正确全局布局降低 CE，效应小且部分 CI 跨0；不证明空间信息为零或无局部短语对应，不做空间/区域训练 |
 | <a id="sec-2.2.16-c118"></a>[§2.2.16 C118](dev.md#sec-2.2.16-c118) | 　　固定随机QR子空间 \(r=4/8/16\)×3种子；C66两臂64 eval例、两窗、G=4；token_global/token_within/sequence_mean的PR/top1/rank99/PSD、长度分层、种子变异与CE32探索关联 | DEV / 纯只读；G=4序列均值秩帽3、rank99/r仅0.75/0.375/0.1875，PR/d仍受长度与投影种子影响，CE相关近0且不稳；暂不实现固定单P损失/不扫r，不否定所有子空间方法，无新Lean/默认变更 |
 | <a id="sec-2.2.16-c120"></a>[§2.2.16 C120](dev.md#sec-2.2.16-c120) | 　　图像重建 `pixel_mean` 与 `patch_sum_mean` 的有限输出计数/梯度倍数；固定训练集 RGB 仿射只作用于 decoder 输出和重建目标，不改图像编码器输入；统计来源、checkpoint、推理反标准化、C14/PSI 边界；图像 MSE own/other/zero 源交换审计 | DEV / 默认关闭；Lean 已证 \(L_{\rm psm}=P L_{\rm pix}\) 与导数倍数、固定仿射导数，不证最佳尺度、Adam 均衡、源信息增加、语义或收敛。tiny \(P=192\)、SigLIP2 \(P=768\)；2048 张 Flickr train 前缀统计仅为抽样；训练收益待验证 |
 | <a id="sec-2.2.16-c117"></a>[§2.2.16 C117](dev.md#sec-2.2.16-c117) | 　　主跨模态文本CE对text_decoder全部参数的梯度投影；δ=0旧路径、δ=1经保持requires_grad的临时detached叶子完全阻断，reader/query输入梯度和自重建保留；辅助CE不覆盖且禁止同开；B=1/g=4、PAC/DDP/checkpoint边界；固定δ=1百步 | DEV / Lean标量投影、5项专项、392项全量测试和GPU预检通过；百步未通过且不转默认：grad中位1.409但峰值9.322，唯一显著CE区间恶化，source/pooled无改善、region全负，rank99文47而PR降/top1升；不证泛化/语义/反塌缩，不扫δ/层/lr |
