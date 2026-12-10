@@ -330,4 +330,99 @@ theorem directionD_offtarget_direction_has_gradient {d : ℕ} (C : Matrix (Fin d
   rw [hinner] at hoff
   exact hoff hunit
 
+/-- **D8（无历史时，C 与 I 的固定仿射组合不离开当前样本张成）**。
+`A = α C + β I` 时，`A rᵢ = α C rᵢ + β rᵢ ∈ S`。gauss 的 `A=C/n−I`
+以及迹归一化/最小 PR 目标中形如 `α C + β I` 的矩阵导数适用于这一结论；
+这里只证明矩阵向量的成员关系，不求导、不覆盖一般谱函数或编码器 Jacobian。 -/
+theorem directionD_affine_gram_row_in_span {n d : ℕ}
+    (z : Fin n → (Fin d → ℝ)) (α β : ℝ) (i : Fin n) :
+    α • Matrix.mulVec (CumulativeMemory.gramOn (Finset.univ : Finset (Fin n)) z)
+        (centeredSample z i)
+      + β • centeredSample z i ∈ sampleSpan z := by
+  apply Submodule.add_mem
+  · exact Submodule.smul_mem _ α (directionD_mulVec_gram_in_span z (centeredSample z i))
+  · exact Submodule.smul_mem _ β (directionD_centered_in_span z i)
+
+/-- 当前块行相对**给定合并均值 μ** 的残差；μ 可以包含 detach 历史，因此它不等同于
+当前块自身的 `centeredSample`。 -/
+noncomputable def mergedResidual {n d : ℕ} (x : Fin n → (Fin d → ℝ))
+    (μ : Fin d → ℝ) (i : Fin n) : Fin d → ℝ := x i - μ
+
+/-- 只有当前块残差生成的空间；历史行不加入这个空间。 -/
+noncomputable def currentMergedResidualSpan {n d : ℕ}
+    (x : Fin n → (Fin d → ℝ)) (μ : Fin d → ℝ) : Submodule ℝ (Fin d → ℝ) :=
+  Submodule.span ℝ (Set.range (mergedResidual x μ))
+
+/-- **D9（历史 C 可把当前行梯度送到当前残差空间之外）**。
+三个样本依次为历史两点 `(-1/2,-1)`、`(1/2,1)` 和当前单点 `(3/2,0)`。
+合并均值 `μ=(1/2,0)`、未归一化 Gram `C=[[2,1],[1,2]]`，故 `Σ=C/3`。
+当前单点相对合并均值的残差是 `r=(1,0)`，当前残差空间只有第一坐标方向；
+但 gauss 矩阵权重 `A=Σ−I` 给出 `(A r)_2=1/3≠0`。
+
+这是精确的代数反例，不是训练实验，也不说明所有历史窗口都会产生大的空间外能量。
+它否定的是“合并历史后每个 `∂L/∂xᵢ` 仍在当前块（合并均值）残差张成内”的全称读法；
+`rank G≤rank R≤min(n_B,d)` 的**矩阵秩上界**仍然成立，因为每一行可由不同的 `A rᵢ`
+组成，行向量离开同一子空间与整个 N×d 矩阵的秩不超过 N 并不矛盾。 -/
+theorem directionD_history_can_leave_current_merged_residual_span :
+    ∃ (z : Fin 3 → (Fin 2 → ℝ)) (x : Fin 1 → (Fin 2 → ℝ)),
+      x 0 = z 2 ∧
+      let μ := CumulativeMemory.meanVecOn (Finset.univ : Finset (Fin 3)) z
+      let C := CumulativeMemory.gramOn (Finset.univ : Finset (Fin 3)) z
+      let r := mergedResidual x μ 0
+      let A : Matrix (Fin 2) (Fin 2) ℝ := fun p q =>
+        C p q / 3 - if p = q then 1 else 0
+      r 1 = 0 ∧ Matrix.mulVec A r 1 ≠ 0 ∧ r ≠ 0 ∧
+        Matrix.mulVec A r ∉ currentMergedResidualSpan x μ := by
+  let z : Fin 3 → (Fin 2 → ℝ) := fun i =>
+    if i = 0 then ![-1 / 2, -1] else if i = 1 then ![1 / 2, 1] else ![3 / 2, 0]
+  let x : Fin 1 → (Fin 2 → ℝ) := fun _ => z 2
+  let μ : Fin 2 → ℝ := ![1 / 2, 0]
+  have hμ : CumulativeMemory.meanVecOn (Finset.univ : Finset (Fin 3)) z = μ := by
+    funext p
+    fin_cases p <;>
+      norm_num [CumulativeMemory.meanVecOn, AcBufferH.meanOn, z, μ, Fin.sum_univ_three]
+  let C := CumulativeMemory.gramOn (Finset.univ : Finset (Fin 3)) z
+  have hC : C = !![2, 1; 1, 2] := by
+    ext p q
+    simp only [C, CumulativeMemory.gramOn, hμ]
+    fin_cases p <;> fin_cases q <;>
+      norm_num [z, μ, Fin.sum_univ_three]
+  let r := mergedResidual x μ 0
+  have hr0 : r 0 = 1 := by
+    norm_num [r, mergedResidual, x, z, μ]
+  have hr1 : r 1 = 0 := by
+    norm_num [r, mergedResidual, x, z, μ]
+  have hrne : r ≠ 0 := by
+    intro h
+    have := congrFun h 0
+    rw [hr0] at this
+    norm_num at this
+  let A : Matrix (Fin 2) (Fin 2) ℝ := fun p q =>
+    C p q / 3 - if p = q then 1 else 0
+  have hAr1 : Matrix.mulVec A r 1 = 1 / 3 := by
+    norm_num [A, hC, Matrix.mulVec, dotProduct, Fin.sum_univ_two, hr0, hr1]
+  have hAr1ne : Matrix.mulVec A r 1 ≠ 0 := by
+    rw [hAr1]
+    norm_num
+  refine ⟨z, x, rfl, ?_⟩
+  dsimp only
+  rw [hμ]
+  change r 1 = 0 ∧ Matrix.mulVec A r 1 ≠ 0 ∧ r ≠ 0 ∧
+    Matrix.mulVec A r ∉ currentMergedResidualSpan x μ
+  have hcoord : ∀ w ∈ currentMergedResidualSpan x μ, w 1 = 0 := by
+    intro w hw
+    induction hw using Submodule.span_induction with
+    | mem y hy =>
+        rcases hy with ⟨i, rfl⟩
+        fin_cases i
+        exact hr1
+    | zero => rfl
+    | add u v _ _ ihu ihv => simp [ihu, ihv]
+    | smul c u _ ih => simp [ih]
+  refine ⟨hr1, hAr1ne, hrne, ?_⟩
+  intro hmem
+  have := hcoord _ hmem
+  rw [hAr1] at this
+  norm_num at this
+
 end DirectionGuidance

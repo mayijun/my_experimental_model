@@ -2442,6 +2442,12 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     # —— 解码：自重建（文本保持全部非 pad 目标）——
     img_self = model.image_decoder(img_tokens, valid=valid_i)
     recon_img_self = image_reconstruction_mse(cfg, img_self, img)
+    _image_flow_w = float(getattr(cfg, "image_flow_weight", 0.0) or 0.0)
+    if _image_flow_w > 0.0:
+        from model.image_flow import image_flow_loss
+        image_flow_raw = image_flow_loss(model, img, img_tokens, valid_i)
+    else:
+        image_flow_raw = recon_img_self.sum() * 0.0
     recon_txt_self, txt_self_logits, txt_valid = text_reconstruction_loss(
         model.text_decoder, txt_tokens, txt, pad_id, source_is_text=True,
         valid=valid_t,
@@ -3530,6 +3536,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     base = {
         "jepa": cfg.jepa_weight * mscale(jepa_i, jepa_t),
         "recon": cfg.recon_weight * mscale(recon_img_self, recon_txt_self),
+        "image_flow": _image_flow_w * image_flow_raw,
         "cross": (cfg.cross_weight * image_gate * recon_img_cross
                   + float(getattr(cfg, "cross_txt_weight", None)
                           if getattr(cfg, "cross_txt_weight", None) is not None
@@ -3598,6 +3605,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     total = (
         base["jepa"]
         + base["recon"]
+        + base["image_flow"]
         + base["cross"]
         + world * (
             base["token_spectral"]
@@ -3665,6 +3673,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     parts = {
         "jepa": jepa_i + jepa_t, "jepa_img": jepa_i.detach(), "jepa_txt": jepa_t.detach(),
         "recon_img": recon_img_self, "recon_txt": recon_txt_self,
+        "image_flow": image_flow_raw,
         "cross_img": recon_img_cross, "cross_txt": recon_txt_cross,
         "cross_cf": cross_cf_loss,
         "target_logit": target_logit_loss,
@@ -4195,7 +4204,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         # 与 total 使用完全相同的 gate/world-size；recon/cross 在原始 parts 中拆成
         # 图像与文本，这里保留总损失的组合键，便于逐项求和与总 loss 对账。
         gate_factor = {
-            "jepa": 1.0, "recon": 1.0, "cross": 1.0,
+            "jepa": 1.0, "recon": 1.0, "image_flow": 1.0, "cross": 1.0,
             # base["cross_cf"] 已在上面乘过一次 text_gate；total 直接加
             # base["cross_cf"]，这里不得再次门控，否则 weighted 归因变成 g_T²。
             "cross_cf": 1.0,

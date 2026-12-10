@@ -144,4 +144,5 @@ import LeanMath.Reasoning.StreamingFeedback
 
 -- 阶段三·解码 / 生成
 import LeanMath.Decoder.ImageReconReduction
+import LeanMath.Decoder.ImageConditionalFlow
 import LeanMath.Decoder.Retraction

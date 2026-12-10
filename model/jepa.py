@@ -248,6 +248,11 @@ class MultimodalJEPA(nn.Module):
             vocab_size, length, cfg.dim, dec_heads, cfg.depth, cfg.mlp_ratio,
             backbone=cfg.backbone, attn_layers=cfg.attn_layers, grad_checkpoint=cfg.grad_checkpoint,
         )
+        self.image_flow = None
+        if float(getattr(cfg, "image_flow_weight", 0.0) or 0.0) > 0.0:
+            from model.image_flow import ImageFlowDecoder
+            patch_dim = cfg.vision_patch ** 2 * cfg.image_channels
+            self.image_flow = ImageFlowDecoder(self.image_decoder, cfg.dim, patch_dim)
 
         # —— PSCO 状态依赖收缩算子（§3.7.3）：共享 Z 上的自映射，防塌缩 ——
         self.psi_layer = (
@@ -504,6 +509,11 @@ class MultimodalJEPA(nn.Module):
             allowed_missing += ("text_online.patch_embed.text.",
                                 "text_target.patch_embed.text.",
                                 "anchor_text.patch_embed.text.")
+        if getattr(self.cfg, "image_flow_weight", 0.0) > 0.0:
+            # Opt-in branch: old checkpoints initialize only the new adapters;
+            # the shared image_decoder weights still have to match exactly.
+            allowed_missing += ("image_flow.patch_in.", "image_flow.time_mlp.",
+                                "image_flow.velocity_head.", "image_flow.time_embed.freqs")
         if self.cfg.share_trunk:
             allowed_missing += ("image_online.core.", "text_online.core.")
         missing = [k for k in result.missing_keys if not k.startswith(allowed_missing)]

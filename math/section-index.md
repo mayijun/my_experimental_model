@@ -46,7 +46,7 @@
 | <a id="sec-2.2.11.6"></a>[§2.2.11.6](dev.md#sec-2.2.11.6) | 　　　迹归一化谱势：相对能量集中、零迹旁路、梯度尺度与并行幅度约束（默认关闭实验；核心代数已证） | DEV / 混合 |
 | <a id="sec-2.2.11.7"></a>[§2.2.11.7](dev.md#sec-2.2.11.7) | 　　　活跃维相关谱：逐维尺度不变、非对角零集、动态活跃集与小 batch 边界（默认关闭实验；CR1–CR4 已证） | DEV |
 | <a id="sec-2.2.11.8"></a>[§2.2.11.8](dev.md#sec-2.2.11.8) | 　　　单边低谱势：零集为所有 λ≥1、不惩罚高能方向；L8 核心代数已证，30 步未改善尖峰/能量/配对，保持默认 gauss | DEV / 短程否定 |
-| <a id="sec-2.2.11.9"></a>[§2.2.11.9](dev.md#sec-2.2.11.9) | 　　　分组残差谱形：within-W / 位置 q 的固定目标 PR 铰链、可选逐维能量与覆盖门、秩容量、Chan 当前块梯度、一般 rank1/均匀谱零收缩、小 batch/DDP/checkpoint 边界 | DEV / 默认 0 已接线；G9–G11、一般 rank1 左右零收缩、满维均匀 H=0、G13 已 Lean；G2 恒等式等待证；C134 固定 w=.01/r8/τ.12 百步无跨窗口配对/held-out谱收益，不转默认/不扫参 |
+| <a id="sec-2.2.11.9"></a>[§2.2.11.9](dev.md#sec-2.2.11.9) | 　　　分组残差谱形：within-W / 位置 q 的固定目标 PR 铰链、可选逐维能量与覆盖门、秩容量、Chan 当前块梯度、一般 rank1/均匀谱零收缩、小 batch/DDP/checkpoint 边界 | DEV / 默认 0 已接线；G9–G11、一般 rank1 左右零收缩、满维均匀 H=0、G13 已 Lean；G2 恒等式等待证；C134 百步无收益；C155固定集PR可优化但CE/排名未改善，C154/C157 GT-box在allmask与phrase-only-mask下均无特异CE优势；均不转默认/扫参 |
 | <a id="math-L1518"></a><a id="sec-2.2.12"></a>[§2.2.12](dev.md#sec-2.2.12) | 　　从二阶谱到全分布：核技巧、核均值嵌入与 MMD | DEV |
 | <a id="math-L1524"></a><a id="sec-2.2.12.1"></a>[§2.2.12.1](dev.md#sec-2.2.12.1) | 　　　为什么协方差只到二阶：它是线性特征图的 Gram | DEV |
 | <a id="math-L1538"></a><a id="sec-2.2.12.2"></a>[§2.2.12.2](dev.md#sec-2.2.12.2) | 　　　推广到全分布：核技巧与核均值嵌入 | DEV |
@@ -89,7 +89,7 @@
 | <a id="math-L2138"></a><a id="sec-2.2.14.6"></a>[§2.2.14.6](active.md#sec-2.2.14.6) | 　　Lean 形式化门禁（落地前必须通过，缺一不可） | 现行 |
 | <a id="math-L2152"></a><a id="sec-2.2.14.7"></a>[§2.2.14.7](active.md#sec-2.2.14.7) | 　　GPU 友善与三档同构 | 现行 |
 | <a id="math-L2159"></a><a id="sec-2.2.14.8"></a>[§2.2.14.8](active.md#sec-2.2.14.8) | 　　替代训练记忆压缩方向的推理验证（A / C / D） | 现行 |
-| <a id="math-L2301"></a><a id="sec-2.2.14.9"></a>[§2.2.14.9](dev.md#sec-2.2.14.9) | 　　方向引导：统计失配、样本张成限制与当前梯度可达性边界 | DEV |
+| <a id="math-L2301"></a><a id="sec-2.2.14.9"></a>[§2.2.14.9](dev.md#sec-2.2.14.9) | 　　方向引导：统计失配、样本张成限制、矩阵秩/逐行方向空间与参数可达性边界；C153 增 D8 仿射 Gram 归属、D9 历史 C 离空间反例及三窗实测 | DEV / 混合；D8/D9 已 Lean，实测仅单 ckpt eval 重放，不证明参数满秩、语义方向或训练收益 |
 | <a id="math-L2331"></a><a id="sec-2.2.14.10"></a>[§2.2.14.10](dev.md#sec-2.2.14.10) | 　　记忆容量、遗忘与洪水界（不被海量数据淹没） | DEV |
 | <a id="math-L2359"></a><a id="sec-2.2.14.11"></a>[§2.2.14.11](dev.md#sec-2.2.14.11) | 　　模态自适应门控的记忆反馈闭环（$\bar M\to$ 健康诊断 $\to\lambda_m$） | DEV |
 | <a id="math-L2388"></a><a id="sec-2.2.14.12"></a>[§2.2.14.12](dev.md#sec-2.2.14.12) | 　　落地接入清单（按重构优先级，回答「哪些结构需要重构」） | DEV |
@@ -170,6 +170,16 @@
 | <a id="sec-2.2.16-c124"></a>[§2.2.16 C124](dev.md#sec-2.2.16-c124) | 　　序列均值目标的DESCRIPTIVE_OK/TARGET_VALID与INVALID原因码；固定r需2≤r≤min(d,G−1)、r+1≤G；adaptive q；window本step前缀；跨step有限行/Chan/FIFO年龄/resume；EMA分数G禁止取整 | DEV / 契约+Lean阈值已过；固定r与完整Chan状态未实现；C127仅实现adaptive精确行FIFO/重算GμC/年龄/resume，不证明独立样本、统计充分性、Chan/autograd/收敛或收益；C103历史行为不追溯改变 |
 | <a id="sec-2.2.16-c127"></a>[§2.2.16 C127](dev.md#sec-2.2.16-c127) | 　　C103 adaptive PR 的跨step精确序列行FIFO；按行容量C、当前块K≤C时G≤C、K>C不拆当前块并记overflow；逐行step年龄、eval只读、提交后落盘、resume；无Chan/EMA分数G/DDP；C130百步同配方A/B | DEV / Lean/437项CPU测试与GPU预检通过，默认0；C130 C16/A10无CE/source/pooled/region稳定收益，文本PR下降，不转默认/不扫参/不延长；只否定单seed配方，不证独立样本、统计充分性、收敛或语义 |
 | <a id="sec-2.2.16-c139"></a>[§2.2.16 C139](dev.md#sec-2.2.16-c139) | 　　仅 `token_spectral` 的 PAC \(p/(1-p)\) 模态门控可替换为等权1/2；Adapt-M5 λ、PAC lr、其他损失、M̄/DDP/resume不变；文本/图像单路导数系数与共享梯度不可推断边界 | DEV / Lean/5项CPU测试/GPU预检已过，默认False；百步8组CE32与source CI全跨0、pooled1/32，文本PR/top1改善但配对未过，不转默认/不扫参/不延长；不证共享梯度增大、Adam、语义或整体反塌缩 |
+| C167（current-contract §2.3；[报告](../experiments/2026-12-10_c167-mask-empty-audit/README.md)） | 　　B=1随机文本mask空replaced目标：长度L概率(1−ρ)^L；Flickr 512×20实测5.45%，9–16 token为10.98%；新增诊断步整step tokens/active/empty计数 | 只量化mask频率与日志缺口，未测梯度因果；固定1/g未证明有误、未改活跃微批/token重归一化；新字段仅full_diagnostics step，原last字段不变；2项训练循环测试通过，无新Lean |
+| C165-decoder-reach（附 §2.2.11.9；[报告](../experiments/2026-12-10_c165-decoder-reach/README.md)） | 　　C163同协议额外训练text_decoder 82.4M参数、lr6e-4，相对L2≈.137；fit own CE 5.605→5.239，但other降更多，margin−.00623、top1 0/8、shuffle−own−.00635；held-out own CE +.507 | CE可拟合不等于源配对；decoder主要改善语言/训练分布拟合，zero CE随decoder变化不可跨臂直接比较；不扫lr/延长/扩容量，不否定完整生产多损失下可能收益；编号与并行C165-flow以后缀区分 |
+| C164（附 §2.2.11.9；[报告](../experiments/2026-12-10_c164-reader-reach/README.md)） | 　　C163同协议额外联合训练reader 823,360参数、lr2e-4；reader相对L2≈.019，确认更新；fit own CE仅额外降.0011、margin .00076 vs .00107、top1均2/8、shuffle−own≈−.00006 | 单一lr/20步/联合路径阴性，不证reader无能力或decoder无需适配；held-out4例无own-CE改善，不扫参/延长/解冻decoder/新增源对比损失；无新Lean或生产改动 |
+| C163（附 §2.2.11.9；[报告](../experiments/2026-12-10_c163-crossce-reach/README.md)） | 　　固定8对/20步B1/g4，冻结reader/image/decoder，仅text-head/shared-core；fit CE有限下降但other同步，shuffle−own仅约.001–.002 nats，zero-valid源CE约17–20；4个空replaced微批走生产连接零 | 源存在被使用≠正确配对被使用；top1不改善，held-out仅4例且margin改善来自other上升；不据此加shuffle/zero对比或声称对齐；下一步若继续隔离解冻reader/decoder，无新Lean/生产改动 |
+| C162（附 §2.2.11.9；[报告](../experiments/2026-12-10_c162-adam-update/README.md)） | 　　4个固定B=1样本的PR/CE独立fp32 Adam更新；恢复step100反量化历史与零矩fresh分开，比较更新余弦、投影和负梯度对齐 | 只读单微批/所选参数；restored更新余弦≈.99由共同历史主导而非目标一致，fresh≈−.10且投影≈1.4–1.8%，未放大冲突；非g4/裁剪/完整模型/更新后CE或C158轨迹，不授权清动量/PCGrad/扫参 |
+| C160（附 §2.2.11.9；[报告](../experiments/2026-12-10_c160-gradient-conflict/README.md)） | 　　同8固定B=1样本的PR/recon/cross-CE原始梯度余弦与一维投影；text/shared负余弦多但弱，投影能量中位1.6–3.6%，单样本可达16–19% | 只读局部几何；不支持“PR大部分被CE抵消”或把C158全归因直接冲突；不覆盖Adam/动量/裁剪/多步非线性，不授权PCGrad/GRL/扫权；3项测试通过，无新Lean |
+| C158（附 §2.2.11.9；[报告](../experiments/2026-12-10_c158-optimizer-dose-control/README.md)） | 　　C155 的 PR、CE与显式零梯度三臂同初始化/数据/步数对照；PR逐值复现，CE匹配初始梯度比剂量，参数位移量级相近；zero-decay在bf16无可测变化 | 固定8+4样本/20步：PR使fit own CE升高而CE下降，PR−CE own-CE差CI正、margin差CI跨0；CE不改善held-out排序，故非对齐收益；不等价等Adam轨迹，无独立seed，不扫参/不延长 |
+| C156（无新 §；[报告](../experiments/2026-12-10_c156-phrase-crop-oracle/README.md)） | 　　C154 的 GT patch-subset 无特异收益后，改做原始图像 GT/同尺寸随机/错框 crop，各保留256视觉token；复用两窗32图的other CE，仅干预own源 | 只读oracle；113/137条的GT−random与GT−wrong图像簇paired margin CI均跨0，skip32点估计反向；不证局部信息不存在或reader全无响应，不做region训练/扫参/事后分层；4项测试与250条rank/margin审计通过 |
+| C159（无新 §编号；[报告](../experiments/2026-12-10_c159-grounding-nuisance/README.md)） | 　　H_raw/Z/reader 三层反事实、弱类型属性 AUROC、own-only other/shuffle/donor/zero 源干预；外观/压缩改变 Z 但 CE 不稳，Z 有粗粒度内容可读性 | 只读分诊；正例2–6/窗、关键词适用性、单 ckpt 两固定窗，不证局部接地/配对/信息完备；无新 Lean、生产变更或随机 decoder |
+| C153（dev §2.2.14.9；[报告](../experiments/2026-12-10_c153-gradient-row-space/README.md)） | 　　谱梯度的矩阵秩与逐行残差空间分离；D8 无历史仿射 Gram 留在 S，D9 历史 C 可离开 S；escape 对角权重同理；C66-LIF 三窗 B=1 投影实测与 PR-only 固定集优化 | DEV / 只读诊断；D8/D9 Lean 通过，非参数可达性/收敛/语义证明；PR 20步提高几何但 CE top1 下降，不转默认、不扫参、不延长 |
 | C152（dev §2.2.11.2；[报告](../experiments/2026-12-10_c152-uncentered-spectral/README.md)） | 　　非中心化 \(Q=C/n+\mu\mu^\top\) 的零集与常数路径：raw Q=I 可伴非零均值和 centered 秩1；单位范数常数点一阶零；二维 Lean witness、一般式 float64 抽查 | 候选否定/未实现；一般 \(n,d\) Lean 未完成，不覆盖历史/EMA/Jacobian/部分低秩/训练；Lean build 与链接检查通过，无远程实验 |
 | C150（active §3.7.3；[报告](../experiments/2026-12-10_c150-copy-profile/README.md)） | 　　torch `associative_scan` 每轮以 cat 替代 clone+原地切片；保留仿射复合/深度/N≤1 clone；CPU/A800 前向与输入梯度逐位回归，B1/0.3B 同数据两轮 A/B | 性能；无新数学命题/Lean；fp32+autocast 无诊断/诊断中位约−6.30%/−3.99%，loss不变、峰值 allocated 约+80KB；不覆盖融合核/1B/DDP/完整step/收敛，486项CPU测试通过 |
 | C149（dev §2.2.11.2 生产 clamp 更正；[报告](../experiments/2026-12-10_c149-clamped-spectral-zero-sets/README.md)） | 　　clamp-logdet 精确零集 \(\prod\max(\lambda_i,\epsilon)=1\)、原 det=0 的二维零损失反例；clamp-bures/logsq 的 eps 分区零集；生产函数定点回归 | 数学契约修正；不改公式/默认/权重。零损失不排除零空间、不自动是驻点/极小值，也不证明训练收益；不证 eigh 反向/编码器梯度/收敛。Lean 全量 build、483项CPU测试、链接检查通过，无远程实验 |
@@ -367,6 +377,8 @@
 | <a id="math-L5156"></a><a id="sec-4.1.6"></a>[§4.1.6](dev.md#sec-4.1.6) | 　　黎曼流匹配（Riemannian Flow Matching）备选：数学意义与 GPU 友好性 | DEV |
 | <a id="math-L5181"></a><a id="sec-4.1.7"></a>[§4.1.7](active.md#sec-4.1.7) | 　　黎曼流匹配的 GPU 友好近似（retraction-based） | 现行 |
 | <a id="math-L5238"></a><a id="sec-4.1.8"></a>[§4.1.8](dev.md#sec-4.1.8) | 　　反向合成（自举）：用模型自身轨迹 + 硬反馈过滤生成训练数据 | DEV |
+| C165（§4.1.9；[报告](../experiments/2026-12-10_c165-image-flow-validation/README.md)） | 　　图像 flow 256图 adapter-only 100步 B1/g4；固定 t 两窗评价、噪声/own-other/Euler 采样、Z 敏感度与 toy 机制 | 证据不足/当前配方停止：相对zero改善14–15%但相对mean仅0.6–0.7%，噪声主导、Z响应弱、62%越界；不扫参/延长/联合训练，不否定其他结构或训练方式 |
+| <a id="sec-4.1.9"></a>[§4.1.9](active.md#sec-4.1.9) | 　　C161 图像输出空间 patch 条件 flow：直线路径、有效元素速度 MSE、共享 decoder 主干与独立 adapter、Euler 采样、B=1 边界 | DEV / 默认关闭；有限代数 Lean 已过，未证概率 DPI/CFM 收敛/生成质量；10项测试与0.3B短预检通过，无训练收益或跨模态接地结论 |
 | <a id="math-L5265"></a><a id="sec-4.2"></a>[§4.2](active.md#sec-4.2) | 　与本模型实现的对齐 | 现行 |
 | <a id="math-L5350"></a><a id="sec-4.3"></a>[§4.3](dev.md#sec-4.3) | 　GPU 并行实现：离散瓶颈与条件后验 | DEV |
 | <a id="math-L5432"></a><a id="sec-4.4"></a>[§4.4](dev.md#sec-4.4) | 　噪声作为熵源：为什么后验采样必须从噪声出发 | DEV |

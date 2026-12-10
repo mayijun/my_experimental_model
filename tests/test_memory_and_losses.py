@@ -1702,6 +1702,49 @@ class DenseCEWindowTrainTests(unittest.TestCase):
         self.assertLess(abs(writer.scalars[("train/loss_recon_residual", 1)]), 2e-5)
         self.assertTrue(torch.isfinite(torch.tensor(writer.scalars[("train/loss", 1)])))
 
+    def test_B1_g4_cross_ce_empty_targets_counted_across_microbatches(self):
+        from training.train import train
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.0,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            cross_text_all_mask_query=True,
+        )
+        model = MultimodalJEPA(cfg, 32)
+        samples = iter([
+            (torch.randn(1, 3, 8, 8), torch.tensor([[1, 2, 3, 4]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[1, 2, 3, 4]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[1, 2, 3, 4]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[1, 2, 3, 4]])),
+        ])
+        writer = RecordingWriter()
+        counts = iter([2, 0, 3, 1])
+
+        def controlled_mask_text(ids, mask_id, ratio, device, pad_id=None):
+            # Produce exactly the requested number of replaced non-pad tokens;
+            # positions are irrelevant to this counting assertion.
+            count = next(counts)
+            out = ids.clone()
+            flat = out.view(-1)
+            valid = torch.arange(flat.numel())
+            if count:
+                flat[valid[:count]] = mask_id
+            return out
+
+        with mock.patch.object(losses_mod, "mask_text", side_effect=controlled_mask_text):
+            train(model, lambda: next(samples), pad_id=0, mask_id=10,
+                  device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+                  writer=writer, max_grad_norm=1.0, grad_accum=4,
+                  diag_every=1, schedule_steps=1)
+        self.assertEqual(writer.scalars[("train/cross_txt_ce_tokens_step", 1)], 6.0)
+        self.assertEqual(writer.scalars[("train/cross_txt_ce_active_microbatches", 1)], 3.0)
+        self.assertEqual(writer.scalars[("train/cross_txt_ce_empty_microbatches", 1)], 1.0)
+        self.assertEqual(writer.scalars[("train/cross_txt_ce_empty_fraction", 1)], 0.25)
+        self.assertEqual(writer.scalars[("train/cross_txt_ce_tokens_last_microbatch", 1)], 1.0)
+
 
 class CounterfactualRankingTests(unittest.TestCase):
     def test_loss_value_zero_bypass_and_detached_other(self):

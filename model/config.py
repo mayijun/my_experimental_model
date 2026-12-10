@@ -391,6 +391,9 @@ class MJEPAConfig:
     flow_cond_enabled: bool = True   # 条件流（§4.1.8）：text→image / image→text 跨模态，z_0=噪声、c=源模态 Z
     flow_cond_weight: float = 0.1    # 条件流损失权重
     flow_adaln: bool = False         # 速度场主干：True=DiT AdaLN-Zero 条件（规模化档），False=加法注入（冒烟档）
+    # C161：图像输出空间的可选随机 patch flow；默认0=不创建分支、不改变旧 ImageDecoder。
+    image_flow_weight: float = 0.0
+    image_flow_sample_steps: int = 8
     grad_checkpoint: bool = False    # 梯度检查点（显存优化）：重计算各层激活，省激活显存（规模档开）
     compile: bool = True             # torch.compile 训练热路径（CUDA 融合主干/预测器/解码器算子；config 默认开，CPU 由 train.py 设备守卫 + dev/launch_train.sh --compile 0 保护）
 
@@ -581,6 +584,10 @@ def validate_cross_modal_config(cfg, require_content_ids=True):
             raise ValueError("cross_txt_q_adapter_steps 必须 >= 1")
         if not math.isfinite(gamma) or gamma <= 0.0:
             raise ValueError("cross_txt_q_adapter_gamma 必须为正有限数")
+    if not math.isfinite(float(getattr(cfg, "image_flow_weight", 0.0))):
+        raise ValueError("image_flow_weight 必须为有限数")
+    if int(getattr(cfg, "image_flow_sample_steps", 8)) <= 0:
+        raise ValueError("image_flow_sample_steps 必须为正数")
     from model.image_recon import validate_image_recon_config
     validate_image_recon_config(cfg)
     validate_sequence_mean_memory_config(cfg)

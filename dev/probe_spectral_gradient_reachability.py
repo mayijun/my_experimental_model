@@ -74,6 +74,55 @@ def _flat_grad(grads):
     return math.sqrt(total) if found else 0.0
 
 
+def project_gradient_on_row_space(grad, residual, rel_tol=1e-5):
+    """Project per-row gradients onto the span of residual rows.
+
+    ``residual`` is [N,d] whose row vectors define S; ``grad`` is [N,d] with
+    one gradient row per current token.  The projection is applied to each
+    gradient vector in R^d, not to the N×d gradient matrix as a whole.  Thus
+    ``off_space_fraction`` measures directions unavailable from the current
+    residual span, not the trivial rank<=N bound on the gradient matrix.
+
+    Rank is numerical and explicitly thresholded by singular values.  It is
+    not a claim of exact rank or of encoder-parameter reachability.
+    """
+    g = grad.detach().float()
+    r = residual.detach().float()
+    if g.ndim != 2 or r.ndim != 2 or g.shape != r.shape:
+        raise ValueError(f"grad/residual must share [N,d] shape, got {g.shape}, {r.shape}")
+    if g.numel() == 0:
+        return {"status": "EMPTY", "rank": 0, "off_space_fraction": None}
+    if not (bool(torch.isfinite(g).all()) and bool(torch.isfinite(r).all())):
+        return {"status": "NONFINITE", "rank": None, "off_space_fraction": None}
+    total = float(g.square().sum())
+    if total <= 1e-30:
+        return {"status": "ZERO_GRAD", "rank": 0, "off_space_fraction": None,
+                "grad_sq_norm": total}
+    residual_sq = float(r.square().sum())
+    if r.shape[0] == 0 or residual_sq <= 1e-24:
+        return {"status": "ZERO_RESIDUAL", "rank": 0,
+                "residual_sq_norm": residual_sq,
+                "off_space_fraction": 1.0, "grad_sq_norm": total}
+    _u, s, vh = torch.linalg.svd(r, full_matrices=False)
+    smax = float(s[0]) if s.numel() else 0.0
+    threshold = max(rel_tol * smax, 1e-12 * math.sqrt(residual_sq))
+    rank = int((s > threshold).sum())
+    q = vh[:rank].t() if rank else vh[:0].t()  # [d,rank] basis
+    projected = (g @ q) @ q.t() if rank else torch.zeros_like(g)
+    off_sq = float((g - projected).square().sum())
+    projected_sq = float(projected.square().sum())
+    # The two are orthogonal up to SVD roundoff; report both rather than
+    # silently forcing their sum to equal total.
+    return {
+        "status": "OK", "rank": rank, "rel_tol": rel_tol,
+        "residual_singular_values_first8": [float(x) for x in s[:8]],
+        "grad_sq_norm": total, "projected_sq_norm": projected_sq,
+        "off_space_sq_norm": off_sq,
+        "off_space_fraction": max(0.0, min(1.0, off_sq / total)),
+        "projected_fraction": max(0.0, min(1.0, projected_sq / total)),
+    }
+
+
 def _spectrum(n, C, g=None, r_max=None):
     """Descriptive geometry of an already computed unnormalized Gram."""
     d = int(C.size(0))
@@ -142,11 +191,16 @@ def main(argv=None):
     ap.add_argument("manifest")
     ap.add_argument("--samples", type=int, default=4,
                     help="number of consecutive B=1 microbatches; default 4")
-    ap.add_argument("--seed", type=int, default=123)
+    ap.add_argument("--seed", type=int, default=123,
+                    help="data seed; with shuffle_buffer=0 eval order may be unchanged")
+    ap.add_argument("--skip", type=int, default=0,
+                    help="number of initial eval samples to discard before recording; not used in moments")
     ap.add_argument("--step", type=int, default=30)
     ap.add_argument("--total-steps", type=int, default=100)
     ap.add_argument("--full-norm-losses", default="gauss,escape,tn,mpr32",
-                    help="comma-separated global losses for all-trainable grad norms")
+                    help="comma-separated global losses for all-trainable grad norms; empty disables")
+    ap.add_argument("--projection-rel-tol", type=float, default=1e-5,
+                    help="singular-value rank threshold relative to max for row-space projection")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
     if not torch.cuda.is_available():
@@ -162,8 +216,13 @@ def main(argv=None):
     gen = mixture_iterator(man["eval"], tok, pad_id, cfg.text_len, cfg.image_size,
                           seed=a.seed, shuffle_buffer=0, include_source=True,
                           augment=False)
+    for _ in range(a.skip):
+        next(gen)
     pmap = _param_map(raw)
-    rep_names = list(pmap)
+    # Frozen SigLIP/anchor tensors are valid model parameters but cannot be
+    # differentiated targets; allow_unused only handles trainable disconnected
+    # parameters, so filter on requires_grad first.
+    rep_names = [name for name, p in pmap.items() if p.requires_grad]
     rep_params = [pmap[name] for name in rep_names]
     trainable = [p for p in raw.parameters() if p.requires_grad]
     full_norm_losses = {x.strip() for x in a.full_norm_losses.split(",") if x.strip()}
@@ -250,10 +309,12 @@ def main(argv=None):
                     R = rows.float() - mu_win.detach()
                     g_sigma = g_matrix.detach().float() * n_value
                     predicted = (2.0 / n_value) * (R @ g_sigma)
+                    predicted = predicted.detach()
                     actual = g_rows.detach().float()
                     denom = max(float(actual.norm()),
-                                float(predicted.detach().norm()), 1e-12)
-                    predicted_rel_error = float((actual - predicted).norm() / denom)
+                                float(predicted.norm()), 1e-12)
+                    predicted_rel_error = float(
+                        (actual - predicted).norm() / denom)
 
                 loss_records[name] = {
                     "loss": _finite_float(loss.detach()),
@@ -269,6 +330,11 @@ def main(argv=None):
                     "current_residual_to_merged_mean_norm": (
                         _norm(rows.float() - mu_win.detach())
                         if not is_within else None),
+                    "gradient_row_space_projection": (
+                        project_gradient_on_row_space(
+                            g_rows, rows.float() - mu_win.detach(),
+                            rel_tol=a.projection_rel_tol)
+                        if not is_within and g_rows is not None else None),
                     "grad_vs_residual_formula_rel_error": predicted_rel_error,
                     "representative_param_grad_norm": {
                         pname: _norm(grad)
@@ -315,6 +381,7 @@ def main(argv=None):
         "ckpt": str(Path(a.ckpt)),
         "checkpoint_step": step_of(blob),
         "seed": a.seed,
+        "skip": a.skip,
         "samples": a.samples,
         "step": a.step,
         "scope": (

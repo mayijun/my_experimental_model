@@ -45,7 +45,7 @@
 | `AllOrdersMoment.lean` / `CumulativeMemory.lean` | §2.2.14 M1–M6、方向 A/C：Welford/Chan 均值、二阶 Gram、三阶/四阶及任意 $k$ 阶中心矩的在线等价、对当前聚合量的梯度局部性、**标量** EMA 包络与收敛、训练–推理解耦、模态正门控、高阶职责分离和多尺度记忆；均为有限批代数，不是随机梯度收敛证明。M3/C1 不覆盖矩阵 Chan-EMA 总协方差或平均标准差 |
 | `JointCrossMoments.lean` | §2.2.14.27 / C93：非对称 \(d_I\times d_T\) 配对交叉中心矩的 Chan 均值漂移恒等式 `cross_chan_merge`（复用 `m1_bilinear_law_total`，不要求两模态同维或 \(u=v\)）与单配对行零块内矩 `crossOn_singleton`。只覆盖有限实数代数；不证明 EMA 全集等价、PSD/SVD、真实配对/mask、autograd、DDP、checkpoint、语义对齐或训练收益 |
 | `PooledSequenceSpectral.lean` | §2.2.16 C103：把每条有效序列的 masked mean 视为等权观测，复用 `positionGram_rank_le_min` 得 `rank C_P≤min d(G−1)`，并实例化 \(G=4\Rightarrow rank≤3\)、g=1 时 \(r=0\)；PR 零集/尺度不变直接复用 `MinimumParticipationRatio`。不覆盖按 token 数加权的 \(C_B\)、真实 mask、前缀 autograd、零迹浮点旁路、DDP、优化、语义或收益 |
-| `DirectionGuidance.lean` / `DualTimeScale.lean` | §2.2.14.9–.11、DS-1–DS-3：当前 Gram 的作用向量落样本张成子空间与小 batch 正交补、矩阵 $(C-I)u$ 非零、EMA 容量/塑性、sigmoid 正门控；**同一标量序列**的快慢 EMA 阶跃差、最终常值趋同、检测/噪声权衡及可分离 α。D7 不等于当前 $X$/θ 梯度非零；DS 不直接覆盖矩阵矩 EMA 后的 $\Delta_m$ |
+| `DirectionGuidance.lean` / `DualTimeScale.lean` | §2.2.14.9–.11、DS-1–DS-3：当前 Gram 的作用向量落样本张成子空间与小 batch 正交补、矩阵 $(C-I)u$ 非零、EMA 容量/塑性、sigmoid 正门控；**同一标量序列**的快慢 EMA 阶跃差、最终常值趋同、检测/噪声权衡及可分离 α。D7 不等于当前 $X$/θ 梯度非零；C153 D8 补无历史仿射 Gram 行归属，D9 证明历史合并可让 $Ar_i$ 离开当前合并均值残差空间，故 D4 不得外推到任意历史/逐维谱权重或参数梯度；DS 不直接覆盖矩阵矩 EMA 后的 $\Delta_m$ |
 | `EmaVarianceEstimator.lean` / `AsymmetricEscapeWeighting.lean` | §2.2.8 项目 9/11：EMA 方差估计的代数性质与真机死路边界；正标量非对称 escape 不改变零集、不反转方向。原 `..._safe_remark : True` 占位已删除，不作为组合定理 |
 | `BatchRobustRefactor.lean` / `SharedMemoryMasking.lean` | §2.2.14.15–.16：小 batch 重构的实例化；共享私有+跨模态矩的 S1/S2，其中 S2 给出“合并矩掩盖单侧塌缩”的否定反例 |
 | `FiniteSampleGeometry.lean` | §2.2.14.21 与 §2.2.14.26：中心化秩 ≤n−1 与 `C=I_d` 的必要条件；n=2 时 `m4=m2²`、`m2=1⇒m4=1`；score 噪声尺度代数；变长 token 离差分解；显式特征值支撑上的秩自适应下界/零集必要条件；**任意谱上 \(L_r=(d/r)L_{\rm full}+1-d/r\) 的重标定恒等式**。**未覆盖** n=3,4 一般峰度上界、高斯期望、PSD 矩阵到特征值支撑的完整转换、自动微分或训练收益 |
@@ -178,6 +178,7 @@
 
 | 文件 | 内容 |
 |------|------|
+| `LeanMath/Decoder/ImageConditionalFlow.lean` | [§4.1.9](../math/active.md#sec-4.1.9) / C161：图像 patch 直线路径端点与逐坐标导数、有限正权重平方损失的加权均值最优/方差分解、空有效集合零均值约定；不覆盖概率条件期望、一般 DPI、CFM 收敛、ODE 误差、生成质量或接地 |
 | `LeanMath/Decoder/ImageReconReduction.lean` | [DEV §2.2.16 C120](../math/dev.md#sec-2.2.16-c120)：有限标量平方误差的 `pixelMse`/`patchSumMean` 归约、\(N=LP\) 时的 \(P\) 倍值与导数关系、固定非零仿射归一化导数。只覆盖有限代数；不证真实张量布局、训练集统计代表性、最佳尺度、Adam 均衡、源信息、语义、收敛或训练收益 |
 | `LeanMath/Decoder/Retraction.lean` | §4.1.7 黎曼流匹配 GPU 友好近似：retraction 公理与一阶一致、欧氏 retraction 退化特例、投影 retraction 幂等核心、低秩度量 `rank(JᵀJ) ≤ min(\|𝒱\|, d)` |
 

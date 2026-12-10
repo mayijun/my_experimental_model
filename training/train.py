@@ -531,6 +531,12 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         text_len_max = None
         text_positions = 0
         text_samples = 0
+        # Cross-CE target counts cover all microbatches; the stats dict alone
+        # retains only the last value. Empty replaced sets have a connected
+        # zero loss but still receive zero gradient in fixed-g accumulation.
+        cross_ce_tokens_step = 0
+        cross_ce_active_microbatches = 0
+        cross_ce_counted_microbatches = 0
         parts_sum = {}
         c8_energy_obs = {}
         c9_obs = {}
@@ -654,7 +660,22 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                         # 设备端比较；step 末写 TensorBoard 时才统一取回标量。
                         micro_max.setdefault(k, []).append(v.reshape(()))
             stats_window.update(stats)
+            if full_diagnostics and "cross_txt_ce_tokens_last_microbatch" in stats:
+                # The count is emitted on diagnostic steps only, avoiding an
+                # extra per-microbatch device sync on ordinary steps.
+                ce_tokens = int(stats["cross_txt_ce_tokens_last_microbatch"])
+                cross_ce_tokens_step += ce_tokens
+                cross_ce_active_microbatches += int(ce_tokens > 0)
+                cross_ce_counted_microbatches += 1
         stats = stats_window
+        if cross_ce_counted_microbatches:
+            cross_ce_empty = (cross_ce_counted_microbatches
+                              - cross_ce_active_microbatches)
+            stats["cross_txt_ce_tokens_step"] = cross_ce_tokens_step
+            stats["cross_txt_ce_active_microbatches"] = cross_ce_active_microbatches
+            stats["cross_txt_ce_empty_microbatches"] = cross_ce_empty
+            stats["cross_txt_ce_empty_fraction"] = (
+                cross_ce_empty / cross_ce_counted_microbatches)
         # Final exact window statistics after the last observe. Existing
         # token_std_*/rank_r tags intentionally remain last-microbatch values.
         if writer is not None and full_diagnostics and hasattr(raw, "memory_bank"):
@@ -1596,6 +1617,10 @@ def main():
                         default=None, help="1=在 n<5 时跳过与二阶单位方差不可联合达标的四阶项")
     parser.add_argument("--score-anchor-start", type=float, default=None,
                         help="score_anchor 激活起点（归一化步数），与课程阶段解耦（默认 0.0=全程开启）")
+    parser.add_argument("--image-flow-weight", type=float, default=None,
+                        help="C161 图像输出空间 patch flow 权重；默认0，不创建新分支")
+    parser.add_argument("--image-flow-sample-steps", type=int, default=None,
+                        help="C161 Euler 采样步数，仅生成/评价使用")
     parser.add_argument("--flow-in-pretrain", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="主预训是否计 flow 损失（默认 False：Flow 仅在 --flow-stage-steps 冻结 E 阶段）")
     # —— onset 自适应门控 λ(t)（math.md §2.2.14.11，Lean Adapt-M5 已验证契约安全；默认关闭，待 tiny/3B A/B）——
@@ -1876,6 +1901,8 @@ def main():
         flow_cond_enabled=args.flow_cond,
         flow_cond_weight=args.flow_cond_weight,
         flow_adaln=args.flow_adaln,
+        image_flow_weight=args.image_flow_weight,
+        image_flow_sample_steps=args.image_flow_sample_steps,
         score_enabled=args.score,
         score_dsm_weight=args.score_dsm_weight,
         score_anchor_weight=args.score_anchor_weight,
@@ -1923,6 +1950,14 @@ def main():
                 raise ValueError("cross_pred_loss 只支持 cosine|l1")
             cfg.cross_pred_loss = args.cross_pred_loss
         cfg = apply_c111_resume_overrides(cfg, args)
+        if args.image_flow_sample_steps is not None:
+            cfg.image_flow_sample_steps = args.image_flow_sample_steps
+        if args.image_flow_weight is not None and float(args.image_flow_weight) > 0.0:
+            if float(getattr(cfg, "image_flow_weight", 0.0) or 0.0) <= 0.0:
+                raise ValueError(
+                    "resume 不允许从 image_flow_weight=0 用 CLI 创建新参数分支；"
+                    "请作为新初始化运行，或使用已启用 image_flow 的 checkpoint")
+            cfg.image_flow_weight = float(args.image_flow_weight)
         # 纯损失标量 / 布尔开关不影响权重形状，resume 时允许 CLI 覆盖对照。
         # 反塌缩逃逸损失（math.md §2.2.8.3）：旧 ckpt 里 weight=0，对照需可开
         if args.escape_loss_weight is not None:
