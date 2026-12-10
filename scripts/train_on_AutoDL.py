@@ -763,6 +763,8 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--cross-pred-center-weight", getattr(args, "cross_pred_center_weight", None)),
         ("--cross-pred-center-eps", getattr(args, "cross_pred_center_eps", None)),
         ("--spectral-reg", args.spectral_reg),
+        ("--joint-window-spectral-correction",
+         getattr(args, "joint_window_spectral_correction", None)),
         ("--spectral-eps", getattr(args, "spectral_eps", None)),
         ("--token-trace-norm-weight", getattr(args, "token_trace_norm_weight", None)),
         ("--token-mpr-weight", getattr(args, "token_mpr_weight", None)),
@@ -834,6 +836,9 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--cross-zero-util-weight", getattr(args, "cross_zero_util_weight", None)),
         ("--cross-zero-util-margin", getattr(args, "cross_zero_util_margin", None)),
         ("--relation-norm-position", getattr(args, "relation_norm_position", None)),
+        ("--modality-update-mode", getattr(args, "modality_update_mode", None)),
+        ("--modality-update-pattern", getattr(args, "modality_update_pattern", None)),
+        ("--modality-update-schedule", getattr(args, "modality_update_schedule", None)),
         ("--cross-txt-reader", getattr(args, "cross_txt_reader", None)),
         ("--relation-field-k", getattr(args, "relation_field_k", None)),
         ("--relation-field-rank", getattr(args, "relation_field_rank", None)),
@@ -931,6 +936,13 @@ def parse_args():
                         "不传则保留 preset")
     p.add_argument("--relation-norm-position", choices=["pre", "post"], default=None,
                    help="C169：关系核心 attention 与跨模态 reader 的 Norm 位置；默认 pre，resume 禁切")
+    p.add_argument("--modality-update-mode",
+                   choices=["all", "text", "image", "cycle", "phases"], default=None,
+                   help="C192：按 step 限制参数/EMA；phases 例：text:100,image:100,joint:300")
+    p.add_argument("--modality-update-pattern", default=None,
+                   help="cycle 模式 pattern，如 text,image,joint,joint")
+    p.add_argument("--modality-update-schedule", default=None,
+                   help="phases 模式阶段步数；按全局 step，resume 禁改")
     p.add_argument("--patch-size", type=int, default=None,
                    help="patch 前端边长（不传=preset）；随机初始化对照可用 16 与 siglip2 对齐 token 数")
     p.add_argument("--text-max-len", type=int, default=None,
@@ -1044,6 +1056,9 @@ def parse_args():
     p.add_argument("--spectral-reg", type=str, default=None,
                    choices=["none", "gauss", "bures", "lower", "logdet", "logsq"],
                    help="谱势反塌缩（默认 None→cfg 默认 gauss 开启；lower=单边低谱实验，DEV §2.2.11.8）")
+    p.add_argument("--joint-window-spectral-correction",
+                   type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                   help="C192 实验：步末补最终window与前缀gauss行梯度差；仅单卡/full gauss")
     p.add_argument("--spectral-eps", type=float, default=None,
                    help="bures/logdet/logsq 的特征值 clamp；None→cfg/旧 ckpt 默认 1e-6")
     # —— 方向 A 边际高阶矩（math.md §2.2.14.8，Lean a1–a4 无 sorry）：闭合二阶矩 M6 缺口 ——

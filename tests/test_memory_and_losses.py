@@ -1702,6 +1702,39 @@ class DenseCEWindowTrainTests(unittest.TestCase):
         self.assertLess(abs(writer.scalars[("train/loss_recon_residual", 1)]), 2e-5)
         self.assertTrue(torch.isfinite(torch.tensor(writer.scalars[("train/loss", 1)])))
 
+    def test_B1_g4_joint_window_spectral_correction_runs_and_updates(self):
+        from training.train import train
+        cfg = build_config(
+            "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,
+            patch_size=8, text_max_len=4, flow_heads=2, flow_depth=1,
+            psi_enabled=False, anchor_frozen=False, cross_mask=False,
+            flow_enabled=False, score_enabled=False, token_spectral_weight=0.3,
+            escape_loss_weight=0.0, higher_order_weight=0.0,
+            gram_anchor_weight=0.0, curriculum_enabled=False, pac_enabled=False,
+            cross_text_all_mask_query=True, joint_window_spectral_correction=True,
+        )
+        model = MultimodalJEPA(cfg, 32)
+        probe = next(p for p in model.parameters() if p.requires_grad)
+        before = probe.detach().clone()
+        samples = iter([
+            (torch.randn(1, 3, 8, 8), torch.tensor([[1, 2, 3, 4]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[2, 3, 4, 5]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[3, 4, 5, 6]])),
+            (torch.randn(1, 3, 8, 8), torch.tensor([[4, 5, 6, 7]])),
+        ])
+        writer = RecordingWriter()
+        train(model, lambda: next(samples), pad_id=0, mask_id=10,
+              device=torch.device("cpu"), steps=1, lr=1e-4, optim="adamw",
+              writer=writer, max_grad_norm=1.0, grad_accum=4,
+              diag_every=1, schedule_steps=1)
+        self.assertEqual(writer.scalars[("train/joint_window_records", 1)], 4.0)
+        self.assertTrue(torch.isfinite(torch.tensor(
+            writer.scalars[("train/joint_window_image_coefficient_l2_sum", 1)])))
+        self.assertTrue(torch.isfinite(torch.tensor(
+            writer.scalars[("train/joint_window_text_coefficient_l2_sum", 1)])))
+        after = probe.detach()
+        self.assertFalse(torch.equal(before, after))
+
     def test_B1_g4_cross_ce_empty_targets_counted_across_microbatches(self):
         from training.train import train
         cfg = build_config(

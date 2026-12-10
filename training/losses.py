@@ -2254,7 +2254,8 @@ def region_target_jepa_loss(model, img, txt, img_tgt, region_meta, pad_id, devic
 
 def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None, drift=None,
                    mbar_delta=None, diagnostics=True, return_contrib=False,
-                   return_weighted=False, global_micro_step=None, region_meta=None):
+                   return_weighted=False, global_micro_step=None, region_meta=None,
+                   joint_window_recorder=None):
     """跑通「编码 → 对齐/推理 → 解码」；默认返回 (总损失, 原始分项, 诊断统计)。
 
     ``return_contrib=True`` 时第四项返回与总损失逐项对应的**实际加权贡献**，包括
@@ -2607,10 +2608,12 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 seq_t = token_within_between(txt_tokens, valid_t)
     # token 序列 Z 的 M̄ 观测：图像使用全部有效行，文本只选择 valid；返回高阶
     # 有效位，供谱势/escape/higher 共用同一次 observe，避免重复前向与重复矩。
-    n_tok_i, _, C_tok_i, _, M4_tok_i, hv_tok_i = observe_valid_rows(
+    n_tok_i, mu_tok_i, C_tok_i, _, M4_tok_i, hv_tok_i = observe_valid_rows(
         model, "image", "token", img_tokens, valid_i, sequence_decomp=seq_i)
-    n_tok_t, _, C_tok_t, _, M4_tok_t, hv_tok_t = observe_valid_rows(
+    n_tok_t, mu_tok_t, C_tok_t, _, M4_tok_t, hv_tok_t = observe_valid_rows(
         model, "text", "token", txt_tokens, valid_t, sequence_decomp=seq_t)
+    # Recorder inputs are attached after the actual spectral gate is known.
+    # Storing them here does not alter any loss or M-bar observation.
 
     # C103：每条有效序列只产生一个 masked mean。历史行在之前 microbatch
     # backward 前 detach；当前块保留梯度，并在计算后才加入历史。
@@ -3029,6 +3032,29 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 stats["token_spectral_pac_ungated"] = 0
                 stats["token_spectral_gate_img"] = float(image_gate)
                 stats["token_spectral_gate_txt"] = float(text_gate)
+
+    if joint_window_recorder is not None:
+        if not _mbar_enabled:
+            raise ValueError("joint-window correction requires enabled M-bar history")
+        if _rank_adaptive or _spec_kind != "gauss":
+            raise ValueError("joint-window correction supports only full gauss spectral_reg")
+        if bool(getattr(cfg, "token_spectral_pac_ungated", False)):
+            scales = {
+                "image": 0.5 * (lam_i if getattr(cfg, "adapt_gate_enabled", False) else 1.0),
+                "text": 0.5 * (lam_t if getattr(cfg, "adapt_gate_enabled", False) else 1.0),
+            }
+        elif getattr(cfg, "adapt_gate_enabled", False):
+            scales = {"image": image_gate * lam_i, "text": text_gate * lam_t}
+        else:
+            scales = {"image": image_gate, "text": text_gate}
+        joint_window_recorder.record_prefix(
+            img=img.detach().clone(), txt=txt.detach().clone(), pad_id=pad_id,
+            valid_i=valid_i.detach().clone(), valid_t=valid_t.detach().clone(),
+            prefixes={"image": (n_tok_i.detach(), mu_tok_i.detach(), C_tok_i.detach()),
+                      "text": (n_tok_t.detach(), mu_tok_t.detach(), C_tok_t.detach())},
+            modality_scales=scales,
+            raw_weight=_tok_spec_w,
+            active=bool(_token_spec_effective_w > 0.0 and _spec_kind != "none"))
 
     if _trace_w > 0.0:
         token_trace = escale(

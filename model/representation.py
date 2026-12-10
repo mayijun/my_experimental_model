@@ -293,18 +293,29 @@ def _ema_thin_params(online, target, decay):
 
 
 @torch.no_grad()
-def update_target(model, decay):
+def update_target(model, decay, scope="joint"):
     """ξ ← μξ + (1−μ)θ，让 JEPA 目标缓慢移动（stop-gradient 防表征塌缩）。
+
+    ``scope`` 与 optimizer 更新掩码一致：joint 更新全部 EMA；text/image 只更新
+    对应模态的 thin encoder。共享主干仅在 joint 时更新，避免 text/image 轮值时
+    共享 target 朝未更新的 online 持续漂移。
 
     share_trunk=True 时：共享主干只 EMA 一次（shared_online→shared_target），
     避免因图文都引用同一 trunk 而被 EMA 两次（decay 会变成 μ²）；薄接口各自 EMA。
     """
+    if scope not in ("joint", "text", "image"):
+        raise ValueError(f"unknown EMA update scope: {scope}")
     if model.shared_online is not None:
-        _ema_params(model.shared_online, model.shared_target, decay)
-        for online, target in [(model.image_online, model.image_target),
-                               (model.text_online, model.text_target)]:
-            _ema_thin_params(online, target, decay)
+        if scope == "joint":
+            _ema_params(model.shared_online, model.shared_target, decay)
+        for modality, online, target in (
+                ("image", model.image_online, model.image_target),
+                ("text", model.text_online, model.text_target)):
+            if scope == "joint" or scope == modality:
+                _ema_thin_params(online, target, decay)
     else:
-        for online, target in [(model.image_online, model.image_target),
-                               (model.text_online, model.text_target)]:
-            _ema_params(online, target, decay)
+        for modality, online, target in (
+                ("image", model.image_online, model.image_target),
+                ("text", model.text_online, model.text_target)):
+            if scope == "joint" or scope == modality:
+                _ema_params(online, target, decay)

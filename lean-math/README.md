@@ -59,6 +59,7 @@
 | `DirectionPrototypeMemory.lean` | [DEV §2.2.14.26 R26.11–R26.14](../math/dev.md#sec-2.2.14.26)：固定历史键的相似度路径、单键/多键平方损失方向导数、零残差/零键的零导数，以及 \(x=0,n=1\) 的非零导数 witness。未证明参数梯度非零、满秩更新、历史版本安全、路由学习或语义收益 |
 | `PositionPooledSpectral.lean` | [DEV §2.2.14.18 P8–P11](../math/dev.md#sec-2.2.14.18)：\(N=Q+\nu\)、\(\nu=0\iff n_q\le1\)、逐位置及聚合 Gram 的 \(\operatorname{rank}W\le\sum_q\min(d,n_q-1)\le\min(d,\nu)\)、单观测/空位置 Gram 为零；P10 仅是 V1/V2 的待连接实例。未证明 pooled 期望无偏、逐位置各向同性、矩阵秩到特征值支撑的完整转换、P10 新接口连接、P11 全部导数、参数梯度非零或训练收益 |
 | `ChanCurrentGradient.lean` | [DEV §2.2.11.9 G12–G13](../math/dev.md#sec-2.2.11.9)：任意 `nA nB d`、`nB>0`、固定历史 `WA/μA` 与对称矩阵 `D`，当前块沿任意表示方向的 Chan 合并损失导数为 \(2\sum_{ijk}(X_{ik}-\mu_{q,k})D_{kj}V_{ij}\)，其中 \(\mu_q\) 随当前块变化。未覆盖历史块联合导数、非对称 D、autograd、DDP、真实 q 状态、参数梯度或训练收益 |
+| `JointWindowSurrogate.lean` | [DEV §2.2.14.28 C192](../math/dev.md#sec-2.2.14.28)：固定系数 \(G\) 的线性行 surrogate 沿 \(X+tV\) 的方向导数为 \(\sum_{ij}V_{ij}G_{ij}\)，并把合并 Gram 行方向系数 \(2\sum_k(X_{ik}-\mu_k)D_{kj}\) 整理为同一 \(G_{ij}\)。复用 `ChanCurrentGradient` 的真实路径导数；不证明校正损失值相等、二阶/Hessian/Adam/裁剪等价、随机重编码一致、DDP、收敛或训练收益 |
 
 ### `LeanMath/AntiCollapse/Spectral/` — 谱势族推广（§2.2.10 / §2.2.11）
 
@@ -135,6 +136,7 @@
 | `LeanMath/Encoder/DirectContextTarget.lean` | [DEV §2.2.16 C13](../math/dev.md#sec-2.2.16-c13)：active=targetValid∧replaced 的子集关系、空集合零、非零相同向量余弦/loss；不覆盖 Torch eps、真实 mask/EMA、autograd、参数梯度、跨模态对应或训练收益 |
 | `LeanMath/Encoder/ContextReconstruction.lean` | [DEV §2.2.16 C14](../math/dev.md#sec-2.2.16-c14)：replaced-active 的有效位子集、空集合均值零、全替换时集合相等及非负损失子集和上界；不覆盖稀疏 CE/softmax、图像 patch 分母、真实 decoder Jacobian、DDP、收敛或配对收益 |
 | `LeanMath/Encoder/ResidualNormalization.lean` | [DEV §2.2.16 C169](../math/dev.md#sec-2.2.16-c169)：零子层退化时 Pre-LN 恒等、Post-LN 中心化后常数输入为零及二维 witness；不覆盖完整 LayerNorm、所有非恒定输入、真实 autograd/梯度、B=1 稳定、反塌缩或配对收益 |
+| `LeanMath/Encoder/ModalityUpdateScope.lean` | [DEV §2.2.16 C193](../math/dev.md#sec-2.2.16-c193)：参数更新掩码幂等/非活动零、text/image 集合可分离、EMA 门控不变式及 text:100/image:100/joint:300 的步骤边界；不证明 AdamW 跳过 None/weight decay、真实 autograd、DDP、收敛、谱恢复或语义配对，优化器行为由 CPU/A800 回归另验 |
 | `LeanMath/Encoder/SSMTokenCentering.lean` | [DEV §2.2.16 C12](../math/dev.md#sec-2.2.16-c12)：有限有效 token 集合上 \(T_0=\mathrm{id}\)、任意两位置差分不变、均值乘 \(1-\lambda\)、λ=1 零和/幂等及常数输入零；不覆盖空集合/pad 的 Torch 实现、LayerNorm 后差分、扫描与完整编码器、真实 Jacobian、参数梯度、训练稳定、谱恢复或跨模态配对 |
 | `LeanMath/Encoder/PairedContrastive.lean` | [DEV §2.2.14.19](../math/dev.md#sec-2.2.14.19) PC1–PC3：一般有限 G 行损失非负、全 logit 相等时为 \(\log G\)、正确 logit 严格最大时小于 \(\log G\)、G=2 相等点 ±1/2 导数。不证明归一化 pooled 编码器参数梯度、假负例语义、检索泛化或收敛 |
 | `LeanMath/Encoder/ModalDropoutViews.lean` | [DEV §2.2.16 C70](../math/dev.md#sec-2.2.16-c70)：目标集合是 valid 子集、空目标计数/均值为零；在实际改变位必写 mask id 的前提下证明 ctx 目标位与全内容 drop 位均为 mask；全局奇偶调度在任意相邻两步换向，标准 `4j` 起始的四步窗口中图像/文本各两次 ctx/fullMask；g=4 等权窗口和的分组恒等式。不证明 RNG/真实 mask kernel、两次掩码独立、完整编码器无泄漏、DDP/resume、梯度、配对、反塌缩或训练收益；已接入训练代码，默认 `legacy`；`ctx/alternate` 100 步未通过跨窗口配对验收 |

@@ -33,12 +33,16 @@ class JointMomentTests(unittest.TestCase):
         raw_it = image.float().t() @ text.float() - 3.0 * m.mu_i[:, None] * m.mu_t[None, :]
         torch.testing.assert_close(m.c_it, raw_it)
         self.assertAlmostEqual(float((m.c_it / m.n)[0, 0]), 4.0 / 3.0, places=6)
-        # Joint matrix is symmetric PSD by construction for this real sample.
-        joint = torch.cat([
-            torch.cat([m.c_ii, m.c_it], dim=1),
-            torch.cat([m.c_it.t(), m.c_tt], dim=1),
+        # The accumulator intentionally stores fp32 even for fp64 inputs; check
+        # PSD on the direct fp64 centered Gram so eigvalsh roundoff is not mistaken
+        # for a wrong cross moment (stored-moment equality is checked above).
+        ci64 = image - image.mean(dim=0)
+        ct64 = text - text.mean(dim=0)
+        joint64 = torch.cat([
+            torch.cat([ci64.t() @ ci64, ci64.t() @ ct64], dim=1),
+            torch.cat([ct64.t() @ ci64, ct64.t() @ ct64], dim=1),
         ], dim=0)
-        self.assertGreaterEqual(float(torch.linalg.eigvalsh(joint).min()), -1e-6)
+        self.assertGreaterEqual(float(torch.linalg.eigvalsh(joint64).min()), -1e-10)
 
     def test_empty_and_singleton_do_not_invent_covariance(self):
         empty = aggregate_joint(torch.empty(0, 2), torch.empty(0, 3))

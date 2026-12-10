@@ -42,6 +42,7 @@ import LeanMath.AntiCollapse.SecondOrder.GroupedDispersion
 import LeanMath.AntiCollapse.SecondOrder.PositionPooledSpectral
 import LeanMath.AntiCollapse.SecondOrder.RankDeficiencyMemory
 import LeanMath.AntiCollapse.SecondOrder.ChanCurrentGradient
+import LeanMath.AntiCollapse.SecondOrder.JointWindowSurrogate
 import LeanMath.AntiCollapse.SecondOrder.RFFMeanMemory
 import LeanMath.AntiCollapse.SecondOrder.DirectionPrototypeMemory
 import LeanMath.AntiCollapse.SecondOrder.JointCrossMoments
@@ -91,6 +92,7 @@ import LeanMath.Encoder.RegionTargetJepa
 import LeanMath.Encoder.PairedHSIC
 import LeanMath.Encoder.DenseCrossModalCE
 import LeanMath.Encoder.ResidualNormalization
+import LeanMath.Encoder.ModalityUpdateScope
 import LeanMath.Encoder.CounterfactualSourceRanking
 import LeanMath.Encoder.TargetLogitMargin
 import LeanMath.Encoder.PairedContrastive

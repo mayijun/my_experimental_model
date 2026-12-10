@@ -3034,6 +3034,33 @@ w_{k,t+1}=\operatorname{clip}(w_{k,t}+\Delta_{k,t},w_{k,\min},w_{k,\max}),
 若新项只是 \(C\) 的线性函数，或在目标失败状态下 \(A_Wx_c\)、\(A_By_g\) 与现有梯度相比没有可测的有效增益，就不增加记忆/损失。验收必须覆盖 \(B=1,g=1\)、\(B=1,g=4\)、\(B=2/4\)、变长 pad、DDP、resume、分布突变和 held-out 语义指标；不能只以 \(W/B\) 上升或总 loss 下降判定成功。三档实现应复用同一矩阵算子和配置，不新增可学习参数：当前块计算 \(W\) 与 \(C\) 同为 \(O(Nd^2)\)，每次摘要合并为 \(O(d^2)\)，基础状态为 \(O(d^2)\)，逐序列均值的临时状态为 \(O(Gd)\)。以 \(d=768\) 为例，单个 fp32 \(W\) 矩阵约 \(2.25\) MiB；若再保存 \(V\) 或多份 EMA，应按实际槽数另计。更新响应账本的主要成本是周期性固定探针的 `no_grad` 前向，而不是 \(d\times d\) 状态。CPU tiny 走相同数学，GPU 保持 fp32 累加、一次 matmul 和可选 SDPA/编译路径，不引入 \(N\times N\) 核矩阵或逐序列串行循环作为默认路径。
 
 
+<a id="sec-2.2.14.28"></a>
+#### 2.2.14.28 C192：逐块前缀谱到最终 window 的一阶差分回放（默认关闭的实验开关）
+
+**问题与定义。** 生产中第 \(k\) 个 microbatch 的 gauss token 谱使用“calib \(\oplus\) 截至当前块的 window”矩 \(P_k=(n_k,\mu_k,C_k)\)，而一个 optimizer step 有 \(g\) 块。C176/C177/C180 已表明逐块前缀目标与最终联合矩目标的表示/参数梯度并不相同。C192 不改变原损失值、不替换 M̄，只在所有主 microbatch backward 后补一次一阶方向差分。令 \(F=P_g\) 为最终 calib\(\oplus\)window 矩，\(X_k\) 为第 \(k\) 块干净 online 有效行，且
+\[
+L(P)=\frac1d\left\|\frac{C}{n}-I\right\|_F^2,\qquad
+A(P)=\frac{2}{dn}\left(\frac{C}{n}-I\right),\qquad
+G^P_{ij}=2\big[(X_k-\mu_P)A(P)\big]_{ij}.
+\]
+这里 \(n\) 在对当前行求导时作为该次聚合的常数计数；\(A\) 对称，且中心化行和为零，所以 \(\mu_P\) 随当前块变化不增加额外行梯度项。对模态 \(m\)，设原始 `token_spectral_weight=w`、PAC/Adapt/等权模态系数为 \(s_{m,k}\)，训练代码另有固定的 \(1/g\) 平均尺度。补入的 detached 行系数为
+\[
+\boxed{\Delta G_{m,k}=\frac{w\,s_{m,k}}{g}\big(G^F_{m,k}-G^{P_k}_{m,k}\big),}
+\qquad
+\widehat g_{m,k}=\frac{\partial}{\partial X_k}\sum_{ij}X_{k,ij}\Delta G_{m,k,ij}=\Delta G_{m,k}.
+\]
+因此旧前缀梯度加差分后的行方向为 \(w s_{m,k}G^F_{m,k}/g\)。三块独立叶子的 Python fp64 测试将“旧前缀 autograd + 校正”与直接最终联合目标梯度逐块比较并通过；这不是仅比较损失标量。最后一块在无额外 observe 时通常已有 \(P_g=F\)，校正严格为零；实现只有在 \(n,\mu,C\) 逐位相等时才跳过其回放，非空 calib 的不同 Chan 结合顺序若产生舍入差异则保留回放。
+
+**实现与状态边界。** 开关为 `joint_window_spectral_correction` / `--joint-window-spectral-correction 1`，默认 `False`。每次 `forward_losses` 在实际谱门控确定后保存输入的 detached 图像/文本、valid、前缀矩、\(w,s_{m,k}\) 与 active 位；步末重新执行该侧**干净 online encoder**，不经过 mask/reader/decoder/target/anchor，也不调用 `memory_bank.observe`、不写 window/EMA/checkpoint。系数和 \(\mu\) detach，只保留一个显式 \(X_k\) 因子；若把 \(X_k-\mu\) 也作为可微因子，会错误得到两倍方向。统计以 `joint_window_*` 写入 TensorBoard，旧 `loss`、各 `loss_contrib_*`、前缀谱诊断和 M̄ 状态不变。校正与其他梯度一样在 optimizer 前累计，并受同一全局裁剪。
+
+当前只允许单 rank、`spectral_reg="gauss"`、`spectral_smallbatch_mode="full"`、M̄ 已启用；DDP、rank-adaptive 和其他谱势显式拒绝，而不是静默使用错误尺度。`world_size=1` 时无需额外 DDP world 因子；若以后支持 DDP，必须重新推导全局矩与梯度同步。resume 禁止切换该开关，新课程用 `--init-from`。严格 \(g=1\) 在实数代数上只有一个前缀且 \(P_1=F\)，校正为零；实现仅在 \(n,\mu,C\) 逐位相等时跳过，因此空 calib 的已测路径零 replay，而非空 calib 的不同 Chan 结合顺序若产生 fp32 舍入差，仍可能有极小回放，不能宣称所有恢复状态下都逐位零。\(n<2\) 或 \(d<2\) 沿用零旁路，空 valid 行不回放。
+
+**算力、显存与随机性。** 以 \(B=1\) 为基准，最多新增 \(2(g-1)\) 次单模态干净 encoder 前向及相应反向；最后零差分校正、active=0 或模态尺度为 0 的侧不执行。每次只保留一个回放图并立即 backward，不跨 microbatch 保存主计算图，因此峰值由单块回放决定，而不是 \(g\) 块联合图。系数计算为 fp32/fp64 的 \(X_cA\) 矩阵乘，成本 \(O(Nd^2)\)，无 \(N\times N\) 核矩阵；不声称已在 0.3B/1B 上测得净加速或固定显存数字。回放假设同一参数版本、同一输入和确定性 inference-mode 干净编码可重现原 \(X_k\)；当前主路径无 dropout，且 optimizer 在全部 microbatch 后才 step。若未来引入随机深度/dropout 或 encoder 内部随机缓存，必须固定 RNG、保存原激活或重新审查梯度一致性，不能默认两次编码相同。
+
+**Lean 与结论边界。** `JointWindowSurrogate.lean` 证明固定 \(G\) 的线性行 surrogate 沿 \(X+tV\) 的方向导数为 \(\sum_{ij}V_{ij}G_{ij}\)，并把合并 Gram 的行方向系数 \(2\sum_k(X_{ik}-\mu_k)D_{kj}\) 整理为同一 \(G_{ij}\)；`ChanCurrentGradient.lean` 提供合并 Gram 的真实路径导数。\(dL/dC\) 公式及完整编码器 autograd 由 Python 数值测试锁定。上述结论只覆盖构造点的**一阶表示方向**：不证明校正后的标量损失值等于最终联合损失，不覆盖历史块对彼此的联合导数、二阶/Hessian、裁剪后方向、Adam/8-bit 状态、EMA、数据顺序或收敛；也不保证参数梯度非零、语义配对、反塌缩或 held-out 收益。
+
+**C192 百步单 seed 结果：未通过稳定收益门禁，保持默认关闭。** C66-LIF 初始化、0.3B、B=1/g=4、100 步、同配置顺序 A/B 均无 NaN/OOM；joint 每步图/文各 3 次非零 replay，step10–100 中位墙钟约 +3.5%，`gpu_mem_gb` 基本不变。两臂后期几乎全部被全局裁剪（step≥10 均为 87/91），所以不能把裁剪前的方向修正当成等比例实际更新。joint 的图像 final-window PR/d 中位数约 0.0874→0.0936，但文本约 0.0200→0.0185、rank99 中位数 19→17；held-out 聚合谱也是图像 PR 39.59→42.23、文本 7.88→6.71。8 格 CE32 中仅 valid/skip0/all-mask 的 Δmargin CI 未跨 0（+0.00256，[+0.00027,+0.00509]），skip32/no-valid 不复制且未做多重比较校正；source16 两协议配对 CI 均跨 0。pooled own−other 余弦 +0.000355→+0.000166、平均 rank 15.41→15.72，i2t/t2i=1/32/1/32→1/32/2/32。故不转默认、不扫权重、不延长或扩大 B；详见 [C192 报告](../experiments/2026-12-10_c192-joint-window/README.md)。该结果只覆盖单 seed、100 步、单卡 full gauss 和当前配方，不否定其他窗口长度、裁剪策略或支持量下的一阶构造本身。
+
 <a id="sec-2.2.14.27"></a>
 #### 2.2.14.27 联合模态向量与跨模态二阶矩：配对单位、Chan/EMA 与实现边界（DEV；独立工具，未接训练）
 
@@ -5577,6 +5604,19 @@ raw pooled top-1=i2t/t2i=1/32、1/32；raw sym-top1/sym-top4=1/32、1/32 与 1/3
 实际执行后还必须补充两条协议事实：各次 invocation 都从 seed42 重建数据流并读取前 100 个样本，因此 A→B 是**同一 replay 窗口上的顺序选择性更新**，不是从 A 已消费的第 100 个样本之后继续；原运行也没有用 `torch.manual_seed` 固定训练掩码 RNG，故不同阶段及重复 B 的随机 mask 不相同。后续脚本已增加 `--data-skip` 与 CPU/CUDA RNG 固定，但没有据此追加新训练。`share_trunk=True` 时两个 encoder core 本就指向 `shared_online`，显式将后者加入模块列表只是去重与审计，不是新增参数范围。
 
 **C22.4 25 步结果：未通过配对门禁。** 重建 C20 高秩起点后，base/image/text rank99=159/58；A 冻结 encoder，因此 Z、谱与检索严格不变；B/joint 后 image/text rank99=158/58 与 160/56，未发生短期再塌缩。pooled 检索四臂均约 1/32。main32 上 A/B/joint 的 context other−own≈\(-4.3\times10^{-5}\)/\(-4.2\times10^{-4}\)/\(-1.18\times10^{-3}\)，base 为 \(+1.59\times10^{-3}\)；skip32 上 A/B/joint≈\(+2.6\times10^{-4}\)/\(+9.2\times10^{-4}\)/\(+2.10\times10^{-3}\)，方向不一致。source16 的 other 更差数 A/B/joint=6/7/7（base=8）；A 的 zero-attention−own 平均 CE 差由 base≈+0.0567 变为≈−0.0039，说明其更依赖一般文本/先验而非正确图像源。补充的 B-full 重放仅显式列出 `shared_online`，执行时仍未固定训练掩码 RNG；share-trunk 下它本就是两个 core 的同一对象，可训练参数仍为 6,310,656，不是漏训修复或新实验臂。其 image/text rank99=157/56、检索 1/32；main32 context/all-mask 的 Δ≈\(+6.7\times10^{-4}\)/\(+1.5\times10^{-4}\)，skip32≈\(+9.2\times10^{-4}\)/\(-3.6\times10^{-4}\)，仍未同时通过两个窗口和两种 query 模式。两次 B 的 main32 context 符号相反，说明短窗结果受未固定 mask RNG 影响；B-full 差异不能归因于显式别名，也不能当作第二次交替的收益。故 **不延长、不扫阶段长度/lr、不转默认轮换 schedule**。该结论只覆盖单 seed、25 步、保留历史 optimizer 状态和当前数据流，不否定更长或不同划分的交替优化，也不证明 Z 中完全不存在非线性/token 级样本信息。详见 [C22 报告](../experiments/2026-12-07_c22-alternating/README.md)。
+
+<a id="sec-2.2.16-c193"></a>
+**C193. 混合配对 batch 的按模态更新掩码与 EMA 冻结（已实现实验开关，默认 `all`；推导留 DEV，训练收益待验）。** 与 C22 的“不同阶段切换数据/参数组”不同，本轮不划分独立 T/I 数据集：每个 optimizer step 仍处理同一批图文对，完整 total、M̄ 观测、reader 前向和梯度图不变，只在 backward 后限制哪些参数允许 optimizer 与 EMA 更新。目的为检验“单模态内部优化是否被另一模态/共享核心的同步更新干扰”，不是宣称模态间存在明确数据边界。
+
+**定义与参数归属。** 令 \(P_s\) 为参数坐标掩码，\(g^{(s)}=P_sg\)，\(s\in\{\mathrm{text},\mathrm{image},\mathrm{joint}\}\)。`text` 包含 `text_online` 的非共享 thin 参数、`text_decoder`、`txt_from_img`（按 query 模态归属，即使 K/V 来自图像）、`native_pool_text` 与 `stat_predictors["text"]`；`image` 对称，并包含 `native_pool_image`、`stat_predictors["image"]` 与 image-flow adapter 的新增参数；`joint` 为所有原本可训练参数。`share_trunk=True` 时先按对象 ID 排除 `shared_online`，所以 text/image 均不更新共享 core/predictor；`share_trunk=False` 时各自 core 自然归入对应侧。`shared_online`、predictor、PSI 与 velocity 显式归 shared/joint；选择性模式启动时校验所有可训练参数恰有一个归属，未分类或重叠直接报错，防止新辅助头被静默冻结到 joint 阶段。非活动参数设 `grad=None` 而非零梯度，使普通 AdamW 与实测 AdamW8bit 跳过该参数及其 decoupled weight decay；裁剪只在活动参数上计算。优化器 param-group 顺序、PAC lr、历史 moments 与 checkpoint 格式不变，resume 按全局 step 决定 scope。
+
+**EMA 逻辑。** `update_target(raw, decay, scope)` 在 `joint` 时保持旧行为；`text`/`image` 只对相应 thin encoder 调 `_ema_thin_params`，共享 `shared_online→shared_target` 仅在 `joint` 执行。因此 text step 中 image online/target 与 shared target 均不漂移；image step 对称。M̄ window/EMA 仍记录真实配对 batch 的 detached 统计，不属于“参数冻结”范畴。
+
+**预算。** `modality_update_mode=phases`、`modality_update_schedule="text:100,image:100,joint:300"` 表示全局 step 1–100 text、101–200 image、201–500 joint；超过 500 后保持最后阶段 joint，不循环重启。`cycle` 另支持 `text,image,joint,joint` 等循环 pattern。默认 `all` 与旧行为一致。resume 不允许改变 mode/pattern/schedule；新课程须用 `--init-from`。这使 phases 与 all-joint 对照可使用相同 500 optimizer steps、B=1/g=4、数据顺序、PAC schedule 与初始化。
+
+**Lean 与验证边界。** `ModalityUpdateScope.lean` 已证 \(P_s^2=P_s\)、非活动坐标为 0、text/image 有限集合可分离、EMA 门控 0/1 不变式及 1–100/101–200/201–500 的调度边界。它**不**证明 AdamW/8bit 实现必然跳过 `None`、weight decay 被跳过、真实 autograd/DDP、EMA 数值 kernel、收敛、反塌缩、泛化或跨模态语义配对；这些由 11 项 Python 测试（含 DDP 拒绝边界）、A800 AdamW8bit 检查、0.3B 两步预检及正式实验分别验证。当前 DDP 在 backward 归约后才清梯度，故 world_size>1 的非 `all` 模式由 `validate_distributed_scope` 显式拒绝；尚未实现归约前 mask，不得声称多卡语义等价。完整前向仍计算另一模态损失，因此“冻结参数”不等于“不计算该侧损失”，也不等于切断到上游的梯度；总 loss 曲线不能直接解释为活动参数的损失。
+
+**实验状态。** 0.3B/B=1/g=4 两步预检通过：text step 后 text head/reader 与 text target 更新，image head/reader 不变；shared online/target 各 62 个张量相对 C66 逐位不变，checkpoint 保存 phases 配置。正式 500 步 phases 与等预算 all-joint 对照的训练/held-out 结果另见 [C193 报告](../experiments/2026-12-10_c193-modality-scope/README.md)；在结果完成前不宣称课程改善对齐或反塌缩，不转默认、不扫阶段比例/lr。
 
 **3. 条件 Flow 的目标与条件映射。** 沿用直线概率路径：
 

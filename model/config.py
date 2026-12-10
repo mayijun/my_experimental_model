@@ -33,6 +33,13 @@ class MJEPAConfig:
     # C169：仅 d 维关系核心 attention 与两个跨模态 attention reader 的 Norm 位置。
     # pre=旧行为；post=残差相加后 Norm。SSM/前端/decoder/Flow reader 不在此开关范围。
     relation_norm_position: str = "pre"
+    # C193：同一配对 batch 照常前向，只按 optimizer step 限制参数/EMA 更新。
+    # all=旧行为；text/image=固定单一侧；cycle=按全局 step 循环 pattern；
+    # phases=按 text:100,image:100,joint:300 的持续步数顺序切换。
+    # 不改损失、前向、M̄ 观测或 requires_grad；非活动梯度置 None 以跳过 AdamW weight decay。
+    modality_update_mode: str = "all"
+    modality_update_pattern: str = "text,image,joint,joint"
+    modality_update_schedule: str = "text:100,image:100,joint:300"
     backbone: str = "hybrid"   # 前端 / 核心 / 解码器主干：transformer / mamba / hybrid。
     attn_layers: int = 2       # 前端 hybrid 下前 attn_layers 层为注意力，其余为 SSM。
     share_trunk: bool = False   # 图文共享同一个 d 维 Z 关系核心；前端仍按模态独立。
@@ -177,6 +184,7 @@ class MJEPAConfig:
     # （M2 梯度局部性）。n 是有效 token 行数，不是独立图像样本数。
     # escape_loss 保留作 onset 放大器（用户决策）；spectral_reg="none" 关闭谱势（退回仅 escape+higher+score）。
     spectral_reg: str = "gauss"      # none | gauss | bures | lower | logdet | logsq；lower=单边低谱候选（DEV §2.2.11.8，非默认）
+    joint_window_spectral_correction: bool = False  # C192 DEV：步末把各块前缀 gauss 行梯度差补到最终 window；仅单卡/token总矩/full gauss，不改旧loss日志
     spectral_eps: float = 1e-6       # bures/logdet/logsq 的特征值 clamp_min；不影响 gauss/lower/rank_adaptive
     token_spectral_weight: float = 0.3  # 有效 token Z 的谱势权重；不再观察 align/pooled 空间。
     # C139: only this term replaces PAC p/(1-p) modality gates with 1/2 each;
@@ -538,6 +546,32 @@ def validate_cross_modal_config(cfg, require_content_ids=True):
     if (getattr(cfg, "cross_text_dense_ce", False)
             and not getattr(cfg, "cross_text_all_mask_query", False)):
         raise ValueError("cross_text_dense_ce=True 要求 cross_text_all_mask_query=True")
+    update_mode = str(getattr(cfg, "modality_update_mode", "all"))
+    if update_mode not in ("all", "text", "image", "cycle", "phases"):
+        raise ValueError("modality_update_mode 只支持 all|text|image|cycle|phases")
+    pattern = str(getattr(cfg, "modality_update_pattern", ""))
+    parsed_pattern = [x.strip() for x in pattern.split(",") if x.strip()]
+    if not parsed_pattern or any(x not in ("text", "image", "joint")
+                                 for x in parsed_pattern):
+        raise ValueError("modality_update_pattern 只能包含 text,image,joint")
+    schedule = str(getattr(cfg, "modality_update_schedule", ""))
+    phases = []
+    for item in schedule.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        scope, sep, count = item.partition(":")
+        if scope not in ("text", "image", "joint") or not sep:
+            raise ValueError("modality_update_schedule 形如 text:100,image:100,joint:300")
+        try:
+            duration = int(count)
+        except ValueError as exc:
+            raise ValueError(f"非法阶段步数: {item}") from exc
+        if duration <= 0:
+            raise ValueError("阶段步数必须为正整数")
+        phases.append((scope, duration))
+    if not phases:
+        raise ValueError("modality_update_schedule 不能为空")
     if str(getattr(cfg, "relation_norm_position", "pre")) not in ("pre", "post"):
         raise ValueError("relation_norm_position 只支持 pre|post")
     if (str(getattr(cfg, "relation_norm_position", "pre")) == "post"

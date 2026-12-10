@@ -38,6 +38,9 @@ from model import PRESETS, MultimodalJEPA, build_config
 from model.config import (
     config_from_checkpoint, validate_cross_modal_config, validate_tokenizer_frontend)
 from model.representation import update_target
+from training.update_scope import (
+    activate_update_scope, resolve_update_scope, scope_stats,
+    validate_distributed_scope, validate_param_partition)
 from training.losses import (
     block_mask_patches,
     cosine_loss,
@@ -501,6 +504,8 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         return out
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
+    if str(getattr(cfg, "modality_update_mode", "all")) != "all":
+        validate_param_partition(raw, trainable_params)
     layer_trace = None
     if rank == 0 and os.environ.get("JEPA_LAYER_TRACE"):
         from dev.layer_trace import install_layer_trace
@@ -565,6 +570,14 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         full_diagnostics = (step == start_step + 1 or step % max(1, diag_every) == 0
                             or step == steps)
         # 梯度累积：grad_accum 个 micro-batch 累加梯度后再 step，等效增大有效 batch。
+        joint_recorder = None
+        if bool(getattr(raw.cfg, "joint_window_spectral_correction", False)):
+            from training.joint_window import JointWindowCorrection
+            _joint_world = (dist.get_world_size()
+                            if dist.is_available() and dist.is_initialized() else 1)
+            joint_recorder = JointWindowCorrection(
+                raw, pad_id, grad_accum, world_size=_joint_world)
+            joint_recorder.stats_sink = stats_window
         for micro_index in range(grad_accum):
             # 只测主机侧取数/入队耗时；不做 CUDA 同步，避免扰动异步训练流水。
             t_batch = time.perf_counter()
@@ -610,6 +623,7 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
                     diagnostics=full_diagnostics, return_contrib=writer is not None,
                     global_micro_step=next_micro_step + micro_index,
                     region_meta=region_meta,
+                    joint_window_recorder=joint_recorder,
                 )
             if writer is not None:
                 micro_loss, parts, stats, micro_contrib = micro_outputs
@@ -769,12 +783,20 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         # 用于诊断 bf16 下梯度爆炸/消失或某分支梯度为 0（多分支加权损失下 loss 曲线看不出）。
         # max_grad_norm>0 时必须裁剪并取得范数；只记录不裁剪且无 writer 时，
         # total_norm 没有消费者，跳过全参数范数归约，避免纯观测开销。
+        update_scope = resolve_update_scope(cfg, step)
+        # C192 replay is also backward: apply C193's scope mask only after both
+        # the main loss and correction have populated gradients.  Group norms
+        # must likewise observe the final, post-correction gradients.
+        joint_stats = joint_recorder.backward() if joint_recorder is not None else None
+        active_params = activate_update_scope(raw, update_scope, trainable_params)
+        if writer is not None:
+            stats.update(scope_stats(update_scope, active_params, trainable_params))
         group_norms = (
             _grad_norms_by_param_group(optimizer)
             if writer is not None and full_diagnostics else {}
         )
         total_norm = (
-            _grad_norm_without_redundant_scaling(trainable_params, max_grad_norm)
+            _grad_norm_without_redundant_scaling(active_params, max_grad_norm)
             if max_grad_norm > 0 or writer is not None else None
         )
         optimizer.step()
@@ -794,8 +816,10 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             with open(update_response_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(response_record, ensure_ascii=False) + "\n")
         raw.memory_bank.commit_step_ema()
+        if joint_stats:
+            stats.update(joint_stats)
         apply_pac_schedule(optimizer, step, schedule_total, cfg)
-        update_target(raw, cfg.ema_decay)
+        update_target(raw, cfg.ema_decay, scope=update_scope)
         next_micro_step += grad_accum
         raw.global_micro_step = next_micro_step
         step_time = time.time() - t0
@@ -1056,6 +1080,30 @@ def apply_relation_norm_resume_guard(cfg, requested):
     return current
 
 
+def apply_modality_update_resume_guard(cfg, args):
+    """课程调度按全局 step 恢复；改变模式/阶段表必须开 init-from 新实验。"""
+    fields = ("modality_update_mode", "modality_update_pattern",
+              "modality_update_schedule")
+    for field in fields:
+        requested = getattr(args, field, None)
+        current = str(getattr(cfg, field, ""))
+        if requested is not None and str(requested) != current:
+            raise ValueError(
+                f"resume 不允许切换 {field}（{current!r} → {requested!r}）；"
+                "请用 --init-from 开始新课程")
+    return cfg
+
+
+def apply_joint_window_resume_guard(cfg, requested):
+    """C192 changes gradient accumulation semantics; resume must not toggle it."""
+    if requested is not None and bool(requested) != bool(
+            getattr(cfg, "joint_window_spectral_correction", False)):
+        raise ValueError(
+            "resume 不允许切换 joint_window_spectral_correction；"
+            "请用 --init-from 开始新实验")
+    return cfg
+
+
 def apply_c70_resume_query_mode(cfg, cli_query_mode):
     """resume 默认沿用 ckpt；显式 CLI 可覆盖这个不改变权重形状的实验开关。"""
     if cli_query_mode is not None:
@@ -1288,6 +1336,13 @@ def main():
     parser.add_argument("--core-attn-layers", type=int, default=None)
     parser.add_argument("--relation-norm-position", choices=["pre", "post"], default=None,
                         help="C169：关系核心 attention 与跨模态 reader 的 Norm 位置；默认 pre，resume 不可切换")
+    parser.add_argument("--modality-update-mode",
+                        choices=["all", "text", "image", "cycle", "phases"], default=None,
+                        help="C193：按 optimizer step 限制参数/EMA；all=旧行为，phases=顺序阶段")
+    parser.add_argument("--modality-update-pattern", default=None,
+                        help="cycle 模式，如 text,image,joint,joint")
+    parser.add_argument("--modality-update-schedule", default=None,
+                        help="phases 模式，如 text:100,image:100,joint:300；按全局 step，resume 禁改")
     parser.add_argument("--text-max-len", type=int, default=None)
     parser.add_argument("--heads", type=int, default=None)
     # 主干选型（§2.2.5）
@@ -1430,6 +1485,9 @@ def main():
                         help="图像 block masking（I-JEPA 多块连续掩码；默认开启，传 0 退回逐位置 Bernoulli）")
     parser.add_argument("--block-mask-num", type=int, default=None)          # I-JEPA 式多块掩码的块数
     parser.add_argument("--spectral-reg", type=str, default=None)            # 谱势反塌缩：none|gauss|bures|lower|logdet|logsq；lower=单边低谱（DEV §2.2.11.8，默认 gauss）
+    parser.add_argument("--joint-window-spectral-correction",
+                        type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="C192 DEV：步末补最终window与各块前缀gauss的行梯度差；仅单卡/full gauss，默认关闭")
     parser.add_argument("--spectral-eps", type=float, default=None)          # bures/logdet/logsq 特征值 clamp；不传=cfg/旧ckpt 1e-6
     parser.add_argument("--token-spectral-weight", type=float, default=None) # 谱势→有效 token Z；默认 0.3 开启
     parser.add_argument("--token-spectral-pac-ungated",
@@ -1735,6 +1793,9 @@ def main():
         core_depth=args.core_depth,
         core_attn_layers=args.core_attn_layers,
         relation_norm_position=args.relation_norm_position or "pre",
+        modality_update_mode=args.modality_update_mode or "all",
+        modality_update_pattern=args.modality_update_pattern or "text,image,joint,joint",
+        modality_update_schedule=args.modality_update_schedule or "text:100,image:100,joint:300",
         text_max_len=args.text_max_len,
         heads=args.heads,
         backbone=args.backbone,
@@ -1754,6 +1815,7 @@ def main():
         block_mask=args.block_mask,
         block_mask_num=args.block_mask_num,
         spectral_reg=args.spectral_reg,
+        joint_window_spectral_correction=args.joint_window_spectral_correction,
         spectral_eps=getattr(args, "spectral_eps", None),
         token_spectral_weight=args.token_spectral_weight,
         token_spectral_pac_ungated=args.token_spectral_pac_ungated,
@@ -1957,6 +2019,7 @@ def main():
         # 统一由 config_from_checkpoint 完成，推理/诊断共用同一入口。
         cfg = config_from_checkpoint(resume_blob["cfg"])
         apply_relation_norm_resume_guard(cfg, args.relation_norm_position)
+        cfg = apply_modality_update_resume_guard(cfg, args)
         cfg = apply_c70_resume_query_mode(cfg, args.cross_pred_query_mode)
         if args.cross_pred_loss is not None:
             if args.cross_pred_loss not in ("cosine", "l1"):
@@ -1990,6 +2053,7 @@ def main():
             cfg.token_spectral_pac_ungated = bool(args.token_spectral_pac_ungated)
         if args.spectral_smallbatch_mode is not None:
             cfg.spectral_smallbatch_mode = args.spectral_smallbatch_mode
+        apply_joint_window_resume_guard(cfg, args.joint_window_spectral_correction)
         # 方向 A 边际高阶矩反塌缩（math.md §2.2.14.8）：纯损失标量，不影响权重形状，resume 对照需可开
         if args.higher_order_weight is not None:
             cfg.higher_order_weight = args.higher_order_weight
@@ -2199,6 +2263,7 @@ def main():
     if raw.sequence_mean_memory.enabled and dist.is_available() and dist.is_initialized():
         raise ValueError("C127 sequence-mean FIFO 首版仅支持 world_size=1；"
                          "请关闭 distributed 或 pooled_mean_pr_memory_capacity")
+    validate_distributed_scope(cfg, world_size)
 
     # —— torch.compile 训练热路径（不改变数学，仅算子融合加速）——
     # 默认取 cfg.compile（config 默认 True，CUDA 生产开）；CPU 设备守卫自动关，
