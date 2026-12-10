@@ -48,9 +48,12 @@ def collect_samples(model, cfg, tok, manifest, skip, count, device):
         next(gen)
     dtype = next(model.image_online.parameters()).dtype
     samples = []
+    raw_index = skip
     with torch.no_grad():
         while len(samples) < count:
             img, ids, source = next(gen)
+            this_raw_index = raw_index
+            raw_index += 1
             ids = torch.as_tensor(ids).unsqueeze(0).to(device)
             valid, target = target_mask(ids, tok, pad_id)
             if not target.any():
@@ -62,7 +65,8 @@ def collect_samples(model, cfg, tok, manifest, skip, count, device):
             query_ids = all_mask_query(ids, valid, tok.mask_id)
             samples.append({"ids": ids, "query_ids": query_ids,
                             "valid": valid[0], "target": target[0],
-                            "source": str(source), "zi": zi, "vi": vi})
+                            "source": str(source), "raw_index": this_raw_index,
+                            "zi": zi, "vi": vi})
     return samples
 
 
@@ -138,14 +142,17 @@ def target_lambda(mode, fit, other=None, top_k=8):
 
 
 class SpectralTransform:
-    def __init__(self, mode, fit, other=None, seed=186):
+    def __init__(self, mode, fit, other=None, seed=186, top_k=8):
         self.mode = mode
+        self.base_mode = mode.removesuffix("_rowenergy")
+        self.row_energy_match = mode.endswith("_rowenergy")
         self.fit = fit
         lam = fit["lam"]
         d = lam.numel()
-        self.target_lam = target_lambda(mode, fit, other)
+        self.target_lam = target_lambda(self.base_mode, fit, other, top_k=top_k)
         eps = max(float(lam.max()), 1e-12) * 1e-5
-        if mode in ("trace_match", "topflatten", "weakboost", "target_eigenvalues"):
+        if self.base_mode in ("trace_match", "topflatten", "weakboost",
+                              "target_eigenvalues"):
             ratio = self.target_lam / lam.clamp_min(eps)
             self.scales = ratio.sqrt().clamp(max=100.0)
             self.scales[lam <= eps] = 1.0
@@ -157,7 +164,7 @@ class SpectralTransform:
 
     def apply_rows(self, q, rows):
         """q [1,L,d]; rows [M,d] at target positions. Return transformed rows."""
-        mode = self.mode
+        mode = self.base_mode
         if mode == "identity":
             return rows
         x = rows.float()
@@ -218,6 +225,10 @@ class SpectralTransform:
             yc = (coeff * self.scales) @ U.t()
         else:
             raise ValueError(mode)
+        if self.row_energy_match:
+            original_norm = xc.norm(dim=-1, keepdim=True)
+            new_norm = yc.norm(dim=-1, keepdim=True)
+            yc = yc * (original_norm / new_norm.clamp_min(1e-12))
         return (mu + yc).to(rows.dtype)
 
 
@@ -283,6 +294,7 @@ def main(argv=None):
             q = encode_q(model, s, arm, tok.pad_id)
             rows.append(q[0][s["target"]].float())
         fits[arm] = fit_spectrum(torch.cat(rows, 0))
+        fits[arm]["raw_indices"] = [s["raw_index"] for s in cal]
         print("FIT", arm, fits[arm]["n"], "trace", fits[arm]["trace"],
               "positive", fits[arm]["positive_count"], "floor", fits[arm]["weak_floor"], flush=True)
 
@@ -290,12 +302,20 @@ def main(argv=None):
     for arm in ("pre", "post"):
         samples[arm] = collect_samples(models[arm], cfgs[arm], toks[arm], man,
                                        a.window_skip, a.eval_samples, device)
+        overlap = set(samples[arm][j]["raw_index"] for j in range(len(samples[arm])))
+        overlap &= set(fits[arm]["raw_indices"])
+        if overlap:
+            raise ValueError(f"calibration/eval overlap for {arm}: {sorted(overlap)}")
     variants = ["identity", "trace_match", "topflatten", "weakboost",
                 "target_eigenvalues", "random_direction", "null_noise",
+                "topflatten_rowenergy", "weakboost_rowenergy",
+                "target_eigenvalues_rowenergy",
                 "same_weight_other_core", "full_other_q"]
     spectral_modes = ["trace_match", "topflatten", "weakboost",
-                      "target_eigenvalues", "random_direction", "null_noise"]
-    source_controls = ["zero_source", "invalid_source"]
+                      "target_eigenvalues", "random_direction", "null_noise",
+                      "topflatten_rowenergy", "weakboost_rowenergy",
+                      "target_eigenvalues_rowenergy"]
+    source_controls = ["shuffle_source", "zero_source", "invalid_source"]
     plans = {(arm, mode): SpectralTransform(mode, fits[arm],
                                             fits["post" if arm == "pre" else "pre"])
              for arm in ("pre", "post") for mode in spectral_modes}
@@ -314,8 +334,12 @@ def main(argv=None):
                                     toks[arm].pad_id)
             qs[arm] = {"identity": q_native, "same_weight_other_core": q_other_core}
         # Full cross-checkpoint q swap uses identical deterministic all-mask ids.
-        qs["pre"]["full_other_q"] = qs["post"]["identity"]
-        qs["post"]["full_other_q"] = qs["pre"]["identity"]
+        if a.pre_ckpt == a.post_ckpt:
+            qs["pre"]["full_other_q"] = qs["pre"]["same_weight_other_core"]
+            qs["post"]["full_other_q"] = qs["post"]["same_weight_other_core"]
+        else:
+            qs["pre"]["full_other_q"] = qs["post"]["identity"]
+            qs["post"]["full_other_q"] = qs["pre"]["identity"]
         perturbation_rms = {}
         for arm in ("pre", "post"):
             other = "post" if arm == "pre" else "pre"
@@ -344,7 +368,15 @@ def main(argv=None):
                         (new_rows - rows.float()).square().mean(-1).sqrt().mean())
             for name, q in qs[arm].items():
                 moments_add(moments[(arm, name)], q[0][s["target"]])
-        row = {"index": qi, "source": s["source"],
+                if name in spectral_modes:
+                    old = rows.float() - fits[arm]["mu"]
+                    new = q[0][s["target"]].float() - fits[arm]["mu"]
+                    old_rms = old.square().mean(-1).sqrt().clamp_min(1e-12)
+                    new_rms = new.square().mean(-1).sqrt()
+                    perturbation_rms[arm][name + "_row_energy_ratio"] = float(
+                        (new_rms / old_rms).mean())
+        row = {"index": qi, "raw_index": s["raw_index"], "source": s["source"],
+               "target_tokens": int(s["target"].sum()),
                "perturbation_rms": perturbation_rms, "variants": {}}
         for arm in ("pre", "post"):
             model = models[arm]
@@ -368,6 +400,14 @@ def main(argv=None):
                         for control in source_controls:
                             if control == "zero_source":
                                 zc, vbc = torch.zeros_like(zb), zvb
+                            elif control == "shuffle_source":
+                                # Fixed derangement within the candidate bank;
+                                # candidate order and clean labels stay fixed.
+                                n_bank = len(arm_samples)
+                                perm = [(j + max(1, n_bank // 2)) % n_bank
+                                        for j in range(start, stop)]
+                                zc = torch.cat([arm_samples[j]["zi"] for j in perm], 0)
+                                vbc = torch.cat([arm_samples[j]["vi"] for j in perm], 0)
                             else:
                                 zc = zb
                                 vbc = torch.zeros_like(zvb, dtype=torch.bool)

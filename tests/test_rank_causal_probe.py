@@ -73,6 +73,15 @@ class RankCausalTransformTests(unittest.TestCase):
         out = tr.apply_rows(torch.zeros(1), rows)
         self.assertGreater(float((out - rows).norm()), 1e-4)
 
+    def test_row_energy_match_preserves_centered_row_norms(self):
+        tr = SpectralTransform("topflatten_rowenergy", self.fit, self.other)
+        out = tr.apply_rows(torch.zeros(1), self.rows)
+        mu = self.fit["mu"]
+        torch.testing.assert_close((out - mu).norm(dim=-1),
+                                   (self.rows - mu).norm(dim=-1),
+                                   atol=1e-4, rtol=1e-4)
+        self.assertGreater(float((out - self.rows).norm()), 1e-4)
+
     def test_all_mask_hides_valid_but_not_padding(self):
         ids = torch.tensor([[5, 9, 10, 3, 3]])
         valid = ids != 3
