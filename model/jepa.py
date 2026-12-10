@@ -66,6 +66,7 @@ class MultimodalJEPA(nn.Module):
                 depth=cfg.core_depth, mlp_ratio=cfg.mlp_ratio,
                 attn_layers=cfg.core_attn_layers,
                 grad_checkpoint=cfg.grad_checkpoint,             **ssm_kw,
+                attn_norm_position=getattr(cfg, "relation_norm_position", "pre"),
             )
             self.shared_online = build_backbone(**trunk_kwargs)
             self.shared_target = build_backbone(**trunk_kwargs)
@@ -80,6 +81,7 @@ class MultimodalJEPA(nn.Module):
             hidden_dim=cfg.hidden_dim, backbone=cfg.backbone, attn_layers=cfg.attn_layers,
             frontend_depth=cfg.frontend_depth, core_depth=cfg.core_depth,
             core_attn_layers=cfg.core_attn_layers,
+            core_norm_position=getattr(cfg, "relation_norm_position", "pre"),
             image_frontend=cfg.image_frontend, siglip2_model=cfg.siglip2_model,
             freeze_vision=cfg.freeze_vision,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_online,
@@ -90,6 +92,7 @@ class MultimodalJEPA(nn.Module):
             hidden_dim=cfg.hidden_dim, backbone=cfg.backbone, attn_layers=cfg.attn_layers,
             frontend_depth=cfg.frontend_depth, core_depth=cfg.core_depth,
             core_attn_layers=cfg.core_attn_layers,
+            core_norm_position=getattr(cfg, "relation_norm_position", "pre"),
             embed_factor=cfg.embed_factor,
             text_frontend=cfg.text_frontend, siglip2_text_model=cfg.siglip2_text_model,
             freeze_text_tower=cfg.freeze_text_tower,
@@ -112,6 +115,7 @@ class MultimodalJEPA(nn.Module):
             hidden_dim=cfg.hidden_dim, backbone=cfg.backbone, attn_layers=cfg.attn_layers,
             frontend_depth=cfg.frontend_depth, core_depth=cfg.core_depth,
             core_attn_layers=cfg.core_attn_layers,
+            core_norm_position=getattr(cfg, "relation_norm_position", "pre"),
             image_frontend=cfg.image_frontend, siglip2_model=cfg.siglip2_model,
             freeze_vision=cfg.freeze_vision,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_target,
@@ -122,6 +126,7 @@ class MultimodalJEPA(nn.Module):
             hidden_dim=cfg.hidden_dim, backbone=cfg.backbone, attn_layers=cfg.attn_layers,
             frontend_depth=cfg.frontend_depth, core_depth=cfg.core_depth,
             core_attn_layers=cfg.core_attn_layers,
+            core_norm_position=getattr(cfg, "relation_norm_position", "pre"),
             embed_factor=cfg.embed_factor,
             text_frontend=cfg.text_frontend, siglip2_text_model=cfg.siglip2_text_model,
             freeze_text_tower=cfg.freeze_text_tower, shared_text_tower=shared_text,
@@ -216,7 +221,8 @@ class MultimodalJEPA(nn.Module):
         # 目标 query 读取源共同 Z；图像/文本各有一个模态专用 reader。
         dec_heads = _decoder_heads(cfg.dim)
         self.img_from_txt = CrossModalReader(
-            cfg.dim, dec_heads, cfg.mlp_ratio, cfg.grad_checkpoint)
+            cfg.dim, dec_heads, cfg.mlp_ratio, cfg.grad_checkpoint,
+            norm_position=getattr(cfg, "relation_norm_position", "pre"))
         _txt_reader = str(getattr(cfg, "cross_txt_reader", "attention"))
         if _txt_reader == "relation_field":
             self.txt_from_img = RelationFieldReader(
@@ -233,7 +239,8 @@ class MultimodalJEPA(nn.Module):
                 q_adapter_beta=cfg.cross_txt_q_adapter_beta,
                 q_adapter_threshold=cfg.cross_txt_q_adapter_threshold,
                 q_adapter_steps=cfg.cross_txt_q_adapter_steps,
-                q_adapter_gamma=cfg.cross_txt_q_adapter_gamma)
+                q_adapter_gamma=cfg.cross_txt_q_adapter_gamma,
+                norm_position=getattr(cfg, "relation_norm_position", "pre"))
         else:
             raise ValueError("cross_txt_reader 只支持 attention|relation_field")
 

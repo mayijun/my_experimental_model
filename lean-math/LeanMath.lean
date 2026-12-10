@@ -90,6 +90,7 @@ import LeanMath.Encoder.MaskedStatPrediction
 import LeanMath.Encoder.RegionTargetJepa
 import LeanMath.Encoder.PairedHSIC
 import LeanMath.Encoder.DenseCrossModalCE
+import LeanMath.Encoder.ResidualNormalization
 import LeanMath.Encoder.CounterfactualSourceRanking
 import LeanMath.Encoder.TargetLogitMargin
 import LeanMath.Encoder.PairedContrastive

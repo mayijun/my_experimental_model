@@ -1062,6 +1062,12 @@ GPU 短程实验至少覆盖固定数据顺序与相同全局 batch 的对照，
 
 **14. C157 phrase-only-mask 协议复核（2026-12-10；仍无 GT 区域特异收益）。** 对同一 C154 数据和模型，每个 phrase 独立只 mask 当前 span、保留其他正文与特殊位置可见，再计算相同的 own-source 反事实。两窗仍为113/137条 phrase；GT Δmargin vs full 为−0.000556/+0.000278，95%图像簇 CI 分别[−0.001345,+0.001082]、[−0.000460,+0.000998]，GT−随机/错误框 paired CI 全跨0。错误框 top1=5/14、GT=4/12。与 C154 逐 phrase 配对，full own CE 平均升高+0.04054/+0.04012 nats（CI不跨0），但新旧 GT 效应差 CI 跨0、逐 phrase 相关约0.82/0.89；故“all-mask 使 query 不知道目标 phrase”不足以解释 C154 的阴性。mask span/rank 审计0错误，allmask 旧路径40条件复现差0。仍不直接实现 phrase-to-box 注意力/InfoNCE；若继续，先用 native 区域特征 vs 学生区域 Z 区分信息损失与 reader/decoder 不使用。详见 [C157 报告](../experiments/2026-12-10_c157-phrase-masked-box-oracle/README.md)。
 
+**15. C166 native/学生区域信息通路分诊（2026-12-10；只读，不提出 region 损失）。** 在 C66-LIF step100 上，用官方 Entities 128 train 图的571个 phrase 拟合固定 \(\lambda=10\) kernel ridge，将各视觉层 GT positive-chain patch 并集均值映射到当前 phrase 的干净文本 Z 均值，并在 val skip0/32 的113/137 phrase 上评价。native/proj/frontend/head/Z 的 held-out \(R^2\) 全部为负，相对训练目标均值的 SSE 比值约1.11–2.58，去训练均值余弦约0.047–0.168；没有证据显示 native/proj 明显优于 head/Z。层间 SSE 差不是单调信息损失，head−Z 为−0.062/−0.697且CI跨0，故不能把主要瓶颈简单定位到共享 core。reader 采用 phrase-only-mask、clean CE labels、decoder-fp32，所有候选/干预统一 B=1：Z GT−random own-CE 差为+0.000616/−0.000241 nats，图像簇CI均跨0，GT−wrong也跨0；head GT 相对full降CE约0.019/0.014，但head random、other-image donor及zero-valid有同量级或更大效应，GT−random两窗反向，native-head与固定训练目标均值也产生很高top1。逐phrase的head-GT与head-random/head-donor ΔCE相关约0.95–0.99，ridge先验与clean-text oracle约0.996–0.997，进一步支持共同source响应（非因果分解）。故“source合法且分布不同”的通用响应与正确区域/配对使用必须分开；head/native-head并非reader训练匹配的最终Z分布，其效应不能反推core语义损失。线性ridge不是信息论上界，同图框不是已验证负例，own-only排名不是联合检索。暂不实现phrase→box选择、区域蒸馏或连接器/reader改造，不扫参、不延长；无新Lean或生产公式变更。详见 [C166 报告](../experiments/2026-12-10_c166-native-student-region-info/README.md)。
+
+**16. C175 query→region G0 选择与 CE 耦合门禁（2026-12-10；只读，停止新 region 损失）。** 在 C66-LIF step100 的官方 Entities val skip0/32 上，将同图标注框作为候选、同 chain 全为正例，排除与正例重叠的其他 chain 框；每框取最终 Z patch 均值为一个 token，B=1、decoder-fp32，比较 clean-phrase 与 phrase-only-mask query。共166条合格 phrase（74/92），84条因无非重叠负例、54条因无 box chain 被排除。现有 reader qk_cos 的 best-positive excess MRR 合并为+0.0305/+0.0311，95%图像簇CI均跨0；phrase内 Spearman(qk_cos,−CE) 为−0.0173/−0.0267，CI跨0；reference-positive−negative CE 为−0.000244/−0.000169 nats，CI跨0且两窗方向相反。面积/图像中心启发式与Q/K excess MRR同量级；面积/到GT距离匹配仅6/22对，低于预注册50/窗，不能判通过。候选数≥6且满秩子集的协变量调整后相关合并约+0.17/+0.16、CI跨0，skip32局部正值不构成跨窗复现。故不进入G1、不实现InfoNCE/margin选择损失、不扫温度/权重/层；只否定当前ckpt/Q/K/区域均值/CE协议的前置可达性，不证明所有非线性scorer、人工hard negative或region监督无效。无新Lean或生产公式变更。详见 [C175 报告](../experiments/2026-12-10_c175-query-region-g0-v2/README.md)。
+
+**17. C185 区域 CE 效用 G0b（2026-12-10；只读，停止当前 listwise 蒸馏路径）。** 对 C66-LIF 的同图非重叠框候选，进一步审计拟议 \(u_{pb}=\mathrm{CE}(q_p,r_{pb})\) 教师：eval 全候选重复编码的 pair 误差为0，超过 \(10^{-4}\) nats 阈值的正负 pair 占96.8%/97.6%，故重放噪声不是主要解释。但 correct query 与同图另一 phrase query 的候选 CE 排名相关均值为0.947/0.927，有效 pair 偏好翻转仅2.7%/3.8%，说明稳定效用近似 query-independent。用 train109图/205 phrase、仅后段train选λ并拟合 phrase 内居中 \(-CE\) 的 ridge：full(Q/K+area/center/patch)−nuisance 的图像簇等权 concordance 增量−0.0023、CI[−0.0563,+0.0456]，两窗−0.0104/+0.0053；phrase等权点估计+0.0227但图像簇等权消失，不能据此通过。correct−same-donor 图像簇等权+0.00014、CI跨0；Spearman full−nuisance 两窗均负。故不实现 CE-utility listwise/InfoNCE/margin，不扫温度/权重/λ或换更大scorer；只否定当前ckpt/区域均值/线性scorer/CE协议的教师前提，不证明所有非线性、人工hard-negative或region监督无效。无新Lean或生产公式变更。详见 [C185 报告](../experiments/2026-12-10_c185-region-utility-g0b/README.md)。
+
 <a id="math-L1518"></a>
 <a id="sec-2.2.12"></a>
 #### 2.2.12 从二阶谱到全分布：核技巧、核均值嵌入与 MMD
@@ -3463,6 +3469,63 @@ N=|V|,\qquad
 **证明边界与实验结果。** `SharedZAlgebra.applyMask_all_true_eq_const` 与 `allMask_encoder_independent_of_raw_labels` 已覆盖全 mask 输入与原始标签无关；`DenseCrossModalCE.lean` 验证 \(Y_{\rm rep}\subseteq V\)、非负逐项损失的部分和不超过 dense 总和、全部替换时相等以及空集合零分支。**不证明** dense CE 必然降低、图像源梯度非零、注意力不再均匀、样本配对可辨识、检索改善或训练收敛。它与既有稀疏 CE 是不同目标；实验必须同时记录 dense/sparse 两种固定探针 CE、有效目标数、源扰动与注意力，不能只比较训练日志中的 `cross_txt`。
 
 修复非零 pad 后，0.3B/B=1/g=4/100 步 sparse/dense 单 seed 对照已完成。dense 组在 16 样本固定探针上的 other−own ΔCE 为 −0.00195（sparse 目标）和 −0.00205（dense 目标），sparse 组为 −0.00165/−0.00112；两组 reader 的 other−own Z 平均绝对差均约 \(6\times10^{-4}\)。8 样本的免训练 QK 温度扫描（1/4/8/16 倍）也没有稳定改善换图 CE。故 `cross_text_dense_ce` 保持默认 0，不继续通过提高 CE 权重或温度放大该方向；这只是否定当前短程设置下的收益，不是所有 dense 监督或局部对应目标的一般否定。完整数值与边界见 [实验报告](../experiments/2026-12-05_dense-cross-ce/README.md)。
+
+<a id="sec-2.2.16-c168"></a>
+**C168. 空目标微批的三种 CE 归一化：有限样本恒等式（2026-12-10；只证口径，不改生产）。** C167 测得 B=1 随机 mask 下空 replaced 目标并不罕见，但“改为只在活跃微批或按 token 归一化”会改变估计量，而不只是修复数值零除。固定同一 optimizer step 的 \(g\) 个微批，令 \(n_i\) 为第 \(i\) 个微批实际参与 CE 的目标数，\(\ell_i\) 为该微批非空目标集上的逐 token 平均 CE；生产空集分支给出连接零，因此当 \(n_i=0\) 时 \(\ell_i=0\)。定义
+
+\[
+A=\{i:n_i>0\},\quad a=|A|,\quad
+L_F=\frac1g\sum_{i=1}^g\ell_i,\quad
+L_A=\begin{cases}\frac1a\sum_{i\in A}\ell_i,&a>0\\0,&a=0\end{cases},\quad
+L_T=\begin{cases}\frac{\sum_i n_i\ell_i}{\sum_i n_i},&\sum_i n_i>0\\0,&\sum_i n_i=0.\end{cases}
+\]
+
+则无需假设各微批独立、同分布、等长或 mask 概率相同，就有
+
+\[
+\boxed{L_F=\frac{a}{g}L_A.}
+\]
+
+因此，“固定 \(1/g\)”与“活跃微批等权平均”一般不是同一个目标：前者把空目标微批作为零损失计入固定分母，后者只在 \(A\) 上平均；二者只差由实际 mask 决定的活跃比例 \(a/g\)。若所有活跃微批都有相同目标数 \(k>0\)，则
+
+\[
+\boxed{L_T=L_A,}
+\]
+
+因为 \(n_i=0\) 的非活跃项在 token 总和与总数中均为零。目标数不同时三者可同时不同；Lean 显式见证 \(g=3,(n_1,n_2,n_3)=(1,3,0),(\ell_1,\ell_2,\ell_3)=(2,4,0)\) 时 \(L_F=2,L_A=3,L_T=7/2\)。
+
+**Lean 与边界。** `DenseCrossModalCE.lean` 已证明 `fixedG_eq_activeFraction_mul_activeMean`、`tokenTargetMean_eq_activeMean_of_equal_counts` 和 `normalization_values_witness`。形式化使用有限类型 `Fin g`、自然数目标数和实数损失；`a=0` 与 `N=0` 的零值是显式约定，不是 Python/框架自动处理 0/0 的证明。定理只覆盖**给定已实现 mask 后**的有限和、商与等目标数退化；不证明随机 mask 下任一估计量是总体 token CE 或逐样本风险的无偏估计，不比较方差、梯度噪声、收敛速度、小 batch 稳定性、语义配对或泛化。\(L_T\) 是随机分母的比值估计，不能仅因分子写成 \(\sum_i n_i\ell_i\) 就宣称无偏。恒等式在梯度裁剪前可逐项线性扩展到对应标量目标的梯度；裁剪、Adam、动量、学习率、PAC/Adapt 跨 step 门控、DDP 全局归并与恢复之后，不等价于相同更新。当前生产仍固定 \(1/g\)，没有新增活跃/token 重归一化开关；若未来要采用，必须先明确估计目标（微批等权、活跃微批条件等权或全目标 token 加权），另证随机 mask 下的统计边界、DDP 口径与空集行为，并做 B=1/g=4 及严格 g=1 测试和短程对照。详见 [C168 报告](../experiments/2026-12-10_c168-ce-normalization/README.md)。
+
+<a id="sec-2.2.16-c169"></a>
+**C169. 关系核心与 reader 的 Pre-LN/Post-LN 单变量对照（2026-12-10；实验候选，默认 Pre-LN）。** C44 只测过 reader 的 pre-LN attention 标量增益与 \(q+g\,\mathrm{Norm}(h)\)，不是完整 Post-LN 结构消融。本轮把范围限定为 d 维共享关系核心中的注意力块和 `img_from_txt`/`txt_from_img` 两个 reader；冻结或独立前端、文本/图像 decoder、Flow 条件 reader 不同时改变，避免把前端分布漂移或语言解码变化混入。两种块分别为
+
+\[
+\mathrm{PreLN}: \quad x\leftarrow x+g\,\mathrm{Attn}(\mathrm{Norm}_1(x)),\qquad
+x\leftarrow x+\mathrm{MLP}(\mathrm{Norm}_2(x)),
+\]
+
+\[
+\mathrm{PostLN}: \quad x\leftarrow \mathrm{Norm}_1(x+g\,\mathrm{Attn}(x)),\qquad
+x\leftarrow \mathrm{Norm}_2(x+\mathrm{MLP}(x)).
+\]
+
+两者使用同名同形 Norm/QKV/MLP 参数，故旧 checkpoint 可直接加载；但同一组权重对应不同函数，加载成功不等于训练动态等价。SSM 层不在本轮切换范围内，因此“核心 Post-LN”只指其中的 attention 层，不能声称整个 hybrid 核心的所有归一化都后移。reader 仍保留全无效 source 的显式零输出、q/source valid 掩码及原有残差/MLP 结构；RelationField 分支不属于默认 attention reader 对照。
+
+**100 步单 seed 对照结果（2026-12-10；未通过配对验收）。** 两臂从同一 C66-LIF step100 权重以 `--init-from` 重新开始，使用 Flickr-only、0.3B、B=1/g=4、100 optimizer steps、seed42、GC=0、冻结前端、LIF query adapter 与 C139 系其余损失设置；除 `relation_norm_position` 外同配方。两臂均完成 400 个 microbatch，checkpoint 的 step/global_micro_step 一致，`txt_nonpad_frac` 在 100 个共同记录步逐项相同，诊断步 CE tokens/active 也相同，支持同数据流与 mask 计数（不是所有 RNG 状态或逐位 mask 相同的证明）。Pre/Post 末步 total loss 为 6.488/6.482，后25步中位 7.267/7.240，grad_norm 中位后25步约 1.81/1.75，均有限；中位 step time 约 2.94/2.97 s，未见明显吞吐收益。
+
+held-out32 的聚合 token 谱出现模态分离：图像 online rank99 162→181、PR 42.89→50.64、top1 0.0726→0.0661、std_med 0.457→0.492；文本 online rank99 59→53、PR 8.28→8.15。序列均值谱图像 rank99 29→30、文本仍27。pooled online i2t/t2i 两臂均为1/32，Pre 的 own−other=+0.000224，Post 为−0.000463。8组 CE32（skip0/32 × valid/no-valid × context/all-mask）中，Post top1 全部为0，Pre 各组为0–3/32；Post−Pre 的 margin 配对增量只有 skip0/valid/allmask 的按32条 query 记录配对 bootstrap CI 完全为负（均值−0.00464，[−0.00990,−0.00016]），两个 context/valid 组弱正但 CI 跨0，其余多为负且跨0。source16 valid/no-valid 的 margin 增量均值 +0.00011/−0.00230，CI 均跨0。
+
+**裁决：不转默认、不扫 lr/warmup/增益、不延长、不扩大 B。** 该结果只说明此 checkpoint、此短程配方和单一 seed 下，Post-LN 改善了图像 token 能量/谱覆盖并伴随文本谱略降，但没有转化为正确源排序或检索收益；不能据此声称 Post-LN 普遍更差，也不能把图像 rank99 上升称为整体反塌缩或对齐成功。它不覆盖前端、decoder、SSM、Flow、完整 Pre/Post 架构、1B、其他 seed 或长训练。详见 [C169 报告](../experiments/2026-12-10_c169-pre-post-ln/README.md)。
+
+**补充归因（32 个固定 eval 样本的同权重逐层反事实）。** C66 初始权重进入核心前，文本 `head_out` 的均值平方/d≈1.96、中心化迹/d≈0.254，图像仅≈0.221/0.151；pre/post 两者在该层完全相同。第一个 Post attention 块把图像 RMS 从约0.62提到1.00、文本从约1.60降到1.00，同时提高/降低各自中心化迹，但首块 rank99 基本不变。rank 分化从后续 SSM 层开始扩大：C66 block5 图像160→172、文本57→47，final-Z 为161→172/63→54；逐序列分别去均值后方向仍一致（169→181/68→54），故不是单纯文本长度或跨序列均值造成。同一 Pre100 权重仅切公式就得到图像162→173、文本59→51，说明主要是前向几何而非100步训练异常；两臂 shared/text-head 参数漂移接近且 Post text-head 更小。末尾 `core.norm` 恢复 RMS 但不恢复原谱。**未证明**具体 SSM 门控的逐项因果或“文本 rank 下降导致 CE top1 下降”；reader 条件尺度也改变，但 CE 仍需单独反事实。详见报告 §9 与 `layerwise_cause.csv`。
+
+**已证的有限边界。** 新 `ResidualNormalization.lean` 只将 LayerNorm 抽象为非空有限特征维中心化，证明退化零子层时 Pre-LN 为恒等、非零常数输入经 Post-LN 中心化后为零，并给出 \(x=(1,0)\) 时 Post-LN 得到 \((1/2,-1/2)\) 的二维见证。它**不证明**所有非恒定输入在两种结构下都不同：均值为零的输入在该简化模型下可能已满足中心化不变性；也不覆盖方差除法、仿射 \(\gamma/\beta\)、eps、真实 CUDA kernel、autograd、梯度尺度、B=1 稳定性、反塌缩或跨模态收益。Pre-LN 的恒等通路是否有利于小 batch 梯度、Post-LN 的最终归一化是否抑制共模或造成梯度问题，均须由同初始化、同数据顺序、同损失与优化器的实验检验。若短程结果恶化，不通过扫 lr/warmup/增益挽救后宣称结构结论；那些会成为新的多变量实验。
+
+<a id="sec-2.2.16-c178"></a>
+**C178. 固定 query 的 reader 输出尺度反事实（2026-12-10；否定“尺度直接中介 top1=0”的强解释）。** 在 C169 同 checkpoint、同32候选图像 Z、同 all-mask query、目标位置、clean labels 与 decoder 协议下，对 reader 输出做全局/目标位置/逐位置 RMS 匹配，保持方向不变；另做完整 Pre 输出及 q×reader 2×2。Pre100 前两 query 的 Pre CE 与 C169 原探针逐位一致。Post100 使用 native Post-core q：skip0/32 原生 top1=0；三种 RMS 恢复后 skip0 仍全为0，skip32 分别为1/0/1，margin 配对增量 CI 全跨0；完整 Pre reader 输出为0/1，CI 跨0。Pre100 上 Post reader 提高 own CE，RMS 恢复约一半 own-CE 增量，但 skip0 top1 仍0且 margin 未稳定恢复，skip32 也无一致排序改善。故尺度可影响 CE 数值，却不是“文本 rank 下降→top1=0”的充分、稳定中介；rank99 不是可直接置换的因果变量。整体输出缩放同时作用于 q 残差、source 与 MLP，不等于纯 source-message 尺度；尚未分离 attention 消息、q 残差、方向、decoder 与参数轨迹，也不证明 rank 与 CE 完全无关。详见 [C178 报告](../experiments/2026-12-10_c178-reader-scale/README.md)。
+
+<a id="sec-2.2.16-c179"></a>
+**C179. reader source message 与 q 残差分离缩放（2026-12-10；弱尺度效应，无稳定排序恢复）。** 在 C178 固定 q/source/目标/decoder 基础上，只改第一次融合的 \(x=\alpha q+\beta\mathrm{Norm}_1(h)\)（Pre）或 \(\mathrm{Norm}_1(\alpha q+\beta h)\)（Post），Q/K/V 仍用原始 q。source-match 逐候选令 \(\beta h\) RMS 等于同 q/source 的 Pre \(\mathrm{Norm}_1(h)\) RMS；Pre100/Post100 的 β 均值约1.70/1.99，q-ratio 标定 α≈1。Post100 两窗 source-match top1 均0→1，margin 点估计由负转正，但 paired Δmargin≈+0.00085/+0.00120，95% CI 均跨0；Pre100 同样未稳定恢复 top1。固定 α=0.25/0.5/2/4 且 β=source-match 时，top1 非单调且跨窗反向，所有 margin CI 跨0；q=0 显著升高 own CE，source=0 消除 other 差异但不建立正确排序。故 source 分支尺度有局部影响，q 相对强度不是统一修复手段；两者都不是 top1=0 的充分稳定解释。RMS 不恢复完整 LN 分布/方向/谱/decoder轨迹，不证明 rank 与 CE 无关，不据此加 reader 增益或扫更细网格。详见 [C179 报告](../experiments/2026-12-10_c179-reader-components/README.md)。
 
 <a id="sec-2.2.16-c51"></a>
 **C51 高秩背景复验（2026-12-08，仍未通过）。** 在 C49 的冻结 SigLIP 双前端、正确 cross-pred 路由、NP/residual=0.05、all-mask query、decoder-valid=0 配方上，仅令 `cross_text_dense_ce=1`，从同初始化新训 100 步（B=1/g=4、seed42）。训练 dense cross_txt≈12.694→4.915，中位≈4.79 s/step、峰值≈5.99 GB，rank99=161/58、dead=0；但 pooled top1=1/32、1/32，CE32 top1≤2/32 且 main context/no-valid all-mask 的 other−own 为负。source16 sparse valid/no-valid other−own≈+0.00103/−0.00240，all-valid≈+0.00115（10/9/11 of 16 other 更差）；zero-attn−own 分别≈−0.0568/−0.1348/−0.0223，no-valid 0/16 zero 更差，未复现 C49 的正一般源效用。故仍不转默认、不扫目标子集/权重/延长。run1 因远程数据盘满未保存 ckpt，run2 改存系统盘完成；探针只对 run2。详见 [C51 报告](../experiments/2026-12-08_c51-dense-ce/README.md)。

@@ -451,6 +451,62 @@ class VisualGridTests(unittest.TestCase):
         self.assertIs(restored.image_target.patch_embed.vision,
                       restored.image_online.patch_embed.vision)
 
+    def test_frozen_siglip_position_interpolation_cache_equivalence_and_version(self):
+        from model.encoder import cache_frozen_siglip_pos_embeddings
+
+        class PosEmbeddings(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.position_embedding = torch.nn.Embedding(4, 8)
+                self.position_ids = torch.arange(4).unsqueeze(0)
+                self.calls = 0
+
+            def interpolate_pos_encoding(self, embeddings, height, width):
+                self.calls += 1
+                grid = int((embeddings.shape[1]) ** 0.5)
+                table = self.position_embedding.weight.view(1, 2, 2, 8).permute(0, 3, 1, 2)
+                out = torch.nn.functional.interpolate(
+                    table, size=(grid, grid), mode="bicubic", align_corners=False)
+                return out.permute(0, 2, 3, 1).view(1, -1, 8)
+
+        vision = torch.nn.Module()
+        emb = PosEmbeddings()
+        vision.embeddings = emb
+        before = emb.position_embedding.weight.detach().clone()
+        x = torch.randn(1, 16, 8)
+        expected = emb.interpolate_pos_encoding(x, 64, 64)
+        self.assertEqual(emb.calls, 1)
+
+        cache_frozen_siglip_pos_embeddings(vision)
+        # The test embedding is trainable by default: caching must be bypassed.
+        torch.testing.assert_close(emb.interpolate_pos_encoding(x, 64, 64), expected)
+        self.assertEqual(emb.calls, 2)
+        emb.position_embedding.weight.requires_grad_(False)
+        cached_first = emb.interpolate_pos_encoding(x, 64, 64)
+        cached_second = emb.interpolate_pos_encoding(x, 64, 64)
+        torch.testing.assert_close(cached_first, expected)
+        self.assertIs(cached_first, cached_second)
+        self.assertEqual(emb.calls, 3)
+
+        # In-place weight/version changes must invalidate the cached table.
+        with torch.no_grad():
+            emb.position_embedding.weight.add_(0.25)
+        changed = emb.interpolate_pos_encoding(x, 64, 64)
+        self.assertFalse(torch.allclose(changed, cached_first))
+        self.assertEqual(emb.calls, 4)
+        with torch.no_grad():
+            emb.position_embedding.weight.copy_(before)
+        restored = emb.interpolate_pos_encoding(x, 64, 64)
+        torch.testing.assert_close(restored, expected)
+        self.assertEqual(emb.calls, 5)
+
+        # Native grid lookup remains outside the cache wrapper's interpolation path.
+        native = torch.randn(1, 4, 8)
+        native_first = emb.interpolate_pos_encoding(native, 32, 32)
+        native_second = emb.interpolate_pos_encoding(native, 32, 32)
+        torch.testing.assert_close(native_first, native_second)
+        self.assertEqual(emb.calls, 7)
+
     def test_fixed_resolution_siglip2_uses_siglip_class(self):
         from types import SimpleNamespace
         from unittest.mock import patch

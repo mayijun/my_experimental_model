@@ -30,6 +30,9 @@ class MJEPAConfig:
     frontend_depth: int = 2    # 每个模态在 Z 投影前的前端层数。
     core_depth: int = 2        # d 维共同 Z 关系核心层数；0=仅保留 Z 投影。
     core_attn_layers: int = 1  # 核心 hybrid 中前若干层 attention。
+    # C169：仅 d 维关系核心 attention 与两个跨模态 attention reader 的 Norm 位置。
+    # pre=旧行为；post=残差相加后 Norm。SSM/前端/decoder/Flow reader 不在此开关范围。
+    relation_norm_position: str = "pre"
     backbone: str = "hybrid"   # 前端 / 核心 / 解码器主干：transformer / mamba / hybrid。
     attn_layers: int = 2       # 前端 hybrid 下前 attn_layers 层为注意力，其余为 SSM。
     share_trunk: bool = False   # 图文共享同一个 d 维 Z 关系核心；前端仍按模态独立。
@@ -535,6 +538,11 @@ def validate_cross_modal_config(cfg, require_content_ids=True):
     if (getattr(cfg, "cross_text_dense_ce", False)
             and not getattr(cfg, "cross_text_all_mask_query", False)):
         raise ValueError("cross_text_dense_ce=True 要求 cross_text_all_mask_query=True")
+    if str(getattr(cfg, "relation_norm_position", "pre")) not in ("pre", "post"):
+        raise ValueError("relation_norm_position 只支持 pre|post")
+    if (str(getattr(cfg, "relation_norm_position", "pre")) == "post"
+            and str(getattr(cfg, "cross_txt_reader", "attention")) == "relation_field"):
+        raise ValueError("C169 post relation_norm_position 当前只支持 attention txt_from_img")
     if getattr(cfg, "cross_pred_query_mode", "legacy") not in ("legacy", "ctx", "alternate"):
         raise ValueError("cross_pred_query_mode 只支持 legacy|ctx|alternate")
     if getattr(cfg, "cross_pred_loss", "cosine") not in ("cosine", "l1"):

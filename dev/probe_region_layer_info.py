@@ -77,6 +77,21 @@ def candidate_cosine(pred, candidates):
     return F.cosine_similarity(pred.float().unsqueeze(0), candidates.float(), dim=1)
 
 
+def phrase_target_labels(clean_ids, query_ids, positions, mask_id):
+    """Labels always come from clean IDs; every target query slot is masked."""
+    index = torch.as_tensor(positions, dtype=torch.long, device=clean_ids.device)
+    if clean_ids.shape != query_ids.shape or clean_ids.ndim != 2 or clean_ids.size(0) != 1:
+        raise ValueError("clean/query IDs must be matching singleton-batch matrices")
+    if index.numel() == 0 or bool((index < 0).any()) or bool((index >= clean_ids.size(1)).any()):
+        raise ValueError("empty or out-of-range phrase positions")
+    if not bool((query_ids[0, index] == mask_id).all()):
+        raise ValueError("phrase positions were not masked in query")
+    labels = clean_ids[0, index]
+    if not bool((labels != mask_id).all()):
+        raise ValueError("clean phrase labels unexpectedly contain mask_id")
+    return labels
+
+
 def per_phrase_squared_error(pred, target):
     return (pred.double() - target.double()).square().sum(1)
 
@@ -93,7 +108,9 @@ def main(argv=None):
                     help="optional cap for both train and each eval split (preflight)")
     ap.add_argument("--lam", type=float, default=10.0)
     ap.add_argument("--seed", type=int, default=123)
-    ap.add_argument("--candidate-batch", type=int, default=4)
+    ap.add_argument("--candidate-batch", type=int, default=4,
+                    help="deprecated: reader scoring is intentionally B=1 for "
+                         "comparable attention kernels; recorded as requested only")
     ap.add_argument("--skip-reader", action="store_true",
                     help="only run ridge learnability (for CPU-less feature audit)")
     ap.add_argument("--features-output", default=None)
@@ -109,6 +126,8 @@ def main(argv=None):
     del blob
     model, cfg, tok = load_checkpoint(a.ckpt, device)
     model.eval()
+    if cfg.image_frontend != "siglip2":
+        raise SystemExit("this native-layer audit currently requires image_frontend=siglip2")
     model.text_decoder.float()
     pad_id, mask_id = tok.pad_id, tok.mask_id
     image_size = int(cfg.image_size)
@@ -126,7 +145,7 @@ def main(argv=None):
             end = min(end, skip + a.limit_images)
         return ids[skip:end]
 
-    def collect_image(image_id, image_order):
+    def collect_image(image_id, image_order, skip=0):
         path = Path(a.images_root) / f"{image_id}.jpg"
         if not path.exists():
             path = Path(a.images_root) / image_id
@@ -195,7 +214,6 @@ def main(argv=None):
                               "patch_indices": sorted(set(patches))})
         if not boxes:
             counts["no_boxes"] += 1
-            return None
         sentence = sentences[0]
         encoded = tok.tok(sentence["sentence"], add_special_tokens=True,
                           return_offsets_mapping=True)
@@ -203,16 +221,8 @@ def main(argv=None):
         ids = torch.full((1, cfg.text_len), pad_id, dtype=torch.long, device=device)
         ids[0, :len(raw_ids)] = torch.tensor(raw_ids, device=device)
         valid_text = ids != pad_id
-        native_text = {}
-
-        def text_hook(_m, _i, output):
-            value = output.last_hidden_state if hasattr(output, "last_hidden_state") else output
-            native_text["native"] = value[0].detach()
-
-        h = enc_text = model.text_online.patch_embed.text.register_forward_hook(text_hook)
         with torch.no_grad(), maybe_autocast(device):
-            text_z, _ = model.text_online(ids, pad_id=pad_id)
-        h.remove()
+            text_z, text_valid = model.text_online(ids, pad_id=pad_id)
         phrases = []
         for occurrence, phrase in enumerate(sentence["phrases"]):
             chain_id = str(phrase["phrase_id"])
@@ -227,7 +237,7 @@ def main(argv=None):
                 counts["skip_token_span"] += 1
                 continue
             pos_union = union_indices(boxes, positives)
-            rng = random.Random(a.seed + 100000 * image_order + occurrence)
+            rng = random.Random(a.seed + 100000 * skip + 1000 * image_order + occurrence)
             wrong = choose_wrong_box(boxes, positives, len(pos_union))
             phrases.append({
                 "phrase": phrase["phrase"], "chain_id": chain_id,
@@ -241,11 +251,12 @@ def main(argv=None):
                                              "phrase_masked")[0].cpu(),
             })
             counts["phrases"] += 1
-        if not phrases:
-            return None
         sample = {
             "image_id": image_id, "image_order": image_order, "boxes": boxes,
-            "phrases": phrases, "ids": ids.cpu(), "valid_text": valid_text.cpu(),
+            "phrases": phrases, "has_query_phrases": bool(phrases),
+            "ids": ids.cpu(), "valid_text": valid_text.cpu(),
+            "text_z": text_z[0].detach().float().cpu(),
+            "text_valid": text_valid[0].cpu(),
             "image_valid": valid[0].cpu(),
             "features": {name: value.float().cpu() for name, value in store.items()},
         }
@@ -257,8 +268,9 @@ def main(argv=None):
         ids_for("train", a.train_images))) if x is not None]
     eval_windows = {}
     for skip in [int(x) for x in a.eval_skips.split(",") if x.strip()]:
-        eval_windows[skip] = [x for x in (collect_image(i, n) for n, i in enumerate(
-            ids_for("val", a.eval_images, skip))) if x is not None]
+        eval_windows[skip] = [x for x in (
+            collect_image(i, n, skip=skip) for n, i in enumerate(
+                ids_for("val", a.eval_images, skip))) if x is not None]
     if len(train) < 2 or any(len(v) < 2 for v in eval_windows.values()):
         raise RuntimeError("insufficient train/eval images for ridge")
 
@@ -284,6 +296,7 @@ def main(argv=None):
         result = {
             "dim": int(x_train.size(1)), "n_train_phrases": len(x_train),
             "train_global_r2": float(1 - train_mse.sum() / train_target_ss),
+            "train_target_mean_norm": float(ridge.y_mean.norm()),
             "windows": {},
         }
         perm = torch.Generator().manual_seed(a.seed + 16601)
@@ -293,9 +306,32 @@ def main(argv=None):
             xe, ye, meta = xy_rows(data, layer)
             pred = ridge.predict(xe)
             perm_pred = perm_ridge.predict(xe)
+            mean_pred = ridge.y_mean.unsqueeze(0).expand_as(ye)
+            xr = torch.stack([
+                pooled(sample["features"][layer], phrase["random_patches"])
+                for sample, phrase in meta])
+            random_pred = ridge.predict(xr)
+            random_mse = per_phrase_squared_error(random_pred, ye)
+            wrong_indices = [i for i, (_sample, phrase) in enumerate(meta)
+                             if phrase["wrong_box_index"] is not None]
+            wrong_mse = None
+            wrong_pred = None
+            if wrong_indices:
+                xw = torch.stack([
+                    pooled(meta[i][0]["features"][layer],
+                           meta[i][0]["boxes"][meta[i][1]["wrong_box_index"]]["patch_indices"])
+                    for i in wrong_indices])
+                wrong_pred = ridge.predict(xw)
+                wrong_mse = per_phrase_squared_error(wrong_pred, ye[wrong_indices])
             mse = per_phrase_squared_error(pred, ye)
             perm_mse = per_phrase_squared_error(perm_pred, ye)
+            mean_mse = per_phrase_squared_error(mean_pred, ye)
             eval_target_ss = (ye - ridge.y_mean).square().sum().clamp_min(1e-12)
+            centered_pred = pred.double() - ridge.y_mean
+            centered_target = ye - ridge.y_mean
+            wrong_sse_by_index = ({i: float(wrong_mse[j])
+                                   for j, i in enumerate(wrong_indices)}
+                                  if wrong_mse is not None else {})
             records, perm_records = [], []
             by_sample = defaultdict(list)
             for sample, phrase in meta:
@@ -316,14 +352,46 @@ def main(argv=None):
                 "global_r2_vs_train_mean": float(1 - mse.sum() / eval_target_ss),
                 "mean_per_phrase_sse": float(mse.mean()),
                 "perm_mean_per_phrase_sse": float(perm_mse.mean()),
+                "train_mean_per_phrase_sse": float(mean_mse.mean()),
+                "mse_over_train_mean": float(mse.sum() / mean_mse.sum().clamp_min(1e-12)),
                 "mean_pred_target_cos": float(F.cosine_similarity(
                     pred.float(), ye.float(), dim=1).mean()),
+                "centered_pred_target_cos": float(F.cosine_similarity(
+                    centered_pred.float(), centered_target.float(), dim=1).mean()),
+                "perm_pred_target_cos": float(F.cosine_similarity(
+                    perm_pred.float(), ye.float(), dim=1).mean()),
+                "train_mean_pred_target_cos": float(F.cosine_similarity(
+                    mean_pred.float(), ye.float(), dim=1).mean()),
+                "gt_minus_random_sse": float((mse - random_mse).mean()),
+                "gt_minus_random_sse_ci95": bootstrap_image_ci(
+                    [{"image_id": sample["image_id"], "diff": float(mse[i] - random_mse[i])}
+                     for i, (sample, _phrase) in enumerate(meta)],
+                    lambda r: r["diff"]),
+                "gt_minus_wrong_sse": (float((mse[wrong_indices] - wrong_mse).mean())
+                                       if wrong_mse is not None else None),
+                "gt_minus_wrong_sse_ci95": (bootstrap_image_ci(
+                    [{"image_id": meta[i][0]["image_id"],
+                      "diff": float(mse[i] - wrong_mse[j])}
+                     for j, i in enumerate(wrong_indices)], lambda r: r["diff"])
+                    if wrong_mse is not None else None),
                 "ridge_same_image_box_rank": summarize_rank(records),
                 "trainperm_same_image_box_rank": summarize_rank(perm_records),
                 "sse_records": [{"image_id": sample["image_id"],
+                                 "phrase": phrase["phrase"],
+                                 "chain_id": phrase["chain_id"],
+                                 "occurrence_index": phrase["occurrence_index"],
+                                 "token_positions": phrase["token_positions"],
                                  "sse": float(mse[i]),
-                                 "perm_sse": float(perm_mse[i])}
-                                for i, (sample, _p) in enumerate(meta)],
+                                 "random_sse": float(random_mse[i]),
+                                 "wrong_sse": wrong_sse_by_index.get(i),
+                                 "train_mean_sse": float(mean_mse[i]),
+                                 "perm_sse": float(perm_mse[i]),
+                                 "target_cos": float(F.cosine_similarity(
+                                     pred[i].float(), ye[i].float(), dim=0)),
+                                 "centered_target_cos": float(F.cosine_similarity(
+                                     centered_pred[i].float(), centered_target[i].float(), dim=0)),
+                                 "box_rank_zero_best": records[i]["best_rank"] - 1}
+                                for i, (sample, phrase) in enumerate(meta)],
             }
         ridge_results[layer] = result
         print("RIDGE", layer, json.dumps({k: v for k, v in result.items()
@@ -350,8 +418,14 @@ def main(argv=None):
         reader = {"status": "RUNNING", "windows": {}}
 
         def ce_at(query, source_z, source_valid, positions):
+            if source_z.ndim != 3 or source_z.size(-1) != cfg.dim:
+                raise ValueError(f"reader source must be [B,L,{cfg.dim}], "
+                                 f"got {tuple(source_z.shape)}")
             q = query["q"].expand(source_z.size(0), -1, -1)
             qv = query["qv"].expand(source_z.size(0), -1)
+            if source_valid is None:
+                source_valid = torch.ones(source_z.shape[:2], dtype=torch.bool,
+                                          device=source_z.device)
             with torch.no_grad(), maybe_autocast(device):
                 read = model.txt_from_img(q, source_z, q_valid=qv,
                                           source_valid=source_valid)
@@ -359,13 +433,18 @@ def main(argv=None):
                 hidden = model.text_decoder(read.float(), return_logits=False,
                                             valid=query["valid"])
                 logits = model.text_decoder.head(hidden).float()
-            labels = query["ids"][0, positions]
+            labels = query["clean_ids"][0, positions]
             ce = F.cross_entropy(logits[0, positions], labels, reduction="none")
             return ce.mean().float().cpu()
 
         for skip, data in eval_windows.items():
             all_records = []
-            for query_index, query in enumerate(data):
+            if len(data) < 2:
+                raise RuntimeError("reader requires at least two candidate source images")
+            for source_index, query in enumerate(data):
+                if not query["phrases"]:
+                    continue
+                query_index = source_index
                 full_z = query["features"]["z"].to(device)
                 full_valid = torch.ones(full_z.shape[:1], dtype=torch.bool, device=device)
                 for phrase in query["phrases"]:
@@ -373,54 +452,81 @@ def main(argv=None):
                     valid = ids != pad_id
                     with torch.no_grad(), maybe_autocast(device):
                         q, qv = model.text_online(ids, pad_id=pad_id)
-                    qobj = {"q": q.detach(), "qv": qv, "ids": ids, "valid": valid}
-                    positions = torch.as_tensor(phrase["token_positions"], device=device)
+                    clean_ids = query["ids"].to(device)
+                    positions = phrase["token_positions"]
+                    labels = phrase_target_labels(
+                        clean_ids, ids, positions, mask_id)
+                    positions = torch.as_tensor(positions, device=device)
+                    qobj = {"q": q.detach(), "qv": qv, "clean_ids": clean_ids,
+                            "valid": valid}
                     other_ce = []
                     own_full = None
-                    for start in range(0, len(data), a.candidate_batch):
-                        batch = data[start:start + a.candidate_batch]
-                        zs = torch.stack([s["features"]["z"] for s in batch]).to(device)
-                        vs = torch.ones(zs.shape[:2], dtype=torch.bool, device=device)
-                        qb = q.expand(len(batch), -1, -1)
-                        qvb = qv.expand(len(batch), -1)
-                        with torch.no_grad(), maybe_autocast(device):
-                            read = model.txt_from_img(qb, zs, q_valid=qvb, source_valid=vs)
-                        with torch.no_grad():
-                            hidden = model.text_decoder(read.float(), return_logits=False,
-                                                        valid=valid.expand(len(batch), -1))
-                            logits = model.text_decoder.head(hidden).float()
-                        labels = ids[0, positions]
-                        for b in range(len(batch)):
-                            ce = F.cross_entropy(logits[b, positions], labels)
-                            idx = start + b
-                            if idx == query_index:
-                                own_full = float(ce)
-                            else:
-                                other_ce.append(float(ce))
+                    for candidate_index, candidate in enumerate(data):
+                        candidate_z = candidate["features"]["z"].unsqueeze(0).to(device)
+                        candidate_valid = torch.ones(
+                            candidate_z.shape[:2], dtype=torch.bool, device=device)
+                        ce = ce_at(qobj, candidate_z, candidate_valid, positions)
+                        if candidate_index == query_index:
+                            own_full = float(ce)
+                        else:
+                            other_ce.append(float(ce))
+                    if own_full is None or len(other_ce) != len(data) - 1:
+                        raise RuntimeError("full candidate scoring incomplete")
                     conditions = {"full": own_full}
+                    conditions["z_full_replay"] = float(ce_at(
+                        qobj, full_z.unsqueeze(0), full_valid.unsqueeze(0), positions))
                     gt = phrase["gt_patches"]
                     random_patches = phrase["random_patches"]
                     wrong_i = phrase["wrong_box_index"]
-                    specs = {
-                        "z_gt": ("z", gt),
-                        "z_random": ("z", random_patches),
-                        "head_gt": ("head", gt),
-                        "native_head_gt": ("native_head", gt),
-                    }
-                    if wrong_i is not None:
-                        specs["z_wrong"] = ("z", query["boxes"][wrong_i]["patch_indices"])
-                    for name, (layer, indices) in specs.items():
+                    wrong_patches = (query["boxes"][wrong_i]["patch_indices"]
+                                     if wrong_i is not None else None)
+                    region_sets = {"gt": gt, "random": random_patches}
+                    if wrong_patches is not None:
+                        region_sets["wrong"] = wrong_patches
+                    donor = data[(source_index + 1) % len(data)]
+                    for layer in ("z", "head", "native_head"):
                         feat = query["features"][layer].to(device)
-                        z = feat[indices].unsqueeze(0)
-                        conditions[name] = float(ce_at(qobj, z, None, positions))
+                        donor_feat = donor["features"][layer].to(device)
+                        donor_z = donor_feat.unsqueeze(0)
+                        donor_valid = torch.ones(donor_z.shape[:2], dtype=torch.bool,
+                                                 device=device)
+                        conditions[f"{layer}_other_image_full"] = float(ce_at(
+                            qobj, donor_z, donor_valid, positions))
+                        conditions[f"{layer}_other_image_mean"] = float(ce_at(
+                            qobj, donor_feat.mean(0, keepdim=True).unsqueeze(0),
+                            None, positions))
+                        for region_name, indices in region_sets.items():
+                            selected = feat[indices].unsqueeze(0)
+                            valid = torch.ones(selected.shape[:2], dtype=torch.bool,
+                                               device=device)
+                            conditions[f"{layer}_{region_name}"] = float(ce_at(
+                                qobj, selected, valid, positions))
+                            conditions[f"{layer}_{region_name}_mean"] = float(ce_at(
+                                qobj, selected.mean(1, keepdim=True), None, positions))
+                        conditions[f"{layer}_full_mean"] = float(ce_at(
+                            qobj, feat.mean(0, keepdim=True).unsqueeze(0), None, positions))
                     for layer in ("z", "native"):
-                        x = pooled(query["features"][layer], gt).unsqueeze(0)
-                        pred = ridges[layer].predict(x)[0].float().to(device)
-                        conditions[f"ridge_{layer}_gt_mean"] = float(ce_at(
-                            qobj, pred.reshape(1, 1, -1), None, positions))
+                        for region_name, indices in region_sets.items():
+                            x = pooled(query["features"][layer], indices).unsqueeze(0)
+                            pred = ridges[layer].predict(x)[0].float().to(device)
+                            conditions[f"ridge_{layer}_{region_name}_mean"] = float(ce_at(
+                                qobj, pred.reshape(1, 1, -1), None, positions))
+                        prior = ridges[layer].y_mean.float().to(device)
+                        conditions[f"ridge_{layer}_train_prior"] = float(ce_at(
+                            qobj, prior.reshape(1, 1, -1), None, positions))
+                    zero_z = torch.zeros(1, 1, cfg.dim, device=device)
+                    zero_valid = torch.zeros(1, 1, dtype=torch.bool, device=device)
+                    conditions["zero_source_invalid"] = float(ce_at(
+                        qobj, zero_z, zero_valid, positions))
+                    conditions["zero_source_valid"] = float(ce_at(
+                        qobj, zero_z, None, positions))
                     answer = phrase["answer_z"].unsqueeze(0).to(device)
                     conditions["answer_phrase_z"] = float(ce_at(
                         qobj, answer, None, positions))
+                    clean_text_z = query["text_z"].unsqueeze(0).to(device)
+                    clean_text_valid = query["text_valid"].unsqueeze(0).to(device)
+                    conditions["clean_text_full"] = float(ce_at(
+                        qobj, clean_text_z, clean_text_valid, positions))
                     cond_out = {}
                     for name, own_ce in conditions.items():
                         rank0 = rank_from_other_ce(own_ce, other_ce)
@@ -436,6 +542,7 @@ def main(argv=None):
                         "phrase": phrase["phrase"], "chain_id": phrase["chain_id"],
                         "occurrence_index": phrase["occurrence_index"],
                         "token_positions": phrase["token_positions"],
+                        "donor_image_id": donor["image_id"],
                         "gt_patch_count": len(gt), "other_ce": other_ce,
                         "conditions": cond_out,
                     })
@@ -459,7 +566,9 @@ def main(argv=None):
                     "mean_rank_1based": 1 + statistics.fmean(
                         c(r)["rank_zero_best"] for r in rows),
                 }
-            reader["windows"][str(skip)] = {"summary": summary, "records": all_records}
+            reader["windows"][str(skip)] = {
+                "source_image_ids": [s["image_id"] for s in data],
+                "summary": summary, "records": all_records}
 
     output = {
         "schema": "c166_region_layer_info_v1",
@@ -468,7 +577,15 @@ def main(argv=None):
         "patch_size": patch_size, "counts": dict(counts),
         "ridge_target": "mean clean text online Z over current phrase token span",
         "ridge_x": "mean visual layer feature over GT positive-chain patch union",
-        "ridge_eval": "train-only centering/fit; fixed lambda=10; same-image candidate boxes ranked by cosine to predicted student Z; 1-based best-positive rank",
+        "ridge_eval": (f"train-only centering/fit; fixed lambda={a.lam:g}; "
+                       "same-image candidate boxes ranked by cosine to predicted "
+                       "student Z; 1-based best-positive rank"),
+        "reader_protocol": ("phrase-only-mask query; clean-token CE labels; "
+                            "decoder fp32; every candidate/intervention scored at "
+                            "B=1 so SDPA/kernel shape does not confound tiny CE "
+                            "differences; other full-source candidates fixed; "
+                            "own-only counterfactual ranks; source list per window"),
+        "requested_candidate_batch": a.candidate_batch,
         "layers": ridge_results, "layer_transitions": transitions,
         "reader": reader,
         "boundary": (
@@ -478,8 +595,12 @@ def main(argv=None):
             "candidates stay full. native_head = frozen native ViT -> current image "
             "projection -> current head, bypassing pos_embed/frontend/core; it is "
             "not a distribution-matched drop-in Z. head is pre-shared-core but "
-            "post-frontend. answer_phrase_z contains the answer. One train seed, "
-            "two adjacent official val windows, no end-to-end training benefit."),
+            "post-frontend. answer_phrase_z contains only the current clean phrase "
+            "span; clean_text_full contains the whole clean caption and is the "
+            "C157 text-oracle counterpart. Mean/prior/random/wrong controls are "
+            "essential because token count and source-distribution shifts can "
+            "change CE without phrase-specific information. One train seed, two "
+            "adjacent official val windows, no end-to-end training benefit."),
     }
     Path(a.output).write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n")
     if a.features_output:

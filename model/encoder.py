@@ -123,10 +123,14 @@ class SelfAttention(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    """Pre-LN 自注意力块：残差 + 多头注意力 + 残差 + MLP。"""
+    """注意力块；默认 Pre-LN，C169 可选残差相加后的 Post-LN。"""
 
-    def __init__(self, dim, heads, mlp_ratio=4.0, residual_scale=1.0):
+    def __init__(self, dim, heads, mlp_ratio=4.0, residual_scale=1.0,
+                 norm_position="pre"):
         super().__init__()
+        if norm_position not in ("pre", "post"):
+            raise ValueError("norm_position 只支持 pre|post")
+        self.norm_position = norm_position
         self.norm1 = nn.LayerNorm(dim)
         self.attn = SelfAttention(dim, heads)
         self.norm2 = nn.LayerNorm(dim)
@@ -137,18 +141,24 @@ class TransformerBlock(nn.Module):
         _rescale_residual(self.mlp[-1], residual_scale)
 
     def forward(self, x, valid=None):
-        x = x + self.attn(self.norm1(x), valid=valid)
-        x = x + self.mlp(self.norm2(x))
+        if self.norm_position == "post":
+            x = self.norm1(x + self.attn(x, valid=valid))
+            x = self.norm2(x + self.mlp(x))
+        else:
+            x = x + self.attn(self.norm1(x), valid=valid)
+            x = x + self.mlp(self.norm2(x))
         return x
 
 
 class TransformerEncoder(nn.Module):
     """堆叠若干 TransformerBlock，末尾 LayerNorm。"""
 
-    def __init__(self, dim, heads, depth, mlp_ratio=4.0, grad_checkpoint=False, residual_scale=1.0):
+    def __init__(self, dim, heads, depth, mlp_ratio=4.0, grad_checkpoint=False,
+                 residual_scale=1.0, attn_norm_position="pre"):
         super().__init__()
         self.blocks = nn.ModuleList(
-            [TransformerBlock(dim, heads, mlp_ratio, residual_scale) for _ in range(depth)]
+            [TransformerBlock(dim, heads, mlp_ratio, residual_scale,
+                              norm_position=attn_norm_position) for _ in range(depth)]
         )
         self.norm = nn.LayerNorm(dim)
         self.grad_checkpoint = grad_checkpoint
@@ -358,10 +368,13 @@ class HybridEncoder(nn.Module):
 
     def __init__(self, dim, heads, depth, mlp_ratio=4.0, attn_layers=2, grad_checkpoint=False,
                  residual_scale=1.0, ssm_selective=False, ssm_delta_min=0.001,
-                 ssm_delta_max=1.0, ssm_spec_gamma=0.05, token_center=0.0):
+                 ssm_delta_max=1.0, ssm_spec_gamma=0.05, token_center=0.0,
+                 attn_norm_position="pre"):
         super().__init__()
         attn_layers = max(0, min(attn_layers, depth))
-        blocks = [TransformerBlock(dim, heads, mlp_ratio, residual_scale) for _ in range(attn_layers)]
+        blocks = [TransformerBlock(dim, heads, mlp_ratio, residual_scale,
+                                   norm_position=attn_norm_position)
+                  for _ in range(attn_layers)]
         blocks += [_make_ssm_block(dim, mlp_ratio, residual_scale, ssm_selective,
                                    ssm_delta_min, ssm_delta_max, ssm_spec_gamma, token_center)
                    for _ in range(attn_layers, depth)]
@@ -377,7 +390,7 @@ class HybridEncoder(nn.Module):
 
 def build_backbone(backbone, dim, heads, depth, mlp_ratio=4.0, attn_layers=2, grad_checkpoint=False,
                    ssm_selective=False, ssm_delta_min=0.001, ssm_delta_max=1.0, ssm_spec_gamma=0.05,
-                   ssm_token_center=0.0):
+                   ssm_token_center=0.0, attn_norm_position="pre"):
     """按 §2.2.5 的主干选型返回序列编码器（transformer / mamba / hybrid）。
 
     ssm_selective=True 时 mamba/hybrid 的 SSM 层用 SelectiveSSMBlock（§3.7.4 真选择性扫描，
@@ -393,8 +406,61 @@ def build_backbone(backbone, dim, heads, depth, mlp_ratio=4.0, attn_layers=2, gr
         return MambaEncoder(dim, depth, mlp_ratio, grad_checkpoint, residual_scale, **ssm_kw)
     if backbone == "hybrid":
         return HybridEncoder(dim, heads, depth, mlp_ratio, attn_layers, grad_checkpoint,
-                             residual_scale, **ssm_kw)
-    return TransformerEncoder(dim, heads, depth, mlp_ratio, grad_checkpoint, residual_scale)
+                             residual_scale, **ssm_kw,
+                             attn_norm_position=attn_norm_position)
+    return TransformerEncoder(dim, heads, depth, mlp_ratio, grad_checkpoint, residual_scale,
+                              attn_norm_position=attn_norm_position)
+
+
+def cache_frozen_siglip_pos_embeddings(vision):
+    """Cache deterministic position-table interpolation for a frozen SigLIP tower.
+
+    HF fixed-resolution SigLIP interpolates the same position table on every online,
+    target and anchor forward when ``image_size`` differs from the native grid.  The
+    vision tower is shared and frozen in the production configuration, so the result
+    is constant for a given weight/device/dtype and grid.  Trainable weights always
+    bypass the cache; no tensor or buffer is added to ``state_dict``.
+    """
+    embeddings = getattr(vision, "embeddings", None)
+    if embeddings is None:
+        # SiglipVisionModel / Siglip2VisionModel expose the encoder under
+        # ``vision_model`` rather than at the top level.
+        embeddings = getattr(getattr(vision, "vision_model", None),
+                             "embeddings", None)
+    position = getattr(embeddings, "position_embedding", None)
+    if (embeddings is None or not isinstance(position, nn.Embedding)
+            or not hasattr(embeddings, "interpolate_pos_encoding")
+            or hasattr(embeddings, "_jepa_pos_cache")):
+        return
+    original = embeddings.interpolate_pos_encoding
+    owner = embeddings
+    cache = {}
+    owner._jepa_pos_cache_enabled = True
+
+    def cached_interpolate_pos_encoding(token_embeddings, height, width):
+        pos = getattr(owner, "position_embedding", None)
+        weight = getattr(pos, "weight", None)
+        num_patches = int(token_embeddings.shape[1])
+        # Preserve HF's native lookup exactly.  It depends on position_ids and is
+        # already cheap; only the interpolated table is constant for a fixed grid.
+        if (not owner._jepa_pos_cache_enabled
+                or weight is None or weight.requires_grad or torch.jit.is_tracing()
+                or (num_patches == weight.shape[0] and int(height) == int(width))):
+            return original(token_embeddings, height, width)
+        key = (int(height), int(width), num_patches, id(weight),
+               weight._version, weight.device, weight.dtype)
+        value = cache.get(key)
+        if value is None:
+            value = original(token_embeddings, height, width).detach()
+            # Dynamic direct callers may use several resolutions.  Keep the cache
+            # bounded; normal training has one configured image size.
+            if len(cache) >= 8:
+                cache.clear()
+            cache[key] = value
+        return value
+
+    embeddings._jepa_pos_cache = cache
+    embeddings.interpolate_pos_encoding = cached_interpolate_pos_encoding
 
 
 class SigLIP2Frontend(nn.Module):
@@ -433,6 +499,7 @@ class SigLIP2Frontend(nn.Module):
             self.vision.eval()
             for p in self.vision.parameters():
                 p.requires_grad_(False)
+            cache_frozen_siglip_pos_embeddings(self.vision)
         vision_dim = self.vision.config.hidden_size
         self.vision_patch_size = int(getattr(self.vision.config, "patch_size", 16))
         if self.vision_patch_size != 16:
@@ -523,7 +590,8 @@ class ImageEncoder(nn.Module):
                  freeze_vision=True, grad_checkpoint=False, shared_encoder=None,
                  ssm_selective=False, ssm_delta_min=0.001,
                  ssm_delta_max=1.0, ssm_spec_gamma=0.05, ssm_token_center=0.0,
-                 shared_vision=None, frontend_depth=None, core_depth=0, core_attn_layers=1):
+                 shared_vision=None, frontend_depth=None, core_depth=0, core_attn_layers=1,
+                 core_norm_position="pre"):
         super().__init__()
         hidden_dim = hidden_dim or dim
         self.frontend_name = image_frontend
@@ -560,7 +628,8 @@ class ImageEncoder(nn.Module):
         self.core = (
             shared_encoder if shared_encoder is not None
             else build_backbone(backbone, dim, heads, core_depth, mlp_ratio,
-                                core_attn_layers, grad_checkpoint, **ssm_kw)
+                                core_attn_layers, grad_checkpoint, **ssm_kw,
+                                attn_norm_position=core_norm_position)
         )
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
         nn.init.trunc_normal_(self.mask_token, std=0.02)
@@ -655,7 +724,7 @@ class TextEncoder(nn.Module):
                  frontend_depth=None, core_depth=0, core_attn_layers=1,
                  text_frontend="patch", siglip2_text_model="google/siglip2-base-patch16-224",
                  freeze_text_tower=True, shared_text_tower=None,
-                 native_text_no_mask=False):
+                 native_text_no_mask=False, core_norm_position="pre"):
         super().__init__()
         hidden_dim = hidden_dim or dim
         self.frontend_name = text_frontend
@@ -693,7 +762,8 @@ class TextEncoder(nn.Module):
         self.core = (
             shared_encoder if shared_encoder is not None
             else build_backbone(backbone, dim, heads, core_depth, mlp_ratio,
-                                core_attn_layers, grad_checkpoint, **ssm_kw)
+                                core_attn_layers, grad_checkpoint, **ssm_kw,
+                                attn_norm_position=core_norm_position)
         )
         if self.pos_embed is not None:
             nn.init.trunc_normal_(self.pos_embed, std=0.02)

@@ -833,6 +833,7 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--cross-ms-other-detach", getattr(args, "cross_ms_other_detach", None)),
         ("--cross-zero-util-weight", getattr(args, "cross_zero_util_weight", None)),
         ("--cross-zero-util-margin", getattr(args, "cross_zero_util_margin", None)),
+        ("--relation-norm-position", getattr(args, "relation_norm_position", None)),
         ("--cross-txt-reader", getattr(args, "cross_txt_reader", None)),
         ("--relation-field-k", getattr(args, "relation_field_k", None)),
         ("--relation-field-rank", getattr(args, "relation_field_rank", None)),
@@ -928,6 +929,8 @@ def parse_args():
     p.add_argument("--attn-layers", type=int, default=None,
                    help="仅覆盖各模态 hybrid 前端的前 N 层注意力分配；共享核心用 core_attn_layers，"
                         "不传则保留 preset")
+    p.add_argument("--relation-norm-position", choices=["pre", "post"], default=None,
+                   help="C169：关系核心 attention 与跨模态 reader 的 Norm 位置；默认 pre，resume 禁切")
     p.add_argument("--patch-size", type=int, default=None,
                    help="patch 前端边长（不传=preset）；随机初始化对照可用 16 与 siglip2 对齐 token 数")
     p.add_argument("--text-max-len", type=int, default=None,

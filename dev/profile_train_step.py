@@ -47,6 +47,8 @@ def main(argv=None):
     ap.add_argument("--grad-checkpoint", type=int, choices=[0, 1], default=-1,
                     help="override checkpoint GC before model construction; -1 preserves cfg")
     ap.add_argument("--rng-seed", type=int, default=123)
+    ap.add_argument("--siglip-pos-cache", choices=["on", "off"], default="on",
+                    help="toggle frozen SigLIP position-table interpolation cache for A/B timing")
     ap.add_argument("--model-dtype", choices=["fp32", "bf16"], default="fp32",
                     help="fp32 matches train.py parameters under autocast; bf16 reproduces C147's explicit model.to(bf16)")
     ap.add_argument("--image-dtype", choices=["fp32", "bf16"], default="fp32",
@@ -75,6 +77,13 @@ def main(argv=None):
     image_dtype = torch.bfloat16 if args.image_dtype == "bf16" else torch.float32
     model.to(dtype=model_dtype)
     raw = model
+    pos_cache_embeddings = []
+    for module in model.modules():
+        embeddings = getattr(module, "vision_model", None)
+        embeddings = getattr(embeddings, "embeddings", None)
+        if embeddings is not None and hasattr(embeddings, "_jepa_pos_cache_enabled"):
+            embeddings._jepa_pos_cache_enabled = args.siglip_pos_cache == "on"
+            pos_cache_embeddings.append(embeddings)
     manifest = json.loads(Path(args.manifest).read_text())
     from data_prepare.hf_datasets import mixture_iterator
     gen = mixture_iterator(manifest["train"], tok, tok.pad_id, cfg.text_len,
@@ -117,6 +126,8 @@ def main(argv=None):
     result = {"ckpt": args.ckpt,
               "protocol": "B=1 fwd+bwd, no optimizer/EMA; CUDA autocast bf16",
               "model_dtype": args.model_dtype, "image_dtype": args.image_dtype,
+              "siglip_pos_cache": args.siglip_pos_cache,
+              "siglip_pos_cache_modules": len(pos_cache_embeddings),
               "runs": {}}
     for diagnostics in (False, True):
         torch.cuda.reset_peak_memory_stats()

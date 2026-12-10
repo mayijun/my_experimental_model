@@ -157,4 +157,129 @@ theorem contentActive_empty_of_all_special (valid special : ι → Bool)
   have hs : special i = true := h i ha
   simp [hs] at hnot
 
+/-! ### C168: B=1/g 个微批的 CE 归一化
+
+第 i 个微批有 `n i` 个实际 CE 目标，`loss i` 是该微批在非空目标集上的均值。
+生产路径在 `n i=0` 时返回连接零，因此额外假设 `loss i=0`。这里只比较给定
+mask 后的有限和/商；不证明任何归一化在随机 mask 下无偏、方差更小、收敛更快
+或更有利于图文配对，也不形式化 autograd/DDP。
+-/
+
+/-- 有至少一个 CE 目标的微批。 -/
+def activeMicrobatches {g : ℕ} (n : Fin g → ℕ) : Finset (Fin g) :=
+  Finset.univ.filter (fun i => 0 < n i)
+
+/-- 固定 `1/g` 的微批等权平均；Lean 的除零为零，但主定理另设 `0<g`。 -/
+noncomputable def fixedGMicrobatchMean {g : ℕ} (loss : Fin g → ℝ) : ℝ :=
+  (∑ i, loss i) / g
+
+/-- 只在活跃微批上等权平均；无活跃微批时基数为零，商按 Lean 约定为零。 -/
+noncomputable def activeMicrobatchMean {g : ℕ} (n : Fin g → ℕ) (loss : Fin g → ℝ) : ℝ :=
+  (∑ i ∈ activeMicrobatches n, loss i) / (activeMicrobatches n).card
+
+/-- 先汇总各微批目标损失总和，再除以全部目标 token 数。 -/
+noncomputable def tokenTargetMean {g : ℕ} (n : Fin g → ℕ) (loss : Fin g → ℝ) : ℝ :=
+  (∑ i, (n i : ℝ) * loss i) / ∑ i, (n i : ℝ)
+
+private theorem sum_univ_eq_sum_active_of_vanishing {g : ℕ}
+    (n : Fin g → ℕ) (f : Fin g → ℝ)
+    (hzero : ∀ i, ¬ 0 < n i → f i = 0) :
+    ∑ i, f i = ∑ i ∈ activeMicrobatches n, f i := by
+  classical
+  rw [← Finset.sum_filter_add_sum_filter_not
+    Finset.univ (fun i => 0 < n i) f]
+  have hnot : ∑ i ∈ Finset.univ.filter (fun i => ¬ 0 < n i), f i = 0 := by
+    apply Finset.sum_eq_zero
+    intro i hi
+    exact hzero i (Finset.mem_filter.mp hi).2
+  rw [hnot, add_zero]
+  rfl
+
+/-- 固定 `1/g` 等于活跃比例乘活跃微批均值；无活跃微批时两者都为零。 -/
+theorem fixedG_eq_activeFraction_mul_activeMean {g : ℕ} (hg : 0 < g)
+    (n : Fin g → ℕ) (loss : Fin g → ℝ)
+    (hzero : ∀ i, n i = 0 → loss i = 0) :
+    fixedGMicrobatchMean loss =
+      ((activeMicrobatches n).card : ℝ) / g * activeMicrobatchMean n loss := by
+  have hsum : ∑ i, loss i = ∑ i ∈ activeMicrobatches n, loss i := by
+    apply sum_univ_eq_sum_active_of_vanishing
+    intro i hi
+    have hn : n i = 0 := Nat.eq_zero_of_not_pos hi
+    exact hzero i hn
+  rw [fixedGMicrobatchMean, hsum, activeMicrobatchMean]
+  by_cases ha : (activeMicrobatches n).card = 0
+  · have hempty : activeMicrobatches n = ∅ := Finset.card_eq_zero.mp ha
+    rw [hempty]
+    simp
+  · have hg' : (g : ℝ) ≠ 0 := by exact_mod_cast (Nat.ne_of_gt hg)
+    have ha' : ((activeMicrobatches n).card : ℝ) ≠ 0 := by
+      exact_mod_cast ha
+    field_simp [hg', ha']
+
+/-- 活跃微批目标数都为 k>0 时，token 加权等于活跃微批等权平均。
+非活跃微批的 n=0 使其在 token 总和与计数中自然消失。 -/
+theorem tokenTargetMean_eq_activeMean_of_equal_counts {g : ℕ}
+    (n : Fin g → ℕ) (loss : Fin g → ℝ) (k : ℕ) (hk : 0 < k)
+    (hcounts : ∀ i, 0 < n i → n i = k) :
+    tokenTargetMean n loss = activeMicrobatchMean n loss := by
+  classical
+  have hnum : ∑ i, (n i : ℝ) * loss i
+      = ∑ i ∈ activeMicrobatches n, (n i : ℝ) * loss i := by
+    apply sum_univ_eq_sum_active_of_vanishing
+    intro i hi
+    have hn : n i = 0 := Nat.eq_zero_of_not_pos hi
+    simp [hn]
+  have hden : ∑ i, (n i : ℝ) = ∑ i ∈ activeMicrobatches n, (n i : ℝ) := by
+    have h := sum_univ_eq_sum_active_of_vanishing n (fun i => (n i : ℝ)) (by
+      intro i hi
+      have hn : n i = 0 := Nat.eq_zero_of_not_pos hi
+      simp [hn])
+    exact h
+  rw [tokenTargetMean, hnum, hden, activeMicrobatchMean]
+  by_cases ha : (activeMicrobatches n).card = 0
+  · have hempty : activeMicrobatches n = ∅ := Finset.card_eq_zero.mp ha
+    rw [hempty]
+    simp
+  · have hsumL : ∑ i ∈ activeMicrobatches n, (n i : ℝ) * loss i
+        = (k : ℝ) * ∑ i ∈ activeMicrobatches n, loss i := by
+      rw [Finset.mul_sum]
+      apply Finset.sum_congr rfl
+      intro i hi
+      have hnpos : 0 < n i := (Finset.mem_filter.mp hi).2
+      rw [hcounts i hnpos]
+    have hsumN : ∑ i ∈ activeMicrobatches n, (n i : ℝ)
+        = (activeMicrobatches n).card * (k : ℝ) := by
+      have hconst : ∑ i ∈ activeMicrobatches n, (n i : ℝ)
+          = ∑ i ∈ activeMicrobatches n, (k : ℝ) := by
+        apply Finset.sum_congr rfl
+        intro i hi
+        exact_mod_cast hcounts i (Finset.mem_filter.mp hi).2
+      rw [hconst, Finset.sum_const, nsmul_eq_mul]
+    rw [hsumL, hsumN]
+    have hk' : (k : ℝ) ≠ 0 := by exact_mod_cast (Nat.ne_of_gt hk)
+    have ha' : ((activeMicrobatches n).card : ℝ) ≠ 0 := by
+      exact_mod_cast ha
+    field_simp [hk', ha']
+
+/-- 三种口径可以全部不同：n=(1,3,0)、均值损失 (2,4,0) 时，
+固定 1/g 均值为 2，活跃微批均值为 3，token 加权为 7/2。 -/
+theorem normalization_values_witness :
+    fixedGMicrobatchMean (g := 3) (fun i => if i = 0 then 2 else if i = 1 then 4 else 0) = 2 ∧
+    activeMicrobatchMean (g := 3) (fun i => if i = 0 then 1 else if i = 1 then 3 else 0)
+        (fun i => if i = 0 then 2 else if i = 1 then 4 else 0) = 3 ∧
+    tokenTargetMean (g := 3) (fun i => if i = 0 then 1 else if i = 1 then 3 else 0)
+        (fun i => if i = 0 then 2 else if i = 1 then 4 else 0) = 7 / 2 := by
+  have ha : activeMicrobatches (g := 3)
+      (fun i => if i = 0 then 1 else if i = 1 then 3 else 0)
+      = ({0, 1} : Finset (Fin 3)) := by
+    ext i
+    fin_cases i <;> simp [activeMicrobatches]
+  constructor
+  · norm_num [fixedGMicrobatchMean, Fin.sum_univ_three]
+  · constructor
+    · simp only [activeMicrobatchMean]
+      rw [ha]
+      norm_num [Fin.sum_univ_three]
+    · norm_num [tokenTargetMean, Fin.sum_univ_three]
+
 end DenseCrossModalCE

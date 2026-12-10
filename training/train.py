@@ -1047,6 +1047,15 @@ def _cast_floating(obj, dtype):
     return obj
 
 
+def apply_relation_norm_resume_guard(cfg, requested):
+    """结构开关在 resume 时只能沿用；换结构必须使用 init-from 新实验。"""
+    current = str(getattr(cfg, "relation_norm_position", "pre"))
+    if requested is not None and requested != current:
+        raise ValueError(
+            "resume 不允许切换 relation_norm_position；请用 --init-from 开始新实验")
+    return current
+
+
 def apply_c70_resume_query_mode(cfg, cli_query_mode):
     """resume 默认沿用 ckpt；显式 CLI 可覆盖这个不改变权重形状的实验开关。"""
     if cli_query_mode is not None:
@@ -1277,6 +1286,8 @@ def main():
     parser.add_argument("--frontend-depth", type=int, default=None)
     parser.add_argument("--core-depth", type=int, default=None)
     parser.add_argument("--core-attn-layers", type=int, default=None)
+    parser.add_argument("--relation-norm-position", choices=["pre", "post"], default=None,
+                        help="C169：关系核心 attention 与跨模态 reader 的 Norm 位置；默认 pre，resume 不可切换")
     parser.add_argument("--text-max-len", type=int, default=None)
     parser.add_argument("--heads", type=int, default=None)
     # 主干选型（§2.2.5）
@@ -1723,6 +1734,7 @@ def main():
         frontend_depth=args.frontend_depth,
         core_depth=args.core_depth,
         core_attn_layers=args.core_attn_layers,
+        relation_norm_position=args.relation_norm_position or "pre",
         text_max_len=args.text_max_len,
         heads=args.heads,
         backbone=args.backbone,
@@ -1944,6 +1956,7 @@ def main():
         # 旧 ckpt 的未知字段过滤与 align_var_weight → escape_loss_weight 迁移
         # 统一由 config_from_checkpoint 完成，推理/诊断共用同一入口。
         cfg = config_from_checkpoint(resume_blob["cfg"])
+        apply_relation_norm_resume_guard(cfg, args.relation_norm_position)
         cfg = apply_c70_resume_query_mode(cfg, args.cross_pred_query_mode)
         if args.cross_pred_loss is not None:
             if args.cross_pred_loss not in ("cosine", "l1"):

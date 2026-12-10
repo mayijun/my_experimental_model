@@ -58,6 +58,29 @@ def permute_image_patches(image, seed, grid=16):
     return out[0] if squeeze else out
 
 
+def reduce_source_tokens(z, valid, mode):
+    """Apply the same source-length protocol to every candidate in a batch.
+
+    z: [B,L,d], valid: [B,L].  ``mean`` performs per-candidate masked pooling
+    and returns one valid token per nonempty source.  Empty sources raise
+    instead of silently turning a zero vector into a supposedly valid token.
+    """
+    if mode == "none":
+        return z, valid
+    if mode != "mean":
+        raise ValueError(f"unknown source reduction: {mode}")
+    if z.ndim != 3 or valid.shape != z.shape[:2]:
+        raise ValueError(f"expected z [B,L,d] and valid [B,L], got "
+                         f"{tuple(z.shape)} / {tuple(valid.shape)}")
+    weights = valid.to(z.dtype).unsqueeze(-1)
+    counts = valid.sum(dim=1)
+    if bool((counts == 0).any()):
+        raise ValueError("source-reduction=mean requires every candidate to be nonempty")
+    pooled = (z * weights).sum(dim=1) / counts.to(z.dtype).unsqueeze(-1)
+    return pooled.unsqueeze(1), torch.ones(
+        z.size(0), 1, dtype=torch.bool, device=z.device)
+
+
 def select_source_bank(query_index, start, stop, source_z, permuted_z, mode):
     """Return the local candidate batch with global [start:stop] semantics."""
     if mode == "all":
@@ -85,6 +108,9 @@ def main(argv=None):
                     help="额外评估统一全 mask query 模式；目标 ids/位置不变，pad 不变")
     ap.add_argument("--source-kind", choices=["image", "text"], default="image",
                     help="image=候选图像源；text=候选干净文本 Z 的 oracle 通路上限，不是检索方案")
+    ap.add_argument("--source-reduction", choices=["none", "mean"], default="none",
+                    help="none=保留各候选原始token；mean=所有候选各自masked mean成1个有效token，"
+                         "统一source长度协议，避免只替换own区域造成的长度混杂")
     ap.add_argument("--image-spatial-permute", choices=["none", "all", "own"], default="none",
                     help="all=每个候选图独立置换 patch；own=仅当前 query 的正确图置换；seed=9100+index")
     ap.add_argument("--patch-grid", type=int, default=16,
@@ -180,6 +206,8 @@ def main(argv=None):
                         a.image_spatial_permute)
                     zb = torch.cat([item[0] for item in bank], dim=0)
                     zvb = torch.cat([item[1] for item in bank], dim=0)
+                    zb, zvb = reduce_source_tokens(
+                        zb, zvb, a.source_reduction)
                     for intervention in interventions:
                         with scale_reader_query_residual(
                                 model.txt_from_img, a.query_residual_scale):
@@ -236,6 +264,10 @@ def main(argv=None):
                "decoder_valid": not bool(a.decoder_no_valid),
                "decoder_fp32_only": bool(a.decoder_fp32),
                "source_kind": a.source_kind,
+               "source_reduction": a.source_reduction,
+               "source_reduction_scope": ("applied identically to every candidate "
+                                          "after clean/permuted bank selection; "
+                                          "mean uses valid-token masked pooling"),
                "image_spatial_permute": a.image_spatial_permute,
                "patch_grid": a.patch_grid,
                "spatial_seed_rule": "9100+candidate_index, CPU local generator",
