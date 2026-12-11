@@ -830,8 +830,7 @@ class MultimodalJEPA(nn.Module):
         else:
             # share_trunk=True 的 init ckpt 只保存 shared_online.*；切到
             # share_trunk=False 做对照时，把它复制到两个模态 core，而不是把
-            # 整批 shared_online 当作 unexpected key 拒绝。target core 由调用方
-            # 的 restore_missing_targets_from_online 从 online 重建。
+            # 整批 shared_online 当作 unexpected key 拒绝。
             shared_core = {
                 k: v for k, v in normalized.items()
                 if k.startswith("shared_online.")}
@@ -843,9 +842,31 @@ class MultimodalJEPA(nn.Module):
                 normalized = {
                     k: v for k, v in normalized.items()
                     if not k.startswith("shared_online.")}
-            normalized = {
+            # EMA target core 同理：shared_target.* 是两模态 target core 的冻结副本。
+            # 不能依赖 restore_missing_targets_from_online：share_trunk=True 的 ckpt
+            # 仍保存 image_target.patch_embed.*，只看前缀会误判 target 已完整，
+            # 导致 target core 停在随机初始化（P0 阶梯 share_trunk=0 曾因此被污染）。
+            shared_target_core = {
                 k: v for k, v in normalized.items()
-                if not k.startswith("shared_target.")}
+                if k.startswith("shared_target.")}
+            if shared_target_core:
+                for target in ("image_target.core.", "text_target.core."):
+                    for key, value in shared_target_core.items():
+                        new_key = target + key[len("shared_target."):]
+                        normalized.setdefault(new_key, value.clone())
+                normalized = {
+                    k: v for k, v in normalized.items()
+                    if not k.startswith("shared_target.")}
+            # 冻结 f0 锚点：share_trunk=True 只保存 anchor_image.core（文本锚复用同一
+            # 核心）；切到 share_trunk=False 时文本锚必须拿到同一份，不能留随机初始化。
+            if getattr(self, "anchor_text", None) is not None:
+                anchor_core = {
+                    k: v for k, v in normalized.items()
+                    if k.startswith("anchor_image.core.")}
+                for key, value in anchor_core.items():
+                    normalized.setdefault(
+                        "anchor_text.core." + key[len("anchor_image.core."):],
+                        value.clone())
         # reader 原语之间不承诺权重迁移：linear / attention / relation_field 的
         # txt_from_img 参数语义与形状不同，检测到 ckpt 不是当前原语时整块丢弃，
         # 由当前初始化重建；只有同一原语才逐键恢复。
@@ -866,6 +887,11 @@ class MultimodalJEPA(nn.Module):
         _drop_prefixes = []
         _sample_head_mismatch = False
         _sample_pool_missing = False
+        if getattr(self, "native_pool_image", None) is None:
+            # NP 蒸馏关闭时（例如 P0 阶梯臂），旧 ckpt 的适配器键不属于当前模型。
+            _drop_prefixes.extend(("native_pool_image.", "native_pool_text."))
+        if getattr(self, "native_pool_text", None) is None:
+            _drop_prefixes.append("native_pool_text.")
         if getattr(self, "sample_contrast", None) is None:
             _drop_prefixes.append("sample_contrast.")
         else:

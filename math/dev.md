@@ -3468,6 +3468,31 @@ x\leftarrow x+\alpha\,\mathrm{scan}(\mathrm{norm}_1(x))+\mathrm{mlp}(\mathrm{nor
 
 **验证计划。** 以 C195b 的 B（rank16）为 head，控制 α=1（C195b `jllr16`），实验 α=0.5/0.1，各 100 步、B=1/g=4、C66-LIF init；验收 post-core PR、direct 检索、source CE、image JEPA/recon。若只有 PR 上升而检索/CE 不改善，判为“几何改善但未对齐”，停止扫 α；若 α=0.5/0.1 同时改善 PR 与检索，再考虑 α=0 与 rank 8/32 的二维对照。Lean 已过：`SSMScanScale.lean`（`scan_zero`、`pref_scale`、`scan_scale_abs_le`）；未形式化：完整 block、学习到的 gate、图像质量、PR/检索收益。
 
+**C195c 结果（2026-12-11，B head，100 步）。** α=1（B `jllr16`）head PR 31.34、post-core 14.32、direct 2/0/256；α=0.5 head 31.43、post-core **25.16**、direct 1/2/256、loss 5.121；α=0.1 head 34.78、post-core **33.10**、direct 0/2/256、loss 5.200。逐层 α=0.1：head seq 30.67 → block5 28.24 → core.norm 28.98（−5.5%），而 α=1 从 26.44 → 12.25（−54%）。source CE：α=0.5 other−own −0.0006、zero−own +0.100；α=0.1 other−own −0.0014、zero−own +0.193（other 更差 9/16），即 source 存在性增强、身份仍缺失。结论：**SSM 扫描分支是 core 压缩的因果来源，缩放它可剂量依赖地恢复 post-core PR；但 PR 恢复不带来配对身份/direct 检索。** 默认仍 α=1.0（不把 α<1 设为默认）；下一步不是继续扫 α，而是教师 \(g\)/≥6400 配对或 text-only outer residual（若要保护几何）。纯 transformer core 从 C66 init 会因 block 类型变化出现 missing attention/unexpected in_proj，无法直接 A/B；需从零训练 hybrid vs all-attention，成本更高，且按现有证据预期只改善 PR、不改善身份，故不作为默认方向。
+
+<a id="sec-2.2.14.33"></a>
+#### 2.2.14.33 C196：polar 文本 head 的冻结与逐步回拉（DEV；默认关闭）
+
+**对象与增量。** C195 的 `polar` 只在初始化时取 \(W_p=UV^\top\)，随后自由训练，100 步后序列 PR 从 20.95 降到 10.40。C196 区分两种尚未回答的机制：(A) **冻结 polar head**，只训练 core/reader/decoder（`freeze_text_head=1`）；(B) **每步回拉**，在 `optimizer.step()` 后、target EMA 前执行 \(W\leftarrow UV^\top\)（`text_head_polar_retract=1`），不重置 Adam 矩。两者都保持 \(WW^\top=I_d\) 的精确代数目标（Lean `retracted_gram_is_identity`、`frozen_head_algebra`；SVD 数值误差与 bf16 约 \(5\times10^{-4}\)），但**不保持能量、PR、行空间方向或语义**。
+
+**小 batch / 梯度 / checkpoint。** 回拉是逐矩阵 fp32 SVD，无 batch 统计，\(B=1,g=1/4\) 有定义；只在 online 优化器 step 后执行，target/anchor 仍由 EMA/冻结管理。Adam 的 \(m,v\) 对应回拉前梯度，回拉后的 \(W\) 不在 Adam 的更新坐标上，因此它是投影式启发优化，不是 Riemannian/Stiefel Adam，也没有收敛保证。旧 ckpt 缺省 `text_head_polar_retract=False`；cfg 随 ckpt 保存。`freeze_text_head` 与回拉互斥（实现显式报错）。
+
+**结果（2026-12-11，单 seed、0.3B、B=1/g=4、100 步、C66 polar init、Flickr eval）。** 两个臂均正常完成，无 NaN/OOM；polarfree/polarretract 末步 loss 5.0194/5.0775、grad_norm 1.86/2.42，step10–100 墙钟约 3.61/3.65 s/step（回拉开销 <2%）；最终 Gram 误差 \(4.9\times10^{-4}/6.5\times10^{-4}\)。
+
+| 指标 | polarfree（冻结） | polarretract（每步回拉） |
+|---|---:|---:|
+| token PR / e/d / gauss | 25.26 / 0.400 / 1.82 | 21.92 / 0.406 / 2.12 |
+| 序列 PR | 20.95 | 17.24 |
+| post-core PR / e/d | 13.78 / 0.058 | 9.12 / 0.060 |
+| source other−own CE | −0.0015（7/16 other 更差） | −0.0059（5/16） |
+| source zero−own CE | −0.0275 | −0.0407 |
+| final mean / flatten top1（103 候选） | 0.97% / 1.94% | 0.97% / 1.94% |
+| head flatten top1 | 1.94% | 1.94% |
+
+polarretract 最终 \(W_1\) 与初始 \(W_0\) 的行空间重叠 \(\operatorname{tr}(W_1W_0^\top W_0W_1^\top)/d\approx0.991\)，说明 100 步内只发生很小旋转；PR 差异主要来自 SVD 后 remaining singular directions 与 core/数据的相互作用，不能解释为“回拉保持了初始 PR”。
+
+**裁决。** (i) 冻结 polar 的 post-core PR 13.78 高于 C195 polar-free-run 6.95，说明 **head 持续可训练是后期压缩的来源之一**；但冻结头的 core 仍把 PR 从 20.95 压到 13.78，且检索/source 仍随机。(ii) 每步回拉没有优于冻结：序列/post-core PR 17.24/9.12，且 source other−own 更负，未显示身份收益；不转默认、不扫回拉频率。(iii) 两臂 flatten 上界均 ≤2/103，与 C195 一致：**保留 head 几何不能恢复跨模态身份**。(iv) 生产默认仍 `linear`；若只需几何稳定，冻结/回拉都是 DEV 诊断工具，不是对齐方案。下一步若继续几何线，应转向 C195c 的 core SSM 扫描分支，而不是继续约束 W。边界：单 seed、100 步、103/256 候选、只覆盖文本 head；未证明长训、DDP、Stiefel 优化或语义收益。
+
 <a id="math-L2579"></a>
 <a id="sec-2.2.15"></a>
 #### 2.2.15 盲区审计：slow-feature collapse 与时间维条件信息塌缩（借鉴 H-JEPA 附录 L / Sobal 2022）

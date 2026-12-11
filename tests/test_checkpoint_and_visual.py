@@ -65,6 +65,21 @@ class CheckpointTests(unittest.TestCase):
         anchor_value = next((p for n, p in restored.anchor_image.named_parameters() if n == 'patch_embed.weight'))
         self.assertTrue(torch.allclose(target_value, torch.full_like(target_value, 0.25)))
         self.assertTrue(torch.allclose(anchor_value, torch.full_like(anchor_value, 0.75)))
+    def test_shared_checkpoint_init_separate_trunk_restores_target_and_anchor_core(self):
+        cfg = dataclasses.replace(tiny_cfg(share_trunk=True), anchor_frozen=True); model = MultimodalJEPA(cfg, 11)
+        with torch.no_grad():
+            for p in model.shared_target.parameters():
+                p.add_(0.5)
+            for p in model.anchor_image.parameters():
+                p.add_(0.25)
+        saved = model.state_dict_for_save(); sep = MultimodalJEPA(dataclasses.replace(tiny_cfg(share_trunk=False), anchor_frozen=True), 11)
+        result = sep.load_state_dict_for_restore(saved); self.assertEqual(result.unexpected_keys, [])
+        for name, p in sep.image_target.core.named_parameters():
+            self.assertTrue(torch.allclose(p, model.shared_target.get_parameter(name)), name)
+        for name, p in sep.text_target.core.named_parameters():
+            self.assertTrue(torch.allclose(p, model.shared_target.get_parameter(name)), name)
+        for name, p in sep.anchor_text.core.named_parameters():
+            self.assertTrue(torch.allclose(p, model.anchor_image.core.get_parameter(name)), name)
     def test_old_config_fields_migrated_everywhere(self):
         raw = dataclasses.asdict(build_config('tiny')); raw.update(align_var_weight=0.5, rho_removed=123); cfg = config_from_checkpoint(raw)
         self.assertEqual(cfg.escape_loss_weight, 0.5); self.assertFalse(hasattr(cfg, 'rho_removed'))
