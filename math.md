@@ -28,11 +28,14 @@
 | 高阶矩与小 batch 记忆重构 | [§2.2.14.8](math/active.md#sec-2.2.14.8)、[§2.2.14.16](math/active.md#sec-2.2.14.16) |
 | M̄ 多空间统一 / 位置条件与层级下放（DEV） | [§2.2.14.17](math/dev.md#sec-2.2.14.17)、[§2.2.14.18](math/dev.md#sec-2.2.14.18) |
 | 前缀谱→最终 window 的一阶差分回放（C192 DEV，默认关） | [§2.2.14.28](math/dev.md#sec-2.2.14.28)：只补当前块 \(G^F-G^{P_k}\) 的 \(1/g\) 线性梯度，不改损失值/M̄；不证明联合损失值、二阶/Adam 等价或 DDP。100 步单 seed 未显示稳定双侧谱/CE/source/检索收益，墙钟约 +3.5%，不转默认或扫参；[报告](experiments/2026-12-10_c192-joint-window/README.md) |
+| PEIRA 风格 raw ridge-SNR 跨视图目标（C194 DEV，未接训练） | [§2.2.14.29](math/dev.md#sec-2.2.14.29)：未中心化配对矩与无 \(1/2\) 的 \(\Sigma_{UV}\)，精确窗口直接相加；\(n=1\) 在 \(\lambda>0\) 时可解但不能估计跨样本 CCA。区分 joint 全窗口与 prefix-detached 代理，DDP 先汇总全局矩；标准 backward-SUM all-reduce 不得再乘 world size。最小 Lean、参考算子有限差分和双 rank gloo 梯度对照已过；E1 三 checkpoint×256 对的 held-out ridge 真实/置换几乎相同，当前 pooled Z 未显示样本特异增益，因此不接训练、不扫 λ；不证明矩阵稳定流形、收敛、语义或收益 |
 | 联合模态向量与 \(C_{IT}\) 独立矩工具（C93 DEV，未接训练；C94 只读检验） | [§2.2.14.27](math/dev.md#sec-2.2.14.27)：只接受已配对二维行，保存两侧均值与 \(C_{II}/C_{IT}/C_{TT}\)，支持 Chan/EMA；J1/J2 已 Lean，B=1/g=4、空集、梯度和状态往返已测。C94 五窗口 pooled 置换仅 skip64 偏强、后两窗口不复现，长度残差与 half-ridge 无一致身份收益；不把总 \(C_{IT}\) 能量接入训练。全局共变不提供样本身份或 grounding；[C93 测试报告](experiments/2026-12-08_c93-joint-moments/README.md)、[C94 实证报告](experiments/2026-12-08_c94-pooled-cross-moment/README.md) |
 | Encoder pad 不变、变长 target-query / 空 source：反例与条件性证明 | [§2.2.14.22](math/dev.md#sec-2.2.14.22) |
 | Flow t / score σ 条件解耦与 checkpoint 迁移 | [§2.2.14.23](math/dev.md#sec-2.2.14.23)、[§2.2.9](math/active.md#sec-2.2.9) |
 | 严格 B=1 输入锚 / 时间差分与 noisy score 否定边界 | [§2.2.14.24](math/dev.md#sec-2.2.14.24)、[§2.2.14.24-N](math/archive.md#sec-2.2.14.24-n) |
 | 共享 / 私有分解、“厚模态接口 + 统一 Z 上的共享核心”与默认去池化候选（DEV） | [§2.12.5–§2.12.7](math/dev.md#sec-2.12.7) |
+| 任意模态 set reader、版本记忆、O(K) 接入与冻结/路由隔离（DEV；Lean 已证，未实现） | [§2.15](math/dev.md#sec-2.15)：不采用 Phase 0 的 M 维签名；§2.15.7 进一步证明接口可行不等于语义对齐——需信息充分、联合监督、正确正例/度量与路由隔离；不保证检索收益 |
+| 动作条件 Z-Core、有限轨迹、内外反馈与解码决策边界（DEV；Lean 已证，未实现） | [§3.17](math/dev.md#sec-3.17)：固定动作仿射骨架、误差/敏感性、切换有界与外部校正；不证明现实动力学、闭环安全或任务成功 |
 | 非对称共享 Z：无泄漏跨模态读取、Flow 条件与解码边界 | [§2.2.16](math/dev.md#sec-2.2.16)、[§2.2.17](math/active.md#sec-2.2.17) |
 | 教师 Gram 锚定跨模态对齐（TGA，默认关闭；100 步未通过） | [§2.2.19](math/active.md#sec-2.2.19)：把当前 optimizer window 的学生 pooled Z 跨模态 Gram 回归到冻结 SigLIP2 teacher Gram；教师 stop-gradient，G=1 旁路，G=4 仅 12 个非对角项、rank-local，不入 M̄/ckpt；常数塌缩不是零损失解，教师 margin 可迁移，但教师自身 G=4 top-1 仅 64%/49%；100 步 w=0.1/10 把训练窗口 loss 拟合到 0 而 held-out cross 不改善，默认仍 0、不扫权重；Lean `TeacherGramAlign.lean` |
 | 逐样本跨模态教师蒸馏（CPD/CPD-C，默认关闭；100 步未通过） | [§2.2.20](math/active.md#sec-2.2.20)：两个无 bias 线性适配器把 image/text pooled Z 映射到配对 teacher pooler，逐样本余弦；B=1 有定义；未中心化主要学教师均值，中心化复用 `native_pool_residual` EMA 后 100 步 loss 约 0.97–0.99 且探针不动；适配器吸收/优化不足，不证 Z 对齐；Lean `CrossPoolDistill.lean` |

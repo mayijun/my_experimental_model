@@ -744,6 +744,12 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--freeze-vision", getattr(args, "freeze_vision", None)),
         ("--freeze-frontend-txt", getattr(args, "freeze_frontend_txt", None)),
         ("--freeze-frontend-img", getattr(args, "freeze_frontend_img", None)),
+        ("--text-head-input-norm", getattr(args, "text_head_input_norm", None)),
+        ("--text-head-norm-momentum", getattr(args, "text_head_norm_momentum", None)),
+        ("--text-head-residual-scale", getattr(args, "text_head_residual_scale", None)),
+        ("--text-head-lowrank-rank", getattr(args, "text_head_lowrank_rank", None)),
+        ("--text-head-jl-seed", getattr(args, "text_head_jl_seed", None)),
+        ("--freeze-text-head", getattr(args, "freeze_text_head", None)),
         ("--depth", args.depth),
         ("--pac-new-lr-scale", getattr(args, "pac_new_lr_scale", None)),
         ("--pac-z-lr-scale", getattr(args, "pac_z_lr_scale", None)),
@@ -1000,6 +1006,12 @@ def parse_args():
     p.add_argument("--train-native-connector-txt", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     p.add_argument("--train-native-connector-img", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     p.add_argument("--native-text-no-mask", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
+    p.add_argument("--text-head-input-norm", choices=["none", "running_std"], default=None)
+    p.add_argument("--text-head-norm-momentum", type=float, default=None)
+    p.add_argument("--text-head-residual-scale", type=float, default=None)
+    p.add_argument("--text-head-lowrank-rank", type=int, default=None)
+    p.add_argument("--text-head-jl-seed", type=int, default=None)
+    p.add_argument("--freeze-text-head", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     p.add_argument("--steps", type=int, default=10000)
     p.add_argument("--schedule-steps", type=int, default=None,
                    help="课程/PAC/交叉掩码归一化分母（默认=steps）；短程复现长训练课程时设为原总步数")

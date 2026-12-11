@@ -119,6 +119,9 @@
 | <a id="sec-2.2.14.24-n"></a>[§2.2.14.24-N](archive.md#sec-2.2.14.24-n) | 　　否定：noisy score 的对称噪声平均不能保证原点确定逃逸；不作为主通道实施 | 归档 |
 | <a id="sec-2.2.14.25"></a>[§2.2.14.25](dev.md#sec-2.2.14.25) | 　　分组离差与更新响应：跨块合并、自由度、当前块方向导数/正交性/常数点零梯度、单序列秩界与有限 witness（核心代数已 Lean；window/EMA 只读 W/G/B 诊断已实现；跨组秩求和已由 §2.2.14.26 补证，概率期望、响应控制及收益未证） | DEV / 部分已证 + 只读诊断 |
 | <a id="sec-2.2.14.28"></a>[§2.2.14.28](dev.md#sec-2.2.14.28) | 　　C192 前缀谱→最终 calib⊕window 的一阶差分回放：detached 行系数、\(1/g\) 尺度、单卡 full gauss、不重复 observe、最后零差分跳过与额外编码器成本；Lean 只证线性 surrogate 方向和 Gram 系数 | DEV / 默认关闭；一阶命题已 Lean；100 步单 seed 图像 PR 略升/文本下降、CE/source/检索无稳定收益，不转默认或扫参 |
+| <a id="sec-2.2.14.29"></a>[§2.2.14.29](dev.md#sec-2.2.14.29) | 　　C194 PEIRA 风格 raw ridge-SNR：未中心化配对矩、无 1/2 的 \(\Sigma_{UV}\)、精确窗口相加、n=1 可解但非 CCA 估计、\(\lambda<1\) 标量零解反例、joint/prefix 梯度区别、autograd-aware DDP 两种尺度、checkpoint/GPU 边界；最小 Lean 与独立参考算子/双 rank gloo 已过；E1 三 ckpt×256 对的 held-out ridge 真实/置换几乎相同且 mean-only 优于 ridge，当前 pooled Z 未显示样本特异增益，不接训练、不扫 λ；E2 按教师/embed/head/core、同模态 context→target、显式局部配对分层，先过 mean+置换+第二数据流信号门，再查梯度与训练；不证明矩阵稳定流形、收敛、语义或收益 | DEV / 最小代数已证 + 当前 pooled 经验前提未支持 + 分层验证计划 |
+| <a id="sec-2.2.14.30"></a>[§2.2.14.30](dev.md#sec-2.2.14.30) | 　　C195 文本 head 宽度接口几何：linear/JL 固定/polar/whiten/JL 残差/grouped/identity 的 PR、行空间、对角标准化与初始化等价；Lean 覆盖投影幂等/对称/行空间固定/对角零模式，未证 SVD/polar、一般 PR 保持与检索收益；探针显示 256 维不是 PR 上限（slice/random≈32–34），whiten/polar 保住约 2× control PR 但检索仍随机，JL 残差被 W 抵消，jlfix 的 core 把 PR 压到 20.18；默认 linear，不加宽 Z、不转 head-only 对齐路线 | DEV / 探针 + 5 臂 100 步已完成，未通过对齐验收 |
+| <a id="sec-2.2.14.31"></a>[§2.2.14.31](dev.md#sec-2.2.14.31) | 　　C195b JL + 低秩残差可训练 head：\(W=P+UV^\top\)、\(V=0,U\) 小随机保证初始化恒等并让 V 先获梯度；Lean 证初始化恒等与 rank≤r；Frobenius 界为 prose；不保证 PR/对齐；A 为 JL-init dense 对照；100 步 A/B 待跑 | DEV / 默认 rank=0；最小代数已证 |
 | <a id="sec-2.2.14.27"></a>[§2.2.14.27](dev.md#sec-2.2.14.27) | 　　联合模态向量与跨模态二阶矩：已配对二维行的 \(C_{IT}\)、非对称 Chan 合并、加权 EMA、空集/单例、历史 detach 与状态往返；禁止 patch×token 笛卡尔积。C94 五窗口64对 pooled 置换仅 skip64 偏强、后两窗口不复现，长度残差/half-ridge 无一致身份收益；不接入训练，不最大化总能量（J1/J2 已 Lean；未接 M̄/DDP/checkpoint，不证明语义或收益） | DEV / 有限代数已证 + 独立工具 + 只读实证 |
 | <a id="sec-2.2.14.26"></a>[§2.2.14.26](dev.md#sec-2.2.14.26) | 　　秩亏目标与新增记忆结构：**rank-adaptive 与 full gauss 的 \(d/r\) 重标定恒等式（已 Lean）**、完整零集、跨序列 W/B 秩界、序列等权 V=V₂、EMA 分数计数反例、RFF 均值与方向原型命题包（新记忆结构未实施；只覆盖有限代数与条件性梯度） | DEV / 最小代数已证 |
 | <a id="sec-2.2.17-c49"></a>[§2.2.17 C49](active.md#sec-2.2.17-c49) | 　　cross-prediction 的 target query→source reader 路由更正：图像走 img_from_txt、文本走 txt_from_img；旧曲线不代表新路由 | ACTIVE / 实现更正；`CrossPredictionRouting.lean` 只证路由表；100 步配对未稳定改善，shuffle 近零/zero 变差只支持一般源存在性，不证明语义或收敛 |
@@ -138,6 +141,8 @@
 | <a id="sec-2.2.30"></a>[§2.2.30](active.md#sec-2.2.30) | 　　教师 pooler 全局 token：g=LN(R·t_pooler)，R 固定 JL 投影；Z_sample=[g; z_content]，g 只服务样本级对比/探针，不进 JEPA 预测/重建（防泄漏） | 新实现、默认关闭；零样本 holdout 8.7%/3.9%（103 候选，随机 0.97%）、own−other +0.0187、G=4 42%；教师上界 14.6%/10.7%；100 步共享线性头 holdout 8.7%/12.6%、+0.0709（无记忆）；内容 token 仍 1–2% |
 | <a id="sec-2.2.31"></a>[§2.2.31](active.md#sec-2.2.31) | 　　目标 EMA 的 cosine 调度：μ_t=μ0+(μ1−μ0)(1−cos(πt/T))/2，端点/界/单调 | 新实现、默认 constant；Lean `EmaCosineSchedule.lean` 已过；单测覆盖端点/中点/单调/截断/配置；100 步 A/B 中性（jepa 0.156 vs 0.141、内容几何无差异），不转默认 |
 | <a id="sec-2.2.32"></a>[§2.2.32](active.md#sec-2.2.32) | 　　跨模态全局预测：掩码内容池化 → 共享 predictor → 配对模态干净教师 g；无泄漏、B=1；精确命中继承对齐 | 新实现、默认 0；Lean `pred_cosine_of_exact` 已过；单测 4 项 + 模型级统计；100 步否定：pred 空间 direct 1.0%/1.0%，predictor 输出逐样本 std 仅为 g 的约 5%（余弦 0.82 几乎全是共模），内容 mean cross R² 与 control/globaltok 无差异；不转默认、不扫权重 |
+| <a id="sec-2.2.33"></a>[§2.2.33](active.md#sec-2.2.33) | 　　逐序列 token 居中总能量下限：`v̄=mean_j v_j`，`L=max(0,γ_m−sqrt(v̄+ε))`，只用序列内 token；非尺度不变，补 cosine/Gram 的能量盲区 | 新实现、默认 0；Lean `TokenVarianceFloor.lean` 已过（非负/零集/平移不变/尺度/缩小增大 + cvarMean）；9 项单测 + 损失回归；100 步只短暂介入；800 步权重 0.1 的贡献（0.076）比 contrast+anti（约 4.8）小两个量级，能量仍跌破下限（0.015）、jepa 0.036；不转默认、不扫权重 |
+| <a id="sec-2.2.34"></a>[§2.2.34](active.md#sec-2.2.34) | 　　predictor 输出 q 的 FIFO 队列 VICReg：方差 hinge + 相关协方差，排除“q 常数”平凡解；B=1 每步 2 行，32 行后启用 | 新实现、默认 0；复用 §2.2.18 `queue_vicreg`/`SampleQueue`，新增 Lean `const_hinge_pos`；7 项单测 + 2 步 GPU 冒烟；100 步否定：anti 4.58 但评估 q std 仅 0.05/0.03（g 0.64/0.43），pred/direct 1%；不转默认、不扫权重 |
 | <a id="math-L2579"></a><a id="sec-2.2.15"></a>[§2.2.15](dev.md#sec-2.2.15) | 　　盲区审计：slow-feature collapse 与时间维条件信息塌缩（借鉴 H-JEPA 附录 L / Sobal 2022） | DEV |
 | <a id="math-L2583"></a><a id="sec-2.2.15.1"></a>[§2.2.15.1](dev.md#sec-2.2.15.1) | 　　　问题来源：H-JEPA 揭示的 JEPA 固有归纳偏置 | DEV |
 | <a id="math-L2592"></a><a id="sec-2.2.15.2"></a>[§2.2.15.2](dev.md#sec-2.2.15.2) | 　　　盲区精确定位：现有体系全部作用在边缘统计 | DEV |
@@ -330,6 +335,14 @@
 | <a id="sec-2.14.7"></a>[§2.14.7](dev.md#sec-2.14.7) | 　与更简单构造的比较 | DEV |
 | <a id="sec-2.14.8"></a>[§2.14.8](dev.md#sec-2.14.8) | 　Lean 证据与未形式化部分 | DEV |
 | <a id="sec-2.14.9"></a>[§2.14.9](dev.md#sec-2.14.9) | 　最小验证与否决条件 | DEV |
+| <a id="sec-2.15"></a>[§2.15](dev.md#sec-2.15) | 任意模态通用 Z-Core：单一共享 set reader、类型/时间/版本记忆、空源与置换、条件值梯度、非单射、O(K) 模块数与冻结+路由隔离；核心 Lean 已过，未实现/未证语义或收益 | DEV / 数学与 Lean 已证，生产未接入 |
+| <a id="sec-2.15.1"></a>[§2.15.1](dev.md#sec-2.15.1) | 　问题、对象与非目标：区分接口、条件代数和经验语义 | DEV |
+| <a id="sec-2.15.2"></a>[§2.15.2](dev.md#sec-2.15.2) | 　共享 set reader、Z 唯一内容接口与记忆时间/版本/未来隔离 | DEV |
+| <a id="sec-2.15.3"></a>[§2.15.3](dev.md#sec-2.15.3) | 　可学习值路径、空源零梯度与非单射边界 | DEV |
+| <a id="sec-2.15.4"></a>[§2.15.4](dev.md#sec-2.15.4) | 　O(K) 模块增量、P/U 双轨、旧参数冻结与旧路由隔离 | DEV |
+| <a id="sec-2.15.5"></a>[§2.15.5](dev.md#sec-2.15.5) | 　B=1、恢复、三档/GPU 成本与替代构造 | DEV |
+| <a id="sec-2.15.6"></a>[§2.15.6](dev.md#sec-2.15.6) | 　Lean 证据、未形式化部分与后续实现/实验门禁 | DEV |
+| <a id="sec-2.15.7"></a>[§2.15.7](dev.md#sec-2.15.7) | 　数学审查：共同坐标/度量非唯一、Z 信息上限、Bayes 单调性与 softmax 新源稀释、无配对对应不可辨识、单正例假负例、token 级监督；接口可行不等于语义对齐 | DEV / 信息论与条件方差推导 + 有限 Lean witness |
 | <a id="math-L3708"></a><a id="sec-3"></a>[§3](dev.md#sec-3) | 阶段二 · 对齐与推理：表征空间的统一与计算 | 混合 |
 | <a id="math-L3710"></a><a id="sec-3.1"></a>[§3.1](active.md#sec-3.1) | 　从共享性假设到硬对齐 | 现行 |
 | <a id="math-L3714"></a><a id="sec-3.2"></a>[§3.2](active.md#sec-3.2) | 　编译器/解释器与交叉掩码（plan P6） | 现行 |
@@ -399,6 +412,14 @@
 | <a id="math-L5041"></a><a id="sec-3.16.9"></a>[§3.16.9](dev.md#sec-3.16.9) | 　契约核对（对照 AGENTS 规则与 math.md 既有前提） | DEV |
 | <a id="math-L5049"></a><a id="sec-3.16.10"></a>[§3.16.10](dev.md#sec-3.16.10) | 　结论与可行边界 | DEV |
 | <a id="math-L5049-excluded"></a><a id="sec-3.16.10-excluded"></a>[§3.16.10-X](archive.md#sec-3.16.10-excluded) | 　已排除方向：状态依赖扫描 / CfC 主干 / 连续时间提速 | 归档 |
+| <a id="sec-3.17"></a>[§3.17](dev.md#sec-3.17) | 动作条件 Z-Core 与内外反馈：固定动作不动点/误差/敏感性、有限 horizon、动作复合、切换与扰动有界、外部校正、Lipschitz 解码和离散 margin；标量+向量仿射 Lean 已过，未实现动作接口或机器人闭环 | DEV / 数学与 Lean 已证，生产未接入 |
+| <a id="sec-3.17.1"></a>[§3.17.1](dev.md#sec-3.17.1) | 　连续/离散动作接口、职责与固定条件前提 | DEV |
+| <a id="sec-3.17.2"></a>[§3.17.2](dev.md#sec-3.17.2) | 　唯一不动点、几何误差、动作敏感性、dwell-time 与有限时域 witness | DEV |
+| <a id="sec-3.17.3"></a>[§3.17.3](dev.md#sec-3.17.3) | 　动作序列复合、切换与有界外部扰动 | DEV |
+| <a id="sec-3.17.4"></a>[§3.17.4](dev.md#sec-3.17.4) | 　内部重编码自反馈与真实观测/独立验证器硬反馈的分离 | DEV |
+| <a id="sec-3.17.5"></a>[§3.17.5](dev.md#sec-3.17.5) | 　Lipschitz 解码误差与离散决策 margin | DEV |
+| <a id="sec-3.17.6"></a>[§3.17.6](dev.md#sec-3.17.6) | 　小 batch、轨迹显存、恢复、三档与机器人验收边界 | DEV |
+| <a id="sec-3.17.7"></a>[§3.17.7](dev.md#sec-3.17.7) | 　Lean 证据与未形式化的非线性/现实/安全边界 | DEV |
 | <a id="math-L5061"></a><a id="sec-4"></a>[§4](dev.md#sec-4) | 阶段三 · 解码：表征空间 → 多模态输出 | 混合 |
 | <a id="math-L5065"></a><a id="sec-4.1"></a>[§4.1](active.md#sec-4.1) | 　Flow Matching 潜空间生成 | 混合 |
 | <a id="math-L5069"></a><a id="sec-4.1.1"></a>[§4.1.1](active.md#sec-4.1.1) | 　　概率路径与线性（OT）插值 | 现行 |

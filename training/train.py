@@ -1402,6 +1402,18 @@ def main():
                         help="C53：冻结图像 frontend 时仅训练 SigLIP patch_embed.proj；默认 0")
     parser.add_argument("--native-text-no-mask", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="C57：仅取消 SigLIP 原生文本塔内部 key mask，下游 valid 不变；默认 0")
+    parser.add_argument("--text-head-input-norm", choices=["none", "running_std"], default=None,
+                        help="C195：文本 head 前逐维 running 标准化；默认 none")
+    parser.add_argument("--text-head-norm-momentum", type=float, default=None,
+                        help="C195：running 标准化 EMA 动量；默认 0.01")
+    parser.add_argument("--text-head-residual-scale", type=float, default=None,
+                        help="C195：固定 JL 残差分支权重；0 关闭（默认）")
+    parser.add_argument("--text-head-lowrank-rank", type=int, default=None,
+                        help="C195b：P + U Vᵀ 可训练低秩残差 rank；0 关闭（默认）")
+    parser.add_argument("--text-head-jl-seed", type=int, default=None,
+                        help="C195：固定 JL 残差/固定头种子；默认 20261211")
+    parser.add_argument("--freeze-text-head", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="C195：冻结文本 head（配合固定 JL 头 ckpt）；默认 0")
     # 训练编排默认值集中在 model/config.py（单一事实源；training/train_config.py 为兼容 re-export）；以下一律 default=None，
     # parse 后由 DEFAULTS 回填。不要在这里写死数值，避免与入口脚本漂移。
     parser.add_argument("--steps", type=int, default=None)
@@ -1477,6 +1489,13 @@ def main():
                         help="§2.2.32 跨模态全局预测权重（默认 0）")
     parser.add_argument("--teacher-global-pred-hidden", type=int, default=None,
                         help="共享 predictor 隐藏维（默认 512）")
+    parser.add_argument("--teacher-global-pred-anti-weight", type=float, default=None,
+                        help="§2.2.34 predictor 输出队列 VICReg 权重（默认 0）")
+    parser.add_argument("--teacher-global-pred-anti-gamma", type=float, default=None)
+    parser.add_argument("--teacher-global-pred-anti-cov", type=float, default=None)
+    parser.add_argument("--teacher-global-pred-anti-min-count", type=int, default=None)
+    parser.add_argument("--teacher-global-pred-anti-queue", type=int, default=None)
+    parser.add_argument("--teacher-global-pred-anti-eps", type=float, default=None)
     parser.add_argument("--pac-new-lr-scale", type=float, default=None,
                         help="覆盖新模态前端/解码器参数组 lr 倍率（默认 None→3.0）")
     parser.add_argument("--pac-z-lr-scale", type=float, default=None,
@@ -1663,6 +1682,13 @@ def main():
     parser.add_argument("--token-center-anchor-weight", type=float, default=None,
                         help="C7-N：锚能量归一化的序列内居中几何；默认 0（DEV C8）")
     parser.add_argument("--token-center-anchor-min-energy", type=float, default=None)
+    parser.add_argument("--token-var-weight", type=float, default=None,
+                        help="§2.2.33 逐序列 token 居中能量下限；默认 0")
+    parser.add_argument("--token-var-gamma-img", type=float, default=None,
+                        help="§2.2.33 图像 RMS 能量下限；默认 0.2")
+    parser.add_argument("--token-var-gamma-txt", type=float, default=None,
+                        help="§2.2.33 文本 RMS 能量下限；默认 0.1")
+    parser.add_argument("--token-var-eps", type=float, default=None)
     parser.add_argument("--token-center-pr-weight", type=float, default=None,
                         help="能量门控的当前 microbatch 序列内 PR；默认 0（DEV C8）")
     parser.add_argument("--token-center-pr-r-cap", type=int, default=None)
@@ -1922,6 +1948,12 @@ def main():
         train_native_connector_txt=args.train_native_connector_txt,
         train_native_connector_img=args.train_native_connector_img,
         native_text_no_mask=args.native_text_no_mask,
+        text_head_input_norm=args.text_head_input_norm,
+        text_head_norm_momentum=args.text_head_norm_momentum,
+        text_head_residual_scale=args.text_head_residual_scale,
+        text_head_lowrank_rank=args.text_head_lowrank_rank,
+        text_head_jl_seed=args.text_head_jl_seed,
+        freeze_text_head=args.freeze_text_head,
         anchor_frozen=args.anchor_frozen,
         block_mask=args.block_mask,
         block_mask_num=args.block_mask_num,
@@ -2005,6 +2037,10 @@ def main():
         token_anchor_weight=args.token_anchor_weight,
         token_center_anchor_weight=args.token_center_anchor_weight,
         token_center_anchor_min_energy=args.token_center_anchor_min_energy,
+        token_var_weight=args.token_var_weight,
+        token_var_gamma_img=args.token_var_gamma_img,
+        token_var_gamma_txt=args.token_var_gamma_txt,
+        token_var_eps=args.token_var_eps,
         token_center_pr_weight=args.token_center_pr_weight,
         token_center_pr_r_cap=args.token_center_pr_r_cap,
         token_center_pr_energy_low=args.token_center_pr_energy_low,
@@ -2089,6 +2125,12 @@ def main():
         teacher_global_token_seed=args.teacher_global_token_seed,
         teacher_global_pred_weight=args.teacher_global_pred_weight,
         teacher_global_pred_hidden=args.teacher_global_pred_hidden,
+        teacher_global_pred_anti_weight=args.teacher_global_pred_anti_weight,
+        teacher_global_pred_anti_gamma=args.teacher_global_pred_anti_gamma,
+        teacher_global_pred_anti_cov=args.teacher_global_pred_anti_cov,
+        teacher_global_pred_anti_min_count=args.teacher_global_pred_anti_min_count,
+        teacher_global_pred_anti_queue=args.teacher_global_pred_anti_queue,
+        teacher_global_pred_anti_eps=args.teacher_global_pred_anti_eps,
         pac_new_lr_scale=args.pac_new_lr_scale,
         pac_z_lr_scale=args.pac_z_lr_scale,
         recon_weight=args.recon_weight,

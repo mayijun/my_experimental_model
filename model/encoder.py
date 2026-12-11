@@ -14,6 +14,7 @@ from torch.utils.checkpoint import checkpoint
 
 from .psco import associative_scan
 from .scan import get_mamba_selective_scan
+from .head_geometry import JLResidualHead, LowRankJLHead, RunningTokenStandardizer
 
 log = logging.getLogger(__name__)
 
@@ -724,7 +725,10 @@ class TextEncoder(nn.Module):
                  frontend_depth=None, core_depth=0, core_attn_layers=1,
                  text_frontend="patch", siglip2_text_model="google/siglip2-base-patch16-224",
                  freeze_text_tower=True, shared_text_tower=None,
-                 native_text_no_mask=False, core_norm_position="pre"):
+                 native_text_no_mask=False, core_norm_position="pre",
+                 text_head_input_norm="none", text_head_norm_momentum=0.01,
+                 text_head_residual_scale=0.0, text_head_jl_seed=20261211,
+                 text_head_lowrank_rank=0):
         super().__init__()
         hidden_dim = hidden_dim or dim
         self.frontend_name = text_frontend
@@ -758,7 +762,23 @@ class TextEncoder(nn.Module):
             backbone, hidden_dim, heads, frontend_depth or depth, mlp_ratio,
             attn_layers, grad_checkpoint, **ssm_kw,
         )
-        self.head = nn.Linear(hidden_dim, dim) if hidden_dim != dim else nn.Identity()
+        if text_head_input_norm not in ("none", "running_std"):
+            raise ValueError("text_head_input_norm 只支持 none|running_std")
+        self.head_norm = (
+            RunningTokenStandardizer(hidden_dim, momentum=text_head_norm_momentum)
+            if text_head_input_norm == "running_std" else None
+        )
+        if hidden_dim != dim:
+            if int(text_head_lowrank_rank) > 0:
+                self.head = LowRankJLHead(
+                    dim, hidden_dim, int(text_head_jl_seed), int(text_head_lowrank_rank))
+            elif float(text_head_residual_scale) != 0.0:
+                self.head = JLResidualHead(
+                    dim, hidden_dim, int(text_head_jl_seed), float(text_head_residual_scale))
+            else:
+                self.head = nn.Linear(hidden_dim, dim)
+        else:
+            self.head = nn.Identity()
         self.core = (
             shared_encoder if shared_encoder is not None
             else build_backbone(backbone, dim, heads, core_depth, mlp_ratio,
@@ -794,6 +814,8 @@ class TextEncoder(nn.Module):
             x = self.patch_embed(ids, valid, position_ids=position_ids)
             # 预训练塔已有自己的绝对位置；此处不再叠加旧内容位置表。
             h = self.frontend(x, valid=valid)
+            if self.head_norm is not None:
+                h = self.head_norm(h, valid=valid)
             z = self.core(self.head(h), valid=valid)
             return z, valid
         x = self.embedding(ids)
@@ -809,5 +831,7 @@ class TextEncoder(nn.Module):
         if valid is None:
             valid = torch.ones(ids.shape, dtype=torch.bool, device=ids.device)
         h = self.frontend(x + pos, valid=valid)
+        if self.head_norm is not None:
+            h = self.head_norm(h, valid=valid)
         z = self.core(self.head(h), valid=valid)
         return z, valid

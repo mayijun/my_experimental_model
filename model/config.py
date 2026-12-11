@@ -60,6 +60,16 @@ class MJEPAConfig:
     # WᵀW=I，保留 SigLIP teacher 内积/跨模态 Gram（§2.2.23）。
     frontend_proj_kind: str = "mlp"  # mlp | linear_iso
     frontend_proj_seed: int = 20261211
+    # C195：文本 head 几何（默认 linear，等价旧行为）。
+    # input_norm=running_std 时在 head 前做逐维 running 标准化；
+    # residual_scale>0 时加入固定行正交 JL 残差分支 W H + s P H；
+    # freeze_text_head 仅用于固定 JL 头对照。
+    text_head_input_norm: str = "none"  # none | running_std
+    text_head_norm_momentum: float = 0.01
+    text_head_residual_scale: float = 0.0
+    text_head_lowrank_rank: int = 0  # >0：P + U Vᵀ 可训练低秩残差（C195b）
+    text_head_jl_seed: int = 20261211
+    freeze_text_head: bool = False
     image_frontend: str = "patch"
     siglip2_model: str = "google/siglip2-base-patch16-224"
     freeze_vision: bool = True  # 冻结 SigLIP-2 视觉编码器（LLaDA-V 默认冻结，只训 MLP 投影 + 主干）。
@@ -184,6 +194,13 @@ class MJEPAConfig:
     # 依赖 teacher_global_token=True。
     teacher_global_pred_weight: float = 0.0
     teacher_global_pred_hidden: int = 512
+    # §2.2.34：predictor 输出队列上的 VICReg 反塌缩（防止 q 退化为常数）。
+    teacher_global_pred_anti_weight: float = 0.0
+    teacher_global_pred_anti_gamma: float = 1.0
+    teacher_global_pred_anti_cov: float = 0.04
+    teacher_global_pred_anti_min_count: int = 32
+    teacher_global_pred_anti_queue: int = 512
+    teacher_global_pred_anti_eps: float = 1e-6
     # 配对集合 HSIC：在当前 optimizer window 的 paired masked-mean 上估计
     # 跨模态统计依赖；总损失为 -w*HSIC（最大化依赖）。G<min_pairs 或任一侧
     # 无变异时为 0；不是单独反塌缩或语义证明。
@@ -386,6 +403,11 @@ class MJEPAConfig:
     # C8：锚能量归一化居中几何 + detach 能量门控的当前 microbatch 序列内 PR。
     token_center_anchor_weight: float = 0.0
     token_center_anchor_min_energy: float = 0.01
+    # §2.2.33：逐序列 token 居中总能量下限（RMS 口径；B=1 只用序列内 token）。
+    token_var_weight: float = 0.0
+    token_var_gamma_img: float = 0.2
+    token_var_gamma_txt: float = 0.1
+    token_var_eps: float = 1e-6
     token_center_pr_weight: float = 0.0
     token_center_pr_r_cap: int = 4
     token_center_pr_energy_low: float = 0.01

@@ -43,6 +43,7 @@
 | `LeanMath/AntiCollapse/SecondOrder/CovarianceReg.lean` | §2.2.9 全协方差升级：理想 Bures 非负 / 零 $\Leftrightarrow\Sigma=I$ / 塌缩值 $\ge1$；理想 log-det 全 $1$ 为 0、零集不唯一且正谱下界 $d-\mathrm{tr}(\lambda)$。C149 另证生产 clamp-logdet 零集为 $\prod\max(\lambda_i,\epsilon)=1$（含原 det=0 的二维反例），以及 $0<\epsilon<1$ 时 clamp-bures 零集仍为全 1；不覆盖 eigh 反向、编码器梯度或训练稳定性 |
 | `LeanMath/AntiCollapse/SecondOrder/Uniformity.lean` | §2.2.9 Wang–Isola 均匀性：均匀性损失塌缩时 $=0$（最大值）、非塌缩时 $<0$；对齐损失塌缩时 $=0$（对齐单独无法检测塌缩，均匀性不可省） |
 | `AllOrdersMoment.lean` / `CumulativeMemory.lean` | §2.2.14 M1–M6、方向 A/C：Welford/Chan 均值、二阶 Gram、三阶/四阶及任意 $k$ 阶中心矩的在线等价、对当前聚合量的梯度局部性、**标量** EMA 包络与收敛、训练–推理解耦、模态正门控、高阶职责分离和多尺度记忆；均为有限批代数，不是随机梯度收敛证明。M3/C1 不覆盖矩阵 Chan-EMA 总协方差或平均标准差 |
+| `PeiraRidgeSnr.lean` | §2.2.14.29 / C194：未中心化配对交叉矩的窗口有限和可加性、\(0<\lambda<1\) 时一维对角方向目标低于零点的显式 witness、标准 SUM all-reduce 反向 \(W G\) 与 DDP \(1/W\) 平均的标量尺度恒等式。只覆盖有限实数代数；不证明一般矩阵严格鞍点/全局最小、非线性 CCA 收敛、ridge 无偏性、编码器参数梯度、真实 NCCL、语义或训练收益 |
 | `JointCrossMoments.lean` | §2.2.14.27 / C93：非对称 \(d_I\times d_T\) 配对交叉中心矩的 Chan 均值漂移恒等式 `cross_chan_merge`（复用 `m1_bilinear_law_total`，不要求两模态同维或 \(u=v\)）与单配对行零块内矩 `crossOn_singleton`。只覆盖有限实数代数；不证明 EMA 全集等价、PSD/SVD、真实配对/mask、autograd、DDP、checkpoint、语义对齐或训练收益 |
 | `PooledSequenceSpectral.lean` | §2.2.16 C103：把每条有效序列的 masked mean 视为等权观测，复用 `positionGram_rank_le_min` 得 `rank C_P≤min d(G−1)`，并实例化 \(G=4\Rightarrow rank≤3\)、g=1 时 \(r=0\)；PR 零集/尺度不变直接复用 `MinimumParticipationRatio`。不覆盖按 token 数加权的 \(C_B\)、真实 mask、前缀 autograd、零迹浮点旁路、DDP、优化、语义或收益 |
 | `DirectionGuidance.lean` / `DualTimeScale.lean` | §2.2.14.9–.11、DS-1–DS-3：当前 Gram 的作用向量落样本张成子空间与小 batch 正交补、矩阵 $(C-I)u$ 非零、EMA 容量/塑性、sigmoid 正门控；**同一标量序列**的快慢 EMA 阶跃差、最终常值趋同、检测/噪声权衡及可分离 α。D7 不等于当前 $X$/θ 梯度非零；C153 D8 补无历史仿射 Gram 行归属，D9 证明历史合并可让 $Ar_i$ 离开当前合并均值残差空间，故 D4 不得外推到任意历史/逐维谱权重或参数梯度；DS 不直接覆盖矩阵矩 EMA 后的 $\Delta_m$ |
@@ -162,8 +163,9 @@
 | `LeanMath/Encoder/SharedZBoundary.lean` | [active §2.2.17](../math/active.md#sec-2.2.17)：相同共同 Z 与控制输入下解码不依赖 Z 前前端 hidden；逐位置 predictor 长度无关；逐 token PSCO 系数在 N 步扫描中固定；有限碰撞 witness 说明 Z 投影不要求单射。不证明信息无损、语义对齐、共享正迁移、PyTorch 计算图或训练收敛 |
 | `LeanMath/Encoder/BackboneArchitecture.lean` | §2.13：$L^2d$ 与 $Ld^2$ 的交叉/preset 代数、固定线性映射不能实现指定内容交换、局部层 reach 复合与深度下界；完整主干成本、attention 唯一性和深度经验最优未证 |
 | `LeanMath/Encoder/RelationField.lean` | [DEV §2.14](../math/dev.md#sec-2.14)：sigmoid 的 \([0,1]\) 与 \(1/4\)-Lipschitz、有限有效源集合的同步置换不变/query 等变/空集零消息、标量平均幅度界、阻尼非扩张与收缩因子、pair/参数计数及平均消息非单射 witness；不证明完整向量算子范数、真实 mask kernel、参数梯度非零、训练收敛、语义对应或 GPU 收益 |
+| `LeanMath/Encoder/UniversalZCore.lean` | [DEV §2.15](../math/dev.md#sec-2.15)：任意模态有限源读取的非负/归一权重、无效值无关、全空零消息、命名空间/版本/未来拒绝、置换不变、单源读取、值路径条件导数与空源零导数、非单射/同一 Z 不能恢复不同目标 witness、新源 softmax 权重稀释恒等式、两两 reader 计数、冻结参数及旧路由隔离。未实现通用模态接口；不证真实 SDPA/Jacobian/Adam、检索语义、泛化、收敛、checkpoint 或 GPU 收益 |
 
-### `LeanMath/Reasoning/` — 阶段二·对齐与推理 / 算子谱系（§3.4 / §3.7 / §3.9–§3.16）
+### `LeanMath/Reasoning/` — 阶段二·对齐与推理 / 算子谱系（§3.4 / §3.7 / §3.9–§3.17）
 
 | 文件 | 内容 |
 |------|------|
@@ -179,6 +181,7 @@
 | `LeanMath/Reasoning/CurriculumGating.lean` | §3.4.2 loss U 型回升：单项/两项门控加权的代数分解，以及“分量非增、贡献上升 ⇒ 门控必上升”的限定条件；不是对真实训练因果的完整识别 |
 | `LeanMath/Reasoning/CurriculumDynamicGating.lean` | §3.4.2 指标动态门控的安全性质：把 S1→S3 推进判据 `advance_S3 ⟺ drift_t<ε ∨ t≥t_max` 形式化——不误推进（非平稳 ⟹ 不进 S3，`no_advance_when_nonstationary`）、前进性（到回退上界强制推进，`eventually_advances`）、充要刻画（`not_advance_iff_nonstationary_and_before_max`）；门控**规则**的安全性质已证，阈值 ε / 滑窗 w / t_max **取值**仍为设计断言。同文件新增**合成门控**：把 M̄ 方差尺度漂移 Δ=σ_fast−σ_slow 的平稳性（|Δ|<δ，依据 DS-2）合取进判据，证明合成更严（`combined_stricter_than_base`：合成推进⟹基础推进，只延迟不误推进）、不误推进（`combined_no_advance_when_nonstationary`）、前进性（`combined_eventually_advances`）、Δ≡0 回退等价（`combined_reduces_to_base_when_delta_zero`）——兑现 M̄ 重构价值；δ 取值仍为设计断言 |
 | `LeanMath/Reasoning/StreamingFeedback.lean` | §3.6 / §5 流式反馈：标量仿射骨架中 $0\le a_n\le\rho<1$、$|b_n|\le B$ 时切换轨迹有界；状态与不动点均在 $M$ 球内且 $a\le\rho$ 时 dwell 残差 $\le\rho^N2M$；`exists_dwell` 要求 $0<\varepsilon<2M$，未组合成完整追踪定理，非线性/多维未证 |
+| `LeanMath/Reasoning/ActionFeedbackCore.lean` | [DEV §3.17](../math/dev.md#sec-3.17)：动作条件仿射 Z-Core 的两步复合、标量/向量不动点唯一性与几何误差、标量/向量动作敏感性和 dwell-time、有限时域/决策 witness、标量/向量切换与扰动有界、内部零创新 vs 外部比例校正、Lipschitz 解码与二元 margin。未实现动作接口；不证一般矩阵/非线性 PSCO、现实动力学、多分类 margin、策略优化、安全或任务成功 |
 | `LeanMath/Reasoning/LiquidTransient.lean` | §3.16 液态时间常数：连续→离散系数区间、已知时变仿射递推闭式、$\alpha_t\le c<1$ 时齐次前缀积→0、$\alpha_t\ge\delta>0$ 时单步单射、液态映射 Lipschitz/严格收缩及复合收缩；不证明时变输入下完整轨迹收敛，λ/α 区间需换算；状态依赖系数不可并行扫描 |
 | `LeanMath/Reasoning/SpectralSandwich.lean` | §3.7.3：**谱夹层严格强于谱半径收缩** $\rho<1$（`sandwich_strictly_stronger_than_rho_lt_one`，需 `[Nonempty ι]`）：夹层 $\delta\le a_i\le1-\gamma$（$\delta>0$）⟹ 迭代 $\to0$（`contracting_implies_iterates_tendsto_zero`），但存在 $\rho(A)<1$ 却不满足夹层的有限 witness（`exists_contracting_not_sandwich`，负特征值 / 过小收缩被夹层排除）；澄清 §3.7.1 与 §3.7.3 条件不可混用 |
 | `LeanMath/Reasoning/CellBanach.lean` | §3.15.5：**胞内 Banach 不动点存在性**——胞前向不变、胞完备且分支收缩 ⟹ 胞内存在不动点（`cell_fixedPoint_of_continuous_sel` / `cell_fixedPoint`）；当前 theorem 未返回唯一性。连续选择子版本不直接适用于一般硬开关，开胞需另证完备 |

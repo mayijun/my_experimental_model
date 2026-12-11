@@ -578,6 +578,58 @@ def centered_anchor_normalized_loss(z, anchor, valid=None, min_energy=0.01,
     return loss, info
 
 
+def token_variance_floor_loss(z, valid=None, gamma=0.1, eps=1e-6):
+    """§2.2.33：逐序列 token 居中总能量的 RMS 下限（B=1 可估计）。
+
+    对每条合格序列（有效 token 数 N>=2）先算逐维居中方差
+    ``v_j = (1/N) Σ_i (z_ij - mean_i z_·j)^2``，再算总能量
+    ``v = mean_j v_j``，损失为 ``max(0, gamma - sqrt(v + eps))``，
+    对合格序列取均值。只使用序列内 token，不做 batch/DDP 统计；N<2 或空序列
+    整条旁路并返回连接 z 的精确零。
+
+    与逐维 VICReg 下限不同，这里对**总能量**取下限：逐维 hinge 可能通过把强维
+    方差搬到弱维来降低总能量，不能阻止 §4y 观测到的能量塌缩。该下限非尺度不变，
+    补 cosine/Gram 的能量盲区；它不约束协方差方向，也不保证对齐。
+    """
+    if z.ndim != 3:
+        raise ValueError(f"token_var 需要 [B,L,d]，实际 {tuple(z.shape)}")
+    if not (math.isfinite(float(gamma)) and float(gamma) > 0.0):
+        raise ValueError("token_var_gamma 必须是有限正数")
+    if not (math.isfinite(float(eps)) and float(eps) > 0.0):
+        raise ValueError("token_var_eps 必须是有限正数")
+    zf = z.float()
+    if valid is None:
+        valid = torch.ones(zf.shape[:2], dtype=torch.bool, device=zf.device)
+    else:
+        valid = valid.to(device=zf.device, dtype=torch.bool)
+    counts = valid.sum(dim=1)
+    mask = valid.to(zf.dtype).unsqueeze(-1)
+    counts_f = counts.clamp_min(1).to(zf.dtype)
+    mean = (zf * mask).sum(dim=1, keepdim=True) / counts_f.view(-1, 1, 1)
+    centered = (zf - mean) * mask
+    var = centered.square().sum(dim=1) / counts_f.view(-1, 1)  # [B,d]
+    energy = var.mean(dim=1)  # [B]
+    per_seq = (float(gamma) - torch.sqrt(energy.clamp_min(0.0) + float(eps)))
+    per_seq = per_seq.clamp_min(0.0)
+    eligible = counts >= 2
+    n_seq = int(eligible.sum().detach().cpu())
+    zero = z.sum() * 0.0
+    if n_seq == 0:
+        return zero, {"valid": False, "sequences": 0, "tokens": 0,
+                      "energy": None, "active_fraction": None}
+    w = eligible.to(per_seq.dtype)
+    loss = (per_seq * w).sum() / w.sum()
+    e = energy[eligible].detach()
+    info = {
+        "valid": True,
+        "sequences": n_seq,
+        "tokens": int(counts[eligible].sum().detach().cpu()),
+        "energy": float(e.mean().cpu()),
+        "active_fraction": float((e < float(gamma) ** 2).to(e.dtype).mean().cpu()),
+    }
+    return loss, info
+
+
 def whitened_anchor_projection_loss(z, anchor, valid=None, *, rho=0.01,
                                     r_cap=16, eps=1e-12):
     """C17：detach anchor 特征方向上的逐方向白化完整残差。
@@ -1812,7 +1864,8 @@ def teacher_global_pred_loss(predictor, p_i, p_t, global_i, global_t, paired,
     loss = 0.5 * ((1.0 - cos_i[valid]).mean() + (1.0 - cos_t[valid]).mean())
     info.update(valid=True,
                 image_cos=float(cos_i[valid].mean().detach()),
-                text_cos=float(cos_t[valid].mean().detach()))
+                text_cos=float(cos_t[valid].mean().detach()),
+                q_i=q_i, q_t=q_t)
     return loss, info
 
 
@@ -2555,6 +2608,32 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             valid_i.any(dim=1) & valid_t.any(dim=1),
             eps=float(getattr(cfg, "teacher_global_pred_eps", 1e-6)))
 
+    # —— §2.2.34 predictor 输出队列 VICReg：阻止 q 退化为常数 ——
+    teacher_global_pred_anti = torch.zeros((), device=device)
+    tgp_anti_info = {"valid": False}
+    _tgp_anti_w = float(
+        getattr(cfg, "teacher_global_pred_anti_weight", 0.0) or 0.0)
+    if _tgp_anti_w > 0.0:
+        _q = getattr(model, "teacher_global_pred_queue", None)
+        if _q is None:
+            raise RuntimeError(
+                "teacher_global_pred_anti_weight>0 需要模型内 q 队列")
+        if tgp_info["valid"]:
+            _paired = valid_i.any(dim=1) & valid_t.any(dim=1)
+            q_current = torch.cat(
+                [tgp_info["q_i"][_paired], tgp_info["q_t"][_paired]], dim=0)
+            hist = _q.snapshot().to(device=q_current.device,
+                                    dtype=q_current.dtype)
+            rows = torch.cat([hist, q_current], dim=0) if hist.numel() else q_current
+            teacher_global_pred_anti, tgp_anti_info = queue_vicreg(
+                rows, n_current=int(q_current.size(0)),
+                gamma=float(getattr(cfg, "teacher_global_pred_anti_gamma", 1.0)),
+                cov_weight=float(getattr(cfg, "teacher_global_pred_anti_cov", 0.04)),
+                min_count=int(getattr(cfg, "teacher_global_pred_anti_min_count", 32)),
+                eps=float(getattr(cfg, "teacher_global_pred_anti_eps", 1e-6)),
+                use_scale=False)
+            _q.enqueue(q_current.detach())
+
     def mscale(img_term, txt_term):
         """按目标模态应用 PAC 门控（损失权重近似单模态投喂，§3.4.2 的调度边界）。"""
         return image_gate * img_term + text_gate * txt_term
@@ -3205,6 +3284,12 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         if _tgp_w > 0.0 and tgp_info["valid"]:
             stats["teacher_global_pred_img_cos"] = tgp_info["image_cos"]
             stats["teacher_global_pred_txt_cos"] = tgp_info["text_cos"]
+        if _tgp_anti_w > 0.0 and tgp_anti_info.get("valid"):
+            stats["teacher_global_pred_anti_n"] = int(tgp_anti_info["n"])
+            stats["teacher_global_pred_anti_var"] = float(tgp_anti_info["var_term"])
+            stats["teacher_global_pred_anti_cov"] = float(tgp_anti_info["cov_term"])
+            stats["teacher_global_pred_anti_cov_eff"] = float(
+                tgp_anti_info["cov_weight_effective"])
     if _tcg_w > 0.0 and full_diagnostics:
         stats["teacher_cross_gram_valid"] = int(bool(tcg_info["valid"]))
         stats["teacher_cross_gram_g"] = int(tcg_info["g"])
@@ -3756,6 +3841,19 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         center_anchor_t, center_anchor_info["txt"] = centered_anchor_normalized_loss(
             txt_tokens, txt_anchor, valid_t, min_energy=_ca_min_e)
 
+    # —— §2.2.33 逐序列 token 居中方差下限（VICReg 式；只做序列内统计）——
+    token_var_i = token_var_t = torch.zeros((), device=device)
+    token_var_info = {"img": {}, "txt": {}}
+    _var_w = float(getattr(cfg, "token_var_weight", 0.0) or 0.0)
+    if _var_w > 0.0:
+        _v_gamma_i = float(getattr(cfg, "token_var_gamma_img", 0.2))
+        _v_gamma_t = float(getattr(cfg, "token_var_gamma_txt", 0.1))
+        _v_eps = float(getattr(cfg, "token_var_eps", 1e-6))
+        token_var_i, token_var_info["img"] = token_variance_floor_loss(
+            img_tokens, valid_i, gamma=_v_gamma_i, eps=_v_eps)
+        token_var_t, token_var_info["txt"] = token_variance_floor_loss(
+            txt_tokens, valid_t, gamma=_v_gamma_t, eps=_v_eps)
+
     c17_i = c17_t = torch.zeros((), device=device)
     c17_info = {"img": {}, "txt": {}}
     if _c17_w > 0.0 or _c17_img_w > 0.0:
@@ -4074,6 +4172,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "native_token": _nt_w * native_token_loss,
         "teacher_token_anchor": _tta_w * teacher_token_anchor,
         "teacher_global_pred": _tgp_w * teacher_global_pred,
+        "teacher_global_pred_anti": _tgp_anti_w * teacher_global_pred_anti,
         "cross_pool_distill": _cpd_w * cross_pool_distill,
         "teacher_memory_distill": _tmd_w * teacher_memory_distill,
         "teacher_cross_gram": _tcg_w * teacher_cross_gram,
@@ -4102,6 +4201,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "gram_anchor": cfg.gram_anchor_weight * mscale(gram_i, gram_t),
         "token_anchor": _token_anchor_w * mscale(token_anchor_i, token_anchor_t),
         "token_center_anchor": _center_anchor_w * mscale(center_anchor_i, center_anchor_t),
+        "token_var": _var_w * mscale(token_var_i, token_var_t),
         "token_center_pr": _center_pr_w * mscale(center_pr_i, center_pr_t),
         "token_c9": _c9_w * mscale(c9_i, c9_t),
         "token_c10": _c10_w * mscale(c10_i, c10_t),
@@ -4160,6 +4260,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["gram_anchor"]
         + base["token_anchor"]
         + base["token_center_anchor"]  # 当前 microbatch rank-local，不乘 world
+        + base["token_var"]            # §2.2.33 逐序列居中方差下限，rank-local
         + base["token_center_pr"]      # 同上；DDP 只归并参数梯度
         + base["token_c9"]             # 逐序列 rank-local token 加权，不自动做 DDP 全局计数
         + base["token_c10"]            # 同为当前 microbatch 逐序列弱方向目标
@@ -4188,6 +4289,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["native_token"]
         + base["teacher_token_anchor"]
         + base["teacher_global_pred"]
+        + base["teacher_global_pred_anti"]
         + base["cross_pool_distill"]
         + base["teacher_memory_distill"]
         + base["teacher_cross_gram"]
@@ -4226,6 +4328,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "native_token": native_token_loss,
         "teacher_token_anchor": teacher_token_anchor,
         "teacher_global_pred": teacher_global_pred,
+        "teacher_global_pred_anti": teacher_global_pred_anti,
         "cross_pool_distill": cross_pool_distill,
         "teacher_memory_distill": teacher_memory_distill,
         "teacher_cross_gram": teacher_cross_gram,
@@ -4254,6 +4357,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_anchor_img": token_anchor_i.detach(),
         "token_anchor_txt": token_anchor_t.detach(),
         "token_center_anchor": center_anchor_i + center_anchor_t,
+        "token_var": token_var_i + token_var_t,
         "token_center_anchor_img": center_anchor_i.detach(),
         "token_center_anchor_txt": center_anchor_t.detach(),
         "token_center_pr": center_pr_i + center_pr_t,
@@ -4356,6 +4460,13 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 if info.get(key) is not None:
                     value = int(info[key]) if key in ("valid", "sequences", "tokens") else info[key]
                     parts[f"token_center_anchor_{key}_{mod}"] = value
+    if _var_w > 0.0:
+        for mod in ("img", "txt"):
+            info = token_var_info[mod]
+            for key in ("valid", "sequences", "tokens", "energy", "active_fraction"):
+                if info.get(key) is not None:
+                    value = int(info[key]) if key in ("valid", "sequences", "tokens") else info[key]
+                    parts[f"token_var_{key}_{mod}"] = value
     if _front_anchor_w > 0.0 or _front_anchor_img_w > 0.0:
         for mod in ("img", "txt"):
             info = front_anchor_info[mod]
@@ -4768,6 +4879,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             "native_token": 1.0,
             "teacher_token_anchor": 1.0,
             "teacher_global_pred": 1.0,
+            "teacher_global_pred_anti": 1.0,
             "cross_pool_distill": 1.0,
             "teacher_memory_distill": 1.0,
             "teacher_cross_gram": 1.0,
@@ -4783,6 +4895,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             "escape_loss": world, "align_higher": world,
             "ssm_spec": 1.0, "gram_anchor": 1.0, "token_anchor": 1.0,
             "token_center_anchor": 1.0, "token_center_pr": 1.0,
+            "token_var": 1.0,
             "token_c9": 1.0,
             "token_c10": 1.0,
             "token_mid_cos": 1.0,
@@ -4870,6 +4983,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 "teacher_global_pred": float(getattr(
                     cfg, "teacher_global_pred_weight", 0.0) or 0.0)
                     * base["teacher_global_pred"],
+                "teacher_global_pred_anti": float(getattr(
+                    cfg, "teacher_global_pred_anti_weight", 0.0) or 0.0)
+                    * base["teacher_global_pred_anti"],
                 "psi_readout": base["psi_readout"] * gates["psi_read"],
                 "psi_var": world * gates["psi_reg"] * base["psi_var"],
                 "psi_h_var": world * gates["psi_reg"] * base["psi_h_var"],

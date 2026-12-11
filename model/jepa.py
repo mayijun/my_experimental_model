@@ -103,6 +103,11 @@ class MultimodalJEPA(nn.Module):
             text_frontend=cfg.text_frontend, siglip2_text_model=cfg.siglip2_text_model,
             freeze_text_tower=cfg.freeze_text_tower,
             native_text_no_mask=cfg.native_text_no_mask,
+            text_head_input_norm=cfg.text_head_input_norm,
+            text_head_norm_momentum=cfg.text_head_norm_momentum,
+            text_head_residual_scale=cfg.text_head_residual_scale,
+            text_head_lowrank_rank=cfg.text_head_lowrank_rank,
+            text_head_jl_seed=cfg.text_head_jl_seed,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_online,
             **ssm_kw,
         )
@@ -166,6 +171,11 @@ class MultimodalJEPA(nn.Module):
             # C57：只改变在线学生的原生塔 mask；target/anchor 继续提供
             # masked-valid JEPA 目标、Gram 锚和 C42/C43/C46 教师。
             native_text_no_mask=False,
+            text_head_input_norm=cfg.text_head_input_norm,
+            text_head_norm_momentum=cfg.text_head_norm_momentum,
+            text_head_residual_scale=cfg.text_head_residual_scale,
+            text_head_lowrank_rank=cfg.text_head_lowrank_rank,
+            text_head_jl_seed=cfg.text_head_jl_seed,
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_target,
             **ssm_kw,
         )
@@ -211,6 +221,12 @@ class MultimodalJEPA(nn.Module):
             if getattr(encoder, "pos_embed", None) is not None:
                 self._c18_frozen_param_ids.add(id(encoder.pos_embed))
             self._frozen_online_frontends.append(mod_name)
+
+        # C195：固定 JL 头对照只冻结在线文本 head；target/anchor 仍冻结。
+        if cfg.freeze_text_head:
+            for p in self.text_online.head.parameters():
+                p.requires_grad_(False)
+                self._c18_frozen_param_ids.add(id(p))
 
         # 目标编码器（含 share_trunk 时的共享目标主干）全部冻结：只被 EMA 更新、仅在
         # no_grad 下前向。冻结 shared_target 还避免 DDP 因「requires_grad 但无梯度」报错。
@@ -438,7 +454,13 @@ class MultimodalJEPA(nn.Module):
         if _tgt_w <= 0.0:
             self.teacher_global_proj = None
         self.teacher_global_predictor = None
+        self.teacher_global_pred_queue = None
         _tgp_w = float(getattr(cfg, "teacher_global_pred_weight", 0.0) or 0.0)
+        _tgp_anti_w = float(
+            getattr(cfg, "teacher_global_pred_anti_weight", 0.0) or 0.0)
+        if _tgp_anti_w > 0.0 and _tgp_w <= 0.0:
+            raise ValueError(
+                "teacher_global_pred_anti_weight>0 需要 teacher_global_pred_weight>0")
         if _tgp_w > 0.0 and _tgt_w <= 0.0:
             raise ValueError(
                 "teacher_global_pred_weight>0 需要 teacher_global_token=True")
@@ -496,6 +518,13 @@ class MultimodalJEPA(nn.Module):
                     raise ValueError("teacher_global_pred_hidden 必须 >=1")
                 self.teacher_global_predictor = nn.Sequential(
                     nn.Linear(cfg.dim, _h), nn.GELU(), nn.Linear(_h, cfg.dim))
+                if _tgp_anti_w > 0.0:
+                    # §2.2.34：q 的 FIFO 队列，用于 B=1 下的样本级 VICReg。
+                    from .sample_contrast import SampleQueue
+                    _qcap = int(getattr(cfg, "teacher_global_pred_anti_queue", 512))
+                    if _qcap < 2:
+                        raise ValueError("teacher_global_pred_anti_queue 必须 >=2")
+                    self.teacher_global_pred_queue = SampleQueue(_qcap, cfg.dim)
             if _np_rw > 0.0:
                 if not 0.0 < float(getattr(cfg, "native_pool_residual_alpha", 0.1)) <= 1.0:
                     raise ValueError("native_pool_residual_alpha 必须在 (0,1]")
@@ -844,6 +873,9 @@ class MultimodalJEPA(nn.Module):
         if getattr(self, "teacher_global_predictor", None) is None:
             # §2.2.32 predictor 只在权重>0 时创建。
             _drop_prefixes.append("teacher_global_predictor.")
+        if getattr(self, "teacher_global_pred_queue", None) is None:
+            # §2.2.34 q 队列只在 anti 权重>0 时创建。
+            _drop_prefixes.append("teacher_global_pred_queue.")
         if getattr(self, "np_mean_initialized_image", None) is None:
             # C43 残差关闭时，旧 ckpt 的四个运行均值 buffer 不属于当前模型。
             _drop_prefixes.extend((
@@ -917,6 +949,15 @@ class MultimodalJEPA(nn.Module):
                                 "text_target.patch_embed.proj.",
                                 "anchor_image.patch_embed.proj.",
                                 "anchor_text.patch_embed.proj.")
+        if getattr(self.cfg, "text_head_input_norm", "none") == "running_std":
+            # C195：running 标准化缓冲从 0/1 初始化；旧 ckpt 允许缺失。
+            allowed_missing += ("text_online.head_norm.", "text_target.head_norm.",
+                                "anchor_text.head_norm.")
+        if int(getattr(self.cfg, "text_head_lowrank_rank", 0) or 0) > 0:
+            # C195b：低秩残差的 U/V 从 U 随机、V=0 初始化；旧 ckpt 允许缺失。
+            allowed_missing += ("text_online.head.u", "text_online.head.v",
+                                "text_target.head.u", "text_target.head.v",
+                                "anchor_text.head.u", "anchor_text.head.v")
         if getattr(self.cfg, "image_flow_weight", 0.0) > 0.0:
             # Opt-in branch: old checkpoints initialize only the new adapters;
             # the shared image_decoder weights still have to match exactly.
@@ -940,6 +981,11 @@ class MultimodalJEPA(nn.Module):
         if (float(getattr(self.cfg, "teacher_global_pred_weight", 0.0) or 0.0)
                 > 0.0 and self.teacher_global_predictor is not None):
             allowed_missing += ("teacher_global_predictor.",)
+        if (getattr(self, "teacher_global_pred_queue", None) is not None
+                and float(getattr(self.cfg, "teacher_global_pred_anti_weight", 0.0) or 0.0)
+                > 0.0):
+            # 队列是运行状态；旧 ckpt 缺少时从空队列开始。
+            allowed_missing += ("teacher_global_pred_queue.",)
         if (float(getattr(self.cfg, "native_pool_residual_weight", 0.0) or 0.0)
                 > 0.0):
             # C43 运行均值从零初始化；旧 ckpt 没有这些 buffer 时允许缺失。

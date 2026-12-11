@@ -46,11 +46,13 @@ import LeanMath.AntiCollapse.SecondOrder.JointWindowSurrogate
 import LeanMath.AntiCollapse.SecondOrder.RFFMeanMemory
 import LeanMath.AntiCollapse.SecondOrder.DirectionPrototypeMemory
 import LeanMath.AntiCollapse.SecondOrder.JointCrossMoments
+import LeanMath.AntiCollapse.SecondOrder.PeiraRidgeSnr
 import LeanMath.AntiCollapse.SecondOrder.PooledSequenceSpectral
 import LeanMath.AntiCollapse.SecondOrder.SequenceMeanMemoryContract
 import LeanMath.AntiCollapse.SecondOrder.SequenceMeanFifo
 import LeanMath.AntiCollapse.SecondOrder.UncenteredSpectral
 import LeanMath.AntiCollapse.SecondOrder.SampleQueueReg
+import LeanMath.AntiCollapse.SecondOrder.TokenVarianceFloor
 
 -- 反塌缩：谱势族推广
 import LeanMath.AntiCollapse.Spectral.SpectralAntiCollapse
@@ -102,6 +104,7 @@ import LeanMath.Encoder.TeacherGramAlign
 import LeanMath.Encoder.CrossPoolDistill
 import LeanMath.Encoder.TeacherMemoryDistill
 import LeanMath.Encoder.IsometricProjection
+import LeanMath.Encoder.HeadGeometry
 import LeanMath.Encoder.JepaTarget
 import LeanMath.Encoder.LinearSourceReader
 import LeanMath.Encoder.LinearContrastHead
@@ -138,6 +141,7 @@ import LeanMath.Encoder.ContextReconstruction
 import LeanMath.Encoder.SSMTokenCentering
 import LeanMath.Encoder.CenteredPrediction
 import LeanMath.Encoder.TextTowerFrontend
+import LeanMath.Encoder.UniversalZCore
 
 -- 阶段二·对齐与推理 / 算子谱系
 import LeanMath.Reasoning.Affine
@@ -156,6 +160,7 @@ import LeanMath.Reasoning.Curriculum
 import LeanMath.Reasoning.CurriculumGating
 import LeanMath.Reasoning.CurriculumDynamicGating
 import LeanMath.Reasoning.StreamingFeedback
+import LeanMath.Reasoning.ActionFeedbackCore
 
 -- 阶段三·解码 / 生成
 import LeanMath.Decoder.ImageReconReduction

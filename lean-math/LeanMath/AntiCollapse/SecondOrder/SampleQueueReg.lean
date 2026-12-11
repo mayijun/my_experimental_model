@@ -420,6 +420,13 @@ theorem scaled_eq_zero_iff {N n : ℕ} (hN : 0 < N) (hn : 0 < n)
     div_ne_zero (ne_of_gt hNpos) (ne_of_gt hnpos)
   exact mul_eq_zero.trans (or_iff_right hcoef)
 
+/-- §2.2.34：常数队列（方差为 0）在 `γ>√ε` 时方差 hinge 严格为正，
+即“常数 q”不是 VICReg 零集。 -/
+theorem const_hinge_pos {γ ε : ℝ} (h : Real.sqrt ε < γ) :
+    0 < max 0 (γ - Real.sqrt ε) := by
+  have hpos : 0 < γ - Real.sqrt ε := sub_pos.mpr h
+  exact lt_of_lt_of_le hpos (le_max_right _ _)
+
 end
 
 end SampleQueueReg
