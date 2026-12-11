@@ -4,45 +4,6 @@
 行为不变。纯 torch 依赖，不 import model/training，便于在任何 dev 脚本中引用。
 """
 import torch
-import torch.nn.functional as F
-
-
-def std0(x):
-    """跨样本（dim=0）每维 std 的均值，标量。"""
-    return x.std(dim=0, unbiased=False).mean().item()
-
-
-def offdiag_cos(x):
-    """x [B,D]（或可 flatten）→ 跨样本两两余弦的 off-diag 均值（→1=全同）。"""
-    B = x.size(0)
-    if B < 2:
-        return float("nan")
-    xn = F.normalize(x.float().flatten(1), dim=-1)
-    cos = xn @ xn.t()
-    return ((cos.sum() - cos.diagonal().sum()) / float(B * (B - 1))).item()
-
-
-# grad_probe 历史别名（输入已是 [B,d] 时与 offdiag_cos 等价）
-cos_pairwise = offdiag_cos
-
-
-def effective_rank(sv):
-    """有效秩 = exp(H(p))，p_i = σ_i² / Σσ²。返回 (eff_rank, σ1/σ2, 归一化谱 p)。"""
-    p = (sv ** 2)
-    p = p / p.sum().clamp_min(1e-12)
-    p = p.clamp_min(1e-12)
-    ent = -(p * p.log()).sum()
-    return ent.exp().item(), (sv[0] / sv[1].clamp_min(1e-12)).item(), p
-
-
-def rank1_fit_r2(zc):
-    """对居中矩阵 Z [B, D] 拟合最佳 rank-1 外积，返回 (R², 奇异值张量 s)。"""
-    zf = zc.flatten(1).float()
-    u, s, vh = torch.linalg.svd(zf, full_matrices=False)
-    z1 = (u[:, :1] * s[:1]) @ vh[:1, :]
-    ss_res = ((zf - z1) ** 2).sum()
-    ss_tot = (zf ** 2).sum().clamp_min(1e-12)
-    return (1.0 - ss_res / ss_tot).item(), s
 
 
 def covariance_spectrum(C, n, *, psd_rtol=1e-6):
@@ -91,16 +52,3 @@ def covariance_spectrum(C, n, *, psd_rtol=1e-6):
         "total_trace": total,
         "frobenius_sq": frob_sq,
     }
-
-
-def rank1_r2(z):
-    """一次 SVD 同时给出 rank-1 拟合 R²、有效秩 eff、top-5 σ（collapse_ckpt 口径）。"""
-    zf = z.flatten(1).float()
-    zc = zf - zf.mean(0, keepdim=True)
-    u, s, vh = torch.linalg.svd(zc, full_matrices=False)
-    z1 = (u[:, :1] * s[:1]) @ vh[:1, :]
-    ss_res = ((zc - z1) ** 2).sum()
-    ss_tot = (zc ** 2).sum().clamp_min(1e-12)
-    eff = (lambda p: (-(p * p.clamp_min(1e-12).log()).sum()).exp().item())(
-        (s ** 2).clamp_min(0) / (s ** 2).sum().clamp_min(1e-12))
-    return (1.0 - ss_res / ss_tot).item(), eff, s[:5].tolist()

@@ -92,6 +92,11 @@ def modality_param_ids(raw, scope: str) -> set[int] | None:
     text_ids |= _module_param_ids(getattr(raw, "native_pool_text", None))
     image_ids |= _module_param_ids(getattr(raw, "native_pool_image", None))
     image_ids |= _module_param_ids(getattr(raw, "image_flow", None))
+    # P1 样本级对比头：按投影头所属模态归类；队列 buffer 不是参数。
+    sample_head = getattr(raw, "sample_contrast", None)
+    if sample_head is not None:
+        text_ids |= _module_param_ids(sample_head.text_proj)
+        image_ids |= _module_param_ids(sample_head.image_proj)
     predictors = getattr(raw, "stat_predictors", None)
     if predictors is not None:
         if "text" in predictors:

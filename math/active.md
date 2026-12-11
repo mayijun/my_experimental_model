@@ -1515,6 +1515,630 @@ z_{i\ell}^{(k+1)}
 
 **5. 成本口径。** 每样本 target-query 与 source 的 \(QK^\top\) 及注意力值组合的主项为 \(O(L_qL_sd)\)，另需计入 Q/K/V/输出投影、FFN、batch 因子和常数；若显式物化注意力矩阵，还有约 \(O(L_qL_s)\) 的每头存储，SDPA 等融合实现可能降低峰值显存。因此去池化的主要交互成本应由实际 \(L_q,L_s\) 与硬件测量，不能只引用节省的 pooled readout 参数，也不能把全部解码/Flow 成本概括为这一个主项。
 
+<a id="sec-2.2.18"></a>
+#### 2.2.18 样本级对比头与 B=1 队列反塌缩（P1 落地推导，首版默认关闭）
+
+> **状态（2026-12-10）：本节是 P1 的实现推导，代码已接入但首版默认关闭。** `sample_contrast_weight=0`、`sample_anticollapse_weight=0`、`sample_window_weight=0`，不改变现有默认训练配方；是否转为默认必须另有 B=1/g=4 与真实数据配对证据。本节不证明语义对齐、检索泛化或收敛。
+
+**1. 问题：token 行不是样本。** 当前 `token_spectral_weight` 的 gauss/escape/higher 作用在有效 token 行上。严格 \(B=1,g=4\) 时文本一个窗口约 47 行，而 \(d=256\)；完整 \(\Sigma=I\) 要求 \(n\ge d+1\)（`FiniteSampleGeometry.lean::isotropic_requires_dim_add_one`），不可达。gauss 因此停在 \(1-r/d\) 的地板，escape 对所有维同时推，rank-adaptive 只是 \(d/r\) 重标定。这不是权重问题，是统计单位问题。
+
+本节把样本级统计定义为每条配对样本的 masked pooled Z：
+\[
+u_m(b)=\frac{1}{|V_m(b)|}\sum_{\ell\in V_m(b)} z_{m,\ell}(b),
+\qquad m\in\{I,T\},
+\]
+全 pad 行不进入任何统计。\(u_m\) **只作为损失侧统计量**，不接回 decoder、reader 或生成路径，因此不恢复 §2.2.17 所禁止的 pooled 表征瓶颈。
+
+**2. 样本级对比头。** 两个模态各有一个小投影头 \(g_m:\mathbb R^d\to\mathbb R^{d_p}\)，输出 L2 归一化：
+\[
+\hat q_m=\frac{g_m(u_m)}{\|g_m(u_m)\|},\qquad
+\hat k_m=\operatorname{sg}\!\left(\frac{g_m(u'_m)}{\|g_m(u'_m)\|}\right),
+\]
+其中 \(u'\) 来自当前全局 batch 或 FIFO 队列，\(\operatorname{sg}\) 表示 stop-gradient。令 \(p(i)\) 为第 \(i\) 个 local query 在其全局 key 列表中的正确配对位置，\(s=1/\tau>0\)，\(K_T=|\mathcal B_T^{\rm cur}|+|\mathcal Q_T|\)。首版默认使用队列 InfoNCE：
+\[
+L_{\rm InfoNCE}=-\frac12\Bigg[
+\frac{1}{n_I}\sum_{i=1}^{n_I}
+\log\frac{\exp\!\left(s\,\hat q_{I,i}^\top \hat k_{T,p(i)}\right)}
+{\sum_{j=1}^{K_T}\exp\!\left(s\,\hat q_{I,i}^\top \hat k_{T,j}\right)}
++
+\frac{1}{n_T}\sum_{i=1}^{n_T}
+\log\frac{\exp\!\left(s\,\hat q_{T,i}^\top \hat k_{I,p(i)}\right)}
+{\sum_{j=1}^{K_I}\exp\!\left(s\,\hat q_{T,i}^\top \hat k_{I,j}\right)}
+\Bigg].
+\]
+也可选 SigLIP 对称逐对形式
+\[
+L_{\rm SigLIP}=\frac12\Bigg[
+\frac{1}{n_I K_T}\sum_{i,j}
+\operatorname{softplus}\!\left(-y_{ij}\left(s\,\hat q_{I,i}^\top \hat k_{T,j}+b\right)\right)
++
+\frac{1}{n_T K_I}\sum_{i,j}
+\operatorname{softplus}\!\left(-y_{ij}\left(s\,\hat q_{T,i}^\top \hat k_{I,j}+b\right)\right)
+\Bigg],
+\]
+其中 \(y_{ij}=+1\) 当且仅当二者配对。**默认选 InfoNCE 的关键原因**：softmax 对正 logit 的梯度量级为 \(O(1)\)；而 SigLIP 逐对平均后正样本梯度约为 \(O(1/K)\)，在 \(B=1\) 且队列 \(K=1024\) 时会被负样本稀释约 \(10^3\) 倍。SigLIP 的 pairwise sigmoid 不依赖全局 softmax、适合大 batch，但不解决单正样本 + 大队列的正梯度稀释；因此它只作为可选对照，不作为 B=1 默认。队列 \(\mathcal Q_m\) 是已提交 \(u_m\) 的 FIFO；当前全局 batch 与队列 key 全部 detach，只有当前 local query 带梯度。
+
+**3. B=1 时队列如何工作。**
+- 每个 optimizer step 结束时把该 step 的 \(g\) 个 microbatch 的 \(u_m\) 提交到队列；step 内队列冻结，损失用上一 step 末的队列。
+- 严格 \(B=1,g=1\) 时每步只入队 1 行，队列仍可增长；\(K=1+M\)，只要 \(1+M\ge K_{\min}\) 对比损失就有负样本。
+- DDP 下当前 key 用 `all_gather` 的 detached 行，local query 保留梯度；提交时所有 rank 按 rank-major 顺序入队同一组全局行，使各 rank 队列一致。当前实现不做跨 rank 的 query 梯度交换；DDP 只平均参数梯度。
+- 队列是历史编码器输出的 replay，不是当前编码器分布的独立同分布样本。它解决“B=1 没有负样本/没有样本方差”，不提供无偏当前分布；与 M̄ 的 EMA 一样必须按 replay 统计解释。
+- 队列 key 的投影每步用当前 \(g_m\) 重新计算，因此 head 与 key 空间一致；编码器特征仍是历史的。这个混合误差不做“当前分布精确”声明。
+
+**4. 样本级反塌缩。** 设队列与当前全局 batch 合并为 \(U_m\in\mathbb R^{N_m\times d}\)，居中 \(\tilde U=U-\bar u\)，采用无偏样本统计
+\[
+v_j=\frac{1}{N-1}\sum_{i=1}^{N}\tilde U_{ij}^2,
+\qquad
+c_{jk}=\frac{1}{N-1}\sum_{i=1}^{N}\tilde U_{ij}\tilde U_{ik},
+\]
+\[
+L_{\rm var}=\frac1d\sum_{j=1}^{d}
+\left[\max\!\left(0,\gamma-\sqrt{v_j+\epsilon}\right)\right]^2,
+\qquad
+L_{\rm corr}=\frac1d\sum_{j\ne k}
+\left(\frac{c_{jk}}{\sqrt{v_j+\epsilon}\sqrt{v_k+\epsilon}}\right)^2,
+\]
+\[
+L_{\rm anti}=L_{\rm var}+\lambda_{\rm corr}L_{\rm corr}.
+\]
+零集是“每个坐标的样本标准差至少 \(\gamma\)（数值上 \(v_j+\epsilon\ge\gamma^2\)），且所有非对角样本相关为零”。常数 collapse（所有 \(u\) 相同）使 \(v_j=0\)，故 \(L_{\rm var}=\gamma^2>0\)，不是零损失解。完整零集要求样本协方差为满秩对角阵，因此只有 \(N\ge d+1\) 才可达（秩上界 \(N-1\)，复用 `FiniteSampleGeometry.lean`）；\(N<d+1\) 时是部分压力，不能写成反塌缩成功。**实现中 \(N<d+1\) 时相关项的有效权重置 0**，只保留 variance hinge：在不可达零集上强推非对角为零，可能把活跃子空间旋转/压到少数坐标，反而不利于后续扩展；\(N\ge d+1\) 后才启用相关项。
+
+**为什么用相关而不是原始协方差。** 首次 300 步远程对照中，原始协方差惩罚在队列 replay 下被少数高方差/共模方向放大到 \(10^1\) 量级，`sample_anti` 中位约 \(5.96\times10^3\)，总损失被该项主导，JEPA loss 与 token std 反而塌缩。逐维尺度归一后 \(L_{\rm corr}\) 的每一项至多约为 1，零集在正方差下与协方差零集相同（`corr_eq_zero_iff`、`corrPenalty_eq_zero_iff`），不会因队列早期高尺度行产生数量级爆炸。该失败是首轮实现问题，不能作为“样本级反塌缩无效”的结论；修正后的 300 步对照另行报告。
+
+**5. B=1 的梯度尺度。** 合并统计中当前行只占 \(1/N\)，若直接最小化 \(L_{\rm anti}\)，当前 batch 的梯度是 \(O(1/N)\)，在 \(N\gg n_{\rm cur}\) 时几乎不动。首版使用按当前行数归一化的目标
+\[
+\widetilde L_{\rm anti}=\frac{N}{n_{\rm cur}}L_{\rm anti},
+\]
+其中 \(n_{\rm cur}\) 是当前 local 有效配对数。该正因子不改变零集，只把当前行梯度放回与 local-batch 统计同量级；它不改变 \(O(1/N)\) 的统计估计噪声，也不证明收敛。\(n_{\rm cur}=0\) 时旁路。队列 \(N\ge2\) 才启用方差/协方差；\(N\ge d+1\) 时日志置 `sample_anti_full_rank=1`，否则为 0。
+
+**5b. 当前 step 窗口：避免长队列掩盖即时塌缩。** 队列是历史 replay，若当前编码器突然把本 step 的样本都映到同一方向，旧队列行仍保有方差，单靠队列统计可能在若干 step 内看不出当前 collapse。因此同时维护同一 optimizer step 已执行 microbatch 的 pooled Z 前缀 \(W_m^{(t)}\)（历史行 detach、当前 microbatch 带梯度），复用同一个 \(L_{\rm anti}\)：
+\[
+L_{\rm win}=L_{\rm anti}(W_I^{(t)})+L_{\rm anti}(W_T^{(t)})\quad\text{（等权平均）}.
+\]
+\(g=4,B=1\) 时窗口只有 4 行，秩至多 3，不能作为 \(d\) 维满秩证书；它只检测当前窗口内的常数/方向塌缩，并阻止“所有当前样本一起换到一个新方向”的退化解。严格 \(g=1\) 时窗口恒为 1 行，`sample_window_weight` 应置 0，由队列承担；\(g\ge2\) 窗口才有定义。窗口是 rank-local，不跨 DDP rank 归并；队列负责长程分布，窗口负责即时检测。二者都按 \(N/n_{\rm cur}\) 正缩放，零集证明复用 `SampleQueueReg.lean`。
+
+**6. 与 token 级机制的关系。** 样本级统计衡量“跨样本是否有差异”，token 级统计衡量“序列内 token 是否有差异”，二者不是替代关系。首版建议把 token gauss/escape/higher 降为弱辅助或关闭，把主反塌缩预算放到样本队列；若保留 token 级，应使用可达秩 \(r=\min(n_{\rm eff},d)\) 并明确其零集不可达，不能继续把 \(\Sigma=I\) 当作 token 级目标。对比头本身也提供 uniformity：队列负样本使错误配对 logit 下降，是 B=1 下最强的逐步反塌缩信号；`L_anti` 是慢速分布正则，不应被解释为逐步逃逸保证。
+
+**首版配方（起始扫描点，不是已验证默认）**：0.3B/B=1/g=4 时，`sample_contrast_queue_size=1024`、`min_queue=32`、`proj_dim=128`、`temperature=0.07`、`bias=-10`；`sample_contrast_weight` 0.5–1.0，`sample_anticollapse_weight` 0.1–0.5，`sample_window_weight` 0.1–0.5，`var_gamma` 0.25–1.0，`cov_weight=1.0`，`sample_window_min_count=2`（`bias` 仅 SigLIP 使用）；`token_spectral_weight`、`escape_loss_weight`、`higher_order_weight` 先置 0 或弱辅助。\(d=256\) 时 \(N\ge257\) 约需 65 个 optimizer step（g=4），此前 queue/window anti 自动关闭协方差项、只保留 variance hinge，方向分离主要由 InfoNCE 队列负样本承担；\(d=768\) 时约需 193 步，100 步内 `sample_anti_full_rank` 仍为 0，必须按部分压力解释；\(d=1024\) 时默认 1024 队列不足以满秩，需把 `sample_contrast_queue_size` 提到至少 1025（建议 2048）。先跑 100–200 步，同时报告 CE32/source16 配对、pooled 检索、能量/PR/dead、`sample_anti_full_rank` 与队列长度；不因此翻转默认。样本级项首版不乘 PAC/课程门控；它们不属于 anchor/new 单模态损失，若要并入课程需另行推导门控语义。
+
+**共享投影头对照（2026-12-10，未通过）。** P1 使用 image/text **独立**投影头；P0 冻结 SigLIP 基线使用**共享** MLP + InfoNCE，在同 1,200 样本当量（batch=4）达到 15.6%/18.75% 检索。共享头强制两模态经过同一映射，可能比独立头更利于把配对身份写入 Z；但共享头仍可能吸收对齐，不能只看头空间 cosine。首版对照：`sample_contrast_shared=1`、短 FIFO `queue_size=8`/`min_queue=2`、`sample_anticollapse_weight=sample_window_weight=0`、`sample_contrast_weight=1.0`；InfoNCE 代数、B=1 队列语义与零集沿用本节及 `PairedContrastive.lean`，共享头不改变损失代数，不新增 Lean 命题。100 步结果：`sample_contrast` 约 2.0（接近 8–12 键的均匀 floor），总 loss 末步 7.31；held-out cross \(R^2\) 0.0089/0.0052、direct G=4 own−other +0.0003，Z 探针不动。共享头也未把配对身份写入 Z；该对照不通过，默认 `sample_contrast_shared=False`。
+
+**2026-12-10 远程 300 步对照（单 seed，默认不转）。** Flickr-only train/val、C66-LIF init、0.3B、B=1/g=4、300 optimizer steps：
+- P0 冻结 SigLIP + MLP projection（同 1,200 样本当量，batch=4）held-out 32 样本检索 **15.6%/18.75%**；batch=64 为 65.6%/75.0%。数据/协议可学。
+- JEPA control（无 sample 项）1/32、2/32，own−other +0.00167，image/text PR/d 32.5/6.29；init 为 1/32、1/32、37.17/7.38。
+- `p1raw`（queue anti 原始协方差）1/32、1/32，PR 2.33/1.75；`sample_anti` 中位约 5.96e3，总损失被该项主导，JEPA/token std 塌缩。
+- `p1corr`（相关归一）到 step194 `sample_anti` 仍约 1.4e4，总损失 4e3–5e3，停止，无最终 ckpt；相关项仍被队列历史/近死维数值放大。
+- `p1win`（contrast + current-window anti，queue 只做负样本）2/32、1/32，own−other −0.00007，PR 9.13/2.01；CE32/source16 无跨窗口稳定正效应。
+结论：300 步内 P1 未改善 JEPA 对齐，`p1win` 的 token PR 还低于 control；**sample pooled Z 的样本级统计不能自动保护 token 级几何**，queue anti 的 `N/n_cur` 尺度与历史 replay 数值不稳定。默认保持 0，不扫权重/不延长；详见 [实验报告](../experiments/2026-12-10_p1-sample-contrast/README.md)。该负结果只覆盖单 seed、300 步、该 init/数据/配方，不否定其他 sample 目标或更长训练。
+
+**7. GPU/显存与三档。**
+- 投影头每模态约 \(2dd_p+d_p^2\) 参数；\(d=256,d_p=128\) 时可忽略。
+- 队列 \(2Md\) 个 fp32 标量；\(M=1024,d=256\) 约 2 MB，\(M=2048,d=768\) 约 12 MB。
+- 反塌缩主项是 \(U^\top U\) 的 \(O(Nd^2)\) matmul 加逐元素操作，不做 `eigvalsh`；\(d=256,N=1024\) 约 67 MFLOP/step，\(d=768,N=2048\) 约 1.2 GFLOP/step，单卡 GPU 可接受，CPU tiny 也可跑。队列提交、投影和损失均 fp32；不新增逐样本 Python 循环。
+- 小/中/大三档共用同一实现；队列容量、投影维和权重由 config 控制。
+
+**8. Lean 核心命题（首版门禁）。**
+- `Encoder/PairedContrastive.lean`（既有）覆盖 InfoNCE 的有限行损失非负、全 logit 相等时为 \(\log K\)、正确 logit 严格最大时更小及等点 ±1/2 导数；`Encoder/SampleSigLIP.lean` 覆盖可选 SigLIP 的 `pairLoss_nonneg`、`pairLoss_pos`、`hasDerivAt_pos/neg`、`deriv_pos_neg`、`deriv_neg_pos`、`equal_derivatives`。二者都只证明标量/有限行排序压力；不证明多负样本全局最优、编码器参数梯度非零或检索泛化。
+- `AntiCollapse/SecondOrder/SampleQueueReg.lean`：`var_nonneg`、`var_eq_zero_iff_centered_zero`、`varHinge_nonneg`、`varHinge_eq_zero_iff`、`covPenalty_nonneg`、`covPenalty_eq_zero_iff`、`corr_eq_zero_iff`、`corrPenalty_nonneg`、`corrPenalty_eq_zero_iff`、`combined_zero_iff`、`combined_zero_cov_iff`、`constant_collapse_positive`、`var_two`、`cov_two`、`scaled_eq_zero_iff`。覆盖零集、\(N<d+1\) 的纯方差路径、尺度归一相关惩罚的零集、常数 collapse 正值、\(B=1\) + 一行历史（N=2）的闭式统计和正缩放不改变零集；不证明 \(N<d+1\) 的秩可达性、相关项上界、EMA/队列漂移、DDP autograd、优化器更新或训练收益。
+
+**9. 明确不声称。**
+- 不声称样本级对比头单独产生语义对齐；它只让“正确配对优于错误配对”成为可辨识目标。
+- 不声称队列统计等于当前编码器分布；队列是 replay，可能含假负例与历史漂移。
+- 不声称 \(L_{\rm anti}=0\) 可达到、训练会收敛到满秩、或该目标优于 JEPA/EMA 不对称性；JEPA/EMA 仍是主干，本节是补充的实例级信号。
+- 不声称 token 级谱项应永久删除；在样本队列足够长之前，token 级仍可作弱辅助，但不能再把 \(n<d\) 的 gauss 地板当作健康证据。
+
+**10. 源码映射。** `model/sample_contrast.py`（投影头、FIFO 队列、InfoNCE/SigLIP/VICReg 纯函数）、`training/losses.py`（`forward_losses` 接线与日志）、`training/train.py`（optimizer step 后 `commit_sample_queue`）、`model/config.py`（默认 0 字段）。
+
+<a id="sec-2.2.19"></a>
+#### 2.2.19 教师锚定的跨模态 Gram 对齐（TGA，默认关闭）
+
+> **状态（2026-12-10）：本节是实现推导；代码接入后默认关闭，不改变现有训练配方。** `teacher_cross_gram_weight=0`；是否转为默认必须另有 B=1/g=4、真实数据、held-out 跨模态检索与 token 几何证据。本节不证明语义对齐、检索泛化或收敛。
+
+**1. 诊断动机：同模态身份在，跨模态身份不在。** 只读探针 `dev/probe_teacher_ridge.py` 在 C66-LIF/0.3B 的 control s300 checkpoint 上取 Flickr eval 流 512 条配对样本（train/val/holdout=307/102/103），把 clean pooled Z 的 `frontend/head/final` 三层分别用岭回归映射到冻结 SigLIP2 pooler 教师，并做 held-out 检索。结果（单 checkpoint、单切分，只作诊断）：
+
+- 同模态：image final 的 \(R^2=0.279\)、top-1 \(=87.4\%\)（103 个候选）；text final 的 \(R^2=0.309\)、top-1 \(=58.3\%\)。frontend/head 同量级。说明教师身份在 JEPA 共享 Z 中**线性可解码**。
+- 跨模态：image Z \(\to\) teacher text 的 \(R^2\approx0.011\)、top-1 \(=1/103\)（随机水平）；text Z \(\to\) teacher image 同样约随机；JEPA 自身 image/text pooled Z 的 final 跨模态 top-1 也约 \(1/103\)。
+- 教师自身：同一 holdout 的 SigLIP 原生跨模态 top-1 为 \(14.6\%/10.7\%\)；按连续窗口 \(G=4\) 计，教师 top-1 为 \(64\%/49\%\)（随机 \(25\%\)），而 JEPA final 的 \(G=4\) 为 \(28\%/29\%\)。
+
+因此当前问题不是“共享 Z 没有身份”，而是**身份按模态分居**：同模态教师身份保留，配对的另一模态身份在 Z 中几乎不可线性解码，直接跨模态几何也接近随机。该探针不证明因果，也不证明 reader/decoder 完全未使用图像源；它只把“跨模态线性身份缺失”与“完全无表征”区分开。现有 §3.2 的“对齐是双向重建副产品”在这一预算下没有发生，故需要一个**只作用于损失侧、B=1 有定义、不新增 pooled 读出瓶颈**的锚定项。
+
+**2. 定义。** 取同一 optimizer step 的当前窗口 \(W\)（\(g\) 个 microbatch，\(B=1\) 时最多 \(G=g\) 条配对样本；历史 microbatch 的行 detach，当前块保留梯度）。记
+\[
+u_i^I=\frac{1}{|V_i^I|}\sum_{\ell\in V_i^I}z_{i,\ell}^I,\qquad
+u_i^T=\frac{1}{|V_i^T|}\sum_{\ell\in V_i^T}z_{i,\ell}^T,
+\]
+为 §2.2.18 同款 masked pooled Z；全 pad 序列不进入窗口。教师为冻结 SigLIP2 pooler
+\[
+t_i^I=\operatorname{Pooler}_I(I_i),\qquad t_i^T=\operatorname{Pooler}_T(T_i),
+\]
+始终 stop-gradient。记 \(\bar x=x/\max(\|x\|_2,\epsilon)\)，定义学生/教师跨模态 Gram
+\[
+S^U_{ij}=\bar u_i^{I\top}\bar u_j^T,\qquad
+S^T_{ij}=\bar t_i^{I\top}\bar t_j^T,\qquad i,j\in W,
+\]
+以及
+\[
+L_{\rm TGA}=\frac{1}{G^2}\sum_{i,j}\left(S^U_{ij}-S^T_{ij}\right)^2. \tag{TGA1}
+\]
+教师 Gram 是固定目标，因此不存在 §2.2.18 中“队列是历史编码器 replay”的漂移问题；学生 Gram 仍在当前编码器上计算。历史学生行 detach，只有当前块的行/列得到梯度；窗口在每个 optimizer step 开始清空，不进入 M̄、EMA、optimizer 或 checkpoint。该损失只读 pooled Z，不把 pooled 向量接回 reader/decoder/生成路径，因此不恢复 §2.2.17 所禁止的 pooled 表征瓶颈。
+
+**3. 有限代数性质（对应 Lean）。**
+- **非负与零集。** \(L_{\rm TGA}\ge0\)，且 \(L_{\rm TGA}=0\) 当且仅当窗口内所有 \(S^U_{ij}=S^T_{ij}\)。这是矩阵层面的零集，不是“训练会到达”的结论。
+- **常数塌缩不是零损失解。** 若学生窗口所有行归一化后相同，则 \(S^U_{ij}=1\) 对所有 \(i,j\) 成立，于是
+\[
+L_{\rm TGA}=\frac{1}{G^2}\sum_{i,j}\left(1-S^T_{ij}\right)^2.
+\]
+只要教师 Gram 不是全 1 矩阵（例如存在 \(i\ne j\) 使 \(\bar t_i^{I\top}\bar t_j^T\ne1\)），该值严格为正。故与 §2.2.18 的样本级 VICReg 不同，TGA 的零集本身排斥“所有样本映到同一方向”的退化解；但它是零集性质，不证明优化器一定离开常数点，也不证明 token 行不塌缩。
+- **教师 margin 迁移。** 令
+\[
+\delta=\min_i\left(S^T_{ii}-\max_{j\ne i}S^T_{ij}\right).
+\]
+若 \(\max_{i,j}|S^U_{ij}-S^T_{ij}|\le\epsilon\) 且 \(2\epsilon<\delta\)，则对每个 \(i\) 与 \(j\ne i\) 有 \(S^U_{ij}<S^U_{ii}\)，即学生 i2t top-1 与教师 top-1 一致；t2i 同理。这是有限候选集上的**扰动检索界**：它只说明“学生 Gram 足够接近教师 Gram 且教师有 margin”时 top-1 不翻转，不说明训练能达到该 \(\epsilon\)，也不说明教师 top-1 在语义上正确。
+- **B=1 边界。** \(B=1,g=1\) 时 \(G=1\)，TGA 退化为 \((S^U_{11}-S^T_{11})^2\)，没有 off-diagonal 排序压力，必须精确旁路；\(B=1,g=4\) 时 \(G\le4\)，最多 \(G^2=16\) 个条目、12 个非对角项，窗口是 rank-local 且相邻样本可能相关，不能把 \(G=4\) 当作独立同分布样本量或满秩证据。严格 \(g=1\) 不是该机制的目标场景，先由队列/更长窗口另行推导。
+- **教师质量边界。** 上述 \(G=4\) 教师 top-1 只有 \(64\%/49\%\)，意味着约 \(36\%/51\%\) 的窗口教师自身 top-1 错误；TGA 会把这些错误排序也当作目标。margin 界只对 \(\delta>2\epsilon\) 的窗口成立，不能把“学生匹配教师”写成“学生语义正确”。首版必须同时记录教师窗口 top-1、学生窗口 top-1 与 held-out 检索；若教师窗口接近随机，应优先扩大教师候选/改进目标，而不是把平坦的 TGA 损失解释为机制失败。
+
+**4. 与既有配对目标的区别。** §2.2.14.19 的 paired contrast 是行级 InfoNCE，paired HSIC 是核依赖统计；二者都不直接约束完整的跨模态相似度矩阵。TGA 直接回归 \(S^U\) 到 \(S^T\)，因此有上述逐条目 margin 界，且不需要独立投影头——投影头可能把对齐吸收到头部而不改变共享 Z。TGA 仍是**辅助锚定**，不是硬对齐证明；共享 Z 是否真正共用坐标系由 held-out 跨模态检索与 reader/decoder 的使用情况判定。
+
+**5. 首版配方与实验门禁。** 默认 `teacher_cross_gram_weight=0`、`teacher_cross_gram_min_pairs=2`、`teacher_cross_gram_eps=1e-6`；开启时要求 `image_frontend=siglip2`、`text_frontend=siglip2_text` 且两个塔冻结，否则 fail-closed。首个 0.3B/B=1/g=4/Flickr-only/100 步单 seed 臂从 C66-LIF init 开始，保持 control 配方（`sample_*` 仍 0，`token_spectral/escape/higher_order/pooled_mean_pr=0`），只加 `teacher_cross_gram_weight`（先 0.1）。验收同时报告：
+- 教师/学生 \(G=4\) 窗口 top-1 与 own−other；
+- `dev/probe_teacher_ridge.py` 的 self/cross \(R^2\) 与 held-out top-1（至少 final，最好 frontend/head/final）；
+- 32 样本 pooled 检索、CE32 skip0/skip32 valid/novalid、source16；
+- token std/PR、dead、`loss` 各分项与 grad norm。
+只有在跨模态 held-out top-1 与 direct JEPA cross 同时提高、且 token 几何不退化时，才延长到 200/300 步或扫描权重；否则不扫参、不扩大 B、不把教师错误排序当作对齐收益。该计划是单 seed 的机制筛查，不做显著性推断。
+
+**6. Lean 核心命题。** `Encoder/TeacherGramAlign.lean` 计划验证：`gramLoss_nonneg`、`gramLoss_eq_zero_iff`、`gramLoss_one`（\(G=1\) 无负样本）、`collapsed_gram_loss_eq_zero_iff`、`collapsed_gram_loss_pos`、`top1_of_margin`。只覆盖有限实矩阵的代数、零集、常数塌缩正值与 margin 迁移；不证明向量归一化的全部实现、编码器 Jacobian、参数梯度非零、假负例语义、DDP、优化器更新、收敛或语义泛化。
+
+**7. 2026-12-10 远程 100 步对照（未通过，默认仍 0）。** 同 C66-LIF init、Flickr-only、0.3B、B=1/g=4、seed42，control 与 `teacher_cross_gram_weight=0.1`/`10.0` 各 100 步；同一 512 样本教师岭回归探针（train/val/holdout=307/102/103）：
+- TGA 训练窗口损失从 step1 约 0.013 降到 step100 约 0.001（w=0.1）或 0.000（w=10），总 loss 与 control 同量级（末步约 5.0）；说明训练窗口的 \(4\times4\) Gram 已被拟合。
+- 但 held-out 跨模态 `image Z -> teacher text` 的 \(R^2\) 仍约 0.009–0.010、top-1 约 \(1/103\)；text \(\to\) image 约 0.008/0.006；JEPA direct final \(G=4\) top-1 为 26–29%（control 25–27%），own−other 没有提高，w=10 甚至更低。
+- 同模态 self \(R^2\)/top-1 与 control 基本不变（image 0.277/87%、text 0.31–0.32/57–60%）。
+解释：\(G=4\) 只有 16 个条目，学生可以用很低维的子空间/窗口内配置去拟合教师 Gram，而不必让共享 Z 获得可迁移的跨模态身份；训练窗口 Gram 匹配不等于 held-out 线性身份。该结果否定当前 G=4、100 步、w=0.1/10 的 TGA 配方，不否定更大候选集、per-sample 教师目标或更长训练。默认保持 0，不继续扫 TGA 权重或延长。下一步候选见 §2.2.20 的 per-sample 跨模态教师蒸馏。
+
+**8. 明确不声称。**
+- 不声称教师 pooler 是语义真值；它只是一个冻结的、可检索性尚可的软目标。
+- 不声称匹配教师 Gram 会超过教师自身的 held-out 检索上限；教师错误会被学生继承。
+- 不声称 \(G=4\) 的窗口统计是独立样本估计，也不声称 TGA 单独解决 token 级塌缩；token 级几何仍需现有谱/方差项或另行推导。
+- 不声称 TGA 优于 §2.2.18 的样本队列或 paired contrast；它只是针对“跨模态线性身份缺失”诊断的最小损失侧候选。
+
+<a id="sec-2.2.20"></a>
+#### 2.2.20 逐样本跨模态教师蒸馏（CPD，默认关闭）
+
+> **状态（2026-12-10）：推导 + 实现候选；默认关闭；100 步未通过。** TGA 的 G=4 窗口 Gram 失败说明“窗口内相似度矩阵”可以被低维捷径拟合；本节改为逐样本、另一模态教师 pooler 的稠密回归目标。`cross_pool_distill_weight=0`；未中心化主要学教师均值，中心化 100 步 loss 约 0.97–0.99 且岭回归探针 cross-target 不动；适配器路线暂停止，不转默认。
+
+**1. 动机。** §2.2.19 的 TGA 在 100 步内把训练窗口 \(4\times4\) Gram 拟合到接近零，但 held-out 跨模态 \(R^2\)/top-1 没有提高。原因是 \(G=4\) 只有 16 个标量约束，学生用一个很低维的子空间就能在窗口内复现教师 Gram，而不必让共享 Z 获得可迁移的配对身份。CPD 改为**每条样本一个 \(D\) 维教师目标**：若 \(A u_i^I\) 要接近 \(t_i^T\)，则 \(u_i^I\) 必须实际携带该样本的教师文本身份；低维窗口捷径无法同时拟合大量不同目标。
+
+**2. 定义。** 学生 pooled Z 与教师 pooler 同 §2.2.18/§2.2.19：
+\[
+u_i^I=\operatorname{Mean}_{V_i^I}z_i^I,\qquad
+u_i^T=\operatorname{Mean}_{V_i^T}z_i^T,\qquad
+t_i^I=\operatorname{Pooler}_I(I_i),\qquad
+t_i^T=\operatorname{Pooler}_T(T_i),
+\]
+教师始终 stop-gradient；\(\bar x=x/\max(\|x\|_2,\epsilon)\)。两个无 bias 线性适配器
+\[
+A_{I\to T}\in\mathbb R^{D_T\times d},\qquad
+A_{T\to I}\in\mathbb R^{D_I\times d},
+\]
+只用于损失侧，不接回 reader/decoder/生成路径。逐样本余弦损失
+\[
+L_{\rm CPD}=\frac12\Bigg[
+\frac1n\sum_{i=1}^n\left(1-\cos(A_{I\to T}\bar u_i^I,\bar t_i^T)\right)
++
+\frac1n\sum_{i=1}^n\left(1-\cos(A_{T\to I}\bar u_i^T,\bar t_i^I)\right)
+\Bigg]. \tag{CPD1}
+\]
+全 pad 序列不进入 \(n\)；\(B=1\) 时 \(n=1\)，损失逐样本有定义，不依赖 batch/queue/负样本。适配器与教师目标都不改变 §2.2.17 的解码/读取路径。
+
+**3. 性质与边界。**
+- **非负与零集。** 每项 \(1-\cos\ge0\)；单项为零当且仅当适配器输出与教师目标正向共线（\(\cos=1\)）。因此 \(L_{\rm CPD}=0\) 当且仅当每条有效样本的适配输出都精确指向另一模态教师方向。这是一个**表示层面的零集**，不说明优化器能达到，也不说明教师方向语义正确。
+- **常数塌缩不在零集。** 若所有 \(u_i^I\) 相同，则 \(A_{I\to T}u_i^I\) 相同；若教师文本目标不是全部同向，平均余弦不可能全为 1，故 \(L_{\rm CPD}>0\)。这排除了“所有样本映到同一方向”的零损失解，但不阻止适配器学习一个与 \(Z\) 无关的常数输出：该输出对多样目标仍有正损失，优化会推它使用 \(Z\)；这仍是零集/目标性质，不是训练动力学定理。
+- **逐样本目标不可由 G=4 捷径满足。** 若存在线性 \(A\) 使 \(A\bar u_i=\bar t_i\) 对所有 \(i\) 成立，则教师目标的线性张成维数不超过 \(\operatorname{rank}(A|_{\operatorname{span}\{u_i\}})\le\dim\operatorname{span}\{u_i\}\)。当 \(n\gg d\) 且教师目标张成高维子空间时，低维窗口配置无法同时拟合所有样本。这是线性代数观察，不是“CPD 一定泛化”的定理；适配器容量、优化和教师噪声仍决定实际结果。
+- **教师 margin 迁移。** 若适配学生向量 \(x_i=A\bar u_i^I\) 与 \(\bar t_i^T\) 的 L2 距离不超过 \(\epsilon\)，教师对候选 \(j\) 的相似度 margin 为 \(\delta=\min_i(S^T_{ii}-\max_{j\ne i}S^T_{ij})\)，且 \(2\epsilon<\delta\)，则学生 i2t top-1 与教师一致；t2i 对称。证明用单位向量下 \(|\langle x_i,\bar t_j\rangle-\langle \bar t_i,\bar t_j\rangle|\le\|x_i-\bar t_i\|\)。该界只覆盖教师候选集与教师 top-1，不证明教师语义正确、训练能达到 \(\epsilon\) 或 held-out 泛化。
+- **不可约误差。** 图像不能决定 caption 的全部措辞，文本也不能决定图像的全部细节；\(\cos=1\) 通常不可达。CPD 是软目标，不是精确重建。必须同时记录 **paired-teacher cosine** 与 **batch-mean-teacher cosine**：若前者不高于后者，适配器只是学到了教师均值，不构成样本身份证据。
+- **适配器可能吸收对齐。** CPD 的适配器是线性层，可能在训练集上记忆目标而不改变 \(Z\) 的线性身份。`dev/probe_teacher_ridge.py` 从 \(Z\) 重新拟合 ridge 到教师，不经过适配器；只有该探针的 cross-target \(R^2\)/top-1 提高，才能说明共享 Z 本身获得了可迁移身份。适配器 cosine 提高而探针不动的结果必须判为“适配器吸收”，不能写成 Z 对齐成功。
+
+**3b. 2026-12-10 未中心化 100 步负结果与 CPD-C。** 首个 CPD 臂（w=0.1、100 步、同 control 配方）把 `cross_pool_distill` 从 1.010 降到 0.258（平均 cosine 约 0.74），总 loss 与 control 同量级；但同一教师岭回归探针的 cross-target \(R^2\) 仍约 0.009–0.010、top-1 约 \(1/103\)，direct JEPA final \(G=4\) 约 25–28%，与 control 无差异。检查发现探针的 **raw cosine** 即使在 control 也高达 0.93/0.76，但 \(R^2\) 只有约 0.01：教师 pooler 有很强的共模均值方向，未中心化的余弦损失主要被这个均值满足，适配器不需要学习样本 i 的身份。这是“适配器吸收均值”的负结果，不是 CPD 目标无效的结论。
+
+**CPD-C（中心化）**：在归一化前减去冻结的运行均值
+\[
+\tilde u_i^m=u_i^m-\bar u^m,\qquad
+\tilde t_i^m=t_i^m-\bar t^m,
+\]
+其中 \(\bar u^m,\bar t^m\) 是 detach 的 EMA 运行均值；损失仍为 CPD1，只把 \(\bar u_i^m,\bar t_i^m\) 替换为 \(\tilde u_i^m,\tilde t_i^m\)。实现复用 `native_pool_residual` 已有的 `np_z_mean_{image,text}` 与 `np_teacher_mean_{image,text}` 缓冲区（§2.2.16-c43），不新增 checkpoint schema；因此 CPD 中心化要求 `native_pool_residual_weight>0`，否则 fail-closed。\(B=1\) 无法用 batch 均值，运行均值是唯一可估计的共模估计；首步均值为零（未中心化），之后按 EMA 更新。零集变为“适配的中心化学生方向对齐中心化教师方向”；常数学生输出不再能靠均值降低损失。边界：EMA 均值有滞后，分布漂移时会留下残余均值；两个均值缓冲区与 native pool 残差共享，CPD 不是独立机制；运行均值只用于损失侧，不接回 reader/decoder。下一步先跑 CPD-C 100 步（w=0.1，`native_pool_residual_weight=0.05`），仍以不经过适配器的岭回归探针 cross-target \(R^2\)/top-1 为准；若仍不动，应停止损失侧适配器路线，转向“冻结/固定教师投影”或直接约束共享 Z 的配对几何，而不是继续加适配器容量或权重。
+
+**CPD-C 100 步结果（2026-12-10，未通过）。** w=0.1、B=1/g=4、同 control 配方：`cross_pool_distill` 从 0.994 仅降到 0.986，总 loss 末步约 5.16；岭回归探针 cross-target \(R^2\) 为 0.0098/0.0068、top-1 1.9%/1.0%，direct JEPA final \(G=4\) 为 24%/25%、own−other 约 0.0013，与 control 无实质差异。说明在 100 步/当前 LR 下，逐样本高维中心化教师目标没有给共享 Z 足够强的可学习梯度；适配器路线暂停止，不扫权重/不延长。下一候选是固定教师记忆中检索蒸馏（TMRD）或 reader/decoder 侧强制使用共享 Z 的架构改动，需另行推导与审批。
+
+**4. B=1 与成本。** CPD 是逐样本损失，严格 \(B=1,g=1\) 也有定义且不依赖负样本；这是它相对 TGA/队列的主要优势。每个 microbatch 只需两次线性映射与余弦，参数量 \(d(D_I+D_T)\)（\(d=256,D=768\) 约 0.39M），GPU 上是小 matmul；无队列、无历史 replay、无 `N/n_cur` 缩放。DDP 只按普通逐样本损失平均梯度，不做跨 rank 统计。适配器必须进入 checkpoint；旧 checkpoint 缺少 `cross_pool_distill.*` 时按“新模块缺失”处理，不允许静默用随机适配器恢复旧 run。
+
+**5. 首版配方与实验门禁。** 默认 `cross_pool_distill_weight=0`、`cross_pool_distill_eps=1e-6`；开启时要求 `image_frontend=siglip2`、`text_frontend=siglip2_text` 且两塔冻结，否则 fail-closed。首个 0.3B/B=1/g=4/Flickr-only/100 步单 seed 臂从 C66-LIF init 开始，保持 control 配方（`sample_*`、TGA、token_spectral/escape/higher_order/pooled_mean_pr 均为 0），只加 `cross_pool_distill_weight=0.1`。验收：
+- 教师岭回归探针的 cross-target \(R^2\)/top-1（关键）与 self \(R^2\)/top-1；
+- JEPA direct final \(G=2/4/8/16\) 跨模态 top-1 与 own−other；
+- 32 样本 pooled 检索、CE32 skip0/skip32 valid/novalid、source16；
+- token std/PR/dead、总 loss 分项、grad norm、适配器 paired/mean teacher cosine。
+只有在 **cross-target 探针与 direct JEPA cross 同时提高**、且 token 几何不退化时，才延长到 200/300 步或扫描权重；若只有适配器 cosine 提高而探针不动，停止并判定适配器吸收；若探针提高但 direct cross 不动，说明“可线性解码但未共用坐标系”，下一步应另推共享适配器/配对余弦，而不是直接加大权重。单 seed，不做显著性推断。
+
+**6. Lean 核心命题。** `Encoder/CrossPoolDistill.lean` 计划验证：单位向量下 \(1-\langle x,y\rangle=\|x-y\|^2/2\)；余弦损失非负、为零 iff 正向共线；由 \(\|x-y\|\le\epsilon\) 与 \(\|z\|=1\) 得 \(|\langle x,z\rangle-\langle y,z\rangle|\le\epsilon\)；再复用 §2.2.19 的 margin 迁移得到 top-1 一致。只覆盖有限维实内积空间的代数与检索界；不证明适配器可达零损失、教师语义、优化收敛或 held-out 泛化。
+
+**7. 明确不声称。**
+- 不声称 CPD 单独产生硬对齐或 token 级对应；它只把“样本 i 的图像 Z 线性包含其配对文本教师方向”变成可优化目标。
+- 不声称适配器 cosine 提高等于共享 Z 对齐；必须由不经过适配器的岭回归探针判定。
+- 不声称教师 pooler 是语义真值或超过教师自身检索上限；教师噪声会被蒸馏。
+- 不声称 B=1 下 100 步即可收敛或泛化；单 seed、短程、Flickr-only 只作机制筛查。
+
+<a id="sec-2.2.21"></a>
+#### 2.2.21 冻结教师记忆检索蒸馏（TMRD，默认关闭）
+
+> **状态（2026-12-10）：推导 + 实现候选；默认关闭；100 步未通过。** §2.2.19 的 G=4 Gram 可被低维窗口捷径满足，§2.2.20 的可训练适配器又会吸收均值或在 100 步内学不动。本节改为**无适配器、冻结教师记忆、长候选集**：当前 student query 对记忆键的相似度 profile 匹配当前 teacher query 对同一记忆键的相似度 profile。教师特征固定，学生记忆键 detach 且带滞后；B=1 逐样本有定义。100 步 w=0.05 把 profile loss 从 6.05 降到 1.37，但 held-out cross 仍约 0.009/0.005、direct cross 仍随机；默认保持 0，不扫权重。
+
+**1. 记忆。** 维护容量 \(M\)（首版 64）的 FIFO
+\[
+\mathcal M=\{(\bar u_j^I,\bar u_j^T,\bar t_j^I,\bar t_j^T)\}_{j=1}^{m},\qquad m\le M,
+\]
+其中 \(u\) 是 detached 的学生 pooled Z，\(t\) 是冻结 SigLIP2 pooler；每个 optimizer step 末入队该 step 的 \(g\) 条配对行。记忆中的学生键是历史编码器输出，教师键固定；这不是当前分布的无偏样本，也不跨 DDP rank 归并。当前 microbatch 的配对键不依赖记忆，直接带梯度加入 profile，保证当前 image/text Z 都能得到梯度。
+
+**2. 损失。** 对当前样本 \(i\)，取键集
+\[
+\mathcal K_T=\{u_i^T\}\cup\{u_j^T:(u_j^T,\cdot)\in\mathcal M\},
+\qquad
+\mathcal K_T^{\rm teach}=\{t_i^T\}\cup\{t_j^T:(t_j^T,\cdot)\in\mathcal M\},
+\]
+图像 query 的 student/teacher 相似度 profile 为
+\[
+s^U_j=\cos(\bar u_i^I,\bar k_j),\qquad
+s^T_j=\cos(\bar t_i^I,\bar t_j^{\rm teach}),\qquad j\in\mathcal K_T.
+\]
+文本 query 对图像键对称。对每个 profile 先减去自身均值
+\[
+\tilde s_j=s_j-\frac1K\sum_k s_k,
+\]
+再定义相对 profile 误差
+\[
+L_i^{I\to T}=
+\frac{\frac1K\sum_j(\tilde s^U_j-\tilde s^T_j)^2}
+{\frac1K\sum_j(\tilde s^T_j)^2+\epsilon},
+\qquad
+L_{\rm TMRD}=\frac12\left(L_i^{I\to T}+L_i^{T\to I}\right). \tag{TMRD1}
+\]
+分母是 detached 的教师 profile 结构能量；若它低于 `teacher_memory_min_energy` 或记忆小于 `teacher_memory_min_size`，该样本精确旁路并标记 invalid，避免在教师 profile 近似常数时放大噪声。当前 query 与当前配对键保留梯度；记忆键 detach。该损失只读 pooled Z，不接回 reader/decoder/生成路径。
+
+**3. 性质与边界。**
+- **非负与零集。** 每项平方和非负；在教师能量非零时，\(L_i=0\) 当且仅当 \(\tilde s^U=\tilde s^T\)，即学生 profile 与教师 profile 只差一个常数平移（检索排序不变）。它不是“学生向量等于教师向量”的零集，而是**成对相似度 profile 的零集**；后者正是检索所需的几何。
+- **常数塌缩。** 若当前学生 query 与键都塌缩成同一方向，则 \(\tilde s^U_j=0\)；只要教师 profile 不是常数，\(L_i>0\)。当前配对键带梯度，因此模型不能只靠“冻结历史键”维持塌缩；但若历史学生键已全部塌缩，当前 query 无法单独恢复 profile，损失会推当前 query/键但仍受历史质量限制。这是滞后记忆的边界，不是收敛保证。
+- **检索 margin 迁移。** 若 \(\max_j|\tilde s^U_j-\tilde s^T_j|\le\epsilon\)，教师 profile 在键集上的 top-1 margin 为 \(\delta=\min_i(\tilde s^T_{ii}-\max_{j\ne i}\tilde s^T_{ij})>2\epsilon\)，则学生 top-1 与教师一致。这里 \(i\) 是当前配对键在键集中的位置；教师 profile 的 top-1 未必是配对键（教师自身也不完美），所以该界只说明“学生跟随教师排序”，不说明教师排序语义正确。
+- **教师质量随 M 下降。** 连续窗口 \(G=4\) 的教师 top-1 为 64%/49%，\(G=16\) 为 32%/29%，103 候选为 14.6%/10.7%；M=64 的教师 top-1 会更低。TMRD 使用的是**软 profile**而不是硬 top-1，低 top-1 不等于无信息；但教师噪声会被蒸馏，必须同时记录 teacher/student profile top-1 与 energy。
+- **无适配器吸收。** 损失直接作用于 student query 与键，不经过可训练投影；因此不会出现 §2.2.20 的适配器均值吸收。学生记忆键仍是历史编码器输出，存在滞后/漂移；当前键带梯度提供即时信号。首版 M=64、g=4，约 16 步填满；`min_size=8` 前旁路。
+- **B=1 与 DDP。** B=1 时每个 microbatch 一个 query，键集来自当前配对键 + 历史记忆；不需要 batch 内负样本。DDP 下记忆 rank-local，不跨 rank gather；普通逐样本损失按 DDP 平均梯度。记忆是模型 buffer，随 checkpoint 保存/恢复；旧 checkpoint 缺少记忆时按空记忆恢复，不从其他 rank 伪造。
+- **与队列反塌缩的区别。** §2.2.18 的 FIFO 存学生 pooled Z 并做样本级方差/相关；TMRD 的记忆存**配对的学生键 + 冻结教师特征**，目标是教师相似度 profile，不计算样本协方差，也不乘 \(N/n_{\rm cur}\)。二者可同时关闭/开启，但首版不叠加。
+
+**4. 首版配方与实验门禁。** 默认 `teacher_memory_distill_weight=0`、`teacher_memory_capacity=64`、`teacher_memory_min_size=8`、`teacher_memory_min_energy=1e-4`、`teacher_memory_eps=1e-6`；开启时要求 SigLIP2 双塔冻结（教师捕获）且 `native_pool_residual_weight>0`（复用教师捕获路径）。首个 0.3B/B=1/g=4/Flickr-only/100 步单 seed 臂保持 control 配方（TGA/CPD/sample 项均 0），只加 `teacher_memory_distill_weight=0.1`。验收：
+- 不经过任何适配器的教师岭回归探针 cross-target \(R^2\)/top-1（关键）与 direct JEPA \(G=2/4/8/16\)；
+- 32 样本 pooled 检索、CE32/source16；
+- token std/PR/dead、总 loss 分项、grad norm；
+- `teacher_memory_size`、teacher/student profile top-1、profile energy、`valid` 比例。
+只有在 cross-target 与 direct cross 同时提高、且 token 几何不退化时，才延长到 200/300 步或扫权重；若 teacher profile 本身接近常数（energy 低/valid 比例低），先解决教师目标质量，不把平坦损失写成机制失败。
+
+**5. Lean 核心命题。** `Encoder/TeacherMemoryDistill.lean` 计划验证：profile 相对误差的非负、零集（\(\tilde s^U=\tilde s^T\)）、常数学生 profile 在非常数教师 profile 下严格正、教师 profile margin 到学生 top-1 的迁移；复用 `TeacherGramAlign.gramLoss`/`top1_of_margin` 的有限和与 margin 代数。只覆盖有限 profile 的代数与检索界；不证明记忆漂移、教师语义、优化收敛、DDP 或 held-out 泛化。
+
+**5b. 2026-12-10 远程 100 步结果（未通过）。** M=64、min_size=8、w=0.05、B=1/g=4、同 control 配方：`teacher_memory_distill` 从 6.05 降到 1.37，总 loss 末步 5.08；但岭回归探针 cross-target \(R^2\) 为 0.0089/0.0051、top-1 1.0%/1.0%，direct JEPA final \(G=4\) 为 30%/27%、own−other 仅 +0.0003；self image \(R^2=0.285\)/top1 91.3%、text 0.330/58.3% 略高于 control，但跨模态仍随机。profile 目标被部分拟合，没有转化为共享 Z 的可迁移跨模态身份。默认保持 0，不扫权重/不延长；结合 §2.2.18 的共享投影头对照，损失侧候选（TGA/CPD/TMRD/shared head）已连续未通过，下一步应转向 reader/decoder 侧强制使用共享 Z 或重新审视主损失/架构，而不是继续加 pooled 辅助项。
+
+**6. 明确不声称。**
+- 不声称 TMRD 能超过教师 profile 的检索上限；教师噪声会被蒸馏。
+- 不声称历史学生键等于当前分布；记忆是滞后 replay，可能含旧编码器方向。
+- 不声称 B=1 下 100 步即可收敛或泛化；单 seed/Flickr-only 只作机制筛查。
+- 不声称 TMRD 优于 §2.2.18/§2.2.19/§2.2.20；它是“无适配器 + 长候选集”的最小对照，若仍不动应转向 reader/decoder 侧架构改动。
+
+<a id="sec-2.2.22"></a>
+#### 2.2.22 EMA target-key 队列对比（P1-EMA，默认关闭）
+
+> **状态（2026-12-11）：推导 + 实现候选；默认 `online`，`target` 仅实验。** §2.2.18 的 P1 队列 key 来自**在线** pooled Z，历史行是旧编码器输出；§2.2.20/§2.2.21 又显示可训练适配器会吸收、教师记忆 profile 也未转化为 Z 身份。本节按“MoCo key 用 EMA target”的最小改动，把队列 key 换成 `image_target`/`text_target` 的 pooled Z，online query 仍由同一投影头映射，正 key 是当前样本的配对 target Z。
+
+**1. 定义。** 对配对样本 \(i\)，online pooled 查询
+\[
+q_i^I=g(u_i^I),\qquad q_i^T=g(u_i^T),
+\]
+其中 \(g\) 是共享或分模态的小投影头（`sample_contrast_shared` 控制）。target key
+\[
+k_j^I=\operatorname{sg}\!\left(g(\bar t_j^I)\right),\qquad
+k_j^T=\operatorname{sg}\!\left(g(\bar t_j^T)\right),
+\]
+其中 \(t\) 是 EMA target encoder 的 masked pooled Z，\(\operatorname{sg}\) 为 stop-gradient；当前全局 batch 的 target 行与 FIFO 队列中的历史 target 行共同构成 key 列表。损失仍是 §2.2.18 的对称 InfoNCE：
+\[
+L_{\rm EMA}=-\frac12\left[
+\frac1{n_I}\sum_i\log\frac{\exp(s\,\hat q_i^{I\top}\hat k_{p(i)}^T)}
+{\sum_j\exp(s\,\hat q_i^{I\top}\hat k_j^T)}
++
+\frac1{n_T}\sum_i\log\frac{\exp(s\,\hat q_i^{T\top}\hat k_{p(i)}^I)}
+{\sum_j\exp(s\,\hat q_i^{T\top}\hat k_j^I)}
+\right], \tag{EMA1}
+\]
+\(s=1/\tau\)，\(p(i)\) 是当前样本在 key 列表中的配对位置。队列在 optimizer step 末提交 **target** pooled 行，不是 online 行；因此历史 key 是 EMA 编码器输出，不是旧在线编码器输出。
+
+**2. 与 P1 的区别。**
+- P1 的 key 是 online pooled Z 的 detach 历史；编码器每步更新后，旧 key 与当前 query 的编码器版本不一致，且 queue anti 的 \(N/n_{\rm cur}\) 尺度曾到 \(10^3\)–\(10^4\)。
+- P1-EMA 的 key 来自 EMA target；target 更新慢、stop-gradient，key 与 query 的表示差距由 EMA 控制，而不是由在线编码器的步长直接决定。队列只提供负样本，不做样本级方差/相关，因此没有 \(N/n_{\rm cur}\) 乘子。
+- target key 本身仍可能缺少跨模态身份；本节只测试“稳定 key + 队列负样本”是否足以让 online query 学到配对身份，不声称 target 是语义真值。
+
+**3. 性质与边界。**
+- InfoNCE 的有限行代数、非负、全相等时 \(\log K\)、正确 logit 最大时更小与 \(G=2\) 导数已由 `PairedContrastive.lean` 覆盖；本节不新增损失代数，因此不新增 Lean 命题。target/EMA 的语义、队列漂移和泛化不在 Lean 覆盖内。
+- \(B=1,g=4\) 时当前 key 只有 \(g\) 行，队列补足负样本；`min_queue` 前精确旁路。队列是 target replay，不是当前 target 分布的无偏样本；EMA 滞后会让 key 落后于 online query，慢更新是特性也是偏差。
+- **投影头仍可能吸收**：共享头强制同一映射，但头空间可分不等于 Z 可分；验收必须用不经过头的岭回归探针 cross-target \(R^2\)/top-1 与 direct JEPA cross，不能只看头空间 loss/cosine。
+- **切换 key source 不能 resume 混用**：队列 buffer 不编码“online/target”来源；从 `online` 切到 `target`（或反向）必须新开 run 或清空队列，不得在旧队列上继续。当前实现不在 checkpoint 中写来源标志，属于已知恢复边界；首版实验从 init 新开，不 resume。
+- DDP 下当前 target key 用 `all_gather` 的 detached 行，local query 保留梯度；队列 rank-local，不跨 rank 归并；普通 DDP 只平均参数梯度。
+
+**4. 首版配方与实验门禁。** 默认 `sample_contrast_key_source="online"`；实验臂 `target` + `sample_contrast_shared=1`、`queue_size=256`、`min_queue=32`、`temperature=0.07`、`weight=1.0`、`sample_anticollapse_weight=sample_window_weight=0`。0.3B/B=1/g=4/Flickr-only/100 步单 seed，同 control 配方；验收：
+- 不经过投影头的岭回归探针 cross-target \(R^2\)/top-1（关键）与 direct JEPA \(G=2/4/8/16\)；
+- 32 样本 pooled 检索；
+- `sample_contrast` loss、队列长度、pos/neg logit、token std/PR、总 loss 分项与 grad norm。
+只有 cross-target 与 direct cross 同时提高、且 token 几何不退化，才延长到 200/300 步或扫温度/队列；若头空间 loss 下降而 Z 探针不动，判为头吸收，停止该路线。
+
+**5. 明确不声称。**
+- 不声称 EMA target key 一定比 online key 好；它只消除了“旧在线编码器 key”这一混杂因素。
+- 不声称 target key 有跨模态身份或语义正确；target 与 online 共享同一架构缺陷。
+- 不声称 100 步/B=1/g=4 足以训练 0.3B 图文对齐；单 seed/Flickr-only 只作机制筛查。
+- 不声称 InfoNCE 单独保证反塌缩；queue 提供 uniformity，但 token 级几何仍需另行验收。
+
+<a id="sec-2.2.23"></a>
+#### 2.2.23 线性等距前端投影（诊断候选，默认 mlp）
+
+> **状态（2026-12-11）：实现为 `frontend_proj_kind=linear_iso`，默认 `mlp`。** 只读探针在 C66-LIF init 上看到同模态教师身份保留（image \(R^2\approx0.28\)、text \(\approx0.32\)），但跨模态仅 \(R^2\approx0.006\)、top1 约 \(1/103\)，而教师原生跨模态 top1 为 \(14.6\%/10.7\%\)。这说明**进入共享 core 之前的随机前端投影**已经把教师原生跨模态 Gram 破坏；§2.2.22 的 EMA key 和 §2.2.20/§2.2.21 的适配器都在这个已破坏的表示上工作。
+
+**1. 定义。** SigLIP image/text teacher 维度均为 \(D=768\)，前端投影到 \(H=1024\)。把原两层 GELU MLP 换成冻结线性映射
+\[
+W\in\mathbb R^{H\times D},\qquad W^\top W=I_D,
+\]
+并对 image/text 使用**同一个** \(W\)（`share_frontend_proj=1` + `frontend_proj_kind=linear_iso`）。\(W\) 由固定 seed 的 QR 生成，列正交，不参与训练（C18 冻结前端）。
+
+**2. 保内积性质。** 对任意 \(x,y\in\mathbb R^D\)，
+\[
+\langle Wx,Wy\rangle=x^\top W^\top W y=\langle x,y\rangle,\qquad
+\|Wx\|=\|x\|.
+\]
+因此教师跨模态 Gram
+\[
+G^T_{ij}=\langle t_i^I,t_j^T\rangle
+\]
+经过同一 \(W\) 后**逐条目精确保持**：\(\langle Wt_i^I,Wt_j^T\rangle=G^T_{ij}\)。同模态 Gram 也保持。与随机 MLP 或两个独立随机投影不同，这一步不再引入相对旋转/非线性扭曲；它只改变坐标，不改教师相似度。Lean `IsometricProjection.lean` 验证线性等距保内积/保范数。
+
+**3. 边界。** 保内积只覆盖**前端投影**。共享 core、head、reader/decoder 都不是等距映射；它们仍可把已对齐的输入 Gram 扭曲回模态分离。因此即使 step1 的教师 Gram 在 core 输入处保持，final Z 的跨模态探针仍可能不动。该实验的作用是**隔离前端**：若 step1 的 final 跨模态 R²/top1 明显高于 control init，说明前端是主要破坏点；若仍约 0.006/1%，说明 core/目标/reader 才是瓶颈。教师原生跨模态 top1 只有 14.6%/10.7%，所以即使完美保持，上限也不高；不声称该投影能产生硬对齐或语义泛化。
+
+**4. 实验门禁。** `isoproj` 臂：`--share-frontend-proj 1 --frontend-proj-kind linear_iso`，保持 control 配方，0.3B/B=1/g=4/Flickr-only/100 步单 seed。先跑 1 步并做岭回归探针，记录 frontend/head/final 的 self/cross R²/top1 与 direct JEPA cross；若 step1 没有提高，停止 100 步长跑并判定 core/目标/reader 是瓶颈；若 step1 提高，再跑 100 步看训练是否保持。验收仍以不经过任何适配器的探针为准，不以训练 loss 单独判断。
+
+**5. 明确不声称。**
+- 不声称线性等距前端足以实现对齐；它只消除前端随机投影这一混杂因素。
+- 不声称 QR 的数值正交在 bf16 下逐位成立；实现用 fp64 生成、fp32 保存，正交误差需实测。
+- 不声称教师 pooler 是语义真值；教师上限和噪声仍在。
+- 不声称该改动应转默认；默认仍是 `mlp`，只有跨模态探针与 direct cross 同时改善才考虑。
+
+<a id="sec-2.2.24"></a>
+#### 2.2.24 JEPA 目标的 LN 后 L1/L2（V-JEPA 式，默认 cosine）
+
+> **状态（2026-12-11）：实现为 `jepa_loss_kind=ln_l1|ln_l2`，默认 `cosine`。** 本节只改 JEPA 预测目标，不改 predictor/encoder 结构；用于检验“尺度自由方向”和 cosine 目标是否是 token 几何/对齐的混杂因素。
+
+**1. 定义。** 对 predictor 输出 \(p\) 与 stop-gradient target \(t\)，逐 token 沿最后一维做无仿射 LayerNorm：
+\[
+\hat p=\operatorname{LN}(p),\qquad \hat t=\operatorname{LN}(t),
+\]
+\[
+L_{\rm LN\text{-}L1}=\frac{1}{|V|}\sum_{\ell\in V}\frac1d\sum_{j=1}^d|\hat p_{\ell j}-\hat t_{\ell j}|,
+\qquad
+L_{\rm LN\text{-}L2}=\frac{1}{|V|}\sum_{\ell\in V}\frac1d\sum_{j=1}^d(\hat p_{\ell j}-\hat t_{\ell j})^2.
+\]
+LN 只沿特征维、逐 token，不使用 batch 统计；\(B=1\) 有定义。target 始终 detach。
+
+**2. 性质与边界。**
+- 非负；L1/L2 为零当且仅当该 token 的 \(\hat p=\hat t\)。LN 去掉了每个 token 的均值/尺度，保留了归一化后的方向与相对坐标；它让尺度不再是自由方向，但不直接约束跨模态对齐、token 秩或协方差。
+- LN 的零集是“归一化后的 token 相等”，不是“原始 token 相等”；原始尺度/均值被显式忽略。若下游 reader/decoder 依赖尺度，LN 目标可能改变其使用方式，需要实验。
+- L1 对异常坐标的梯度有界（符号），L2 对大误差更敏感；两者都不保证反塌缩。token 级谱/方差项仍需单独验收。
+- 该改动不改变“对齐是重建副产品”的架构主张；它只是把 JEPA 目标的尺度自由度去掉，可能与 cosine 目标产生不同的 token 几何。若 cross 探针仍不动，不能把失败归因于 LN/L1。
+
+**3. 实验门禁。** `lnl1` 臂：`--jepa-loss-kind ln_l1`，保持 control 配方，0.3B/B=1/g=4/Flickr-only/100 步单 seed。验收：岭回归 self/cross、direct JEPA cross、token std/PR/dead、总 loss 分项。只有 cross/direct 改善且 token 几何不退化，才考虑延长或转默认；否则保持 cosine。
+
+**4. Lean。** `JepaTarget.lean` 计划验证有限维 L1/L2 的非负与零集（逐 token）；LN 的实现、cosine 对比、参数梯度和训练收益不在覆盖内。
+
+**5. 明确不声称。**
+- 不声称 LN+L1 能产生跨模态对齐或反塌缩。
+- 不声称 V-JEPA 式目标在本架构/数据上更优；它只是清单中的一个对照。
+- 不声称 LN 后的 token 仍保留原始语义尺度；尺度被显式移除。
+
+<a id="sec-2.2.25"></a>
+#### 2.2.25 线性源 reader：均值瓶颈诊断（`cross_txt_reader=linear`，默认 attention）
+
+> **状态（2026-12-11）：实现为 opt-in 诊断，默认 `attention`；Lean 已过；100 步 B=1/g=4 未通过。** 此前的损失/目标/前端/去锚实验都保留 `txt_from_img` 的 query→source attention。本节把 `txt_from_img` 换成“source token 掩码均值 → 单层线性 → query 残差”的瓶颈，用来隔离 **reader 侧**是否是跨模态身份无法进入 Z 的原因。它不新增损失、不改变 `img_from_txt`、decoder、共享 core 或 JEPA 目标。
+
+**1. 定义。** 文本 query \(q\in\mathbb R^{B\times L_q\times d}\)，图像 source \(s\in\mathbb R^{B\times N\times d}\)，有效掩码 \(m\in\{0,1\}^{B\times N}\)：
+\[
+\mu_b=\frac{\sum_{j=1}^{N}m_{bj}s_{bj}}{\max(1,\sum_{j=1}^{N}m_{bj})},\qquad
+x_b=q_b+\mathrm{LN}\!\left(W\mu_b+{\bf 1}\right),
+\]
+其中 \(W\in\mathbb R^{d\times d}\) 为唯一可训练源投影，\(\mathrm{LN}\) 为无仿射 LayerNorm（实现中带默认仿射参数），整行无有效 source 时 \(x_b=0\)，`q_valid=False` 的位置也置零。`source_valid=False` 的位置不进入均值。\(B=1/g=1\) 有定义；没有 batch 统计、队列或跨 step 状态。
+
+**2. 结构性质（Lean `LinearSourceReader.lean`）。**
+- **置换不变**：\(\mu\) 对 source token 置换不变，因而 reader 输出对 source 顺序不变。
+- **消息只经均值**：若两组 source 的掩码均值相等，则对任意线性 \(W\) 消息相同；存在两个**不同**的 `Fin 2` source（如 \([1,-1]\) 与 \([-1,1]\)）具有相同均值与相同消息。因此线性 reader 原则上无法恢复仅由 token 顺序/排列携带的信息，实验只能检验“均值级”跨模态身份是否足以驱动文本解码。
+- **范数界**：\(\|\mu\|\le \frac1N\sum_j\|s_j\|\)；source 幅度只线性进入消息，随后由 LN 定标。该界只覆盖均值，不覆盖完整编码器或梯度稳定性。
+
+**3. 功能类边界。** attention reader 的每条消息是 query 相关的 source 值凸组合，
+\[
+h(q,s)=\sum_j \alpha_j(q,s)\,v(s_j),
+\]
+其函数类严格包含“与 query 无关的 source 均值 + 固定线性映射”这一子类；线性 reader 不是 attention reader 的等价重参数化，而是一个**有意收窄的瓶颈**。因此：
+- 若跨模态身份缺口来自 reader 可以用 token 级路由“绕开”均值/全局共享结构，线性瓶颈应迫使编码器把可解码身份放进均值 Z，cross 探针应改善；
+- 若 cross 探针仍不动，则不能把缺口归因于 reader 路由；应转向共享 core/目标的模态分离或 decoder 侧。
+
+**4. 与探针口径的关系。** `probe_teacher_ridge.py` 的 self/cross 岭回归只读 **pooled Z**，不经过 reader；因此探针是独立于 reader 选择的验收通道。`cross_txt` 训练 loss 通过 `txt_from_img` 重建文本，在线性 reader 下强制“图像均值 Z → 文本 token”通路；它下降本身不证明 Z 对齐，只有探针的 cross R²/top1 与 direct JEPA own−other 才算证据。
+
+**5. 边界与不声称。**
+- 只替换 `txt_from_img`，`img_from_txt` 仍是 attention，方向不对称；不能据此声称双向 reader 都受限或都不受限。
+- 线性瓶颈会移除文本 decoder 可用的 token 级 source 结构，`cross_txt` loss 可能因表达能力下降而升高，这与 Z 对齐无关；不得用训练 loss 单独判断机制成败。
+- 均值池化不区分“同一均值由不同 token 组成”，因此该诊断对依赖空间/词序的跨模态身份偏保守；阴性结果不能否定 token 级对齐方法，阳性结果也不能证明语义泛化。
+- 不声称线性 reader 应转默认；默认仍是 `attention`，只有探针与 direct cross 同时改善才考虑后续。
+
+**6. Lean。** `LinearSourceReader.lean` 验证：求和的置换不变、均值置换不变、均值相等 ⇒ 消息相等、均值范数界，以及存在两个不同 source 具有相同消息（非单射边界）。不验证：LayerNorm 仿射参数、\(W\) 的可学习性与优化可达性、attention 对照、梯度稳定性或检索收益。
+
+**7. 实验门禁。** `linearreader` 臂：`--cross-txt-reader linear --cross-txt-q-adapter none`，其余保持 control 配方（0.3B/B=1/g=4/Flickr-only/100 步单 seed）。先跑 1 步确认可前向/反向与 ckpt 恢复，再做 100 步；记录 step1 与 step100 的 self/cross R²/top1、direct JEPA own−other、token 几何与训练 loss 分项。只有 cross 探针或 direct own−other 改善且 self 不退化，才考虑延长或转默认；否则停止该方向，不再叠加同类损失项。
+
+**8. 100 步结果（负）。** 训练轨迹几乎与 control 重合：step100 total 5.00（control 5.04），`cross_txt` 5.41→4.40（control 5.11→4.50），`recon_txt` 5.09→4.83（4.84）。探针 image final self 0.278/90.3%、cross 0.0093/top1 1.9%–4.9%；text final self 0.312/56.3%、cross 0.0076/top1 1.0%–4.9%；direct final G=4 26%/27%、own−other +0.0013；与 control（cross 0.0096/0.0079、direct 25%/27%、own−other +0.0019）无实质差异。结论：当前 attention reader 在该配方下已近似均值读取，reader 函数类不是跨模态身份的逃逸口；`cross_txt` 可由语言先验/位置/均值外观拟合，缺少实例判别压力。该负结果只覆盖单 seed、100 步、该 init/数据/配方；不否定 instance-level 对比目标。
+
+<a id="sec-2.2.26"></a>
+#### 2.2.26 target-key 队列上的共模中心化 + VICReg 反塌缩（P1+P2 完成版，默认关闭）
+
+> **状态（2026-12-11）：已接线、默认关闭；Lean 复用 `SampleQueueReg.lean`；100 步头空间成功、Z 探针未通过。** §2.2.22 的 EMA target-key 臂在 100 步后 `sample_contrast≈3.1`，接近 32 键均匀 floor \(\ln 32\approx3.47\)，说明共享投影头把 query/key 压成近似常数。§2.2.18 的在线 anti 在该臂被置 0，所以 P2 的反塌缩从未在 target-key 路径上验证。本节只补这一块，不改 key 来源、队列长度、温度或 InfoNCE 形式。
+
+**1. 定义。** 设共享头 \(P:\mathbb R^d\to\mathbb R^m\)，当前配对 pooled Z 为 \(z_i,z_t\)，队列保存历史 **target** pooled Z \(\{z_q\}_{q=1}^{K}\)。对每个模态 \(m\in\{I,T\}\)：
+\[
+u=P(z),\qquad \bar u=\frac1K\sum_{q=1}^{K}P(z_q)\ \text{(detach)},\qquad
+\tilde u=u-\bar u,\qquad v=\frac{\tilde u}{\max(\|\tilde u\|,\epsilon)}.
+\]
+InfoNCE 仍作用在 \(v\) 上（target-key 队列、温度 \(\tau\)、当前正 key）。反塌缩作用在**中心化后的未归一化投影** \(\tilde u\) 的队列行 + 当前行上：
+\[
+\hat\sigma_j^2=\frac{1}{N-1}\sum_{r=1}^{N}(\tilde u_{rj}-\bar{\tilde u}_j)^2,\qquad
+L_v=\frac1m\sum_{j=1}^m\big[\gamma-\sqrt{\hat\sigma_j^2+\epsilon}\big]_+^2,
+\]
+\[
+\hat\rho_{jk}=\frac{\hat C_{jk}}{\hat\sigma_j\hat\sigma_k+\epsilon},\qquad
+L_c=\frac1m\sum_{j\ne k}\hat\rho_{jk}^2,\qquad
+L_{\rm anti}=L_v+\beta L_c.
+\]
+队列行全部 detach，只有当前行带梯度；\(N=K+N_{\rm cur}\)，\(B=1\) 时 \(N_{\rm cur}=1\)。
+
+**2. 性质（Lean `SampleQueueReg.lean`）。** \(L_v,L_c\ge0\)；\(L_v=0\iff\forall j,\ \gamma\le\hat\sigma_j\)；\(\beta>0\) 时 \(L_{\rm anti}=0\iff\) 所有维方差达标且所有非对角协方差为零。常数投影 \(\tilde u\equiv c\) 有 \(\hat\sigma_j=0\)，故 \(L_v=\gamma^2>0\)：head 常数塌缩被严格惩罚。`combined_zero_iff`、`constant_collapse_positive`、\(N=2\) 闭式与正缩放不改变零集均已形式化。Lean 不覆盖中心化、队列漂移、autograd、优化器更新或训练收益。
+
+**3. 为什么必须在归一化之前、且必须中心化。**
+- 对单位向量 \(v\)，逐维方差满足 \(\sum_j \operatorname{Var}(v_j)\le \mathbb E\|v\|^2=1\)，故平均每维方差 \(\le 1/m\)。若把 \(\gamma=1\) 的 variance hinge 直接加在归一化输出上，零集在数学上不可达；标准做法是把 VICReg 放在归一化前的投影上，InfoNCE 再消费归一化方向。
+- VICReg 的方差/协方差对平移不变，**不能**去掉共模。若 \(u=\mu+r\) 且 \(\|\mu\|\gg\|r\|\)，则 \(v\approx\mu/\|\mu\|\)，即使逐维方差达标，所有样本方向仍几乎相同，InfoNCE 的 softmax 仍均匀、梯度消失。用队列均值 \(\bar u\) 先去共模，才使 \(v\) 反映样本特异残差；这也是 §2.2.18 P1 所说的“共模必须靠投影/中心化/队列去掉”。
+- 中心化使用队列均值而非当前 batch 均值：\(B=1\) 时当前 batch 均值等于样本自身，会退化为 \(v=0\)；队列均值是跨 step 的共模估计，detach 后不引入自指。若某个样本恰好等于队列均值，\(\tilde u=0\) 归一化后无方向、对比梯度为零，这是中心化方案的已知边界，需由队列漂移/其他样本的对比梯度间接带动。
+
+**4. 尺度边界。** `queue_vicreg` 的 `N/n_cur` 正缩放是为“当前窗口”设计的：窗口行都来自当前 step，只有局部块带梯度，缩放后局部梯度等于全窗口梯度。target-key 队列的行是**历史** target 投影，分布随 EMA/训练漂移，不能当作当前样本；因此本节固定 `use_scale=False`（scale=1）。代价是 \(B=1\) 时当前行只获得 \(1/N\) 量级的 anti 梯度，可能弱于 InfoNCE；这是保守选择，权重 \(\beta\) 是唯一放大旋钮，不恢复旧的 \(N/n_{\rm cur}\) 以避免 §2.2.18 记录的尺度不稳定。该选择不证明收敛或最优。
+
+**5. 可估计边界。** \(K\ge2\) 时方差有定义；协方差零集只有在 \(N\ge m+1\) 时可达，否则 `queue_vicreg` 自动令 \(\beta_{\rm eff}=0\)，只保留 variance hinge。默认 \(K=256,m=128\) 满足 \(N\ge m+1\)。队列未达到 `min_queue` 时 contrast 与 anti 都旁路，零损失连接到当前 query，不产生伪反塌缩信号。DDP 下队列是 rank-local，不跨 rank 归并；本节的统计量不乘 `world_size`。
+
+**6. 与 contrast 的交互。** contrast 提供实例判别（正样本靠近、负样本分离），anti 只保证投影不塌缩、维度不被少数方向支配；anti 不能替代对齐，可能会把方差推向与对比无关的方向。因此验收仍以不经过头的 pooled Z 探针为准，不以 `sample_contrast` 或头空间 cosine 单独判断。若 anti 让 contrast 降到 floor 以下但探针不动，只说明头空间可分、Z 未对齐。
+
+**7. 明确不声称。**
+- 不声称中心化 + VICReg 能产生跨模态对齐；它只修复头塌缩这一已观测失败模式。
+- 不声称队列均值是当前分布均值；EMA 漂移下它是有偏估计。
+- 不声称 \(\gamma=1,\beta=0.04\) 是最优超参；首轮只验证机制是否工作。
+- 不声称该目标在 \(B>1\)、DDP 或长训练下等价；单 seed、100 步、0.3B 的结论只覆盖该配方。
+
+**8. 实验门禁。** `emacenteranti` 臂：
+`--sample-contrast-weight 1.0 --sample-contrast-loss infonce --sample-contrast-proj-dim 128 --sample-contrast-shared 1 --sample-contrast-key-source target --sample-contrast-queue-size 256 --sample-contrast-min-queue 32 --sample-contrast-temperature 0.07 --sample-contrast-center 1 --sample-contrast-anti-weight 1.0 --sample-contrast-anti-gamma 1.0 --sample-contrast-anti-cov-weight 0.04 --sample-contrast-anti-min-count 32`，其余 control 配方，0.3B/B=1/g=4/Flickr-only/100 步单 seed。先 1 步 smoke，再 100 步；记录 `sample_contrast` 是否低于 \(\ln 32\)、pos−neg logit 间隔、anti var/corr/scale、cross 探针与 direct own−other。只有 contrast 离开 floor 且探针改善，才考虑延长；否则停止该方向。
+
+**9. 100 步结果（头空间成功、Z 探针未通过）。** 头空间：`sample_contrast` 在 step9（队列首次满 32）为 5.09，step25–100 在 2.41–3.01 间波动，低于 257 键 floor \(\ln257=5.55\)；step100 pos logit 8.12、neg −1.31，正负间隔约 9.4。中心化范数 image/text 从 2.23/1.83 升到 4.39/3.72，说明共模存在且被移除；anti var≈0.82、corr≈35（cov 权重 0.04 未压住相关）；step9 首次激活 grad_norm≈89.9（裁剪到 1.0），总 loss 10.48（control 5.04）。Z 探针：image final self 0.291/89.3%、cross 0.0105/top1 1.9%；text final self 0.326/58.3%、cross 0.0051/top1 1.9%–6.8%；direct final G=4 25%/26%、own−other +0.0007；与 control/EMA 同水平。结论：中心化+anti 修复了头空间塌缩，但 2 层 MLP 头可以非线性吸收配对匹配，pooled Z 的线性/余弦几何仍未被对齐。该结果只覆盖单 seed、100 步、MLP 头与 \(\gamma=1,\beta=0.04\)；不否定线性/恒等头或更长训练。
+
+<a id="sec-2.2.27"></a>
+#### 2.2.27 线性对比头（`sample_contrast_head_kind=linear`，默认 mlp）
+
+> **状态（2026-12-11）：已接线、默认 `mlp`；Lean `LinearContrastHead.lean` 已过；100 步仅文本 cross 弱升、未通过。** §2.2.26 在头空间取得了明确的实例判别（contrast 2.82、pos−neg≈9.4），但 pooled Z 探针不动。MLP 头可以非线性地把配对样本映射到一起，同时让 Z 的预像保持模态分离；本节去掉这个容量，检验“实例分离能否只靠 Z 的线性几何完成”。
+
+**1. 定义。** 把共享投影头 \(P\) 换成无 bias 线性映射
+\[
+W\in\mathbb R^{m\times d},\qquad u=Wz,
+\]
+其余不变：队列 target 投影均值 \(\bar u\) 中心化、L2 归一化后做 InfoNCE；VICReg anti 仍在中心化前的 \(u\) 上（§2.2.26）。\(W\) 与两个模态共享，\(B=1\) 有定义；参数量从 MLP 的 \(dm+m^2\)（另加 bias）降到 \(dm\)。
+
+**2. 动机。** §2.2.26 的失败模式不是“头塌缩”，而是“头空间可分、Z 空间不可分”。2 层 GELU MLP 可以学习一个非线性匹配函数，使同一配对的 \((z_I,z_T)\) 在头空间靠近，而不要求 \(z_I,z_T\) 在 Z 中线性/余弦对齐；探针只读 Z，因此看不到头空间的学习。线性头把特征限制为 \(Wz\)，配对分离只能来自 Z 在 \(W\) 行空间上的线性投影。
+
+**3. 核边界（Lean `LinearContrastHead.lean`）。** 线性头输出只依赖 \(Wz\)：若 \(Wz_1=Wz_2\)，则头特征相同，中心化不改变这一点；当 \(\ker W\neq\{0\}\) 时存在不同的 \(Z\) 给出相同头特征。因此线性头对齐的是**商空间** \(Z/\ker W\)，不保证整个 Z 对齐；\(\ker W\) 方向仍可携带模态特异信息。探针必须单独检验被对齐子空间是否承载教师身份：
+- 若 probe cross/direct 改善，说明对比压力落在了教师相关方向；
+- 若头空间仍可分而 probe 不动，说明实例判别只用了与教师身份正交的子空间，线性头也不是充分条件。
+
+**4. 反塌缩与秩。** 线性头可退化为低秩映射（所有样本投影到同一方向）；§2.2.26 的 VICReg anti 仍在投影上，防止方差/协方差退化。零集要求逐维方差达标且非对角协方差为零；这使投影特征的协方差（\(N\ge m+1\) 时）为对角正定，是特征满秩的必要条件，但不证明 Z 的秩、教师可读性或对齐。\(K\ge m+1\) 才启用相关项；\(B=1\) 由队列提供样本。
+
+**5. 明确不声称。**
+- 不声称线性头能产生跨模态对齐或语义泛化；它只排除 MLP 的非线性吸收。
+- 不声称 \(\ker W\) 方向不重要；教师身份可能部分位于核空间，探针会漏掉或低估。
+- 不声称线性头优于 MLP 头；它是在“头空间成功、Z 未对齐”证据下的最小结构约束。
+- 不声称当前温度、队列长度、anti 权重最优；首轮只验证机制是否把压力传回 Z。
+
+**6. 实验门禁。** `linearhead` 臂 = §2.2.26 的 `emacenteranti` + `--sample-contrast-head-kind linear`，其余 control 配方，0.3B/B=1/g=4/Flickr-only/100 步单 seed。先 1 步 smoke，再 100 步；记录 contrast 是否低于 floor、pos−neg 间隔、anti var/corr、self/cross 探针与 direct own−other。只有 contrast 离开 floor 且 probe cross/direct 改善，才考虑延长；若 contrast 无法离开 floor（线性头容量不足）或 probe 仍不动，停止该方向并转 P0 单模态阶梯。
+
+**7. 100 步结果（仅文本 cross 弱升，未通过）。** 线性头仍能实例可分：contrast 在 step9 为 5.21，step25–100 在 2.49–3.05 间波动；step100 pos/neg logit 7.88/−0.86；中心化范数 image/text 升到 9.13/10.11；anti 1.93（var 0.64、corr 27.4）；总 loss 9.88；step9 首次激活 grad_norm≈74.4（裁剪 1.0）。探针：image final self 0.294/88.3%、cross 0.0108/top1 1.9%–2.9%；text final self 0.324/58.3%、cross 0.0115/top1 4.9%–5.8%、own−other +0.0196；direct final G=4 30%/26%、own−other +0.0012。与 control（cross 0.0096/0.0079、direct 25%/27%、+0.0019）和 MLP 头（0.0105/0.0051、25%/26%、+0.0007）相比，文本 cross R²/top1 略高、direct i2t 30% 略高，但 image cross 与 direct own−other 未改善，仍远低于教师原生 14.6%/10.7%。结论：MLP 的非线性吸收不是唯一原因；线性头仍未把教师相关身份写入 Z。该结果单 seed/103 holdout，不构成稳定改善；下一步做只读 B=1 梯度归因，而不是继续换头或扫权重。
+
+**8. 梯度归因（只读，2026-12-11）。** 在 `linearhead_s100` ckpt 上恢复 256 行 target 队列，用 `JEPA_GRAD_TRACE` 取 1 步、4 个 B=1 microbatch 的逐损失梯度范数：`sample_contrast` 对 shared core last MLP 为 0.601/0.602/0.559/0.463，`sample_contrast_anti` 为 0.0231/0.0231/0.0236/0.0233，而 `jepa` 为 0.0132/0.0080/0.0132/0.0147、`recon` 为 0.0074/0.0307/0.0137/0.0072、`cross` 为 0.0056/0.0082/0.0082/0.0045；对比头权重上 `sample_contrast` 为 4.60–6.46。对比项对 core 的梯度约为主损失的 20–130 倍，**“对比梯度太弱、传不回 Z”不成立**。因此失败不是权重不足，而是优化了任意可分的实例子空间而非教师身份；下一步应做教师锚定的实例目标或 P0 阶梯，不再加大对比权重。边界：单 ckpt、单 step（`schedule_steps=1` 的 step1）、4 个 microbatch；梯度范数不等于 Adam 更新、参数位移或长期效果，未测方向余弦。
+
+<a id="sec-2.2.28"></a>
+#### 2.2.28 样本级 attention-pooled 读出（候选，默认仍 masked mean）
+
+> **状态（2026-12-11）：两轮 100 步 query 均未学；定位到读出未接稠密教师目标，已补推导/Lean 并接入 C42/C43。** 同一冻结 SigLIP2 特征、同一 32 样本检索：native attention pooler 为 6–8/32，patch/token masked mean 仅 1–2/32；JEPA 的 pooled Z 正是 token masked mean，其 1/32 与该零样本均值同量级。说明**池化在对比/蒸馏/core 之前就丢失了跨模态身份**；此前 mean-pooled 的阴性结果不能外推到 attention-pooled 读出。
+
+**1. 定义。** 对有效 token \(z_1,\dots,z_N\in\mathbb R^d\)、掩码 \(m_j\in\{0,1\}\)、共享可训练 query \(q\in\mathbb R^d\)：
+\[
+s_j=\frac{q^\top z_j}{\sqrt d},\qquad
+\alpha_j=\frac{m_j e^{s_j}}{\sum_{k:m_k=1}e^{s_k}},\qquad
+p=\sum_{j=1}^{N}\alpha_j z_j,
+\]
+整行无有效 token 时 \(p=0\)。\(p\) 只用于样本级对比/探针，不接 decoder、reader 或生成路径；decoder 仍只读完整 Z token 序列。
+
+**2. 性质。**
+- 在非空有效集合上，\(\alpha\) 是单纯形上的凸组合：\(\alpha_j\ge0,\ \sum_j\alpha_j=1\)，故 \(p\) 位于有效 token 的凸包内，\(\|p\|\le\max_j\|z_j\|\)；不会像无界线性池化那样放大共模。
+- \(p\) 对 token 置换不变（分数只依赖单个 token 与 \(q\)，求和与顺序无关）；空掩码时 \(p=0\)，与 §2.2.17 的空 source 语义一致。
+- 与均值池化相比，attention 可以逼近 one-hot 选择，保留单个高信息 token；这是 native SigLIP pooler 能保留跨模态身份的必要结构条件（P0 证据），但不是充分条件。
+- \(B=1\) 有定义：没有 batch 统计、没有跨样本 softmax；计算量是 \(O(Nd)\) 分数 + softmax，GPU 上是成熟的 `einsum + softmax` 路径，小/中/大三档同构。
+- 梯度：\(\partial p/\partial z_j=\alpha_j I+\alpha_j(z_j-p)\,q^\top/\sqrt d\)，逐 token 有界（\(\alpha_j\le1\)，\(\|z_j-p\|\) 由凸包界住）；但 attention 权重本身也可能塌缩到单一 token/方向，需要由样本级 contrast/anti 或其他正则约束，不能假定自动学出语义选择。
+
+**3. 边界与不声称。**
+- attention pooling 只扩大读出函数类，不保证恢复教师身份；P0 证明 native pooler 有效，不证明学生学到的 attention pool 会匹配它。
+- 当前实现候选为共享 query、无位置编码；图像 patch 与文本 token 的语义不同，共享 query 可能不足，需实验对照 per-modality query。
+- 该读出不改变 decoder/reader 的 token 接口，也不把 \(p\) 接回生成路径；它只是对齐/反塌缩的辅助读出。
+- 队列、中心化、anti 仍按 §2.2.26 工作；attention pool 的训练统计仍是 \(B=1\) 逐样本，无 batch 依赖。
+- Lean 只证凸组合、范数界、空集与置换不变；不证注意力可学、教师匹配、优化或检索收益。
+
+**4. 实验门禁。** 先实现 `sample_pool_kind=attn`（默认 `mean`），只作用于样本级 pooled Z；探针增加同一池化读出。100 步 B=1/g=4 对照 `mean` vs `attn`，其余配方相同；验收仍以 attention-pooled 探针的 cross R²/top1 与 direct own−other 为准。若 attn 仍停留在 token-mean 水平，说明池化不是唯一瓶颈；若明显提升，再考虑 per-modality query、与教师 pooler 蒸馏或更长训练。
+
+**5. 首轮 100 步（query 未学，诊断性负结果）。** 在 `attnpool_s100` ckpt 上做只读 `JEPA_GRAD_TRACE`：`sample_pool.query` 在 `sample_contrast` 上的梯度仅 0.0011–0.0096、在 anti 上约 1e-4，而同一图里 `sample_contrast` 对 head 为 4.7–6.4、对 shared core 为 0.46–0.63。100 步后 query 范数 0.302（`std=0.02` 随机初始化的期望约 0.32），attention 近似均匀；attn 探针与同一 ckpt 的 mean 探针几乎逐项相同（image final cross 0.0108，text 0.0117 vs 0.0118，direct G=4 27%/26% vs 28%/25%）。因此首轮 attn 臂**没有真正测试池化**，只是把 mean 重参数化了一遍。第二轮用 `init_std=0.1` + query 独立参数组 `lr×10` 重新训练；这是优化配方修正，不改变池化定义、掩码语义或凸组合性质。该负结果不否定 attention pooling，只否定“在共享 lr 下单 query 能从二阶 softmax 梯度中学出来”。
+
+**6. 第二轮 100 步仍近均匀，并定位到实现缺口（2026-12-11）。** `attnpool2_s100`（`init_std=0.1`、query 独立组 `lr×10`）：训练末 query 范数 1.5408（初始化期望约 1.6），contrast 2.776、pos/neg 7.677/−0.86、总 loss 9.924。只读探针在 512 条 eval 样本上测得 attention 归一化熵 image final 0.99985、text final 0.99991（1=均匀，逐样本最小 0.99961）；同一 ckpt 的 mean/model 两种读出探针逐项相同（image final self R² 0.2937/0.2928、cross 0.0105/0.0105，text final self 0.3241/0.3241、cross 0.0101/0.0102，direct final 均 i2t/t2i=1.0%）。读代码发现 C42/C43 教师蒸馏在 `training/losses.py` 内直接调用 `masked_token_mean`，绕过了 `sample_pooled`；因此 attention query 的唯一梯度来源是样本对比/anti，而对比对 pooled 向量的梯度在近均匀点很小。这不是“单 query 参数化不可学”，而是**读出没有接到稠密逐样本教师目标上**。修正：C42/C43 的 pooled 读出改用 `sample_pooled(model, …)`，`sample_pool_kind=mean` 时与旧行为逐位等价，`attn` 时 query 才接到教师方向。
+
+**7. query 梯度是 PSD 加权协方差（新增推导）。** 记有效 token \(z_j\in\mathbb R^d\)、\(p=\sum_j\alpha_jz_j\)、\(s_j=q^\top z_j/\sqrt d\)、\(\alpha=\mathrm{softmax}(s)\)、残差 \(r_j=z_j-p\)。有
+\[
+\frac{\partial \alpha_j}{\partial q}=\frac{\alpha_j}{\sqrt d}(z_j-p),\qquad
+J:=\frac{\partial p}{\partial q}=\frac{1}{\sqrt d}\sum_j\alpha_j\,(z_j-p)(z_j-p)^\top\succeq0 .
+\]
+对任意读出梯度 \(g=\partial L/\partial p\)：
+\[
+\frac{\partial L}{\partial q}=Jg,\qquad
+g^\top Jg=\frac{1}{\sqrt d}\sum_j\alpha_j\langle r_j,g\rangle^2\ge0 .
+\]
+均匀 attention（\(\alpha_j=1/N\)）时 \(J=\mathrm{Cov}/\sqrt d\)，\(\mathrm{Cov}\) 是 token 的中心化二阶矩。因此：所有有效 token 相同（token 已塌缩）时 \(J=0\)，query 不可学；\(g\) 与所有残差正交时 \(Jg=0\)；只要 token 有变化且 \(g\) 有残差方向分量，\(Jg\neq0\)。稠密逐样本教师目标（teacher pooler 随样本变化）给出的 \(g\) 通常比对比 softmax 的类间差更大、更稳定，所以把同一读出接到 C42/C43 上是有依据的修正，而不是换参数化。Lean `MaskedAttentionPool.lean` 证 `query_grad_quadratic_form_nonneg`、`query_grad_quadratic_form_eq_zero_iff`（严格正权重下二次型为零 \(\Leftrightarrow\) 读出梯度与所有残差正交）与均匀权重恒等式；不证 softmax 的 Fréchet 导数、优化可达或教师匹配。
+
+**8. 边界与不声称。** 该推导只描述读出函数在给定 \(g\) 下的局部梯度几何：不证明 \(Jg\) 的更新会降低教师损失、不保证收敛、不保证 query 会匹配教师 pooler 的 attention 分布；\(J\) 的最小特征值为 0，\(\mathrm{rank}(J)\le\min(d,N-1)\)，\(N<d\) 时奇异。C42/C43 的目标仍是同模态教师方向，不直接产生跨模态配对；修正只把“读出可学”这一必要条件接上。B=1 逐样本有定义，无 batch 统计。
+
+**9. query 梯度实测与教师 attention 熵（只读，2026-12-11）。** 在 `attnpool4` 配方（中心化残差权重 1.0）的 step2 上用 `JEPA_GRAD_TRACE` 取 4 个 B=1 microbatch：`sample_pool.query` 的梯度在 `native_pool`（未中心化 cosine，权重 0.05）上为 \(1.7\times10^{-6}\)–\(5.0\times10^{-6}\)，在 `native_pool_residual`（中心化，权重 1.0）上为 \(2.0\times10^{-3}\)–\(3.0\times10^{-3}\)；jepa/recon/cross 对 query 无梯度。残差项大三个量级，但 100 步后 query 范数仅 1.5439（初始化 1.6），位移与随机游走同量级。另一侧，冻结图像 SigLIP pooler 的 attention 归一化熵在 128 条 eval 上均值 0.819（0.769–0.870），教师确实做 token 选择；学生 query 的 0.9999 不是“教师也均匀”。结论：在 B=1/g=4、400 样本预算下，共享 query 的逐样本梯度方向以噪声为主，调权重/接梯度不能学到教师式池化；需要更多有效样本（300/400 步）或一阶、输入相关的读出。边界：单 ckpt、单 step、4 microbatch；梯度范数不等于更新方向或长期效果；教师 attention 熵不证明学生可学、可匹配或能改善检索。
+
+<a id="sec-2.2.29"></a>
+#### 2.2.29 token 级教师锚定（固定共享投影；候选，默认关闭）
+
+> **状态（2026-12-11）：已实现、默认 0；100 步实验待跑。** 证据链：300 步 + 教师 attention 读出对照显示（a）共享 query 在 B=1/g=4、1200 样本下仍停在均匀点（熵 0.9999），（b）把教师图像 pooler 的 attention 权重（熵 0.819）直接作用在学生 token 上，cross/top1 与 mean 读出逐项相同。结论：**缺的不是池化选择，而是学生 token 本身已丢失教师 token 几何**；因此需要 token 级教师锚定，而不是继续换读出。
+
+**1. 定义。** 冻结教师 token 为 \(t_j\in\mathbb R^D\)（图像 patch / 文本 token 的 hidden，\(D=768\)），学生共同 \(Z\) token 为 \(z_j\in\mathbb R^d\)（\(d=256\)）。取**固定、共享、不可学习**的投影 \(R\in\mathbb R^{d\times D}\)，其行正交并乘 \(\sqrt{D/d}\)：
+\[
+R R^\top=\frac{D}{d}I_d,\qquad u_j:=R t_j\in\mathbb R^d .
+\]
+训练目标为逐有效 token 的余弦（\(m_j\in\{0,1\}\)，\(\mathcal L_T=\frac12(\mathcal L_T^{I}+\mathcal L_T^{T})\)）：
+\[
+\mathcal L_T^{m}=\frac{\sum_j m_j\left[1-\cos(z_j,u_j)\right]}{\max(\sum_j m_j,1)},\qquad
+\cos(z,u)=\frac{\langle z,u\rangle}{\max(\|z\|\|u\|,\varepsilon)} .
+\]
+教师始终 stop-gradient，\(R\) 是 buffer；\(B=1\) 逐 token 有定义，不使用任何 batch 统计。与 C42/C43 的区别：目标不是 pooled 向量，而是每个 token；与 C46 的区别：投影固定、不可学习，避免适配器吸收样本特异信息。
+
+**2. 命题（代数）。**
+- **(P1) 完美 token 匹配 \(\Rightarrow\) pooled 匹配。** 若 \(z_j=R t_j\) 对全部有效 token 成立，则对任意凸权重 \(\alpha_j\ge0,\ \sum_j\alpha_j=1\)：
+  \[
+  \sum_j\alpha_j z_j=\sum_j\alpha_j R t_j=R\Big(\sum_j\alpha_j t_j\Big).
+  \]
+  即学生 pooled 读出恰是教师 pooled token 的同一个线性像，池化方式（mean/attention）不再改变结论。Lean：`TeacherTokenAnchor.map_convex_combination` / `pooled_of_token_match`。
+- **(P2) 等距保余弦。** 若 \(R\) 在相关子空间上是线性等距（\(\langle Rx,Ry\rangle=\langle x,y\rangle\)），则 pooled 读出的余弦与教师侧完全相同：\(\cos(Rx,Ry)=\cos(x,y)\)。Lean：`cosine_isometry` / `pooled_cosine_isometry`。本实现用行正交 \(RR^\top=\frac{D}{d}I\)，在行空间内等价于缩放等距；对行空间外的分量是正交投影，随机 \(R\) 下由 Johnson–Lindenstrauss 给出近似保距（本仓库不形式化概率集中）。
+- **(P3) 反塌缩是构造性的。** 若所有 \(u_j\) 互不相同，则常数学生 token \(z_j\equiv z\) 不可能让每项余弦都为 1；因此该目标天然惩罚 token 塌缩。反之，若教师 token 本身常数（不会在此设置发生），目标无信号。
+
+**3. 边界与不声称。**
+- 不证明学生 head 能实现 \(z=R t\)（容量/优化可达性），不证明 100–300 步内损失下降到足以保检索；只给出“若 token 匹配，则 pooled/检索几何继承教师”的充分条件。
+- 行正交 \(R\) 只保证行空间内精确保内积；\(768\to256\) 的随机投影对 512 个候选的检索 top1 有可测损失（只读检查：教师原生 512 候选 i2t/t2i 3.7%/3.3%，随机投影 256 维后 1.8%/1.2%，own−other 几乎不变），所以 (P2) 是上界不是保证。
+- 逐 token 余弦不约束范数，也不约束 token 顺序之外的位置对应；实现要求学生/教师 token 数严格一致，否则 fail-closed。
+- 该目标与 JEPA/recon 存在张力：\(R t\) 是教师坐标，不保证可重建图像；权重过大可能损害重建，需按门禁验收。
+- 不声称语义 grounding、教师身份等价或跨模态配对完成；它只把“token 几何”这一必要条件接上。
+
+**4. 实现与门禁。** `teacher_token_anchor_weight`（默认 0）；开启时要求 SigLIP 双塔冻结，并要求 `cfg.dim <= D`。\(R\) 由固定种子 `teacher_token_anchor_seed=20261211` 的 QR 确定性生成并随 state_dict 保存；旧 ckpt 缺该 buffer 时允许缺失。单测覆盖：完美匹配零损失、常数 token 正损失、掩码/空模态、B=1 梯度、形状 fail-closed、buffer 行正交且不训练。首个 100 步臂：control 配方 + `teacher_token_anchor_weight=0.2`，mean 读出，B=1/g=4；验收看 direct cross own−other/top1、head-space holdout 检索与 self/cross R² 是否同时高于 300 步基线（direct own−other +0.0116、head holdout own−other +0.0230、top1 约 1–2%）。若损失下降但检索不动，说明 token 匹配不足以恢复身份，停止该方向并转架构决策。
+
 <a id="math-L3710"></a>
 <a id="sec-3.1"></a>
 ### 3.1 从共享性假设到硬对齐

@@ -10,9 +10,36 @@ from pathlib import Path
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
 
+def print_trajectory(ea):
+    tags = set(ea.Tags().get("scalars", []))
+    want = ["train/loss", "train/z_std_img", "train/z_std_txt",
+            "train/token_ipr_img", "train/align", "train/align_spectral",
+            "train/escape_loss", "train/grad_norm"]
+    data = {t: [(e.step, e.value) for e in ea.Scalars(t)]
+            for t in want if t in tags}
+    data = {t: values for t, values in data.items() if values}
+    steps = sorted({step for values in data.values() for step, _ in values})
+    if not data or not steps:
+        print("(no requested scalar data or logged steps found)")
+        return 0
+    print(f"step range: {steps[0]}..{steps[-1]} ({len(steps)} logged)")
+    print("step  " + "  ".join(
+        t.replace("train/", "")[:12].rjust(12) for t in want if t in data))
+    for step in steps:
+        row = [f"{step:5d}"]
+        for tag in want:
+            if tag in data:
+                value = dict(data[tag]).get(step)
+                row.append(f"{value:12.4f}" if value is not None else " " * 12)
+        print("  ".join(row))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Dump TensorBoard 标量进度和关键反塌缩指标")
     parser.add_argument("events_file", help="TensorBoard events 文件或日志目录")
+    parser.add_argument("--trajectory", action="store_true",
+                        help="输出关键指标的逐步对齐表（原 diag_traj 功能）")
     args = parser.parse_args(argv)
 
     path = Path(args.events_file)
@@ -22,6 +49,8 @@ def main(argv=None):
 
     ea = EventAccumulator(str(path), size_guidance={"scalars": 0})
     ea.Reload()
+    if args.trajectory:
+        return print_trajectory(ea)
     tags = ea.Tags().get("scalars", [])
     print(f"scalar tags: {len(tags)}")
     if not tags:

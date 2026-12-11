@@ -52,6 +52,14 @@ class MJEPAConfig:
     siglip2_text_model: str = "google/siglip2-base-patch16-224"
     freeze_text_tower: bool = True  # text_frontend=siglip2_text 时冻结预训练文本塔。
     # 图像前端：patch（单层卷积，冒烟）/ siglip2（LLaDA-V 前端：SigLIP-2 + MLP 投影 → 连续 Z）
+    # 共享 SigLIP 前端投影（默认 False）：image/text 使用同一个冻结
+    # patch_embed.proj。独立随机投影可各自旋转教师空间，破坏原生跨模态
+    # 对齐；共享投影是归纳偏置，不是保距/保序定理，效果由探针判定。
+    share_frontend_proj: bool = False
+    # 前端投影类型：mlp=原两层 GELU（默认）；linear_iso=冻结线性等距
+    # WᵀW=I，保留 SigLIP teacher 内积/跨模态 Gram（§2.2.23）。
+    frontend_proj_kind: str = "mlp"  # mlp | linear_iso
+    frontend_proj_seed: int = 20261211
     image_frontend: str = "patch"
     siglip2_model: str = "google/siglip2-base-patch16-224"
     freeze_vision: bool = True  # 冻结 SigLIP-2 视觉编码器（LLaDA-V 默认冻结，只训 MLP 投影 + 主干）。
@@ -69,6 +77,9 @@ class MJEPAConfig:
     mask_ratio: float = 0.5    # JEPA 掩码比例。
     # 损失权重
     jepa_weight: float = 1.0
+    # JEPA 逐 token 目标：cosine=旧行为；ln_l1/ln_l2=V-JEPA 式先 LayerNorm
+    # 再 L1/L2，去掉尺度自由方向。默认 cosine。
+    jepa_loss_kind: str = "cosine"  # cosine | ln_l1 | ln_l2
     recon_weight: float = 1.0
     cross_weight: float = 0.5   # 硬对齐（双向重建）权重。
     # C120：图像重建失真归约。pixel_mean=旧 F.mse_loss（对 B*C*H*W 平均）；
@@ -120,7 +131,8 @@ class MJEPAConfig:
     cross_zero_util_weight: float = 0.0
     cross_zero_util_margin: float = 0.1
     # C28/DEV §2.14：文本 query 读取图像 source 的 reader 基元。
-    # attention=原 SDPA reader；relation_field=低秩多通道乘性门控消息。
+    # attention=原 SDPA reader；relation_field=低秩多通道乘性门控消息；
+    # linear=masked mean(source)+单线性映射的诊断瓶颈（§2.2.25）。
     # 仅替换 txt_from_img，不改 img_from_txt；默认保持旧路径与 checkpoint 行为。
     cross_txt_reader: str = "attention"
     relation_field_k: int = 4
@@ -147,6 +159,12 @@ class MJEPAConfig:
     native_pool_residual_alpha: float = 0.1
     # C46/DEV §2.2.16-c46：同模态逐有效 token 的原生 hidden 方向保持。
     native_token_distill_weight: float = 0.0
+    # §2.2.29 token 级教师锚定：固定共享随机投影 R（教师 hidden D -> 共同 d，
+    # 行正交并乘 sqrt(D/d)）把冻结教师 token 投到 Z 空间，逐有效 token 余弦。
+    # 与 C46 的区别是 R 固定、不可学习，避免适配器吸收；默认 0。
+    teacher_token_anchor_weight: float = 0.0
+    teacher_token_anchor_seed: int = 20261211
+    teacher_token_anchor_eps: float = 1e-6
     # 配对集合 HSIC：在当前 optimizer window 的 paired masked-mean 上估计
     # 跨模态统计依赖；总损失为 -w*HSIC（最大化依赖）。G<min_pairs 或任一侧
     # 无变异时为 0；不是单独反塌缩或语义证明。
@@ -159,6 +177,69 @@ class MJEPAConfig:
     paired_contrast_weight: float = 0.0
     paired_contrast_temperature: float = 0.07
     paired_contrast_warmup_steps: int = 100
+    # 教师 Gram 锚定跨模态对齐（math/active.md §2.2.19；默认关闭）。
+    # 当前 optimizer window 的学生 pooled Z 跨模态 Gram 回归冻结 SigLIP2
+    # teacher Gram；教师 stop-gradient，G=1 旁路，G=4 只有 12 个非对角项。
+    # 窗口 rank-local、每 step 清空，不入 M̄/EMA/checkpoint；不接 reader/decoder。
+    teacher_cross_gram_weight: float = 0.0
+    teacher_cross_gram_min_pairs: int = 2
+    teacher_cross_gram_eps: float = 1e-6
+    # 逐样本跨模态教师蒸馏（math/active.md §2.2.20；默认关闭）。
+    # image pooled Z -> 配对 teacher text、text pooled Z -> 配对 teacher image，
+    # 两个无 bias 线性适配器 + 余弦损失；B=1 逐样本有定义，无队列/负样本。
+    cross_pool_distill_weight: float = 0.0
+    cross_pool_distill_eps: float = 1e-6
+    # 冻结教师记忆检索蒸馏（math/active.md §2.2.21；默认关闭）。
+    # FIFO 保存历史配对学生 pooled Z + 冻结 SigLIP2 teacher pooler；当前
+    # query 的 student profile 匹配 teacher profile。M=64、min_size=8 前旁路。
+    teacher_memory_distill_weight: float = 0.0
+    teacher_memory_capacity: int = 64
+    teacher_memory_min_size: int = 8
+    teacher_memory_min_energy: float = 1e-4
+    teacher_memory_eps: float = 1e-6
+    # —— 样本级对比头 + B=1 FIFO 队列（math/active.md §2.2.18；默认关闭）——
+    # 队列保存每条配对样本的 masked pooled Z；对比 key 为 detach 的当前全局
+    # batch + 历史队列。B=1 默认用 InfoNCE（正梯度 O(1)）；SigLIP 仅作可选对照。
+    # 反塌缩在样本级无偏方差/相关上计算；N>=d+1 前只是部分压力，不称成功。
+    sample_contrast_weight: float = 0.0
+    sample_contrast_loss: str = "infonce"  # infonce | siglip；B=1 大队列默认 infonce
+    # key 来源：online=当前 online pooled Z（P1 原行为）；target=EMA target pooled Z
+    # （P1-EMA §2.2.22）。切换来源不得在旧队列上 resume；首版 target 不与 anti 混用。
+    sample_contrast_key_source: str = "online"
+    sample_contrast_proj_dim: int = 128
+    # True 时 image/text 共用同一投影 MLP（P0 基线结构）；默认 False 保持 P1 行为。
+    sample_contrast_shared: bool = False
+    # §2.2.27：投影头类型。linear=无 bias 单线性，限制对比特征只能来自 Z 的
+    # 线性几何；mlp=旧两层 GELU MLP。
+    sample_contrast_head_kind: str = "mlp"
+    # §2.2.28：样本级池化读出。mean=旧 masked token mean；attn=共享 query 的
+    # masked softmax 池化，只用于样本级对比/探针，不接 decoder/reader。
+    # attn 的 query 梯度在近似均匀 softmax 下比 head 小 2–3 个量级，使用独立
+    # 参数组放大 lr（默认 10×）；这是优化配方，不改变池化语义。
+    sample_pool_kind: str = "mean"
+    sample_pool_lr_scale: float = 10.0
+    sample_contrast_queue_size: int = 1024
+    sample_contrast_min_queue: int = 32
+    sample_contrast_temperature: float = 0.07
+    sample_contrast_bias: float = -10.0
+    sample_anticollapse_weight: float = 0.0
+    # P1+P2 完成版（§2.2.26，默认关闭）：target-key 队列路径的共模中心化与
+    # 投影后 VICReg。center 用 target 队列的投影均值去共模再归一化；anti 在
+    # 中心化后的**未归一化**投影上做 variance hinge + 相关惩罚，与 contrast 独立加权。
+    sample_contrast_center: bool = False
+    sample_contrast_anti_weight: float = 0.0
+    sample_contrast_anti_gamma: float = 1.0
+    sample_contrast_anti_cov_weight: float = 0.0
+    sample_contrast_anti_min_count: int = 32
+    sample_contrast_anti_eps: float = 1e-6
+    # 同一 optimizer step 的 g 个 microbatch 当前窗口；检测即时塌缩，避免长队列
+    # 历史行掩盖当前 collapse。rank-local，前缀 detach；g=4 时 N=4，不是满秩证书。
+    sample_window_weight: float = 0.0
+    sample_anticollapse_var_gamma: float = 1.0
+    sample_anticollapse_cov_weight: float = 1.0
+    sample_anticollapse_min_count: int = 16
+    sample_window_min_count: int = 2
+    sample_anticollapse_eps: float = 1e-6
     # —— 二阶反塌缩统一为谱势（math.md §2.2.10.7，2026-12-03 架构精简）——
     # 原 token 空间 var/cov、align 空间 gauss/cov、align_ema_var、token_rank 均为谱势族可等价替代项
     # （零集 {C=I} 被谱势覆盖，Lean spectralPenalty_zero_iff_gauss_cov_zero /
@@ -606,11 +687,14 @@ def validate_cross_modal_config(cfg, require_content_ids=True):
     if (getattr(cfg, "native_pool_text_last_nomask", False)
             and float(getattr(cfg, "native_pool_distill_weight", 0.0) or 0.0) <= 0.0):
         raise ValueError("native_pool_text_last_nomask=1 要求 native_pool_distill_weight>0")
+    reader = str(getattr(cfg, "cross_txt_reader", "attention"))
+    if reader not in ("attention", "relation_field", "linear"):
+        raise ValueError("cross_txt_reader 只支持 attention|relation_field|linear")
     q_adapter = str(getattr(cfg, "cross_txt_q_adapter", "none"))
     if q_adapter not in ("none", "lif", "gelu"):
         raise ValueError("cross_txt_q_adapter 只支持 none|lif|gelu")
     if q_adapter != "none":
-        if getattr(cfg, "cross_txt_reader", "attention") != "attention":
+        if reader != "attention":
             raise ValueError("cross_txt_q_adapter 目前只支持 cross_txt_reader=attention")
         ratio = float(cfg.cross_txt_q_adapter_ratio)
         beta = float(cfg.cross_txt_q_adapter_beta)
@@ -633,6 +717,83 @@ def validate_cross_modal_config(cfg, require_content_ids=True):
     from model.image_recon import validate_image_recon_config
     validate_image_recon_config(cfg)
     validate_sequence_mean_memory_config(cfg)
+    sc_w = float(getattr(cfg, "sample_contrast_weight", 0.0) or 0.0)
+    sa_w = float(getattr(cfg, "sample_anticollapse_weight", 0.0) or 0.0)
+    sw_w = float(getattr(cfg, "sample_window_weight", 0.0) or 0.0)
+    sca_w = float(getattr(cfg, "sample_contrast_anti_weight", 0.0) or 0.0)
+    sc_center = bool(getattr(cfg, "sample_contrast_center", False))
+    if not math.isfinite(sc_w) or sc_w < 0.0:
+        raise ValueError("sample_contrast_weight 必须为有限非负数")
+    if not math.isfinite(sa_w) or sa_w < 0.0:
+        raise ValueError("sample_anticollapse_weight 必须为有限非负数")
+    if not math.isfinite(sw_w) or sw_w < 0.0:
+        raise ValueError("sample_window_weight 必须为有限非负数")
+    if not math.isfinite(sca_w) or sca_w < 0.0:
+        raise ValueError("sample_contrast_anti_weight 必须为有限非负数")
+    _key_source = str(getattr(cfg, "sample_contrast_key_source", "online"))
+    if (sc_center or sca_w > 0.0):
+        if sc_w <= 0.0:
+            raise ValueError("sample_contrast_center/anti 需要 sample_contrast_weight>0")
+        if _key_source != "target":
+            raise ValueError(
+                "sample_contrast_center/anti 当前只支持 sample_contrast_key_source=target")
+        if sca_w > 0.0:
+            _ag = float(getattr(cfg, "sample_contrast_anti_gamma", 1.0))
+            _ac = float(getattr(cfg, "sample_contrast_anti_cov_weight", 0.0))
+            _am = int(getattr(cfg, "sample_contrast_anti_min_count", 32))
+            _ae = float(getattr(cfg, "sample_contrast_anti_eps", 1e-6))
+            if not math.isfinite(_ag) or _ag <= 0.0:
+                raise ValueError("sample_contrast_anti_gamma 必须为正有限数")
+            if not math.isfinite(_ac) or _ac < 0.0:
+                raise ValueError("sample_contrast_anti_cov_weight 必须为有限非负数")
+            if _am < 2:
+                raise ValueError("sample_contrast_anti_min_count 必须 >=2")
+            if not math.isfinite(_ae) or _ae < 0.0:
+                raise ValueError("sample_contrast_anti_eps 必须为有限非负数")
+    if sc_w > 0.0 or sa_w > 0.0:
+        qsize = int(getattr(cfg, "sample_contrast_queue_size", 1024))
+        if qsize < 2:
+            raise ValueError("sample_contrast_queue_size 必须 >=2")
+        if int(getattr(cfg, "sample_contrast_proj_dim", 128)) < 1:
+            raise ValueError("sample_contrast_proj_dim 必须 >=1")
+        if str(getattr(cfg, "sample_contrast_loss", "infonce")) not in ("infonce", "siglip"):
+            raise ValueError("sample_contrast_loss 只支持 infonce|siglip")
+        if str(getattr(cfg, "sample_contrast_head_kind", "mlp")) not in ("mlp", "linear"):
+            raise ValueError("sample_contrast_head_kind 只支持 mlp|linear")
+        if str(getattr(cfg, "sample_pool_kind", "mean")) not in ("mean", "attn"):
+            raise ValueError("sample_pool_kind 只支持 mean|attn")
+        _pool_scale = float(getattr(cfg, "sample_pool_lr_scale", 10.0))
+        if not math.isfinite(_pool_scale) or _pool_scale <= 0.0:
+            raise ValueError("sample_pool_lr_scale 必须为正有限数")
+        temp = float(getattr(cfg, "sample_contrast_temperature", 0.07))
+        if not math.isfinite(temp) or temp <= 0.0:
+            raise ValueError("sample_contrast_temperature 必须为正有限数")
+        if not math.isfinite(float(getattr(cfg, "sample_contrast_bias", -10.0))):
+            raise ValueError("sample_contrast_bias 必须为有限数")
+        if sc_w > 0.0:
+            min_q = int(getattr(cfg, "sample_contrast_min_queue", 32))
+            if min_q < 2 or min_q > qsize:
+                raise ValueError("sample_contrast_min_queue 必须位于 [2,queue_size]")
+    if sa_w > 0.0 or sw_w > 0.0:
+        gamma = float(getattr(cfg, "sample_anticollapse_var_gamma", 1.0))
+        if not math.isfinite(gamma) or gamma <= 0.0:
+            raise ValueError("sample_anticollapse_var_gamma 必须为正有限数")
+        cov_w = float(getattr(cfg, "sample_anticollapse_cov_weight", 1.0))
+        if not math.isfinite(cov_w) or cov_w < 0.0:
+            raise ValueError("sample_anticollapse_cov_weight 必须为有限非负数")
+        eps = float(getattr(cfg, "sample_anticollapse_eps", 1e-6))
+        if not math.isfinite(eps) or eps < 0.0:
+            raise ValueError("sample_anticollapse_eps 必须为有限非负数")
+        if sa_w > 0.0:
+            min_n = int(getattr(cfg, "sample_anticollapse_min_count", 16))
+            if min_n < 2:
+                raise ValueError("sample_anticollapse_min_count 必须 >=2")
+            if min_n > int(getattr(cfg, "sample_contrast_queue_size", 1024)) + 1:
+                raise ValueError("sample_anticollapse_min_count 不能超过 queue_size+1")
+        if sw_w > 0.0:
+            min_win = int(getattr(cfg, "sample_window_min_count", 2))
+            if min_win < 2:
+                raise ValueError("sample_window_min_count 必须 >=2")
     grad_block = float(getattr(cfg, "cross_text_decoder_grad_block", 0.0) or 0.0)
     if not math.isfinite(grad_block) or grad_block not in (0.0, 1.0):
         raise ValueError("cross_text_decoder_grad_block 仅支持 0（旧行为）或 1（完全阻断）")

@@ -8,7 +8,13 @@ import torch.nn as nn
 from .config import MJEPAConfig
 from .decoder import ImageDecoder, TextDecoder
 from .encoder import ImageEncoder, TextEncoder, build_backbone
-from .representation import CrossModalReader, LatentPredictor, RelationFieldReader
+from .representation import (
+    CrossModalReader,
+    LatentPredictor,
+    LinearSourceReader,
+    RelationFieldReader,
+)
+from .sample_pool import SampleAttentionPool
 from .operator import PsiLayer
 from .flow import VelocityField, conditional_flow_loss, flow_loss
 from .cumulative_memory import CumulativeMemoryBank
@@ -100,6 +106,33 @@ class MultimodalJEPA(nn.Module):
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_online,
             **ssm_kw,
         )
+        _proj_kind = str(getattr(cfg, "frontend_proj_kind", "mlp"))
+        if _proj_kind not in ("mlp", "linear_iso"):
+            raise ValueError("frontend_proj_kind 只支持 mlp|linear_iso")
+        if _proj_kind == "linear_iso":
+            _seed = int(getattr(cfg, "frontend_proj_seed", 20261211))
+            _share = bool(getattr(cfg, "share_frontend_proj", False))
+            self._apply_frontend_proj_kind(self.image_online, _seed)
+            self._apply_frontend_proj_kind(self.text_online, _seed if _share else _seed + 1)
+        # 共享冻结前端投影（默认关闭）：image/text 的 SigLIP patch_embed.proj
+        # 若是两个独立随机 MLP，各自可旋转教师空间，原生跨模态对齐会在进入
+        # 共享 core 前被破坏；共享同一投影对象是归纳偏置，不保证保距/保序。
+        if getattr(cfg, "share_frontend_proj", False):
+            if cfg.image_frontend != "siglip2" or cfg.text_frontend != "siglip2_text":
+                raise ValueError("share_frontend_proj 要求 SigLIP2 image/text 前端")
+            img_proj = getattr(self.image_online.patch_embed, "proj", None)
+            txt_proj = getattr(self.text_online.patch_embed, "proj", None)
+            if img_proj is None or txt_proj is None:
+                raise ValueError("share_frontend_proj 需要两个前端都有 patch_embed.proj")
+
+            def _proj_dims(p):
+                if isinstance(p, nn.Linear):
+                    return int(p.in_features), int(p.out_features)
+                return int(p[0].in_features), int(p[-1].out_features)
+
+            if _proj_dims(img_proj) != _proj_dims(txt_proj):
+                raise ValueError("image/text 前端投影维度不一致，不能共享")
+            self.text_online.patch_embed.proj = img_proj
         # —— 编码（目标，EMA、stop-gradient）——
         shared_vision = (
             self.image_online.patch_embed.vision
@@ -136,6 +169,12 @@ class MultimodalJEPA(nn.Module):
             grad_checkpoint=cfg.grad_checkpoint, shared_encoder=self.shared_target,
             **ssm_kw,
         )
+        if _proj_kind == "linear_iso":
+            # target 前端也换成同形 Linear，随后从 online 复制权重；否则
+            # load_state_dict 会因 MLP/Linear 形状不匹配失败。
+            self._apply_frontend_proj_kind(self.image_target, _seed)
+            self._apply_frontend_proj_kind(
+                self.text_target, _seed if _share else _seed + 1)
         self.image_target.load_state_dict(normalize_state_dict_keys(self.image_online.state_dict()))
         self.text_target.load_state_dict(normalize_state_dict_keys(self.text_online.state_dict()))
         # C18：只冻结在线模态的输入嵌入/投影、位置表和 frontend 块；head 与
@@ -218,6 +257,47 @@ class MultimodalJEPA(nn.Module):
 
         # —— W3：图文共享的逐位置 Z-JEPA 预测器 ——
         self.predictor = LatentPredictor(cfg.dim, cfg.mlp_ratio)
+        # —— P1：样本级对比头与 B=1 FIFO 队列（math/active.md §2.2.18；默认关闭）——
+        # 只读 masked pooled Z，不接回 decoder/reader；队列是历史 replay 统计。
+        self.sample_contrast = None
+        self.sample_pool = None
+        self.sample_queue_image = None
+        self.sample_queue_text = None
+        _sc_w = float(getattr(cfg, "sample_contrast_weight", 0.0) or 0.0)
+        _sa_w = float(getattr(cfg, "sample_anticollapse_weight", 0.0) or 0.0)
+        if _sc_w > 0.0 or _sa_w > 0.0:
+            from .sample_contrast import SampleContrastiveHead, SampleQueue
+            _key_source = str(getattr(cfg, "sample_contrast_key_source", "online"))
+            if _key_source not in ("online", "target"):
+                raise ValueError("sample_contrast_key_source 只支持 online|target")
+            if _key_source == "target" and _sa_w > 0.0:
+                raise ValueError(
+                    "sample_contrast_key_source=target 暂不与 sample_anticollapse_weight 混用；"
+                    "anti 需要 online 行，请先置 0")
+            if _sc_w > 0.0:
+                self.sample_contrast = SampleContrastiveHead(
+                    cfg.dim, int(getattr(cfg, "sample_contrast_proj_dim", 128)),
+                    shared=bool(getattr(cfg, "sample_contrast_shared", False)),
+                    kind=str(getattr(cfg, "sample_contrast_head_kind", "mlp")))
+            self.sample_pool = (
+                SampleAttentionPool(cfg.dim)
+                if _sc_w > 0.0
+                and str(getattr(cfg, "sample_pool_kind", "mean")) == "attn"
+                else None)
+            _qsize = int(getattr(cfg, "sample_contrast_queue_size", 1024))
+            self.sample_queue_image = SampleQueue(_qsize, cfg.dim)
+            self.sample_queue_text = SampleQueue(_qsize, cfg.dim)
+        # §2.2.28 item 6：样本级读出也可能只由 C42/C43 稠密教师蒸馏驱动（无对比），
+        # 所以 attention pool 的存在条件不能只绑 sample_contrast。
+        if self.sample_pool is None:
+            _np_w = float(getattr(cfg, "native_pool_distill_weight", 0.0) or 0.0)
+            _np_rw = float(getattr(cfg, "native_pool_residual_weight", 0.0) or 0.0)
+            if ((_np_w > 0.0 or _np_rw > 0.0)
+                    and str(getattr(cfg, "sample_pool_kind", "mean")) == "attn"):
+                self.sample_pool = SampleAttentionPool(cfg.dim)
+        self._sample_pending = {"image": [], "text": []}
+        self._sample_step_rows = {"image": [], "text": []}
+        self._teacher_memory_pending = []
         # 目标 query 读取源共同 Z；图像/文本各有一个模态专用 reader。
         dec_heads = _decoder_heads(cfg.dim)
         self.img_from_txt = CrossModalReader(
@@ -241,8 +321,13 @@ class MultimodalJEPA(nn.Module):
                 q_adapter_steps=cfg.cross_txt_q_adapter_steps,
                 q_adapter_gamma=cfg.cross_txt_q_adapter_gamma,
                 norm_position=getattr(cfg, "relation_norm_position", "pre"))
+        elif _txt_reader == "linear":
+            # 诊断用线性 reader（§2.2.25）：源信息只经 masked mean + 一次线性映射。
+            self.txt_from_img = LinearSourceReader(
+                cfg.dim, dec_heads, cfg.mlp_ratio, cfg.grad_checkpoint)
         else:
-            raise ValueError("cross_txt_reader 只支持 attention|relation_field")
+            raise ValueError(
+                "cross_txt_reader 只支持 attention|relation_field|linear")
 
         # —— 解码（共享，双向可还原）——
         dec_heads = _decoder_heads(cfg.dim)
@@ -292,6 +377,9 @@ class MultimodalJEPA(nn.Module):
         self._paired_hsic_rows = []
         # 配对对比的当前窗口行：(image pooled, text pooled)；历史由调用方 detach。
         self._paired_contrast_rows = []
+        # TGA（§2.2.19）当前窗口行：(image pooled, text pooled, teacher image,
+        # teacher text)；历史学生行与教师全部 detach，每 step 清空、不入 checkpoint。
+        self._teacher_cross_gram_rows = []
         # other-source 反事实排序的上一 microbatch 图像 Z/valid；每步清空。
         self._cross_cf_prev_image = None
         # C111：本 step 先前 microbatch 的 detach 图像块，最多保留配置要求的数量。
@@ -329,11 +417,24 @@ class MultimodalJEPA(nn.Module):
                 self.register_buffer(f"stat_q_{mod}", q.float(), persistent=True)
         self.native_pool_image = None
         self.native_pool_text = None
+        _tcg_w = float(getattr(cfg, "teacher_cross_gram_weight", 0.0) or 0.0)
+        if _tcg_w > 0.0:
+            # TGA 只读冻结 SigLIP2 pooler；非 SigLIP 前端没有教师，必须 fail-closed。
+            from model.encoder import SigLIP2Frontend, SigLIPTextFrontend
+            if not isinstance(self.image_online.patch_embed, SigLIP2Frontend):
+                raise ValueError("teacher_cross_gram 要求 image_frontend=siglip2")
+            if not isinstance(self.text_online.patch_embed, SigLIPTextFrontend):
+                raise ValueError("teacher_cross_gram 要求 text_frontend=siglip2_text")
+            if not cfg.freeze_vision or not cfg.freeze_text_tower:
+                raise ValueError("teacher_cross_gram 要求冻结 SigLIP image/text 塔")
         _np_w = float(getattr(cfg, "native_pool_distill_weight", 0.0) or 0.0)
         _np_rw = float(getattr(cfg, "native_pool_residual_weight", 0.0) or 0.0)
         _nt_w = float(getattr(cfg, "native_token_distill_weight", 0.0) or 0.0)
+        _tta_w = float(getattr(cfg, "teacher_token_anchor_weight", 0.0) or 0.0)
         self._native_pool_pending = {} if _np_rw > 0.0 else None
-        if _np_w > 0.0 or _np_rw > 0.0 or _nt_w > 0.0:
+        if _tta_w <= 0.0:
+            self.teacher_token_proj = None
+        if _np_w > 0.0 or _np_rw > 0.0 or _nt_w > 0.0 or _tta_w > 0.0:
             from model.encoder import SigLIP2Frontend, SigLIPTextFrontend
             if not isinstance(self.image_online.patch_embed, SigLIP2Frontend):
                 raise ValueError("native pool distill 当前要求 image_frontend=siglip2")
@@ -346,6 +447,21 @@ class MultimodalJEPA(nn.Module):
                 raise ValueError("image/text native pooler 维度必须一致")
             self.native_pool_image = nn.Linear(cfg.dim, teacher_dim, bias=False)
             self.native_pool_text = nn.Linear(cfg.dim, teacher_dim, bias=False)
+            if _tta_w > 0.0:
+                if int(cfg.dim) > teacher_dim:
+                    raise ValueError(
+                        "teacher_token_anchor 需要 cfg.dim <= teacher hidden；"
+                        "否则固定投影没有正交行")
+                # §2.2.29：固定共享 R（行正交 × sqrt(D/d)），把教师 token 投到
+                # 共同 Z 空间；不学习，避免适配器吸收。种子独立于训练 seed。
+                gen = torch.Generator(device="cpu").manual_seed(
+                    int(getattr(cfg, "teacher_token_anchor_seed", 20261211)))
+                q, _ = torch.linalg.qr(torch.randn(
+                    teacher_dim, cfg.dim, generator=gen, dtype=torch.float64))
+                self.register_buffer(
+                    "teacher_token_proj",
+                    q.float().t() * (teacher_dim / int(cfg.dim)) ** 0.5,
+                    persistent=True)
             if _np_rw > 0.0:
                 if not 0.0 < float(getattr(cfg, "native_pool_residual_alpha", 0.1)) <= 1.0:
                     raise ValueError("native_pool_residual_alpha 必须在 (0,1]")
@@ -355,6 +471,106 @@ class MultimodalJEPA(nn.Module):
                     self.register_buffer(f"np_teacher_mean_{mod}", torch.zeros(teacher_dim))
                     self.register_buffer(
                         f"np_mean_initialized_{mod}", torch.zeros((), dtype=torch.bool))
+        # 逐样本跨模态教师蒸馏（§2.2.20）；两个线性适配器只用于损失侧。
+        self.cross_pool_distill = None
+        _cpd_w = float(getattr(cfg, "cross_pool_distill_weight", 0.0) or 0.0)
+        if _cpd_w > 0.0:
+            from model.encoder import SigLIP2Frontend, SigLIPTextFrontend
+            if not isinstance(self.image_online.patch_embed, SigLIP2Frontend):
+                raise ValueError("cross_pool_distill 要求 image_frontend=siglip2")
+            if not isinstance(self.text_online.patch_embed, SigLIPTextFrontend):
+                raise ValueError("cross_pool_distill 要求 text_frontend=siglip2_text")
+            if not cfg.freeze_vision or not cfg.freeze_text_tower:
+                raise ValueError("cross_pool_distill 要求冻结 SigLIP image/text 塔")
+            if _np_rw <= 0.0:
+                raise ValueError(
+                    "cross_pool_distill 中心化复用 native_pool_residual 的 M̄ 均值；"
+                    "请同时启用 native_pool_residual_weight>0")
+            image_teacher_dim = int(
+                self.image_online.patch_embed.vision.config.hidden_size)
+            text_teacher_dim = int(
+                self.text_online.patch_embed.text.config.hidden_size)
+            from model.cross_pool_distill import CrossPoolDistill
+            self.cross_pool_distill = CrossPoolDistill(
+                cfg.dim, image_teacher_dim, text_teacher_dim)
+        # 冻结教师记忆检索蒸馏（§2.2.21）；记忆是 persistent buffer。
+        self.teacher_memory_distill = None
+        _tmd_w = float(getattr(cfg, "teacher_memory_distill_weight", 0.0) or 0.0)
+        if _tmd_w > 0.0:
+            from model.encoder import SigLIP2Frontend, SigLIPTextFrontend
+            if not isinstance(self.image_online.patch_embed, SigLIP2Frontend):
+                raise ValueError("teacher_memory_distill 要求 image_frontend=siglip2")
+            if not isinstance(self.text_online.patch_embed, SigLIPTextFrontend):
+                raise ValueError("teacher_memory_distill 要求 text_frontend=siglip2_text")
+            if not cfg.freeze_vision or not cfg.freeze_text_tower:
+                raise ValueError("teacher_memory_distill 要求冻结 SigLIP image/text 塔")
+            capacity = int(getattr(cfg, "teacher_memory_capacity", 64))
+            min_size = int(getattr(cfg, "teacher_memory_min_size", 8))
+            if capacity < 2 or min_size < 1 or min_size > capacity:
+                raise ValueError("teacher_memory_capacity/min_size 非法")
+            image_teacher_dim = int(
+                self.image_online.patch_embed.vision.config.hidden_size)
+            text_teacher_dim = int(
+                self.text_online.patch_embed.text.config.hidden_size)
+            from model.teacher_memory_distill import TeacherFeatureMemory
+            self.teacher_memory_distill = TeacherFeatureMemory(
+                capacity, cfg.dim, image_teacher_dim, text_teacher_dim)
+        if getattr(cfg, "share_frontend_proj", False):
+            self._tie_shared_frontend_projs()
+
+    def _apply_frontend_proj_kind(self, encoder, seed):
+        """按 cfg.frontend_proj_kind 替换 SigLIP patch_embed.proj。
+
+        linear_iso 用冻结线性等距 W（WᵀW=I）保留教师内积；mlp 保持原状。
+        只处理 SigLIP 前端；其他前端静默跳过。
+        """
+        kind = str(getattr(self.cfg, "frontend_proj_kind", "mlp"))
+        if kind == "mlp":
+            return
+        if kind != "linear_iso":
+            raise ValueError("frontend_proj_kind 只支持 mlp|linear_iso")
+        from model.encoder import SigLIP2Frontend, SigLIPTextFrontend
+        front = getattr(encoder, "patch_embed", None)
+        if isinstance(front, SigLIP2Frontend):
+            in_dim = int(front.vision.config.hidden_size)
+        elif isinstance(front, SigLIPTextFrontend):
+            in_dim = int(front.text.config.hidden_size)
+        else:
+            return
+        proj = getattr(front, "proj", None)
+        if proj is None:
+            raise ValueError("linear_iso 需要 SigLIP patch_embed.proj")
+        if isinstance(proj, nn.Linear):
+            out_dim = int(proj.out_features)
+        else:
+            out_dim = int(proj[-1].out_features)
+        from model.isometric_proj import make_isometric_linear
+        front.proj = make_isometric_linear(in_dim, out_dim, seed)
+
+    def _tie_shared_frontend_projs(self):
+        """share_frontend_proj 时把 text 的在线/目标/锚前端投影指向 image 的同一对象。
+
+        加载旧 ckpt 时 image/text 可能各有一份投影权重；这里统一保留 image
+        副本，避免两个对象在 EMA/冻结路径上再次分叉。只处理 SigLIP 前端的
+        patch_embed.proj；其他前端/缺失模块静默跳过。
+        """
+        if not getattr(self.cfg, "share_frontend_proj", False):
+            return
+        for img_name, txt_name in (
+                ("image_online", "text_online"),
+                ("image_target", "text_target"),
+                ("anchor_image", "anchor_text")):
+            img_mod = getattr(self, img_name, None)
+            txt_mod = getattr(self, txt_name, None)
+            if img_mod is None or txt_mod is None:
+                continue
+            img_front = getattr(img_mod, "patch_embed", None)
+            txt_front = getattr(txt_mod, "patch_embed", None)
+            if img_front is None or txt_front is None:
+                continue
+            img_proj = getattr(img_front, "proj", None)
+            if img_proj is not None and getattr(txt_front, "proj", None) is not None:
+                txt_front.proj = img_proj
 
     def _reset_ac_buffer(self):
         """清空本 optimizer step 的 M̄ window 与只读诊断缓冲。
@@ -368,6 +584,10 @@ class MultimodalJEPA(nn.Module):
         self._pos_diag_t = None
         self._paired_hsic_rows = []
         self._paired_contrast_rows = []
+        self._teacher_cross_gram_rows = []
+        self._sample_pending = {"image": [], "text": []}
+        self._sample_step_rows = {"image": [], "text": []}
+        self._teacher_memory_pending = []
         self._cross_cf_prev_image = None
         self._cross_ms_images = []
         self._pooled_mean_pr_rows = {"image": [], "text": []}
@@ -375,6 +595,35 @@ class MultimodalJEPA(nn.Module):
         self._native_pool_teachers = None
         if self._native_pool_pending is not None:
             self._native_pool_pending = {}
+
+    def commit_sample_queue(self):
+        """optimizer step 后把本 step 的全局 pooled Z 行提交到 B=1 FIFO 队列。
+
+        pending 由前向按 microbatch 累积，保存的是 rank-major 的全局行；所有 rank
+        提交相同顺序，队列因此保持一致。eval/推理不调用本函数。
+        """
+        if self.sample_queue_image is None:
+            return
+        for mod, queue in (("image", self.sample_queue_image),
+                          ("text", self.sample_queue_text)):
+            rows = self._sample_pending.get(mod) or []
+            if rows:
+                queue.enqueue(torch.cat(rows, dim=0))
+            self._sample_pending[mod] = []
+
+    def commit_teacher_memory(self):
+        """optimizer step 后把本 step 的配对学生/教师行提交到冻结教师记忆。"""
+        if self.teacher_memory_distill is None:
+            self._teacher_memory_pending = []
+            return
+        rows = self._teacher_memory_pending
+        if rows:
+            self.teacher_memory_distill.enqueue(
+                torch.cat([r[0] for r in rows], dim=0),
+                torch.cat([r[1] for r in rows], dim=0),
+                torch.cat([r[2] for r in rows], dim=0),
+                torch.cat([r[3] for r in rows], dim=0))
+        self._teacher_memory_pending = []
 
     def commit_sequence_mean_memory(self, step):
         """Commit this optimizer step's detached means after a successful update."""
@@ -489,6 +738,95 @@ class MultimodalJEPA(nn.Module):
                                      "image_target.core.", "text_target.core.",
                                      "anchor_text.core."))
             }
+        else:
+            # share_trunk=True 的 init ckpt 只保存 shared_online.*；切到
+            # share_trunk=False 做对照时，把它复制到两个模态 core，而不是把
+            # 整批 shared_online 当作 unexpected key 拒绝。target core 由调用方
+            # 的 restore_missing_targets_from_online 从 online 重建。
+            shared_core = {
+                k: v for k, v in normalized.items()
+                if k.startswith("shared_online.")}
+            if shared_core:
+                for target in ("image_online.core.", "text_online.core."):
+                    for key, value in shared_core.items():
+                        new_key = target + key[len("shared_online."):]
+                        normalized.setdefault(new_key, value.clone())
+                normalized = {
+                    k: v for k, v in normalized.items()
+                    if not k.startswith("shared_online.")}
+            normalized = {
+                k: v for k, v in normalized.items()
+                if not k.startswith("shared_target.")}
+        # reader 原语之间不承诺权重迁移：linear / attention / relation_field 的
+        # txt_from_img 参数语义与形状不同，检测到 ckpt 不是当前原语时整块丢弃，
+        # 由当前初始化重建；只有同一原语才逐键恢复。
+        _reader_prefix = {
+            "attention": "txt_from_img.qkv.",
+            "relation_field": "txt_from_img.a.0.",
+            "linear": "txt_from_img.source_proj.",
+        }[str(getattr(self.cfg, "cross_txt_reader", "attention"))]
+        _txt_reader_mismatch = (
+            any(k.startswith("txt_from_img.") for k in normalized)
+            and not any(k.startswith(_reader_prefix) for k in normalized))
+        if _txt_reader_mismatch:
+            normalized = {
+                k: v for k, v in normalized.items()
+                if not k.startswith("txt_from_img.")}
+        # 显式关闭样本级头/队列时，旧 checkpoint 的对应键不参与当前模型；
+        # anti-only（head=None, queue!=None）仍须恢复队列统计。
+        _drop_prefixes = []
+        _sample_head_mismatch = False
+        _sample_pool_missing = False
+        if getattr(self, "sample_contrast", None) is None:
+            _drop_prefixes.append("sample_contrast.")
+        else:
+            # 投影头类型/共享方式变化时参数名与语义不同（MLP net.0.* vs 线性
+            # net.weight；shared_proj vs image_proj/text_proj），整块丢弃并由
+            # 当前初始化重建，不把旧头权重塞进新结构。
+            _cur_head_keys = {
+                normalize_state_dict_key(k)
+                for k in self.sample_contrast.state_dict()}
+            _ckpt_head_keys = {
+                k for k in normalized if k.startswith("sample_contrast.")}
+            if _ckpt_head_keys and not (_ckpt_head_keys & _cur_head_keys):
+                _drop_prefixes.append("sample_contrast.")
+                _sample_head_mismatch = True
+        if getattr(self, "sample_queue_image", None) is None:
+            _drop_prefixes.extend(("sample_queue_image.", "sample_queue_text."))
+        if getattr(self, "sample_pool", None) is None:
+            _drop_prefixes.append("sample_pool.")
+        elif not any(k.startswith("sample_pool.") for k in normalized):
+            _sample_pool_missing = True
+        if getattr(self, "cross_pool_distill", None) is None:
+            _drop_prefixes.append("cross_pool_distill.")
+        if getattr(self, "teacher_memory_distill", None) is None:
+            _drop_prefixes.append("teacher_memory_distill.")
+        if getattr(self, "teacher_token_proj", None) is None:
+            # 未启用 §2.2.29 时，旧 ckpt 的固定投影 buffer 不属于当前模型。
+            _drop_prefixes.append("teacher_token_proj")
+        if getattr(self.cfg, "share_frontend_proj", False):
+            # 共享投影时只保留 image 副本；text 的独立投影键在 tie 后已无对象。
+            _drop_prefixes.extend((
+                "text_online.patch_embed.proj.",
+                "text_target.patch_embed.proj.",
+                "anchor_text.patch_embed.proj.",
+            ))
+        if getattr(self.cfg, "frontend_proj_kind", "mlp") == "linear_iso":
+            # linear_iso 由固定 seed 的 QR 确定性生成；旧 MLP ckpt 的投影键
+            # 形状不同，必须丢弃并允许 Linear 投影缺失，不能把 MLP 权重塞进 Linear。
+            _drop_prefixes.extend((
+                "image_online.patch_embed.proj.",
+                "text_online.patch_embed.proj.",
+                "image_target.patch_embed.proj.",
+                "text_target.patch_embed.proj.",
+                "anchor_image.patch_embed.proj.",
+                "anchor_text.patch_embed.proj.",
+            ))
+        if _drop_prefixes:
+            normalized = {
+                k: v for k, v in normalized.items()
+                if not k.startswith(tuple(_drop_prefixes))
+            }
         self._sigma_embed_migrated_from_time = False
         velocity = getattr(self, "velocity", None)
         if (velocity is not None and getattr(velocity, "score_enabled", False)
@@ -503,7 +841,11 @@ class MultimodalJEPA(nn.Module):
             self._sigma_embed_migrated_from_time = True
         result = self.load_state_dict(normalized, strict=False)
         allowed_missing = ("image_target.", "text_target.", "shared_target.",
-                           "anchor_image.", "anchor_text.")
+                           "anchor_image.", "anchor_text.",
+                           "cross_pool_distill.",
+                           "teacher_memory_distill.",
+                           "sample_contrast.", "sample_queue_image.",
+                           "sample_queue_text.")
         # C79 新模块只在权重>0时创建；旧 ckpt 缺少这些键时使用当前固定初始化。
         if (float(getattr(self.cfg, "stat_pred_weight", 0.0) or 0.0) > 0.0
                 or float(getattr(self.cfg, "stat_pred_img_weight", 0.0) or 0.0) > 0.0):
@@ -517,6 +859,19 @@ class MultimodalJEPA(nn.Module):
             allowed_missing += ("text_online.patch_embed.text.",
                                 "text_target.patch_embed.text.",
                                 "anchor_text.patch_embed.text.")
+        if getattr(self.cfg, "share_frontend_proj", False):
+            # text 的投影与 image 共用同一对象；其独立键被丢弃，参数由 image 键加载。
+            allowed_missing += ("text_online.patch_embed.proj.",
+                                "text_target.patch_embed.proj.",
+                                "anchor_text.patch_embed.proj.")
+        if getattr(self.cfg, "frontend_proj_kind", "mlp") == "linear_iso":
+            # 投影由 seed 确定性重建；旧 ckpt 的 MLP 键被丢弃，Linear 键允许缺失。
+            allowed_missing += ("image_online.patch_embed.proj.",
+                                "text_online.patch_embed.proj.",
+                                "image_target.patch_embed.proj.",
+                                "text_target.patch_embed.proj.",
+                                "anchor_image.patch_embed.proj.",
+                                "anchor_text.patch_embed.proj.")
         if getattr(self.cfg, "image_flow_weight", 0.0) > 0.0:
             # Opt-in branch: old checkpoints initialize only the new adapters;
             # the shared image_decoder weights still have to match exactly.
@@ -524,6 +879,16 @@ class MultimodalJEPA(nn.Module):
                                 "image_flow.velocity_head.", "image_flow.time_embed.freqs")
         if self.cfg.share_trunk:
             allowed_missing += ("image_online.core.", "text_online.core.")
+        if _txt_reader_mismatch:
+            allowed_missing += ("txt_from_img.",)
+        if _sample_head_mismatch:
+            allowed_missing += ("sample_contrast.",)
+        if _sample_pool_missing:
+            allowed_missing += ("sample_pool.",)
+        if (float(getattr(self.cfg, "teacher_token_anchor_weight", 0.0) or 0.0)
+                > 0.0 and self.teacher_token_proj is not None):
+            # 固定投影由种子确定性重建；旧 ckpt 没有该 buffer 时允许缺失。
+            allowed_missing += ("teacher_token_proj",)
         missing = [k for k in result.missing_keys if not k.startswith(allowed_missing)]
         unexpected = list(result.unexpected_keys)
         if missing or unexpected:
@@ -537,6 +902,7 @@ class MultimodalJEPA(nn.Module):
                 raise RuntimeError(message)
             # 显式 strict=False 是只读诊断工具的兼容通道；普通推理/resume 不使用它。
             print(f"[warn] {message}")
+        self._tie_shared_frontend_projs()
         return result
 
     def state_dict_for_save(self):

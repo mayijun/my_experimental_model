@@ -21,7 +21,8 @@ from pathlib import Path
 
 import torch
 
-from dev.common.stats import covariance_spectrum
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from dev.common.stats import covariance_spectrum  # noqa: E402
 
 SCALES = ("window", "ema_fast", "ema_slow", "calib")
 

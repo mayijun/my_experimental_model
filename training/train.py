@@ -153,6 +153,14 @@ def build_param_groups(model, lr):
         and id(p) not in anchor_ids and id(p) not in new_ids
         and id(p) not in new_dec_ids
     ]
+    # §2.2.28：attention query 的梯度在近似均匀 softmax 下远小于 head/core，
+    # 用独立参数组放大 lr；mean 池化时 sample_pool 为 None，不产生新组。
+    pool_params = []
+    if getattr(model, "sample_pool", None) is not None:
+        pool_params = list(model.sample_pool.parameters())
+    pool_ids = {id(p) for p in pool_params}
+    if pool_ids:
+        rest = [p for p in rest if id(p) not in pool_ids]
     groups = [
         {"name": "anchor", "params": anchor_params, "lr": lr, "base_lr": lr},
         {"name": "new", "params": new_params, "lr": lr * cfg.pac_new_lr_scale,
@@ -161,6 +169,10 @@ def build_param_groups(model, lr):
          "base_lr": lr * cfg.pac_new_lr_scale},
         {"name": "shared", "params": rest, "lr": lr, "base_lr": lr},
     ]
+    if pool_params:
+        _pool_scale = float(getattr(cfg, "sample_pool_lr_scale", 10.0))
+        groups.append({"name": "sample_pool", "params": pool_params,
+                       "lr": lr * _pool_scale, "base_lr": lr * _pool_scale})
     return groups
 
 
@@ -800,6 +812,8 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             if max_grad_norm > 0 or writer is not None else None
         )
         optimizer.step()
+        raw.commit_sample_queue()
+        raw.commit_teacher_memory()
         raw.commit_sequence_mean_memory(step)
         if writer is not None and getattr(raw, "sequence_mean_memory", None) is not None \
                 and raw.sequence_mean_memory.enabled and full_diagnostics:
@@ -1411,7 +1425,7 @@ def main():
     parser.add_argument("--cross-zero-util-weight", type=float, default=None,
                         help="C25：own CE 相对 detached zero-attention 基线的 utility 权重，默认 0")
     parser.add_argument("--cross-zero-util-margin", type=float, default=None)
-    parser.add_argument("--cross-txt-reader", choices=["attention", "relation_field"], default=None,
+    parser.add_argument("--cross-txt-reader", choices=["attention", "relation_field", "linear"], default=None,
                         help="C28：文本 query 的图像源读取基元，默认 attention")
     parser.add_argument("--relation-field-k", type=int, default=None)
     parser.add_argument("--relation-field-rank", type=int, default=None)
@@ -1431,6 +1445,10 @@ def main():
     parser.add_argument("--native-pool-residual-weight", type=float, default=None)
     parser.add_argument("--native-pool-residual-alpha", type=float, default=None)
     parser.add_argument("--native-token-distill-weight", type=float, default=None)
+    parser.add_argument("--teacher-token-anchor-weight", type=float, default=None,
+                        help="§2.2.29 token 级教师锚定权重（固定共享投影，默认 0）")
+    parser.add_argument("--teacher-token-anchor-seed", type=int, default=None,
+                        help="固定教师 token 投影的构造种子（默认 20261211）")
     parser.add_argument("--pac-new-lr-scale", type=float, default=None,
                         help="覆盖新模态前端/解码器参数组 lr 倍率（默认 None→3.0）")
     parser.add_argument("--pac-z-lr-scale", type=float, default=None,
@@ -1456,6 +1474,8 @@ def main():
                         help="C119：训练集固定 RGB 统计 JSON（mean/scale/n_images/source/sha256）")
     parser.add_argument("--jepa-weight", type=float, default=None,
                         help="JEPA 总权重（默认 None→cfg=1.0）")
+    parser.add_argument("--jepa-loss-kind", choices=["cosine", "ln_l1", "ln_l2"],
+                        default=None, help="cosine=旧行为；ln_l1/ln_l2=V-JEPA 式")
     parser.add_argument("--stat-pred-weight", type=float, default=None,
                         help="C79 文本低维二阶统计掩码预测权重，默认 0")
     parser.add_argument("--stat-pred-img-weight", type=float, default=None,
@@ -1547,6 +1567,58 @@ def main():
                         help="当前 step paired masked-mean 对称对比损失；G<2 为 0（默认 0）")
     parser.add_argument("--paired-contrast-temperature", type=float, default=None)
     parser.add_argument("--paired-contrast-warmup-steps", type=int, default=None)
+    parser.add_argument("--teacher-cross-gram-weight", type=float, default=None,
+                        help="教师 Gram 锚定跨模态对齐；G=1 旁路（默认 0）")
+    parser.add_argument("--teacher-cross-gram-min-pairs", type=int, default=None)
+    parser.add_argument("--teacher-cross-gram-eps", type=float, default=None)
+    parser.add_argument("--cross-pool-distill-weight", type=float, default=None,
+                        help="逐样本跨模态教师蒸馏；B=1 有定义（默认 0）")
+    parser.add_argument("--cross-pool-distill-eps", type=float, default=None)
+    parser.add_argument("--teacher-memory-distill-weight", type=float, default=None,
+                        help="冻结教师记忆检索蒸馏；B=1 有定义（默认 0）")
+    parser.add_argument("--teacher-memory-capacity", type=int, default=None)
+    parser.add_argument("--teacher-memory-min-size", type=int, default=None)
+    parser.add_argument("--teacher-memory-min-energy", type=float, default=None)
+    parser.add_argument("--teacher-memory-eps", type=float, default=None)
+    parser.add_argument("--sample-contrast-weight", type=float, default=None,
+                        help="P1 样本级对比头；B=1 用 FIFO 队列提供负样本（默认 0）")
+    parser.add_argument("--sample-contrast-loss", choices=["infonce", "siglip"],
+                        default=None, help="默认 infonce；siglip 为逐对 softplus 备选")
+    parser.add_argument("--sample-contrast-proj-dim", type=int, default=None)
+    parser.add_argument("--sample-contrast-shared", type=int, choices=[0, 1],
+                        default=None, help="1=image/text 共用同一投影 MLP")
+    parser.add_argument("--sample-contrast-head-kind", choices=["mlp", "linear"],
+                        default=None,
+                        help="linear=无 bias 单线性投影（§2.2.27）；默认 mlp")
+    parser.add_argument("--sample-pool-kind", choices=["mean", "attn"], default=None,
+                        help="mean=token masked mean；attn=样本级 attention pool（§2.2.28）")
+    parser.add_argument("--sample-pool-lr-scale", type=float, default=None,
+                        help="attn query 独立参数组的 lr 倍率；默认 10")
+    parser.add_argument("--sample-contrast-key-source",
+                        choices=["online", "target"], default=None,
+                        help="target=EMA target pooled Z 作为队列 key（P1-EMA）")
+    parser.add_argument("--sample-contrast-queue-size", type=int, default=None)
+    parser.add_argument("--sample-contrast-min-queue", type=int, default=None)
+    parser.add_argument("--sample-contrast-temperature", type=float, default=None)
+    parser.add_argument("--sample-contrast-bias", type=float, default=None)
+    parser.add_argument("--sample-anticollapse-weight", type=float, default=None,
+                        help="P1 样本级队列 VICReg 方差+协方差；默认 0")
+    parser.add_argument("--sample-contrast-center", type=int, choices=[0, 1],
+                        default=None,
+                        help="1=用 target 队列投影均值去共模后再归一化（§2.2.26）")
+    parser.add_argument("--sample-contrast-anti-weight", type=float, default=None,
+                        help="P2：target 队列投影后的 VICReg 权重；默认 0")
+    parser.add_argument("--sample-contrast-anti-gamma", type=float, default=None)
+    parser.add_argument("--sample-contrast-anti-cov-weight", type=float, default=None)
+    parser.add_argument("--sample-contrast-anti-min-count", type=int, default=None)
+    parser.add_argument("--sample-contrast-anti-eps", type=float, default=None)
+    parser.add_argument("--sample-window-weight", type=float, default=None,
+                        help="P1 当前 optimizer-step 窗口 VICReg；检测即时塌缩（默认 0）")
+    parser.add_argument("--sample-anticollapse-var-gamma", type=float, default=None)
+    parser.add_argument("--sample-anticollapse-cov-weight", type=float, default=None)
+    parser.add_argument("--sample-anticollapse-min-count", type=int, default=None)
+    parser.add_argument("--sample-window-min-count", type=int, default=None)
+    parser.add_argument("--sample-anticollapse-eps", type=float, default=None)
     parser.add_argument("--paired-hsic-min-pairs", type=int, default=None,
                         help="HSIC 最少配对序列数，默认 3")
     parser.add_argument("--spectral-smallbatch-mode", choices=["full", "rank_adaptive"],
@@ -1639,6 +1711,11 @@ def main():
     parser.add_argument("--score-sigma-max", type=float, default=None)       # DSM 噪声尺度上界
     parser.add_argument("--score-anchor-sigma", type=float, default=None)    # score 锚平滑评估尺度
     parser.add_argument("--share-trunk", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
+    parser.add_argument("--share-frontend-proj",
+                        type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
+    parser.add_argument("--frontend-proj-kind", choices=["mlp", "linear_iso"],
+                        default=None)
+    parser.add_argument("--frontend-proj-seed", type=int, default=None)
     parser.add_argument("--embed-factor", type=int, default=None)  # 文本词嵌入低秩分解维 F（0=关闭）
     parser.add_argument("--grad-checkpoint", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)  # 梯度检查点（省激活显存）
     parser.add_argument("--compile", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
@@ -1852,6 +1929,43 @@ def main():
         paired_contrast_weight=args.paired_contrast_weight,
         paired_contrast_temperature=args.paired_contrast_temperature,
         paired_contrast_warmup_steps=args.paired_contrast_warmup_steps,
+        teacher_cross_gram_weight=args.teacher_cross_gram_weight,
+        teacher_cross_gram_min_pairs=args.teacher_cross_gram_min_pairs,
+        teacher_cross_gram_eps=args.teacher_cross_gram_eps,
+        cross_pool_distill_weight=args.cross_pool_distill_weight,
+        cross_pool_distill_eps=args.cross_pool_distill_eps,
+        teacher_memory_distill_weight=args.teacher_memory_distill_weight,
+        teacher_memory_capacity=args.teacher_memory_capacity,
+        teacher_memory_min_size=args.teacher_memory_min_size,
+        teacher_memory_min_energy=args.teacher_memory_min_energy,
+        teacher_memory_eps=args.teacher_memory_eps,
+        sample_contrast_weight=args.sample_contrast_weight,
+        sample_contrast_loss=args.sample_contrast_loss,
+        sample_contrast_proj_dim=args.sample_contrast_proj_dim,
+        sample_contrast_shared=(None if args.sample_contrast_shared is None
+                                else bool(args.sample_contrast_shared)),
+        sample_contrast_head_kind=args.sample_contrast_head_kind,
+        sample_pool_kind=args.sample_pool_kind,
+        sample_pool_lr_scale=args.sample_pool_lr_scale,
+        sample_contrast_key_source=args.sample_contrast_key_source,
+        sample_contrast_queue_size=args.sample_contrast_queue_size,
+        sample_contrast_min_queue=args.sample_contrast_min_queue,
+        sample_contrast_temperature=args.sample_contrast_temperature,
+        sample_contrast_bias=args.sample_contrast_bias,
+        sample_anticollapse_weight=args.sample_anticollapse_weight,
+        sample_contrast_center=(None if args.sample_contrast_center is None
+                                else bool(args.sample_contrast_center)),
+        sample_contrast_anti_weight=args.sample_contrast_anti_weight,
+        sample_contrast_anti_gamma=args.sample_contrast_anti_gamma,
+        sample_contrast_anti_cov_weight=args.sample_contrast_anti_cov_weight,
+        sample_contrast_anti_min_count=args.sample_contrast_anti_min_count,
+        sample_contrast_anti_eps=args.sample_contrast_anti_eps,
+        sample_window_weight=args.sample_window_weight,
+        sample_anticollapse_var_gamma=args.sample_anticollapse_var_gamma,
+        sample_anticollapse_cov_weight=args.sample_anticollapse_cov_weight,
+        sample_anticollapse_min_count=args.sample_anticollapse_min_count,
+        sample_window_min_count=args.sample_window_min_count,
+        sample_anticollapse_eps=args.sample_anticollapse_eps,
         spectral_smallbatch_mode=args.spectral_smallbatch_mode,
         gram_anchor_weight=args.gram_anchor_weight,
         token_anchor_weight=args.token_anchor_weight,
@@ -1934,6 +2048,8 @@ def main():
         native_pool_residual_weight=args.native_pool_residual_weight,
         native_pool_residual_alpha=args.native_pool_residual_alpha,
         native_token_distill_weight=args.native_token_distill_weight,
+        teacher_token_anchor_weight=args.teacher_token_anchor_weight,
+        teacher_token_anchor_seed=args.teacher_token_anchor_seed,
         pac_new_lr_scale=args.pac_new_lr_scale,
         pac_z_lr_scale=args.pac_z_lr_scale,
         recon_weight=args.recon_weight,
@@ -1947,6 +2063,7 @@ def main():
         rgb_stats_source=(str(rgb_stats.get("source", "")) if rgb_stats else ""),
         rgb_stats_sha256=(str(rgb_stats.get("sha256", "")) if rgb_stats else ""),
         jepa_weight=args.jepa_weight,
+        jepa_loss_kind=args.jepa_loss_kind,
         cross_pred_center_weight=args.cross_pred_center_weight,
         cross_pred_center_eps=args.cross_pred_center_eps,
         pac_enabled=args.pac,
@@ -1985,6 +2102,9 @@ def main():
         score_sigma_max=args.score_sigma_max,
         score_anchor_sigma=args.score_anchor_sigma,
         share_trunk=args.share_trunk,
+        share_frontend_proj=args.share_frontend_proj,
+        frontend_proj_kind=args.frontend_proj_kind,
+        frontend_proj_seed=args.frontend_proj_seed,
         embed_factor=args.embed_factor,
         grad_checkpoint=args.grad_checkpoint,
         curriculum_enabled=args.curriculum_enabled,

@@ -261,6 +261,43 @@ class CrossModalReader(nn.Module):
         return x
 
 
+class LinearSourceReader(nn.Module):
+    """线性源 reader（诊断，默认不启用）：masked mean(source) → Linear → query。
+
+    与 `CrossModalReader` 的 attention 路径不同，源信息只经过一次线性映射和
+    masked 均值；若 decoder 仍能重建目标，源 Z 必须以线性方式携带对应身份。
+    这是有意的瓶颈/诊断，不是默认架构；空 source 行输出零，q_valid 置零。
+    """
+
+    def __init__(self, dim, heads=1, mlp_ratio=4.0, grad_checkpoint=False,
+                 **kwargs):
+        super().__init__()
+        self.dim = int(dim)
+        self.source_proj = nn.Linear(self.dim, self.dim)
+        self.norm = nn.LayerNorm(self.dim)
+        self.grad_checkpoint = bool(grad_checkpoint)
+
+    def forward(self, q, source, q_valid=None, source_valid=None):
+        if q.ndim != 3 or source.ndim != 3:
+            raise ValueError("LinearSourceReader 需要 [B,L,d]/[B,N,d]")
+        if source_valid is None:
+            mean = source.mean(dim=1)
+            has = torch.ones(q.size(0), dtype=torch.bool, device=q.device)
+        else:
+            valid = source_valid.to(device=q.device, dtype=source.dtype)
+            denom = valid.sum(dim=1, keepdim=True).clamp_min(1.0)
+            mean = (source * valid.unsqueeze(-1)).sum(dim=1) / denom
+            has = source_valid.to(device=q.device, dtype=torch.bool).any(dim=1)
+            mean = mean * has.unsqueeze(-1).to(mean.dtype)
+        h = self.source_proj(mean).unsqueeze(1)
+        x = q + self.norm(h)
+        if source_valid is not None:
+            x = x * has.view(-1, 1, 1).to(x.dtype)
+        if q_valid is not None:
+            x = x * q_valid.to(device=q.device, dtype=x.dtype).unsqueeze(-1)
+        return x
+
+
 def _ema_params(online, target, decay):
     """对两个同构模块逐参数 EMA：target ← μ·target + (1−μ)·online。
 

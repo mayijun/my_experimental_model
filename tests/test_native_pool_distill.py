@@ -274,6 +274,40 @@ class NativePoolMeanLifecycleTests(unittest.TestCase):
                 not p.requires_grad
                 for p in getattr(model, f"{mod_name}_online").patch_embed.proj.parameters()))
 
+    def test_attn_pool_receives_native_pool_distill_gradient(self):
+        """§2.2.28 item 6：无对比时 attention query 也必须从 C42 稠密蒸馏拿到梯度。"""
+        model = self._model(sample_pool_kind="attn", sample_contrast_weight=0.0)
+        self.assertIsNotNone(model.sample_pool)
+        model.train()
+        batch = (torch.randn(1, 3, 32, 32), torch.tensor([[2, 7, 8, 3]]))
+        model._reset_ac_buffer()
+        loss, _, _ = model(*batch, pad_id=0, mask_id=4, step=1)
+        loss.backward()
+        grad = model.sample_pool.query.grad
+        self.assertIsNotNone(grad)
+        self.assertGreater(float(grad.abs().sum()), 0.0)
+        self.assertTrue(torch.isfinite(grad).all())
+
+    def test_teacher_token_anchor_buffer_and_forward(self):
+        """§2.2.29：固定投影 buffer 行正交、不训练；前向统计有效。"""
+        model = self._model(teacher_token_anchor_weight=0.1)
+        proj = model.teacher_token_proj
+        self.assertIsNotNone(proj)
+        self.assertEqual(tuple(proj.shape), (int(model.cfg.dim), 16))
+        self.assertFalse(proj.requires_grad)
+        gram = proj @ proj.t()
+        expected = torch.eye(int(model.cfg.dim)) * (16 / int(model.cfg.dim))
+        torch.testing.assert_close(gram, expected, atol=1e-5, rtol=1e-5)
+        model.train()
+        batch = (torch.randn(1, 3, 32, 32), torch.tensor([[2, 7, 8, 3]]))
+        model._reset_ac_buffer()
+        loss, _, stats = model(*batch, pad_id=0, mask_id=4, step=1)
+        self.assertTrue(torch.isfinite(loss))
+        self.assertEqual(int(stats["teacher_token_anchor_valid"]), 1)
+        self.assertGreater(float(stats["teacher_token_anchor_cos_image"]), -1.0)
+        loss.backward()
+        self.assertIsNone(self._model().teacher_token_proj)
+
     def test_c56_last_nomask_only_changes_direct_text_teacher(self):
         model = self._model(native_pool_text_last_nomask=True)
         model.train()
@@ -281,14 +315,14 @@ class NativePoolMeanLifecycleTests(unittest.TestCase):
                  torch.tensor([[2, 7, 8, 3]]))
         model._reset_ac_buffer()
         captured = {}
-        original_loss = losses.native_pool_cosine_loss
+        original_loss = losses.native_pool_cosine_from_pooled
 
-        def capture_loss(z_i, valid_i, z_t, valid_t, teacher_i, teacher_t, *args, **kwargs):
-            captured["pool_t"] = masked_token_mean(z_t, valid_t).detach()
+        def capture_loss(pool_i, pool_t, teacher_i, teacher_t, *args, **kwargs):
+            captured["pool_t"] = pool_t.detach()
             captured["teacher_t"] = teacher_t.detach()
-            return original_loss(z_i, valid_i, z_t, valid_t, teacher_i, teacher_t, *args, **kwargs)
+            return original_loss(pool_i, pool_t, teacher_i, teacher_t, *args, **kwargs)
 
-        with patch("training.losses.native_pool_cosine_loss", side_effect=capture_loss):
+        with patch("training.losses.native_pool_cosine_from_pooled", side_effect=capture_loss):
             loss, parts, stats, contrib = model(
                 *batch, pad_id=0, mask_id=4, step=1, return_contrib=True)
         tower = model.text_online.patch_embed.text

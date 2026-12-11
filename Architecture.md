@@ -1,6 +1,6 @@
 # 共享 Z 多模态架构：现状、目标与演进
 
-- 日期：2026-12-04；最近整理：2026-12-09
+- 日期：2026-12-04；最近整理：2026-12-10
 - 当前阶段：第一阶段——图像 + 文本的非对称共享 Z 改造
 - 文档定位：集中维护架构目标、设计断言、模块职责、关键信息流、当前能力、主要取舍和演进路线；不替代源码、数学契约或 Lean 证明
 - 事实优先级：实际默认值以 `model/config.py`、preset、训练入口和运行配置为准；公式与损失口径以 [现行数学契约](math/current-contract.md) 为准
@@ -221,6 +221,7 @@ C192 提供默认关闭的**最终 window 谱一阶差分回放**实验：在原
 | score / DSM | 提供平滑高斯尺度下的额外熵 / 方向约束与 score 表示 | 理想高斯零点不保证近似 score 收敛，也不排除 delta 或共同均值塌缩 |
 | PSCO 的读出、模式条件方差 / 协方差、stop、consist、nontriv | 防止算子退化为常值映射或完全不改变状态，并保留输入 / 目标信息 | 当前均在有效 token 上计算，各损失有不同课程门控和统计口径；谱夹层不等于语义正确，模式条件的跨位置 / 时间演化仍待验证 |
 | 累积矩 \(\bar M\) | 为小 batch 提供可合并的二阶 / 高阶统计 | 不是全分布、时间联合律或跨模态联合语义的充分描述 |
+| 样本级对比头 + FIFO 队列（P1，默认关闭） | 对每条配对样本的 masked pooled Z 做 InfoNCE（默认）/ SigLIP（可选）对齐；用队列+当前行及当前 step 窗口的样本级无偏方差/相关做反塌缩；B=1 时队列提供负样本与跨样本统计，窗口检测即时塌缩 | `N>=d+1` 前相关零集不可达且相关项自动关闭，只留 variance hinge；队列是历史 replay，不是当前分布；窗口 rank-local；DDP 只 gather detached key；**300 步单 seed 对照未改善检索、p1win token PR 更低、queue anti 尺度不稳定**，默认关闭；[§2.2.18](math/active.md#sec-2.2.18) |
 
 ### 5.3 健康判定原则
 
@@ -321,6 +322,38 @@ C94–C106 后，所测数据配对、同图多 caption、文本 CE 相对尺度
 3. **评价协议先于新训练。** 图像级检索保留同图多正例 any-caption 口径和图像簇 bootstrap；CE32/source16 至少报告两个窗口并固定 valid/decoder 精度协议，不把 1–2 个 top1 或 \(10^{-4}\)–\(10^{-3}\) nats 级 margin 当作稳定机制证据。region 比较使用相同 query、候选和 donor 的配对差值，不事后挑选 AB、other-area 等敏感子集。C101 只排除所测 32 例的图文 ID 错配，C104 只说明多正例假负例不是学生随机检索的主要解释；二者都不等于全量数据无误或其他图 caption 已审核为负例。
 4. **明确暂停清单。** 不扫描 C96 的文本权重、C100 的 margin/权重、C103 的 \(r/w\)、C105 的 caption 采样策略或 C111 的 \(K\)/权重/detach 模式，不重复 C114 的整包 M̄ on/off，不扫描 C115 的 rotated offset/lr/更新步数/seed 或 C117 的 δ/层/lr，不简单延长，也不扩大 B；不直接最大化 pooled \(C_{IT}\)/Frobenius/nuclear，不重启普通 pooled 或 no-mask 教师蒸馏，不依据小样本审计做全量数据重排/清洗。C93/C96/C100/C103 等已接线实验项保持默认关闭或旧行为，C105 的 `text_selection` 默认仍为 `first`。
 5. **反塌缩与配对分开验收。** 继续记录能量、std、PR、rank99、dead 和梯度健康，但不把单一训练前缀的低 PR 直接解释为 held-out 泛化失败；C103 只否定其固定低权重、B=1/g=4 前缀配方。C119 进一步发现并修复了 autocast 将 fp32 M̄ Gram/Chan/W-B 矩阵降为 bf16 的实现问题；C121 又覆盖默认 Gram 锚、位置 Chan 统计及 C80/C103 等可启用二阶路径。这使统计更接近既有精确公式，但 C119 百步未显示配对或 held-out 谱收益，C121 仅完成精度对照和短程更新预检；不能把数值修复等同于反塌缩改善或严格 PSD。历史 checkpoint/日志不追溯重算，普通 attention/CE/对比 logits 也不在这一精度修复范围内。C116 已把最终 window 的总 C/W/B 谱与容量口径分开：W/B 上界使用 \(N-G\)/\(G-1\)，EMA 分数计数不冒充独立样本；EMA/W/B 仍只作只读诊断，尚未成为训练目标。单 step checkpoint 与合成漂移不足以授权 EMA 干预或 within-PR 训练，需先获得跨 step 或长度分层证据。只有新证据定位到具体失败分量时，才提出新的谱或记忆目标。C134 在 C130 control 上增加当前 microbatch 序列内 PR+energy（r=8、τ=0.12），100步虽稳定且文本项非零，但 CE/source/pooled 与整体谱均无跨窗口收益，单序列 W 集中度基本不变；因此同样不转默认、不扫权重/r/τ或合并 g=4 窗口延长。C153 进一步把谱梯度的矩阵秩上界、逐 token 行向量的残差空间归属与编码器参数可达性分开：历史矩和逐维权重可把输入梯度投到当前残差张成之外，但这不等于恢复参数方向或语义配对；固定集 PR-only 短程优化能提高 PR，却未改善 CE，故不据此新增或调整谱目标。C159 的只读反事实显示 Z 对车辆/动物等粗粒度图像属性仍有线性可读性，外观/压缩虽改变 Z，但 reader/CE 响应弱且不稳；因此既不能称 Z 已丢失全部内容，也不能仅凭扰动距离新增压缩或不变性目标，后续应先定位局部可读信息是否进入正确 query/reader 路径。C154–C156 的 phrase-box patch 与原图 crop oracle 均未显示正确区域相对随机/错框的跨窗特异 CE 收益，故不提出 query→region 训练目标；这不证明局部信息不存在或 reader 完全无响应。C158 的等步数 PR/CE/zero-decay 对照进一步排除了 C155 中 CE 恶化可仅由 AdamW/weight-decay 漂移解释：PR 损害固定集 own-CE 拟合而 CE-only 改善，但 CE 未改善 held-out 排序，因此既不继续单推 PR，也不把 CE-only 当作对齐方案。C118 的固定随机子空间审计显示，\(G=4\) 序列均值至多3个中心化方向，文本 PR/d 仍受长度与投影种子影响，且与 CE 排序无稳定关系；因此暂不把单个随机低维投影当成更可靠的反塌缩目标，也不扫 \(r\)，后续须先解决统计单位、长度基线与多投影聚合。性能优化作为独立低优先级线，在相同协议下测量，不与对齐变量混在同一训练臂；C87 的 `grad_checkpoint=0` 短程加速观察不自动改变 preset。
+
+### 9.2 2026-12-10 P1 样本级对照：P0 基线可学，P1 300 步未改善
+
+- 协议：Flickr-only train/val、C66-LIF init、0.3B、B=1/g=4、300 steps；control 关闭 sample 项，p1raw 为 queue anti 原始协方差，p1win 为 contrast + current-window anti；均为单 seed。
+- P0：冻结 SigLIP2 + MLP projection + InfoNCE，300 steps；batch=64 检索 65.6%/75.0%，batch=4（1,200 样本，与 JEPA 同量级）15.6%/18.75%；native zero-shot 18.75%/21.9%。数据与 32 样本协议可学。
+- JEPA：init 1/32、1/32；control 1/32、2/32（own−other +0.00167，image/text PR/d 32.5/6.29）；p1raw 1/32、1/32（PR 2.33/1.75，queue anti 中位 5.96e3，总损失被其主导）；p1win 2/32、1/32（PR 9.13/2.01，CE32/source16 无跨窗口稳定正效应）。
+- 结论：300 步内 P1 未改善对齐；sample pooled Z 的样本级统计不能自动保护 token 级几何；queue anti 的 `N/n_cur` 尺度与历史 replay 数值不稳定，相关归一到 step194 仍到 1.4e4。默认保持 0，不扫权重/不延长；负结果只覆盖单 seed、300 步、该 init/数据/配方。详见 [P1 报告](experiments/2026-12-10_p1-sample-contrast/README.md)。
+
+### 9.3 2026-12-10 跨模态身份诊断：同模态在、跨模态不在；损失侧候选短程未通过
+
+- 只读 `dev/probe_teacher_ridge.py` 在 C66-LIF/control s300 上用 512 条 Flickr eval 样本（train/val/holdout=307/102/103）把 pooled Z 的 frontend/head/final 岭回归到冻结 SigLIP2 pooler：同模态 final 的 image \(R^2\approx0.28\)、top1 87–90%，text \(R^2\approx0.31\)、top1 53–60%；跨模态 \(R^2\approx0.006\)–0.011、top1 约 \(1/103\)，direct JEPA cross 也约随机。教师自身 103 候选 top1 14.6%/10.7%，连续窗口 G=4 为 64%/49%。结论：共享 Z 的同模态身份健康，但配对身份缺失；问题不是“完全没有表征”。
+- TGA（§2.2.19，默认 0）：G=4 窗口跨模态 Gram 回归教师 Gram；100 步 w=0.1/10 把训练窗口 loss 拟合到约 0，但 held-out cross \(R^2\)/top1 与 direct cross 不改善。G=4 只有 16 个标量约束，低维窗口配置即可满足，训练窗口匹配不等于可迁移身份。
+- CPD（§2.2.20，默认 0）：逐样本 image Z→teacher text / text Z→teacher image 的线性适配器余弦。未中心化 w=0.1 把 loss 从 1.01 降到 0.258，但探针不动，主要学教师共模均值；中心化（复用 `np_z_mean_*`/`np_teacher_mean_*` EMA）loss 保持约 0.97–0.99，100 步内没有学到样本特异方向，探针仍不动。适配器 cosine 提高不能当作共享 Z 对齐证据。
+- TMRD（§2.2.21，默认 0）：FIFO M=64 保存历史配对学生 pooled Z + 冻结 teacher；100 步 w=0.05 把 profile loss 从 6.05 降到 1.37，但 held-out cross \(R^2\) 约 0.0089/0.0051、direct G=4 30%/27%、own−other 仅 +0.0003；profile 目标被拟合但没有转化为共享 Z 的可迁移身份。
+- 共享投影头（§2.2.18 补充，默认 `sample_contrast_shared=False`）：短 FIFO M=8、weight 1.0、100 步；`sample_contrast` 约 2.0（接近均匀 floor），总 loss 末步 7.31，held-out cross 约 0.0089/0.0052、direct own−other +0.0003；换头也没有把跨模态身份写入 Z。
+- EMA target-key 队列（§2.2.22，默认 `sample_contrast_key_source=online`）：queue 256/min 32、weight 1.0、100 步；contrast 约 3.1（32 键均匀 floor），cross 0.0092/0.0047、direct own−other +0.0013；EMA key 没有改变 Z 的跨模态身份。
+- `share_trunk=False` 对照：text self top1 57.3%→82.5%，但 cross 仍 1%、direct own−other +0.0006；共享 core 不是跨模态缺失的主因。
+- 线性等距前端（§2.2.23，默认 `frontend_proj_kind=mlp`）：共享冻结 W（WᵀW=I）在 1 步把 self image/text 提到 96.1%/73.8%、head cross own−other 提到 +0.0071；但 100 步后 self 保持 96.1%/74.8%，direct final own−other 转为 −0.0003、cross top1 仍 0%/4.9%。前端输入对齐不足以抵抗主训练目标/core。
+- JEPA LN+L1 目标（§2.2.24，默认 `cosine`）：100 步总 loss 5.21、jepa 分项约 0.57；cross 0.0097/0.0084、direct G=4 28%/29%、own−other +0.0018，与 control 无实质差异；去掉尺度自由方向也没有改变跨模态身份。
+- 去掉随机 f0 Gram/center 锚（100 步）：cross 0.0091/0.0072、direct G=4 25%/24%、own−other +0.0006；去掉锚没有改善对齐，direct own−other 反而低于 control；锚不是主因。
+- 线性源 reader 诊断（§2.2.25，默认 `attention`）：`cross_txt_reader=linear` 把 `txt_from_img` 收窄为 masked mean(source)→单层线性→query；源路径对 token 置换不变且只经均值，存在不同 source 排列给出相同消息（`LinearSourceReader.lean` 已过）。100 步后训练轨迹与 control 几乎重合（`cross_txt` 5.41→4.40 vs 5.11→4.50），探针 cross 0.0093/0.0076、direct G=4 26%/27%、own−other +0.0013，与 control 无实质差异；reader 函数类不是跨模态身份的逃逸口。
+- P1+P2 完成版（§2.2.26，默认关闭）：target-key 队列的投影均值中心化（去共模）+ 中心化投影上的 VICReg variance/covariance（队列行 detach、`scale=1`）。100 步后头空间不再塌缩：contrast 2.82（257 键 floor 5.55）、pos/neg logit 8.12/−1.31，中心化范数 2.23→4.39；但 pooled Z 探针仍不动（cross 0.0105/0.0051、direct G=4 25%/26%、own−other +0.0007），说明 2 层 MLP 头可非线性吸收配对匹配。step9 队列首次激活时 grad≈89.9（裁剪 1.0）、总 loss 10.48；下一步应把对比头限制为线性/恒等。
+- 线性对比头（§2.2.27，默认 `mlp`）：共享无 bias 线性投影替换 MLP，使对比特征只能是 `Wz`；`LinearContrastHead.lean` 证明头只依赖投影、中心化不恢复核方向、存在不同 Z 给出相同头特征。100 步后线性头仍能实例可分（contrast 2.77、pos/neg 7.88/−0.86），但探针仅文本 cross R² 0.0115/top1 4.9%–5.8% 弱升，image cross 0.0108、direct G=4 30%/26%、own−other +0.0012；未过对齐门禁。MLP 的非线性吸收不是唯一原因，下一步只读梯度归因。
+- 结论：当前 100 步/B=1/g=4 下，TGA、CPD/CPD-C、TMRD、共享头、EMA target-key、JEPA LN+L1、share_trunk=False、共享/等距前端、去掉随机 f0 锚、线性源 reader、中心化+anti 对比、线性对比头都没有把跨模态身份稳定写入共享 Z；默认均保持原行为，停止损失侧/目标/锚/前端/reader/头类型扫描、不扫权重/不延长。线性 reader 与 control 轨迹几乎重合，说明 reader 函数类不是逃逸口；中心化+anti 修复了头空间塌缩，线性头排除了“MLP 非线性吸收是唯一原因”，但 pooled Z 仍不对齐。只读梯度归因显示对比项对 shared core 的梯度是 jepa/recon/cross 的 20–130 倍，排除“权重太小/传不回 Z”；它优化的是任意可分的实例子空间，而非教师身份。下一步优先教师锚定的实例目标（教师特征作正/负 key）或 P0 单模态阶梯。详见 [实验报告](experiments/2026-12-10_tga-teacher-gram/README.md)。
+
+### 9.4 2026-12-11 P0 冻结 SigLIP 基线：预算上限与池化瓶颈
+
+- 同 manifest、冻结 SigLIP2 双塔 + 可训练投影头、100 步：b4/InfoNCE（400 样本、3 负样本）头为 3–6/32，低于 native zero-shot 6–8/32；b64/SigLIP（6400 样本、63 负样本）头为 9/32 i2t、8/32 t2i，仅比 native 高 1–3 个样本。该预算下冻结教师头能达到的上限约 9/32。
+- 零样本池化对照（同一冻结特征、不训练）：native attention pooler 为 6–8/32，patch/token masked mean 只有 1–2/32，接近随机。
+- 结论：JEPA 的 pooled Z 使用 token masked mean，其 1/32 与 token-mean 零样本同量级；**池化在对比/core 之前就丢掉了跨模态身份**。此前所有 mean-pooled 对比/蒸馏/reader 阴性结果不能否定 attention-pooled 或 token-level 方法。下一步实现 opt-in 样本级 attention-pooled 读出（P1 的 masked-mean / attention-pooled 选项），只用于样本级对比/探针，不接 decoder；需先补数学与 Lean。
+- 2026-12-11 复核：两轮 attention-pooled 100 步（第二轮 init 0.1 + 独立组 lr×10）的 attention 归一化熵均约 0.9999，mean/model 探针逐项相同；新增的**头空间 holdout 检索**（直接用 ckpt 内的对比投影、不拟合）为 1/103，等于随机，说明训练中的 pos/neg 间隔只是对 400 个已见配对的记忆。代码定位到 C42/C43 教师蒸馏硬编码 mean 读出，attention query 从未收到稠密教师梯度；已把 C42/C43 改为复用 `sample_pooled`（mean 时逐位等价），并补 query 梯度 PSD 协方差推导与 Lean。100 步对照结果待记录；在读出可学被证实之前，不把"头空间可分"当作对齐证据。
+- 2026-12-11 进一步：读出耦合 + 中心化残差权重 1.0 + 300 步（1200 样本）后 query 范数仍为 1.605（初始化 1.6），熵 0.9999；梯度 trace 显示中心化残差对 query 的梯度约 2.8e-3，但方向以逐样本噪声为主。把冻结教师图像 pooler 的 attention 权重（熵 0.819）直接作用在学生 Z token 上，cross/top1 与 mean 读出逐项相同——**缺的不是池化选择，而是学生 token 已丢失教师 token 几何**。因此新增 token 级教师锚定候选（§2.2.29）：固定共享投影把教师 token 投到共同 Z 空间，逐 token 余弦；数学上 token 匹配蕴含 pooled/检索几何继承教师，且构造性反塌缩。默认关闭，100 步验收中；它属于对齐机制而非主干结构改动。300 步的 direct own−other 从 +0.001 升到 +0.0116、头空间 margin +0.023，但 top1 仍 1–2%，说明对比训练在缓慢拉开边界却未形成可检索的配对身份。
 
 ## 10. 后续范围
 

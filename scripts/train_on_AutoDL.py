@@ -752,6 +752,7 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--cross-weight", getattr(args, "cross_weight", None)),
         ("--cross-txt-weight", getattr(args, "cross_txt_weight", None)),
         ("--jepa-weight", getattr(args, "jepa_weight", None)),
+        ("--jepa-loss-kind", getattr(args, "jepa_loss_kind", None)),
         ("--cross-pred-query-mode", getattr(args, "cross_pred_query_mode", None)),
         ("--cross-pred-loss", getattr(args, "cross_pred_loss", None)),
         ("--stat-pred-weight", getattr(args, "stat_pred_weight", None)),
@@ -867,6 +868,43 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--paired-contrast-weight", getattr(args, "paired_contrast_weight", None)),
         ("--paired-contrast-temperature", getattr(args, "paired_contrast_temperature", None)),
         ("--paired-contrast-warmup-steps", getattr(args, "paired_contrast_warmup_steps", None)),
+        ("--teacher-cross-gram-weight", getattr(args, "teacher_cross_gram_weight", None)),
+        ("--teacher-cross-gram-min-pairs", getattr(args, "teacher_cross_gram_min_pairs", None)),
+        ("--teacher-cross-gram-eps", getattr(args, "teacher_cross_gram_eps", None)),
+        ("--cross-pool-distill-weight", getattr(args, "cross_pool_distill_weight", None)),
+        ("--cross-pool-distill-eps", getattr(args, "cross_pool_distill_eps", None)),
+        ("--teacher-memory-distill-weight", getattr(args, "teacher_memory_distill_weight", None)),
+        ("--teacher-memory-capacity", getattr(args, "teacher_memory_capacity", None)),
+        ("--teacher-memory-min-size", getattr(args, "teacher_memory_min_size", None)),
+        ("--teacher-memory-min-energy", getattr(args, "teacher_memory_min_energy", None)),
+        ("--teacher-memory-eps", getattr(args, "teacher_memory_eps", None)),
+        ("--sample-contrast-weight", getattr(args, "sample_contrast_weight", None)),
+        ("--sample-contrast-loss", getattr(args, "sample_contrast_loss", None)),
+        ("--sample-contrast-proj-dim", getattr(args, "sample_contrast_proj_dim", None)),
+        ("--sample-contrast-shared", getattr(args, "sample_contrast_shared", None)),
+        ("--sample-contrast-head-kind", getattr(args, "sample_contrast_head_kind", None)),
+        ("--sample-pool-kind", getattr(args, "sample_pool_kind", None)),
+        ("--sample-pool-lr-scale", getattr(args, "sample_pool_lr_scale", None)),
+        ("--sample-contrast-key-source", getattr(args, "sample_contrast_key_source", None)),
+        ("--sample-contrast-queue-size", getattr(args, "sample_contrast_queue_size", None)),
+        ("--sample-contrast-min-queue", getattr(args, "sample_contrast_min_queue", None)),
+        ("--sample-contrast-temperature", getattr(args, "sample_contrast_temperature", None)),
+        ("--sample-contrast-bias", getattr(args, "sample_contrast_bias", None)),
+        ("--sample-anticollapse-weight", getattr(args, "sample_anticollapse_weight", None)),
+        ("--sample-contrast-center", getattr(args, "sample_contrast_center", None)),
+        ("--sample-contrast-anti-weight", getattr(args, "sample_contrast_anti_weight", None)),
+        ("--sample-contrast-anti-gamma", getattr(args, "sample_contrast_anti_gamma", None)),
+        ("--sample-contrast-anti-cov-weight", getattr(
+            args, "sample_contrast_anti_cov_weight", None)),
+        ("--sample-contrast-anti-min-count", getattr(
+            args, "sample_contrast_anti_min_count", None)),
+        ("--sample-contrast-anti-eps", getattr(args, "sample_contrast_anti_eps", None)),
+        ("--sample-window-weight", getattr(args, "sample_window_weight", None)),
+        ("--sample-anticollapse-var-gamma", getattr(args, "sample_anticollapse_var_gamma", None)),
+        ("--sample-anticollapse-cov-weight", getattr(args, "sample_anticollapse_cov_weight", None)),
+        ("--sample-anticollapse-min-count", getattr(args, "sample_anticollapse_min_count", None)),
+        ("--sample-window-min-count", getattr(args, "sample_window_min_count", None)),
+        ("--sample-anticollapse-eps", getattr(args, "sample_anticollapse_eps", None)),
     ]:
         if _v is not None:
             argv += [_k, str(_v)]
@@ -1043,6 +1081,8 @@ def parse_args():
     p.add_argument("--cross-weight", type=float, default=None)
     p.add_argument("--cross-txt-weight", type=float, default=None)
     p.add_argument("--jepa-weight", type=float, default=None)
+    p.add_argument("--jepa-loss-kind", choices=["cosine", "ln_l1", "ln_l2"],
+                   default=None)
     p.add_argument("--cross-pred-query-mode", choices=["legacy", "ctx", "alternate"], default=None)
     p.add_argument("--cross-pred-loss", choices=["cosine", "l1"], default=None)
     p.add_argument("--stat-pred-weight", type=float, default=None)
@@ -1092,7 +1132,7 @@ def parse_args():
                    type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     p.add_argument("--cross-zero-util-weight", type=float, default=None)
     p.add_argument("--cross-zero-util-margin", type=float, default=None)
-    p.add_argument("--cross-txt-reader", choices=["attention", "relation_field"], default=None)
+    p.add_argument("--cross-txt-reader", choices=["attention", "relation_field", "linear"], default=None)
     p.add_argument("--relation-field-k", type=int, default=None)
     p.add_argument("--relation-field-rank", type=int, default=None)
     p.add_argument("--relation-field-lambda", type=float, default=None)
@@ -1166,6 +1206,42 @@ def parse_args():
     p.add_argument("--paired-contrast-weight", type=float, default=None)
     p.add_argument("--paired-contrast-temperature", type=float, default=None)
     p.add_argument("--paired-contrast-warmup-steps", type=int, default=None)
+    p.add_argument("--teacher-cross-gram-weight", type=float, default=None)
+    p.add_argument("--teacher-cross-gram-min-pairs", type=int, default=None)
+    p.add_argument("--teacher-cross-gram-eps", type=float, default=None)
+    p.add_argument("--cross-pool-distill-weight", type=float, default=None)
+    p.add_argument("--cross-pool-distill-eps", type=float, default=None)
+    p.add_argument("--teacher-memory-distill-weight", type=float, default=None)
+    p.add_argument("--teacher-memory-capacity", type=int, default=None)
+    p.add_argument("--teacher-memory-min-size", type=int, default=None)
+    p.add_argument("--teacher-memory-min-energy", type=float, default=None)
+    p.add_argument("--teacher-memory-eps", type=float, default=None)
+    p.add_argument("--sample-contrast-weight", type=float, default=None)
+    p.add_argument("--sample-contrast-loss", choices=["infonce", "siglip"], default=None)
+    p.add_argument("--sample-contrast-proj-dim", type=int, default=None)
+    p.add_argument("--sample-contrast-shared", type=int, choices=[0, 1], default=None)
+    p.add_argument("--sample-contrast-head-kind", choices=["mlp", "linear"], default=None)
+    p.add_argument("--sample-pool-kind", choices=["mean", "attn"], default=None)
+    p.add_argument("--sample-pool-lr-scale", type=float, default=None)
+    p.add_argument("--sample-contrast-key-source", choices=["online", "target"],
+                   default=None)
+    p.add_argument("--sample-contrast-queue-size", type=int, default=None)
+    p.add_argument("--sample-contrast-min-queue", type=int, default=None)
+    p.add_argument("--sample-contrast-temperature", type=float, default=None)
+    p.add_argument("--sample-contrast-bias", type=float, default=None)
+    p.add_argument("--sample-anticollapse-weight", type=float, default=None)
+    p.add_argument("--sample-contrast-center", type=int, choices=[0, 1], default=None)
+    p.add_argument("--sample-contrast-anti-weight", type=float, default=None)
+    p.add_argument("--sample-contrast-anti-gamma", type=float, default=None)
+    p.add_argument("--sample-contrast-anti-cov-weight", type=float, default=None)
+    p.add_argument("--sample-contrast-anti-min-count", type=int, default=None)
+    p.add_argument("--sample-contrast-anti-eps", type=float, default=None)
+    p.add_argument("--sample-window-weight", type=float, default=None)
+    p.add_argument("--sample-anticollapse-var-gamma", type=float, default=None)
+    p.add_argument("--sample-anticollapse-cov-weight", type=float, default=None)
+    p.add_argument("--sample-anticollapse-min-count", type=int, default=None)
+    p.add_argument("--sample-window-min-count", type=int, default=None)
+    p.add_argument("--sample-anticollapse-eps", type=float, default=None)
     return p.parse_args()
 
 

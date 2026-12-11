@@ -50,6 +50,7 @@ import LeanMath.AntiCollapse.SecondOrder.PooledSequenceSpectral
 import LeanMath.AntiCollapse.SecondOrder.SequenceMeanMemoryContract
 import LeanMath.AntiCollapse.SecondOrder.SequenceMeanFifo
 import LeanMath.AntiCollapse.SecondOrder.UncenteredSpectral
+import LeanMath.AntiCollapse.SecondOrder.SampleQueueReg
 
 -- 反塌缩：谱势族推广
 import LeanMath.AntiCollapse.Spectral.SpectralAntiCollapse
@@ -96,6 +97,16 @@ import LeanMath.Encoder.ModalityUpdateScope
 import LeanMath.Encoder.CounterfactualSourceRanking
 import LeanMath.Encoder.TargetLogitMargin
 import LeanMath.Encoder.PairedContrastive
+import LeanMath.Encoder.SampleSigLIP
+import LeanMath.Encoder.TeacherGramAlign
+import LeanMath.Encoder.CrossPoolDistill
+import LeanMath.Encoder.TeacherMemoryDistill
+import LeanMath.Encoder.IsometricProjection
+import LeanMath.Encoder.JepaTarget
+import LeanMath.Encoder.LinearSourceReader
+import LeanMath.Encoder.LinearContrastHead
+import LeanMath.Encoder.MaskedAttentionPool
+import LeanMath.Encoder.TeacherTokenAnchor
 import LeanMath.Encoder.LossWeightScaling
 import LeanMath.Encoder.PacSpectralGate
 import LeanMath.Encoder.EmbeddingLowRankInit
