@@ -1,18 +1,7 @@
 #!/usr/bin/env bash
-# dev/_lib.sh — 被 dev/*.sh 启动脚本 source 复用的公共序言（不要直接执行）。
-#
-# 提供：
-#   REPO                 仓库根目录（允许用环境变量 REPO 覆盖，默认 = 本文件所在目录的上一级）
-#   jepa_resolve_python  解析 $PY：优先 $REPO/.venv/bin/python，否则回退系统 python3/python
-#   jepa_export_env      导出所有启动脚本共用的环境变量（PYTHONPATH 前置 $REPO、TOKENIZERS_PARALLELISM）
-#   jepa_require_file    通用文件存在性校验（需要自定义提示时仍可在脚本内联检查）
-#
-# 用法（在每个 dev/*.sh 顶部）：
-#   source "$(dirname "${BASH_SOURCE[0]}")/_lib.sh"
-#   jepa_resolve_python "scratch"
-#   ... 脚本自有参数 ...
-#   jepa_export_env
-
+# 公共 shell 序言：REPO、jepa_resolve_python、jepa_export_env、jepa_require_file。
+# 用法：source "$(dirname "${BASH_SOURCE[0]}")/_lib.sh"
+# REPO 可覆盖；Python 优先 $REPO/.venv/bin/python，否则回退 python3/python。
 _JEPA_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${REPO:-$(cd "$_JEPA_LIB_DIR/.." && pwd)}"
 export REPO
@@ -33,12 +22,10 @@ jepa_resolve_python() {
   fi
   export PY
 }
-
 jepa_export_env() {
   export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
   export TOKENIZERS_PARALLELISM=false
 }
-
 jepa_require_file() {
   # Usage: jepa_require_file <path> <label>
   local p="$1" label="${2:-$1}"
