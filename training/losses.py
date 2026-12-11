@@ -1790,6 +1790,32 @@ def teacher_token_anchor_loss(z_i, valid_i, z_t, valid_t, teacher_i, teacher_t,
     return loss, info
 
 
+def teacher_global_pred_loss(predictor, p_i, p_t, global_i, global_t, paired,
+                             eps=1e-6):
+    """§2.2.32 跨模态全局预测：共享 predictor 把内容池化映射到配对模态教师 g。
+
+    p_i/p_t 来自**掩码输入**的内容池化（无全图泄漏）；global_i/global_t 是干净
+    输入的教师全局 token（detach）。pred(p_i) 对齐配对文本 g_t，pred(p_t) 对齐
+    配对图像 g_i；B=1 逐样本，无 batch 统计，空配对旁路。
+    """
+    zero = p_i.sum() * 0.0 + p_t.sum() * 0.0
+    info = {"valid": False, "image_cos": None, "text_cos": None}
+    if predictor is None:
+        return zero, info
+    valid = paired.to(device=p_i.device, dtype=torch.bool)
+    if not bool(valid.any()):
+        return zero, info
+    q_i = predictor(p_i.float())
+    q_t = predictor(p_t.float())
+    cos_i = F.cosine_similarity(q_i, global_t.detach().float(), dim=-1, eps=eps)
+    cos_t = F.cosine_similarity(q_t, global_i.detach().float(), dim=-1, eps=eps)
+    loss = 0.5 * ((1.0 - cos_i[valid]).mean() + (1.0 - cos_t[valid]).mean())
+    info.update(valid=True,
+                image_cos=float(cos_i[valid].mean().detach()),
+                text_cos=float(cos_t[valid].mean().detach()))
+    return loss, info
+
+
 def native_pool_residual_term(projected, teacher, proj_mean, teacher_mean,
                               initialized, eps=1e-12):
     """C43：给定上一 step detach 均值的单模态残差余弦。
@@ -2419,12 +2445,14 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     _np_rw = float(getattr(cfg, "native_pool_residual_weight", 0.0) or 0.0)
     _nt_w = float(getattr(cfg, "native_token_distill_weight", 0.0) or 0.0)
     _tta_w = float(getattr(cfg, "teacher_token_anchor_weight", 0.0) or 0.0)
+    _tgt_w = 1.0 if bool(getattr(cfg, "teacher_global_token", False)) else 0.0
     _tcg_w = float(getattr(cfg, "teacher_cross_gram_weight", 0.0) or 0.0)
     _cpd_w = float(getattr(cfg, "cross_pool_distill_weight", 0.0) or 0.0)
     _tmd_w = float(getattr(cfg, "teacher_memory_distill_weight", 0.0) or 0.0)
     if (_np_w > 0.0 or _np_rw > 0.0 or _nt_w > 0.0
-            or _tcg_w > 0.0 or _cpd_w > 0.0 or _tmd_w > 0.0):
+            or _tcg_w > 0.0 or _cpd_w > 0.0 or _tmd_w > 0.0 or _tgt_w > 0.0):
         native_teachers = {}
+        global_i = global_t = None
 
         def _capture_native_pool(mod, args, output, key):
             native_teachers[key] = output.pooler_output.detach()
@@ -2439,7 +2467,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         img_tgt, img_tgt_valid = model.image_target(img)
         txt_tgt, txt_tgt_valid = model.text_target(txt, pad_id=pad_id)
         if (_np_w > 0.0 or _np_rw > 0.0 or _nt_w > 0.0
-                or _tta_w > 0.0
+                or _tta_w > 0.0 or _tgt_w > 0.0
                 or _tcg_w > 0.0 or _cpd_w > 0.0 or _tmd_w > 0.0):
             h_i.remove()
             h_t.remove()
@@ -2459,6 +2487,19 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 last_text = text_frontend.text(input_ids=txt, attention_mask=None)
                 native_teachers["text_last_nomask"] = last_text.pooler_output.detach()
             model._native_pool_teachers = native_teachers
+            if _tgt_w > 0.0:
+                # §2.2.30：g = LN(R t_pooler)，R 固定；确定性对齐锚点。
+                _R = getattr(model, "teacher_global_proj", None)
+                if _R is None:
+                    raise RuntimeError(
+                        "teacher_global_token=True 但模型缺少 teacher_global_proj")
+                with torch.no_grad():
+                    global_i = F.layer_norm(
+                        native_teachers["image"].detach().float() @ _R.float().t(),
+                        (int(cfg.dim),))
+                    global_t = F.layer_norm(
+                        native_teachers["text"].detach().float() @ _R.float().t(),
+                        (int(cfg.dim),))
         # 课程漂移使用明确的逐样本有效 token 均值，再对 batch 求均值；
         # 该质心只用于调度，不是训练主路径的 pooled 表征瓶颈。全 pad 行由
         # masked_token_mean 返回零向量。
@@ -2496,6 +2537,23 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             else:
                 img_anchor, _ = model.anchor_image(img)
                 txt_anchor, _ = model.anchor_text(txt, pad_id=pad_id)
+
+    # —— §2.2.32 跨模态全局预测（无泄漏：内容来自掩码输入，目标为干净教师 g）——
+    teacher_global_pred = torch.zeros((), device=device)
+    tgp_info = {"valid": False, "image_cos": None, "text_cos": None}
+    _tgp_w = float(getattr(cfg, "teacher_global_pred_weight", 0.0) or 0.0)
+    if _tgp_w > 0.0:
+        _predictor = getattr(model, "teacher_global_predictor", None)
+        if _predictor is None or global_i is None:
+            raise RuntimeError(
+                "teacher_global_pred_weight>0 需要 teacher_global_token 与 predictor")
+        teacher_global_pred, tgp_info = teacher_global_pred_loss(
+            _predictor,
+            masked_token_mean(img_ctx, valid_i),
+            masked_token_mean(txt_ctx, valid_t),
+            global_i, global_t,
+            valid_i.any(dim=1) & valid_t.any(dim=1),
+            eps=float(getattr(cfg, "teacher_global_pred_eps", 1e-6)))
 
     def mscale(img_term, txt_term):
         """按目标模态应用 PAC 门控（损失权重近似单模态投喂，§3.4.2 的调度边界）。"""
@@ -3111,7 +3169,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     pc_info = {"g": 0, "current_g": 0, "valid": False,
                "own_cos": None, "other_cos": None}
     if (_np_w > 0.0 or _np_rw > 0.0 or _nt_w > 0.0
-            or _tta_w > 0.0) and full_diagnostics:
+            or _tta_w > 0.0 or _tgt_w > 0.0 or _tgp_w > 0.0) and full_diagnostics:
         if _np_w > 0.0 or _np_rw > 0.0:
             stats["native_pool_valid"] = int(native_pool_diag["valid"])
             if native_pool_diag["image_cos"] is not None:
@@ -3135,6 +3193,18 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 if tta_info[f"{mod}_cos"] is not None:
                     stats[f"teacher_token_anchor_cos_{mod}"] = tta_info[
                         f"{mod}_cos"]
+        if _tgt_w > 0.0 and global_i is not None:
+            stats["teacher_global_norm_img"] = float(
+                global_i.norm(dim=-1).mean())
+            stats["teacher_global_norm_txt"] = float(
+                global_t.norm(dim=-1).mean())
+            _gp = valid_i.any(dim=1) & valid_t.any(dim=1)
+            if bool(_gp.any()):
+                stats["teacher_global_pair_cos"] = float(F.cosine_similarity(
+                    global_i[_gp], global_t[_gp], dim=-1).mean())
+        if _tgp_w > 0.0 and tgp_info["valid"]:
+            stats["teacher_global_pred_img_cos"] = tgp_info["image_cos"]
+            stats["teacher_global_pred_txt_cos"] = tgp_info["text_cos"]
     if _tcg_w > 0.0 and full_diagnostics:
         stats["teacher_cross_gram_valid"] = int(bool(tcg_info["valid"]))
         stats["teacher_cross_gram_g"] = int(tcg_info["g"])
@@ -3214,8 +3284,12 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     if (_sc_w > 0.0 or _sa_w > 0.0 or _sw_w > 0.0) and model.training:
         if _sc_w > 0.0 and getattr(model, "sample_contrast", None) is None:
             raise ValueError("sample_contrast_weight>0 需要 sample_contrast 头")
-        pool_i = sample_pooled(model, img_tokens, valid_i)
-        pool_t = sample_pooled(model, txt_tokens, valid_t)
+        if _tgt_w > 0.0 and global_i is not None:
+            # §2.2.30：样本级读出使用确定性教师全局 token，对齐由构造保证。
+            pool_i, pool_t = global_i, global_t
+        else:
+            pool_i = sample_pooled(model, img_tokens, valid_i)
+            pool_t = sample_pooled(model, txt_tokens, valid_t)
         paired = valid_i.any(dim=1) & valid_t.any(dim=1)
         _auto_ctx = (torch.autocast(device_type=device.type, enabled=False)
                      if device.type in ("cuda", "cpu") else nullcontext())
@@ -3225,8 +3299,12 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 if _sa_w > 0.0:
                     raise ValueError(
                         "sample_contrast_key_source=target 不与 sample anti 混用")
-                target_pool_i = sample_pooled(model, img_tgt, img_tgt_valid)
-                target_pool_t = sample_pooled(model, txt_tgt, txt_tgt_valid)
+                if _tgt_w > 0.0 and global_i is not None:
+                    # 教师 pooler 对 online/target 相同（冻结塔），key 与 query 同源。
+                    target_pool_i, target_pool_t = global_i, global_t
+                else:
+                    target_pool_i = sample_pooled(model, img_tgt, img_tgt_valid)
+                    target_pool_t = sample_pooled(model, txt_tgt, txt_tgt_valid)
                 (sample_contrast, sample_contrast_anti, sample_info,
                  _pending_i, _pending_t) = target_key_contrast_loss(
                     getattr(model, "sample_contrast", None), pool_i, pool_t,
@@ -3995,6 +4073,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "native_pool_residual": _np_rw * native_pool_residual_loss,
         "native_token": _nt_w * native_token_loss,
         "teacher_token_anchor": _tta_w * teacher_token_anchor,
+        "teacher_global_pred": _tgp_w * teacher_global_pred,
         "cross_pool_distill": _cpd_w * cross_pool_distill,
         "teacher_memory_distill": _tmd_w * teacher_memory_distill,
         "teacher_cross_gram": _tcg_w * teacher_cross_gram,
@@ -4108,6 +4187,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["native_pool_residual"]
         + base["native_token"]
         + base["teacher_token_anchor"]
+        + base["teacher_global_pred"]
         + base["cross_pool_distill"]
         + base["teacher_memory_distill"]
         + base["teacher_cross_gram"]
@@ -4145,6 +4225,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "native_pool_residual": native_pool_residual_loss,
         "native_token": native_token_loss,
         "teacher_token_anchor": teacher_token_anchor,
+        "teacher_global_pred": teacher_global_pred,
         "cross_pool_distill": cross_pool_distill,
         "teacher_memory_distill": teacher_memory_distill,
         "teacher_cross_gram": teacher_cross_gram,
@@ -4686,6 +4767,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             "native_pool_residual": 1.0,
             "native_token": 1.0,
             "teacher_token_anchor": 1.0,
+            "teacher_global_pred": 1.0,
             "cross_pool_distill": 1.0,
             "teacher_memory_distill": 1.0,
             "teacher_cross_gram": 1.0,
@@ -4785,6 +4867,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 "teacher_token_anchor": float(getattr(
                     cfg, "teacher_token_anchor_weight", 0.0) or 0.0)
                     * base["teacher_token_anchor"],
+                "teacher_global_pred": float(getattr(
+                    cfg, "teacher_global_pred_weight", 0.0) or 0.0)
+                    * base["teacher_global_pred"],
                 "psi_readout": base["psi_readout"] * gates["psi_read"],
                 "psi_var": world * gates["psi_reg"] * base["psi_var"],
                 "psi_h_var": world * gates["psi_reg"] * base["psi_h_var"],

@@ -1146,6 +1146,35 @@ class SmallBatchDiagnosticsTests(unittest.TestCase):
         self.assertFalse(zero["valid"])
         self.assertIsNone(zero["pr_over_d"])
 
+    def test_supply_excitation_and_crossfit_transmission_boundaries(self):
+        from dev.common.stats import excitation_score, crossfit_transmission
+
+        g = torch.Generator().manual_seed(17)
+        x = torch.randn(40, 12, generator=g, dtype=torch.float64)
+        exc = excitation_score(x)
+        self.assertTrue(exc["valid"])
+        self.assertAlmostEqual(
+            exc["score"], excitation_score(3.7 * x)["score"], places=9)
+        self.assertLess(excitation_score(x + 8.0)["score"], exc["score"])
+        constant = excitation_score(torch.ones(8, 4))
+        self.assertTrue(constant["valid"])
+        self.assertEqual(constant["score"], 0.0)
+        self.assertFalse(excitation_score(torch.zeros(8, 4))["valid"])
+        self.assertFalse(excitation_score(x[:1])["valid"])
+
+        h = torch.randn(64, 16, generator=g, dtype=torch.float64)
+        z = h[:, :5] @ torch.randn(5, 12, generator=g, dtype=torch.float64)
+        linked = crossfit_transmission(h, z, folds=4, permutations=2)
+        independent = crossfit_transmission(
+            h, torch.randn(64, 12, generator=g, dtype=torch.float64),
+            folds=4, permutations=2)
+        self.assertTrue(linked["valid"])
+        self.assertGreaterEqual(linked["score"], 0.0)
+        self.assertLessEqual(linked["score"], 1.0)
+        self.assertGreater(linked["score"], linked["permuted_score_mean"] + 0.15)
+        self.assertLess(abs(independent["score"]
+                            - independent["permuted_score_mean"]), 0.15)
+
     def test_eval_does_not_publish_stale_history_sequence_evidence(self):
         cfg = build_config(
             "tiny", dim=16, hidden_dim=16, depth=1, heads=4, image_size=8,

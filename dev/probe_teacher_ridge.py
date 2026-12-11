@@ -224,11 +224,14 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=123)
     p.add_argument("--shuffle-buffer", type=int, default=0)
     p.add_argument("--ridge-lambdas", default="1e-3,1e-2,1e-1,1,10,100,1000,10000")
-    p.add_argument("--sample-pooling", choices=["mean", "model", "teacher"],
+    p.add_argument("--sample-pooling", choices=["mean", "model", "teacher", "global", "pred"],
                    default="mean",
                    help="mean=token masked mean；model=ckpt 内样本级池化；"
-                        "teacher=冻结教师 pooler 的 token 权重（图像 attention，"
-                        "文本末位 one-hot）作用在学生 token 上")
+                        "teacher=冻结教师 pooler 的 token 权重；global=固定 JL 投影"
+                        "的教师 pooler 全局 token（§2.2.30）；pred=干净内容池化经"
+                        "ckpt 内 teacher_global_predictor（§2.2.32）")
+    p.add_argument("--global-proj-seed", type=int, default=20261211,
+                   help="global 模式的固定投影种子（与训练默认一致）")
     p.add_argument("--output", required=True)
     args = p.parse_args(argv)
 
@@ -316,6 +319,7 @@ def main(argv=None):
     rows = {f"{m}:{d}": [] for m in MODALITIES for d in DEPTHS}
     pool_entropy = {f"{m}:{d}": [] for m in MODALITIES for d in DEPTHS}
     teachers = {"image": [], "text": []}
+    global_proj = None
     skipped = 0
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
         for _ in range(int(args.samples)):
@@ -339,12 +343,44 @@ def main(argv=None):
                 idx = (valid_t.sum(dim=1) - 1).clamp_min(0)
                 w_t = torch.zeros_like(valid_t, dtype=torch.float32)
                 w_t.scatter_(1, idx.unsqueeze(1), 1.0)
+            if args.sample_pooling == "global" and global_proj is None:
+                D = int(caps["teacher_image"].size(-1))
+                proj_gen = torch.Generator(device="cpu").manual_seed(
+                    args.global_proj_seed)
+                q, _ = torch.linalg.qr(torch.randn(
+                    D, int(cfg.dim), generator=proj_gen, dtype=torch.float64))
+                global_proj = (q.float().t() * (D / int(cfg.dim)) ** 0.5).to(device)
             for depth in DEPTHS:
                 if depth == "final":
                     x_i, x_t = z_i, z_t
                 else:
                     x_i = caps[("image", depth)]
                     x_t = caps[("text", depth)]
+                if args.sample_pooling == "global" and depth == "final":
+                    # §2.2.30 全局 token：g = LN(R t_pooler)，R 固定、行正交×√(D/d)。
+                    gi = F.layer_norm(
+                        caps["teacher_image"][0].float() @ global_proj.t(),
+                        (int(cfg.dim),))
+                    gt = F.layer_norm(
+                        caps["teacher_text"][0].float() @ global_proj.t(),
+                        (int(cfg.dim),))
+                    rows["image:final"].append(gi.cpu())
+                    rows["text:final"].append(gt.cpu())
+                    continue
+                if args.sample_pooling == "pred" and depth == "final":
+                    # §2.2.32：干净内容池化 → ckpt 内共享 predictor → 教师 g 空间。
+                    predictor = getattr(model, "teacher_global_predictor", None)
+                    if predictor is None:
+                        raise SystemExit("--sample-pooling pred 需要 ckpt 内的 predictor")
+                    pd = next(predictor.parameters()).dtype
+                    pi = masked_token_mean(x_i.float(), valid_i)[0]
+                    pt = masked_token_mean(x_t.float(), valid_t)[0]
+                    with torch.no_grad():
+                        qi = predictor(pi.to(pd).unsqueeze(0))[0].float().cpu()
+                        qt = predictor(pt.to(pd).unsqueeze(0))[0].float().cpu()
+                    rows["image:final"].append(qi)
+                    rows["text:final"].append(qt)
+                    continue
                 v_i, e_i = _pool(x_i, valid_i, pool_module, weights=w_i)
                 v_t, e_t = _pool(x_t, valid_t, pool_module, weights=w_t)
                 rows[f"image:{depth}"].append(v_i)
@@ -434,6 +470,31 @@ def main(argv=None):
                 "头空间命中不等于冻结 teacher 空间对齐或语义 grounding。"),
         }
 
+    # C42/C43 教师适配器空间：若 ckpt 含 native_pool_image/text（线性 d→D），
+    # 直接投影 pooled Z 并检索。共享适配器时两个模态落在同一教师坐标系，
+    # 这是 §2.2.29(b) 的对齐验收口径；分开适配器时只作诊断。
+    adapter = getattr(model, "native_pool_image", None)
+    adapter_t = getattr(model, "native_pool_text", None)
+    adapter_report = None
+    if adapter is not None and adapter_t is not None:
+        ad = next(adapter.parameters()).dtype
+        with torch.no_grad():
+            ai = adapter(_stack(rows["image:final"]).to(device).to(ad)).float().cpu()
+            at = adapter_t(_stack(rows["text:final"]).to(device).to(ad)).float().cpu()
+        idx_te_sorted_a = torch.sort(idx_te).values
+        adapter_report = {
+            "shared": adapter is adapter_t,
+            "out_dim": int(ai.size(1)),
+            "all": _retrieval(ai, at),
+            "holdout": _retrieval(ai[idx_te], at[idx_te]),
+            "holdout_windows": [
+                _window_retrieval(ai[idx_te_sorted_a], at[idx_te_sorted_a], size)
+                for size in (2, 4, 8, 16)],
+            "boundary": (
+                "适配器空间检索：不经过任何探针拟合，但适配器本身由同模态教师"
+                "余弦训练。共享适配器时跨模态余弦继承教师；分开适配器不能。"),
+        }
+
     report = {
         "kind": "teacher_ridge_probe",
         "ckpt": str(args.ckpt),
@@ -453,6 +514,7 @@ def main(argv=None):
         "sample_pooling": args.sample_pooling,
         "pool_entropy": pool_stats,
         "sample_contrast_head": head_report,
+        "sample_adapter": adapter_report,
         "teacher": {
             "source": "frozen SigLIP towers inside the checkpoint frontends",
             "image_model": getattr(cfg, "siglip2_model", None),

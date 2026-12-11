@@ -74,6 +74,11 @@ class MJEPAConfig:
     # 下游 frontend/core 仍使用 valid。固定长度协议消融，默认 False。
     native_text_no_mask: bool = False
     ema_decay: float = 0.99    # 目标编码器的 EMA 系数 μ。
+    # P3（§2.2.31）：目标 EMA 的 cosine 调度 μ_t=μ0+(μ1-μ0)(1-cos(πt/T))/2。
+    # 默认 constant（旧行为）；cosine 要求 0<μ0≤μ1≤1，μ1=1 时末步目标完全冻结。
+    ema_decay_schedule: str = "constant"  # constant | cosine
+    ema_decay_start: float | None = None  # None → ema_decay
+    ema_decay_end: float = 1.0
     mask_ratio: float = 0.5    # JEPA 掩码比例。
     # 损失权重
     jepa_weight: float = 1.0
@@ -159,12 +164,26 @@ class MJEPAConfig:
     native_pool_residual_alpha: float = 0.1
     # C46/DEV §2.2.16-c46：同模态逐有效 token 的原生 hidden 方向保持。
     native_token_distill_weight: float = 0.0
+    # §2.2.29(b)：C42 的 image/text 教师适配器共享同一映射。分开的适配器可以各自
+    # 吸收模态；共享映射迫使两个模态落在同一教师坐标系（A(p_i)≈t_i、A(p_t)≈t_t，
+    # t_i/t_t 已跨模态对齐），是“硬对齐=共享坐标系”的最小实现。
+    native_pool_shared_adapter: bool = False
     # §2.2.29 token 级教师锚定：固定共享随机投影 R（教师 hidden D -> 共同 d，
     # 行正交并乘 sqrt(D/d)）把冻结教师 token 投到 Z 空间，逐有效 token 余弦。
     # 与 C46 的区别是 R 固定、不可学习，避免适配器吸收；默认 0。
     teacher_token_anchor_weight: float = 0.0
     teacher_token_anchor_seed: int = 20261211
     teacher_token_anchor_eps: float = 1e-6
+    # §2.2.30 教师 pooler 全局 token：g = LN(R t_pooler)，R 为固定共享 JL 投影。
+    # g 作为 Z 的样本级对齐锚点，只服务对比/探针；不进入 JEPA 预测或掩码重建，
+    # 避免全图教师信息泄漏到被掩位置。默认关闭。
+    teacher_global_token: bool = False
+    teacher_global_token_seed: int = 20261211
+    # §2.2.32 跨模态全局预测：共享 predictor 把“掩码输入的内容池化”映射到
+    # 配对模态的干净教师 g；无泄漏（输入只看掩码内容）、B=1 逐样本。
+    # 依赖 teacher_global_token=True。
+    teacher_global_pred_weight: float = 0.0
+    teacher_global_pred_hidden: int = 512
     # 配对集合 HSIC：在当前 optimizer window 的 paired masked-mean 上估计
     # 跨模态统计依赖；总损失为 -w*HSIC（最大化依赖）。G<min_pairs 或任一侧
     # 无变异时为 0；不是单独反塌缩或语义证明。
@@ -717,6 +736,15 @@ def validate_cross_modal_config(cfg, require_content_ids=True):
     from model.image_recon import validate_image_recon_config
     validate_image_recon_config(cfg)
     validate_sequence_mean_memory_config(cfg)
+    if str(getattr(cfg, "ema_decay_schedule", "constant")) not in (
+            "constant", "cosine"):
+        raise ValueError("ema_decay_schedule 只支持 constant|cosine")
+    if str(getattr(cfg, "ema_decay_schedule", "constant")) == "cosine":
+        _mu0 = getattr(cfg, "ema_decay_start", None)
+        _mu0 = float(cfg.ema_decay if _mu0 is None else _mu0)
+        _mu1 = float(getattr(cfg, "ema_decay_end", 1.0))
+        if not (0.0 < _mu0 <= _mu1 <= 1.0):
+            raise ValueError("cosine EMA 需要 0 < μ0 <= μ1 <= 1")
     sc_w = float(getattr(cfg, "sample_contrast_weight", 0.0) or 0.0)
     sa_w = float(getattr(cfg, "sample_anticollapse_weight", 0.0) or 0.0)
     sw_w = float(getattr(cfg, "sample_window_weight", 0.0) or 0.0)

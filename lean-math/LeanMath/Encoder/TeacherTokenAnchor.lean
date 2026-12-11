@@ -47,6 +47,37 @@ theorem pooled_cosine_isometry (R : E →ₗᵢ[ℝ] F) (w : Fin n → ℝ)
         / (‖∑ j, w j • t_i j‖ * ‖∑ j, w j • t_t j‖) := by
   rw [R.inner_map_map, R.norm_map, R.norm_map]
 
+/-- 单位向量的余弦扰动界：若学生读出与教师特征的误差都不超过 ε，
+则跨模态内积（余弦）的逐条目误差不超过 2ε。教师 margin 为 m 时，
+只有 2ε < m 才能保证排序不变。 -/
+theorem inner_perturbation (p u q v : E) (ε : ℝ)
+    (hq : ‖q‖ = 1) (hu : ‖u‖ = 1)
+    (hpu : ‖p - u‖ ≤ ε) (hqv : ‖q - v‖ ≤ ε) :
+    |⟪p, q⟫_ℝ - ⟪u, v⟫_ℝ| ≤ 2 * ε := by
+  have hsplit : ⟪p, q⟫_ℝ - ⟪u, v⟫_ℝ = ⟪p - u, q⟫_ℝ + ⟪u, q - v⟫_ℝ := by
+    rw [inner_sub_left, inner_sub_right]
+    ring
+  rw [hsplit]
+  have h1 : |⟪p - u, q⟫_ℝ| ≤ ε := by
+    calc |⟪p - u, q⟫_ℝ| ≤ ‖p - u‖ * ‖q‖ := abs_real_inner_le_norm _ _
+      _ = ‖p - u‖ := by rw [hq, mul_one]
+      _ ≤ ε := hpu
+  have h2 : |⟪u, q - v⟫_ℝ| ≤ ε := by
+    calc |⟪u, q - v⟫_ℝ| ≤ ‖u‖ * ‖q - v‖ := abs_real_inner_le_norm _ _
+      _ = ‖q - v‖ := by rw [hu, one_mul]
+      _ ≤ ε := hqv
+  calc |⟪p - u, q⟫_ℝ + ⟪u, q - v⟫_ℝ|
+      ≤ |⟪p - u, q⟫_ℝ| + |⟪u, q - v⟫_ℝ| := abs_add_le _ _
+    _ ≤ ε + ε := add_le_add h1 h2
+    _ = 2 * ε := by ring
+
+/-- 若预测精确命中配对教师，则预测空间的余弦等于教师空间的余弦（§2.2.32）。 -/
+theorem pred_cosine_of_exact (q_i q_t g_i g_t : E)
+    (h1 : q_i = g_t) (h2 : q_t = g_i) :
+    (inner ℝ q_i q_t) / (‖q_i‖ * ‖q_t‖)
+      = (inner ℝ g_t g_i) / (‖g_t‖ * ‖g_i‖) := by
+  rw [h1, h2]
+
 end
 
 end TeacherTokenAnchor

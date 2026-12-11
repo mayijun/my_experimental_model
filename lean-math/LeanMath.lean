@@ -107,6 +107,7 @@ import LeanMath.Encoder.LinearSourceReader
 import LeanMath.Encoder.LinearContrastHead
 import LeanMath.Encoder.MaskedAttentionPool
 import LeanMath.Encoder.TeacherTokenAnchor
+import LeanMath.Encoder.EmaCosineSchedule
 import LeanMath.Encoder.LossWeightScaling
 import LeanMath.Encoder.PacSpectralGate
 import LeanMath.Encoder.EmbeddingLowRankInit

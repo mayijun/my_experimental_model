@@ -2139,6 +2139,107 @@ R R^\top=\frac{D}{d}I_d,\qquad u_j:=R t_j\in\mathbb R^d .
 
 **4. 实现与门禁。** `teacher_token_anchor_weight`（默认 0）；开启时要求 SigLIP 双塔冻结，并要求 `cfg.dim <= D`。\(R\) 由固定种子 `teacher_token_anchor_seed=20261211` 的 QR 确定性生成并随 state_dict 保存；旧 ckpt 缺该 buffer 时允许缺失。单测覆盖：完美匹配零损失、常数 token 正损失、掩码/空模态、B=1 梯度、形状 fail-closed、buffer 行正交且不训练。首个 100 步臂：control 配方 + `teacher_token_anchor_weight=0.2`，mean 读出，B=1/g=4；验收看 direct cross own−other/top1、head-space holdout 检索与 self/cross R² 是否同时高于 300 步基线（direct own−other +0.0116、head holdout own−other +0.0230、top1 约 1–2%）。若损失下降但检索不动，说明 token 匹配不足以恢复身份，停止该方向并转架构决策。
 
+**5. 100 步否定与 pre-MLP 定位（2026-12-11）。** `ttachor` 臂：token 锚定 loss 从 0.991 降到 0.526（逐 token cos≈0.47），NP 从 0.507 降到 0.285，`jepa` 从 0.124 升到 0.156，训练健康；但探针 mean/teacher 两种读出的 image cross R² 0.0089/0.0083、text 0.0071/0.0063，direct 1.0%、own−other +0.0001/+0.0003，与 control 同水平。只读检查冻结教师 **pre-MLP** 表示（图像 `attention(probe, tokens)` 输出、文本末位/末位有效 hidden）在 512 条 eval 上跨模态检索为 0.39%/0.20%（随机 0.2%）、own−other≈0；最终 pooler 为 3.7%/3.3%。因此 SigLIP2 的跨模态对齐完全在 pooler 的 MLP/线性 head 之后，token/hidden 空间在任何一层都不对齐。**(P1)(P2) 的“若 token 匹配则继承”在代数上成立，但前提“教师 token 已对齐”不成立**；C46/TTA 以及 mean/attention/教师 attention 三种读出在数学上都无法转移身份。该路线不延长、不扫权重。
+
+**6. 变体 (b)：共享教师 pooler 适配器（`native_pool_shared_adapter`，默认关闭）。** 唯一可转移的对象是最终 pooler \(t^I,t^T\)（已跨模态对齐）。令共享线性映射 \(A:\mathbb R^d\to\mathbb R^D\)，目标
+\[
+\mathcal L_A=\tfrac12\left[(1-\cos(Ap_i,t^I))+(1-\cos(Ap_t,t^T))\right],
+\]
+其中 \(p_i,p_t\) 是样本读出。若 \(Ap_i=t^I\) 且 \(Ap_t=t^T\)，则 \(\cos(Ap_i,Ap_t)=\cos(t^I,t^T)\)，对齐在 \(A\) 空间精确继承；与 C42 的**分开**适配器不同，共享 \(A\) 不能各自吸收模态。边界：只保证 \(A\) 空间对齐，不保证原 Z 余弦对齐（\(A\) 的核方向不可见）；不保证 \(A\) 可学或 100 步内残差足够小；教师 pooler 自身在 512 候选的 3.7%/3.3% 是上限，103 候选约 14.6%/10.7%。实验 `sharednp`（weight 0.5、mean 读出、无 contrast），验收用探针新增的 `sample_adapter` 空间 holdout 检索，与同一 holdout 的教师 native 对照。
+
+**7. 共享适配器 100 步结果与 margin–误差界（2026-12-11）。** `sharednp`：NP 0.641→0.178（cos≈0.82），jepa 0.124→0.126，拟合明显好于分开适配器；但 A 空间 holdout 检索 i2t/t2i = 0.0%/1.9%、own−other +0.0002（own/other≈0.021），窗口 G=2/4/8/16 全随机；同一 holdout 教师 native 为 14.6%/10.7%、own−other +0.0201。原因由扰动界给出（Lean `TeacherTokenAnchor.inner_perturbation`）：若单位读出与教师特征的误差不超过 \(\varepsilon\)，则跨模态内积逐条目误差 \(\le 2\varepsilon\)；教师 margin 仅约 0.02，保序需要 \(\varepsilon<0.01\)，而 cos 0.82 对应单位误差范数 \(\sqrt{2(1-0.82)}\approx0.6\)。因此“学习一个映射去复现教师对齐”的路线（C42/C43/CPD/TTA/共享 A/对比头）被同一不等式挡住：**误差尺度远大于教师信号尺度**。在冻结 token + 小样本预算下，跨模态对齐只能通过直接接入教师 pooler 输出或显著扩大配对数据实现；这是架构决策，不再增加同族蒸馏损失。
+
+<a id="sec-2.2.30"></a>
+#### 2.2.30 教师 pooler 全局 token（固定 JL 投影；默认关闭，零样本对齐已验证）
+
+> **状态（2026-12-11）：已实现、默认 0；零样本 holdout 直接检索 8.7%/3.9%（103 候选，随机 0.97%），own−other +0.0187；100 步训练后共享线性头 holdout 8.7%/12.6%、own−other +0.0709。** §2.2.29 的 margin–误差界表明：学习一个映射去复现教师对齐，需要误差 \(<0.01\)，而可学误差在 0.6 量级；因此改为**直接接入**教师最终 pooler 作为 Z 的全局 token，对齐由构造给出。
+
+**1. 定义。** 冻结教师最终 pooler 为 \(t^I,t^T\in\mathbb R^D\)（\(D=768\)；图像为 attention pooler 输出，文本为末位 token 经线性 head 的输出）。取固定共享 JL 投影 \(R\in\mathbb R^{d\times D}\)，行正交并乘 \(\sqrt{D/d}\)，定义全局 token
+\[
+g^I=\mathrm{LN}(R t^I),\qquad g^T=\mathrm{LN}(R t^T),
+\]
+其中 LN 为无仿射 LayerNorm（逐样本单位 RMS、零均值），防止尺度塌缩。样本级 Z 接口定义为
+\[
+Z_{\text{sample}}=[\,g;\ z_{\text{content}}\,],
+\]
+\(g\) 服务样本级对比、反塌缩与检索探针；**不进入 JEPA 预测上下文、掩码重建与 cross reader 的 source**，因为 \(t\) 来自全图/全文，进入被掩位置的上下文会造成信息泄漏。token 级消费者仍只读 \(z_{\text{content}}\)。
+
+**2. 命题。**
+- **(P1) 行空间内余弦精确保持。** \(R R^\top=\frac{D}{d}I_d\)，故 \(R^\top R=\frac{D}{d}P\)，\(P\) 是到 \(R\) 行空间的正交投影。对 \(x,y\) 在行空间内，\(\langle Rx,Ry\rangle=\frac{D}{d}\langle x,y\rangle\)，余弦精确不变；行空间外分量被正交丢弃。
+- **(P2) JL 近似。** 随机正交行 \(R\) 下，\(\mathbb E\langle Rx,Ry\rangle=\frac dD\langle x,y\rangle\)（缩放后无偏），且对 \(n\) 个点以高概率保距 \(1\pm\varepsilon\)，\(\varepsilon\sim\sqrt{\log n/d}\)。\(D/d=3\)、\(d=256\) 时失真有限，但 top1 会下降：只读实测教师 512 候选 3.7%/3.3% → 投影 256 维 1.8%/1.2%，own−other 几乎不变；103 候选实测 14.6%/10.7% → 8.7%/3.9%。
+- **(P3) 无训练、无塌缩、B=1 精确。** \(g\) 是冻结教师与固定 \(R\) 的确定性函数，训练不改变它；LN 固定尺度，常数塌缩不可能（除非教师 pooler 本身常数）；逐样本计算，无 batch 统计。
+- **(P4) 对齐上界。** \(g\) 的跨模态检索上界是教师 pooler 的检索（减去 JL 失真）；它不能超过教师，也不把内容 token 变成对齐。
+
+**3. 边界与不声称。**
+- 只保证**样本级 Z 接口**对齐；\(z_{\text{content}}\) 仍由 JEPA/recon/cross 塑造，未对齐。不声称 encoder 本身学会了对齐，也不声称 token grounding。
+- \(g\) 不参与 JEPA 预测/掩码重建（防泄漏）；因此 JEPA 目标不会把 \(g\) 的信息压回内容 token。若未来要让 encoder 学习使用 \(g\)，必须使用*掩码输入*的教师 pooler 作为可见上下文（不做全图池化），这是另一个需要推导与 Lean 的机制。
+- JL 失真、教师自身 3.7%/3.3%（512）与 14.6%/10.7%（103）都是上限；零样本实测 8.7%/3.9% 是当前事实，不外推到其他数据/模型。
+- 文本教师是末位 token 的线性 head，依赖 right-pad 协议；换 padding/长度需重新验证。
+- 不证明 \(g\) 与内容 token 的语义一致性，也不证明 decoder 使用 \(g\) 后的重建质量。
+
+**4. 实现与门禁。** `teacher_global_token`（默认 False）；开启要求 SigLIP 双塔冻结、\(d\le D\)，创建 `teacher_global_proj` 固定 buffer（种子 `teacher_global_token_seed=20261211`，随 state_dict 保存，旧 ckpt 允许缺失）。样本级对比在开启时用 \((g^I,g^T)\) 取代 pooled Z；诊断输出 `teacher_global_norm_*` 与 `teacher_global_pair_cos`。单测覆盖 buffer 行正交/不训练、前向统计、B=1 与 ckpt 恢复。探针新增 `--sample-pooling global`，直接测零样本与训练后检索。验收：global 读出的 holdout 直接检索与 head-space 检索必须显著高于 1%；当前零样本已通过（8.7%/3.9%）。
+
+**5. 100 步结果（2026-12-11）。** `globaltok` 臂（共享线性头、center、queue 256、infonce）：训练正常（末步 loss 10.7455、contrast 约 4.9、无 NaN）。global 读出 direct 与零样本逐项相同（8.7%/3.9%、+0.0187）；**训练后的线性头 holdout i2t/t2i = 8.7%/12.6%、own−other +0.0709**，t2i 超过 direct g（3.9%）与教师 native（10.7%），i2t 持平；holdout margin 高于同 ckpt 的 train 子集（+0.0575），无记忆迹象。mean 读出仍 1.9%/1.0%、+0.0001，增益来自全局 token。边界：\(g\) 本身不可训练（训练不改变 direct 指标），线性头只是在固定 \(g\) 上重加权；t2i 超过教师 native 不声称超过教师全量能力；内容 token 仍未对齐。
+
+<a id="sec-2.2.31"></a>
+#### 2.2.31 目标编码器 EMA 的 cosine 调度（候选，默认 constant）
+
+> **状态（2026-12-11）：已实现、默认关闭；100 步 A/B 中性，不转默认。** 这是 P3 的调度项：EMA 从 \(\mu_0\) 平滑升到 \(\mu_1\)，末段目标更稳，减少目标漂移对 JEPA 预测的干扰。
+
+**1. 定义。** 目标编码器每步 \(\theta_T\leftarrow\mu_t\theta_T+(1-\mu_t)\theta_O\)，其中
+\[
+w(t)=\frac{1-\cos(\pi t/T)}{2},\qquad \mu_t=\mu_0+(\mu_1-\mu_0)w(t),
+\]
+\(t\in[0,T]\)，默认 \(\mu_0=\texttt{ema\_decay}\)、\(\mu_1=1\)、`ema_decay_schedule=constant` 时逐字返回旧 \(\mu\)。
+
+**2. 命题。** \(w(0)=0\)、\(w(T)=1\)、\(w(t)\in[0,1]\)、\(w\) 在 \([0,1]\) 单调不减；\(\mu_0\le\mu_1\) 时 \(\mu_t\in[\mu_0,\mu_1]\)。Lean `EmaCosineSchedule.lean` 证上述端点、界与单调性。等效平均窗口约 \(1/(1-\mu_t)\)，随训练单调变长；\(\mu_1=1\) 时末步目标完全冻结。
+
+**3. 边界与不声称。**
+- 只改变目标编码器的更新速率，不改变在线编码器的目标函数、损失权重或数据。
+- 不保证反塌缩：\(\mu=1\) 的冻结目标仍可能塌缩；调度只降低目标漂移，不能替代 VICReg/SIGReg/结构约束。
+- 不证明对齐收益、检索收益或收敛加速；不证明 \(\mu_1=1\) 优于 0.999。
+- \(B=1\)/梯度累积语义不变；EMA 状态与 optimizer 无关，resume 时由 step 重新计算 \(\mu_t\)，不恢复历史 \(\mu\) 轨迹（若中途改 `T`，调度不连续）。
+
+**4. 实现与门禁。** 配置 `ema_decay_schedule`（constant|cosine）、`ema_decay_start`、`ema_decay_end`；CLI 同名三参数；cosine 校验 \(0<\mu_0\le\mu_1\le1\)。`training.train.ema_decay_at(step, schedule_total, cfg)` 在 optimizer step 后调用。单测覆盖 constant 恒等、端点/中点/单调、越界截断与配置拒绝。
+
+**5. 100 步 A/B 结果（2026-12-11，中性）。** `globaltok`（constant 0.99）vs `globaltok`+cosine(0.996→1.0)：jepa 末步 0.156 vs 0.141（25/50/75 为 0.176/0.152/0.167 vs 0.169/0.137/0.136），NP 0.364 vs 0.366，contrast 5.605 vs 5.604（keys 为确定性 \(g\)，与 EMA 无关）；内容探针 image self 0.2765/0.2780、cross 0.0080/0.0081，text self 0.3125/0.3152、cross 0.0069/0.0072，direct 1.9%/1.0% vs 1.0%/1.0%。差异在单 seed 噪声量级，内容几何无改变；**不转默认、不扫 \(\mu_1\)**。实现保留为 opt-in，供更长训练或目标漂移场景复测。
+
+<a id="sec-2.2.32"></a>
+#### 2.2.32 跨模态全局预测（掩码内容 → 配对教师 g；默认关闭）
+
+> **状态（2026-12-11）：已实现、默认 0；100 步实验否定，停止该方向。** §2.2.30 的边界是 \(g\) 不能进入被掩上下文（全图泄漏）；本节让**内容 token 通过无泄漏的预测任务**去学习对齐：输入只用掩码后的内容，目标是配对模态的干净教师 \(g\)。100 步结果显示：predictor 的余弦几乎全部由逐模态共模方向贡献，逐样本可辨识变化只有教师 \(g\) 的约 5%，内容 token 的跨模态几何没有任何移动。
+
+**1. 定义。** 设掩码输入的内容编码为 \(Z^{vis}_m\)（在线编码器，位置掩码 \(M_m\)），干净输入的教师全局 token 为 \(g^I,g^T\)（§2.2.30，stop-gradient）。共享 predictor \(P_\psi:\mathbb R^d\to\mathbb R^d\)（2 层 MLP），
+\[
+p_m=\mathrm{maskedmean}(Z^{vis}_m),\qquad q_I=P_\psi(p_I),\quad q_T=P_\psi(p_T),
+\]
+\[
+\mathcal L_{GP}=\tfrac12\left[(1-\cos(q_I,g^T))+(1-\cos(q_T,g^I))\right],
+\]
+只在配对有效行上平均。\(B=1\) 逐样本有定义，无 batch 统计。
+
+**2. 命题。**
+- **(P1) 精确命中时继承对齐。** 若 \(q_I=g^T\) 且 \(q_T=g^I\)，则 \(\cos(q_I,q_T)=\cos(g^T,g^I)\)。Lean：`TeacherTokenAnchor.pred_cosine_of_exact`；近似误差由已有的 2ε 扰动界约束。
+- **(P2) 无泄漏。** \(p_m\) 只依赖掩码后的输入与掩码位置；\(g\) 是 detach 的干净教师目标。图像侧不会看到被掩 patch 的教师信息，文本侧同理。
+- **(P3) 反塌缩是构造性的。** 若内容池化塌缩为常数 \(c\)，则 \(q_m=P_\psi(c)\) 为常数，无法同时匹配逐样本变化的 \(g^T,g^I\)；因此该目标对内容塌缩给出正损失（除非教师 g 本身常数）。
+- **(P4) 共享 predictor 的作用。** 同一个 \(P_\psi\) 必须同时把两个模态的可见内容映射到教师空间；若两个模态的 \(p\) 各自可分，共享映射迫使它们落在同一坐标系（与 §2.2.29(b) 相同的共享性论证），但精确性仍受 margin–误差界约束。
+
+**3. 边界与不声称。**
+- 训练输入是掩码内容、推理探针输入是干净内容，存在分布偏移；不证明干净池化也会命中 \(g\)。
+- 仍受 §2.2.29 的 margin–误差界限制：教师 margin≈0.02，精确继承需要误差<0.01；本目标只提供**稠密、逐样本、无泄漏**的训练信号，不保证 400–1600 配对内达到该精度。
+- 只通过均值 \(p_m\) 反传内容 token，不保证逐 token 对齐；不把 \(g\) 接回 core/decoder，不改生成路径。
+- 不证明比对比头/蒸馏更好；若 pred 空间检索仍随机，应停止该方向而不是扫权重。
+
+**4. 实现与门禁。** `teacher_global_pred_weight`（默认 0，要求 `teacher_global_token=True`）、`teacher_global_pred_hidden=512`；predictor 随 state_dict 保存，旧 ckpt 允许缺失。单测覆盖精确零损失、错配正损失、空配对旁路、B=1 梯度与模型级 predictor 统计。实验 `globalpred` = `globaltok` + weight 0.5，100 步；验收用探针新增的 `--sample-pooling pred`（干净内容池化 → ckpt predictor）看 holdout 检索是否高于 1%，以及内容 mean 的 cross R² 是否上升。
+
+**5. 100 步结果（2026-12-11，否定）。**
+- 训练轨迹：`teacher_global_pred` 0.989→0.210（25）→0.225（50）→0.184（75）→0.178（100），即平均 \(\cos\approx0.82\)；jepa 0.124→0.140，native_pool 0.507→0.386，`sample_contrast` 4.9→5.6（对比头未改善），无 NaN。
+- **余弦的共模成分**：对 16 条 eval 样本直接测 predictor，掩码输入下 \(\cos(q_I,g^T)=0.887\)、\(\cos(q_T,g^I)=0.733\)，与训练一致；但 predictor 输出的逐样本标准差仅 0.030/0.043（干净输入 0.042/0.028），而教师 \(g\) 的标准差为 0.640/0.431。即 0.82 的余弦几乎全部来自共享常数方向，逐样本可辨识部分约为教师的 5%。
+- **pred 空间检索（干净内容池化 → ckpt predictor）**：holdout 103 候选 direct i2t/t2i 均 1.0%（随机 1.0%），own−other \(+6.5\times10^{-5}\)；ckpt 自带对比头在 pred 输出上也退化到随机（own−other \(3.7\times10^{-5}\)）。predictor 输出不能当作表征使用。
+- **内容 token（mean 探针）**：`globalpred` vs `globaltok` vs `control` 的 final cross R² 为 image 0.0077/0.0080/0.0096、text 0.0056/0.0069/0.0079；direct 1.0%/1.0% vs 1.9%/1.0% vs 1.0%/1.0%，own−other 均在 \(1\times10^{-4}\) 量级。三者在单 seed 噪声内一致，内容 token 的跨模态几何没有移动。
+
+**6. 结论与边界。** 本目标确实提供了无泄漏、逐样本、B=1 可用的训练信号，且 P1–P4 的代数命题仍成立；但“余弦高”不等于“保留了样本可辨识信息”：当目标 \(g\) 与 predictor 输出都含强共模分量时，\(\mathcal L_{GP}\) 可以在几乎没有传递身份信息的情况下降到 0.18。因此不以 `teacher_global_pred` 训练损失或余弦作为对齐证据；该机制不转默认、不扫权重。后续任何“学习映射复现教师”的方案，验收必须先扣除共模（逐样本标准差或中心化余弦），再看 holdout 检索。
+
 <a id="math-L3710"></a>
 <a id="sec-3.1"></a>
 ### 3.1 从共享性假设到硬对齐

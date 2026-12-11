@@ -431,10 +431,18 @@ class MultimodalJEPA(nn.Module):
         _np_rw = float(getattr(cfg, "native_pool_residual_weight", 0.0) or 0.0)
         _nt_w = float(getattr(cfg, "native_token_distill_weight", 0.0) or 0.0)
         _tta_w = float(getattr(cfg, "teacher_token_anchor_weight", 0.0) or 0.0)
+        _tgt_w = 1.0 if bool(getattr(cfg, "teacher_global_token", False)) else 0.0
         self._native_pool_pending = {} if _np_rw > 0.0 else None
         if _tta_w <= 0.0:
             self.teacher_token_proj = None
-        if _np_w > 0.0 or _np_rw > 0.0 or _nt_w > 0.0 or _tta_w > 0.0:
+        if _tgt_w <= 0.0:
+            self.teacher_global_proj = None
+        self.teacher_global_predictor = None
+        _tgp_w = float(getattr(cfg, "teacher_global_pred_weight", 0.0) or 0.0)
+        if _tgp_w > 0.0 and _tgt_w <= 0.0:
+            raise ValueError(
+                "teacher_global_pred_weight>0 需要 teacher_global_token=True")
+        if _np_w > 0.0 or _np_rw > 0.0 or _nt_w > 0.0 or _tta_w > 0.0 or _tgt_w > 0.0:
             from model.encoder import SigLIP2Frontend, SigLIPTextFrontend
             if not isinstance(self.image_online.patch_embed, SigLIP2Frontend):
                 raise ValueError("native pool distill 当前要求 image_frontend=siglip2")
@@ -446,7 +454,12 @@ class MultimodalJEPA(nn.Module):
             if teacher_dim != int(self.text_online.patch_embed.text.config.hidden_size):
                 raise ValueError("image/text native pooler 维度必须一致")
             self.native_pool_image = nn.Linear(cfg.dim, teacher_dim, bias=False)
-            self.native_pool_text = nn.Linear(cfg.dim, teacher_dim, bias=False)
+            if bool(getattr(cfg, "native_pool_shared_adapter", False)):
+                # §2.2.29(b)：共享同一适配器对象；两个属性指向同一模块，
+                # parameters() 去重，state_dict 保留两个键但共享存储。
+                self.native_pool_text = self.native_pool_image
+            else:
+                self.native_pool_text = nn.Linear(cfg.dim, teacher_dim, bias=False)
             if _tta_w > 0.0:
                 if int(cfg.dim) > teacher_dim:
                     raise ValueError(
@@ -462,6 +475,27 @@ class MultimodalJEPA(nn.Module):
                     "teacher_token_proj",
                     q.float().t() * (teacher_dim / int(cfg.dim)) ** 0.5,
                     persistent=True)
+            if _tgt_w > 0.0:
+                if int(cfg.dim) > teacher_dim:
+                    raise ValueError(
+                        "teacher_global_token 需要 cfg.dim <= teacher hidden")
+                # §2.2.30：固定共享 JL 投影，把最终教师 pooler 投到共同 d；
+                # 全局 token 不学习，对齐由构造保证。
+                ggen = torch.Generator(device="cpu").manual_seed(
+                    int(getattr(cfg, "teacher_global_token_seed", 20261211)))
+                gq, _ = torch.linalg.qr(torch.randn(
+                    teacher_dim, cfg.dim, generator=ggen, dtype=torch.float64))
+                self.register_buffer(
+                    "teacher_global_proj",
+                    gq.float().t() * (teacher_dim / int(cfg.dim)) ** 0.5,
+                    persistent=True)
+            if _tgp_w > 0.0:
+                # §2.2.32：共享 predictor，把内容池化映射到配对模态的教师 g。
+                _h = int(getattr(cfg, "teacher_global_pred_hidden", 512))
+                if _h < 1:
+                    raise ValueError("teacher_global_pred_hidden 必须 >=1")
+                self.teacher_global_predictor = nn.Sequential(
+                    nn.Linear(cfg.dim, _h), nn.GELU(), nn.Linear(_h, cfg.dim))
             if _np_rw > 0.0:
                 if not 0.0 < float(getattr(cfg, "native_pool_residual_alpha", 0.1)) <= 1.0:
                     raise ValueError("native_pool_residual_alpha 必须在 (0,1]")
@@ -804,6 +838,17 @@ class MultimodalJEPA(nn.Module):
         if getattr(self, "teacher_token_proj", None) is None:
             # 未启用 §2.2.29 时，旧 ckpt 的固定投影 buffer 不属于当前模型。
             _drop_prefixes.append("teacher_token_proj")
+        if getattr(self, "teacher_global_proj", None) is None:
+            # 未启用 §2.2.30 时，旧 ckpt 的全局 token 投影 buffer 不属于当前模型。
+            _drop_prefixes.append("teacher_global_proj")
+        if getattr(self, "teacher_global_predictor", None) is None:
+            # §2.2.32 predictor 只在权重>0 时创建。
+            _drop_prefixes.append("teacher_global_predictor.")
+        if getattr(self, "np_mean_initialized_image", None) is None:
+            # C43 残差关闭时，旧 ckpt 的四个运行均值 buffer 不属于当前模型。
+            _drop_prefixes.extend((
+                "np_z_mean_", "np_proj_mean_", "np_teacher_mean_",
+                "np_mean_initialized_"))
         if getattr(self.cfg, "share_frontend_proj", False):
             # 共享投影时只保留 image 副本；text 的独立投影键在 tie 后已无对象。
             _drop_prefixes.extend((
@@ -889,6 +934,17 @@ class MultimodalJEPA(nn.Module):
                 > 0.0 and self.teacher_token_proj is not None):
             # 固定投影由种子确定性重建；旧 ckpt 没有该 buffer 时允许缺失。
             allowed_missing += ("teacher_token_proj",)
+        if (bool(getattr(self.cfg, "teacher_global_token", False))
+                and self.teacher_global_proj is not None):
+            allowed_missing += ("teacher_global_proj",)
+        if (float(getattr(self.cfg, "teacher_global_pred_weight", 0.0) or 0.0)
+                > 0.0 and self.teacher_global_predictor is not None):
+            allowed_missing += ("teacher_global_predictor.",)
+        if (float(getattr(self.cfg, "native_pool_residual_weight", 0.0) or 0.0)
+                > 0.0):
+            # C43 运行均值从零初始化；旧 ckpt 没有这些 buffer 时允许缺失。
+            allowed_missing += ("np_z_mean_", "np_proj_mean_",
+                                "np_teacher_mean_", "np_mean_initialized_")
         missing = [k for k in result.missing_keys if not k.startswith(allowed_missing)]
         unexpected = list(result.unexpected_keys)
         if missing or unexpected:

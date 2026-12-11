@@ -11,6 +11,7 @@
 import argparse
 import dataclasses
 import json
+import math
 import os
 import random
 import time
@@ -185,6 +186,22 @@ def apply_pac_schedule(optimizer, step, total_steps, cfg):
     for g in optimizer.param_groups:
         name = g.get("name", "")
         g["lr"] = g["base_lr"] * (z_scale if name == "shared" else 1.0)
+
+
+def ema_decay_at(step, total_steps, cfg):
+    """§2.2.31 目标编码器 EMA 的常量/cosine 调度。
+
+    cosine: μ_t = μ0 + (μ1−μ0)(1−cos(π t/T))/2，μ(0)=μ0、μ(T)=μ1；
+    默认 constant 时逐字返回旧 `ema_decay`。t 超出 [0,1] 时截断。
+    """
+    if str(getattr(cfg, "ema_decay_schedule", "constant")) != "cosine":
+        return float(cfg.ema_decay)
+    mu0 = getattr(cfg, "ema_decay_start", None)
+    mu0 = float(cfg.ema_decay if mu0 is None else mu0)
+    mu1 = float(getattr(cfg, "ema_decay_end", 1.0))
+    t = min(max(float(step) / float(max(1, total_steps)), 0.0), 1.0)
+    w = 0.5 * (1.0 - math.cos(math.pi * t))
+    return mu0 + (mu1 - mu0) * w
 
 
 def build_optimizer(params, lr, optim):
@@ -833,7 +850,8 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         if joint_stats:
             stats.update(joint_stats)
         apply_pac_schedule(optimizer, step, schedule_total, cfg)
-        update_target(raw, cfg.ema_decay, scope=update_scope)
+        update_target(raw, ema_decay_at(step, schedule_total, cfg),
+                      scope=update_scope)
         next_micro_step += grad_accum
         raw.global_micro_step = next_micro_step
         step_time = time.time() - t0
@@ -1445,10 +1463,20 @@ def main():
     parser.add_argument("--native-pool-residual-weight", type=float, default=None)
     parser.add_argument("--native-pool-residual-alpha", type=float, default=None)
     parser.add_argument("--native-token-distill-weight", type=float, default=None)
+    parser.add_argument("--native-pool-shared-adapter", type=int, default=None,
+                        help="§2.2.29(b)：image/text 教师适配器共享同一线性映射")
     parser.add_argument("--teacher-token-anchor-weight", type=float, default=None,
                         help="§2.2.29 token 级教师锚定权重（固定共享投影，默认 0）")
     parser.add_argument("--teacher-token-anchor-seed", type=int, default=None,
                         help="固定教师 token 投影的构造种子（默认 20261211）")
+    parser.add_argument("--teacher-global-token", type=int, default=None,
+                        help="§2.2.30：教师 pooler 固定投影全局 token（默认 0）")
+    parser.add_argument("--teacher-global-token-seed", type=int, default=None,
+                        help="全局 token 固定投影种子（默认 20261211）")
+    parser.add_argument("--teacher-global-pred-weight", type=float, default=None,
+                        help="§2.2.32 跨模态全局预测权重（默认 0）")
+    parser.add_argument("--teacher-global-pred-hidden", type=int, default=None,
+                        help="共享 predictor 隐藏维（默认 512）")
     parser.add_argument("--pac-new-lr-scale", type=float, default=None,
                         help="覆盖新模态前端/解码器参数组 lr 倍率（默认 None→3.0）")
     parser.add_argument("--pac-z-lr-scale", type=float, default=None,
@@ -1476,6 +1504,12 @@ def main():
                         help="JEPA 总权重（默认 None→cfg=1.0）")
     parser.add_argument("--jepa-loss-kind", choices=["cosine", "ln_l1", "ln_l2"],
                         default=None, help="cosine=旧行为；ln_l1/ln_l2=V-JEPA 式")
+    parser.add_argument("--ema-decay-schedule", choices=["constant", "cosine"],
+                        default=None, help="§2.2.31 目标 EMA 的 cosine 调度，默认 constant")
+    parser.add_argument("--ema-decay-start", type=float, default=None,
+                        help="cosine EMA 的 μ0，默认取 ema_decay")
+    parser.add_argument("--ema-decay-end", type=float, default=None,
+                        help="cosine EMA 的 μ1，默认 1.0")
     parser.add_argument("--stat-pred-weight", type=float, default=None,
                         help="C79 文本低维二阶统计掩码预测权重，默认 0")
     parser.add_argument("--stat-pred-img-weight", type=float, default=None,
@@ -2048,8 +2082,13 @@ def main():
         native_pool_residual_weight=args.native_pool_residual_weight,
         native_pool_residual_alpha=args.native_pool_residual_alpha,
         native_token_distill_weight=args.native_token_distill_weight,
+        native_pool_shared_adapter=args.native_pool_shared_adapter,
         teacher_token_anchor_weight=args.teacher_token_anchor_weight,
         teacher_token_anchor_seed=args.teacher_token_anchor_seed,
+        teacher_global_token=args.teacher_global_token,
+        teacher_global_token_seed=args.teacher_global_token_seed,
+        teacher_global_pred_weight=args.teacher_global_pred_weight,
+        teacher_global_pred_hidden=args.teacher_global_pred_hidden,
         pac_new_lr_scale=args.pac_new_lr_scale,
         pac_z_lr_scale=args.pac_z_lr_scale,
         recon_weight=args.recon_weight,
@@ -2064,6 +2103,9 @@ def main():
         rgb_stats_sha256=(str(rgb_stats.get("sha256", "")) if rgb_stats else ""),
         jepa_weight=args.jepa_weight,
         jepa_loss_kind=args.jepa_loss_kind,
+        ema_decay_schedule=args.ema_decay_schedule,
+        ema_decay_start=args.ema_decay_start,
+        ema_decay_end=args.ema_decay_end,
         cross_pred_center_weight=args.cross_pred_center_weight,
         cross_pred_center_eps=args.cross_pred_center_eps,
         pac_enabled=args.pac,
