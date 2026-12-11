@@ -2149,6 +2149,8 @@ R R^\top=\frac{D}{d}I_d,\qquad u_j:=R t_j\in\mathbb R^d .
 
 **7. 共享适配器 100 步结果与 margin–误差界（2026-12-11）。** `sharednp`：NP 0.641→0.178（cos≈0.82），jepa 0.124→0.126，拟合明显好于分开适配器；但 A 空间 holdout 检索 i2t/t2i = 0.0%/1.9%、own−other +0.0002（own/other≈0.021），窗口 G=2/4/8/16 全随机；同一 holdout 教师 native 为 14.6%/10.7%、own−other +0.0201。原因由扰动界给出（Lean `TeacherTokenAnchor.inner_perturbation`）：若单位读出与教师特征的误差不超过 \(\varepsilon\)，则跨模态内积逐条目误差 \(\le 2\varepsilon\)；教师 margin 仅约 0.02，保序需要 \(\varepsilon<0.01\)，而 cos 0.82 对应单位误差范数 \(\sqrt{2(1-0.82)}\approx0.6\)。因此“学习一个映射去复现教师对齐”的路线（C42/C43/CPD/TTA/共享 A/对比头）被同一不等式挡住：**误差尺度远大于教师信号尺度**。在冻结 token + 小样本预算下，跨模态对齐只能通过直接接入教师 pooler 输出或显著扩大配对数据实现；这是架构决策，不再增加同族蒸馏损失。
 
+**8. 共享适配器 1600 步结果（6400 次采样，仍否定；2026-12-11）。** `sharednp` 1600 步：NP 0.641→0.137（cos≈0.86），jepa 0.145，能量 0.203/0.047，训练健康；A 空间 holdout 检索 i2t/t2i = **0.0%/0.97%**、own−other +0.0036（own/other cos 0.0346/0.0311），仍为随机。内容 cross R² holdout 0.0141/0.0157、**train 0.0484/0.0456**，self R² 0.314/0.316。即 6400 次采样后适配器只拟合了共模方向；训练集上的 cross R² 上限仍约 5%，说明瓶颈是 pooled 内容的跨模态样本身份，而不是映射容量、过拟合或预算不足。结合 §2.2.30 的 \(g\) 零样本 8.7%/3.9%，当前架构下可靠的样本级对齐只能来自确定性教师 pooler \(g\)，而不是任何从内容 Z 学到的投影。
+
 <a id="sec-2.2.30"></a>
 #### 2.2.30 教师 pooler 全局 token（固定 JL 投影；默认关闭，零样本对齐已验证）
 
@@ -2319,6 +2321,28 @@ v_{s,j}=\frac1{N_s}\sum_{i\in \mathrm{valid}}r_{s,i,j}^2,\qquad
 - pred 探针：direct **1.0%/1.0%**、own−other −0.0000；self R² 0.240/0.275、cross 0.0069/0.0058；mean 探针 direct 1.0%/1.0%。
 - 直接测 q：干净 std 0.050/0.033、掩码 0.035/0.033（教师 \(g\) 为 0.640/0.431）；\(q_I\cdot q_T\) 为 −0.042/−0.056；q 对跨模态 \(g\) 的余弦仍 0.85/0.72。**anti 损失很大，但评估分布上的 q 仍低方差**；cos 的共模方向继续主导。
 - 结论：队列 VICReg 在 weight 1.0 下没有修复 §2.2.32 的常数解，pred/direct 仍随机；不转默认、不扫权重。这否定“在 q 队列上加方差项即可去掉共模”的简单假设。更可能的原因是 pooled 内容本身缺少跨模态共享的逐样本身份，任何映射只能落到共模方向。后续应先验证 pooled 内容中的配对身份是否可线性解码（现有 ridge cross 9.7% 只是单向线索），再设计损失。
+
+<a id="sec-2.2.35"></a>
+#### 2.2.35 P0 最小 JEPA 阶梯（诊断用阶段门）
+
+> **状态（2026-12-11）：已实现、默认 full；5 个 100 步臂 ladder1–5 运行中。** 目的不是新机制，而是按 image → text → shared → cross → decoder 逐级打开损失，定位内容/跨模态身份在哪一步丢失。此前所有结论都来自完整配方；阶梯给出单模态与共享/跨模态阶段的干净对照。
+
+**1. 定义。** 配置 `ladder_stage ∈ {full,image,text,shared,cross,decoder}`，阶段门 \(g_I,g_T,g_C,g_D\)：
+- `image`: (1,0,0,0)，仅图像 self-JEPA；
+- `text`/`shared`: (1,1,0,0)，图像+文本 self-JEPA，共享与否由 `share_trunk` 控制；
+- `cross`: (1,1,1,0)，加 cross/cross_pred；
+- `decoder`: (1,1,1,1)，加自重建 decoder；
+- `full`: 现行完整配方，所有辅助损失保持原权重（不做任何重加权）。
+
+非 full 时，`training.losses.forward` 只保留 `jepa/recon/cross/cross_pred` 四项并按阶段门加权，其余辅助损失（Gram、居中锚、NP、对比、anti、psi、flow、score 等）整体置零；`parts` 中对应项也置零，避免日志误读。`ladder_gates` 是纯函数并有单测。
+
+**2. 边界与不声称。**
+- 阶梯只改变损失组合，不改变模型结构；`shared` 与 `text` 的差别由 `share_trunk` 提供，不是新的共享机制。
+- 阶段门不改变各损失本身的数学口径；被关闭项不参与梯度，但前向仍会执行（计算浪费，换取实现最小化）。
+- 100 步、B=1/g=4 的阶梯只用于定位健康度与身份丢失位置，不作为收敛或对齐收益的证明。
+- `image` 阶段的文本分支不接收梯度，其探针指标无意义；同理 `text` 阶段没有 cross/decoder，不能报告跨模态检索。
+
+**3. 实现与验收。** `model/config.py` 的 `ladder_stage`、`training/train.py` 的 `--ladder-stage`、`training/losses.py` 的 `ladder_gates` 与 base/parts 门控；`tests/test_ladder_stage.py` 覆盖阶段门、非法值与配置。实验臂 `ladder1..5` 关闭 Gram/居中锚/NP/对比等辅助项，100 步；分析各臂的 jepa/energy/self R²，以及 cross 阶段的 direct 检索与 decoder 阶段的重建。
 
 <a id="math-L3710"></a>
 <a id="sec-3.1"></a>

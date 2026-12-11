@@ -179,11 +179,14 @@ class SSMBlock(nn.Module):
     """
 
     def __init__(self, dim, mlp_ratio=4.0, delta=0.05, gamma=0.10, residual_scale=1.0,
-                 token_center=0.0):
+                 token_center=0.0, scan_residual_scale=1.0):
         super().__init__()
         self.delta = delta
         self.gamma = gamma
         self.token_center = float(token_center)
+        self.scan_residual_scale = float(scan_residual_scale)
+        if not 0.0 <= self.scan_residual_scale <= 1.0:
+            raise ValueError("ssm_scan_residual_scale 必须在 [0,1] 内")
         self.norm1 = nn.LayerNorm(dim)
         self.in_proj = nn.Linear(dim, dim * 2, bias=False)  # -> (a_raw, b)
         self.norm2 = nn.LayerNorm(dim)
@@ -194,7 +197,7 @@ class SSMBlock(nn.Module):
 
     def forward(self, x, valid=None):
         h = center_ssm_norm_input(x, valid, self.token_center)
-        x = x + self._scan(self.norm1(h), valid=valid)
+        x = x + self.scan_residual_scale * self._scan(self.norm1(h), valid=valid)
         x = x + self.mlp(self.norm2(x))
         return x
 
@@ -219,14 +222,16 @@ _MAMBA_SELF_TEST: dict[str, bool] = {}
 
 
 def _make_ssm_block(dim, mlp_ratio, residual_scale, ssm_selective,
-                    delta_min, delta_max, spec_gamma, token_center=0.0):
+                    delta_min, delta_max, spec_gamma, token_center=0.0,
+                    scan_residual_scale=1.0):
     """按 ssm_selective 选择 SSM 块：True→SelectiveSSMBlock（§3.7.4），False→SSMBlock（旧行为）。"""
     if ssm_selective:
         return SelectiveSSMBlock(dim, mlp_ratio, delta_min=delta_min, delta_max=delta_max,
                                  spec_gamma=spec_gamma, residual_scale=residual_scale,
-                                 token_center=token_center)
+                                 token_center=token_center,
+                                 scan_residual_scale=scan_residual_scale)
     return SSMBlock(dim, mlp_ratio, residual_scale=residual_scale,
-                    token_center=token_center)
+                    token_center=token_center, scan_residual_scale=scan_residual_scale)
 
 
 class SelectiveSSMBlock(nn.Module):
@@ -244,10 +249,14 @@ class SelectiveSSMBlock(nn.Module):
     """
 
     def __init__(self, dim, mlp_ratio=4.0, delta_min=0.001, delta_max=1.0,
-                 spec_gamma=0.05, residual_scale=1.0, token_center=0.0):
+                 spec_gamma=0.05, residual_scale=1.0, token_center=0.0,
+                 scan_residual_scale=1.0):
         super().__init__()
         self.dim = dim
         self.token_center = float(token_center)
+        self.scan_residual_scale = float(scan_residual_scale)
+        if not 0.0 <= self.scan_residual_scale <= 1.0:
+            raise ValueError("ssm_scan_residual_scale 必须在 [0,1] 内")
         self.delta_min = float(delta_min)
         self.delta_max = float(delta_max)
         self.spec_gamma = float(spec_gamma)
@@ -263,7 +272,7 @@ class SelectiveSSMBlock(nn.Module):
 
     def forward(self, x, valid=None):
         h = center_ssm_norm_input(x, valid, self.token_center)
-        x = x + self._scan(self.norm1(h), valid=valid)
+        x = x + self.scan_residual_scale * self._scan(self.norm1(h), valid=valid)
         x = x + self.mlp(self.norm2(x))
         return x
 
@@ -345,11 +354,12 @@ class MambaEncoder(nn.Module):
 
     def __init__(self, dim, depth, mlp_ratio=4.0, grad_checkpoint=False, residual_scale=1.0,
                  ssm_selective=False, ssm_delta_min=0.001, ssm_delta_max=1.0, ssm_spec_gamma=0.05,
-                 token_center=0.0):
+                 token_center=0.0, scan_residual_scale=1.0):
         super().__init__()
         self.blocks = nn.ModuleList([
             _make_ssm_block(dim, mlp_ratio, residual_scale, ssm_selective,
-                            ssm_delta_min, ssm_delta_max, ssm_spec_gamma, token_center)
+                            ssm_delta_min, ssm_delta_max, ssm_spec_gamma, token_center,
+                            scan_residual_scale)
             for _ in range(depth)
         ])
         self.norm = nn.LayerNorm(dim)
@@ -370,14 +380,15 @@ class HybridEncoder(nn.Module):
     def __init__(self, dim, heads, depth, mlp_ratio=4.0, attn_layers=2, grad_checkpoint=False,
                  residual_scale=1.0, ssm_selective=False, ssm_delta_min=0.001,
                  ssm_delta_max=1.0, ssm_spec_gamma=0.05, token_center=0.0,
-                 attn_norm_position="pre"):
+                 attn_norm_position="pre", scan_residual_scale=1.0):
         super().__init__()
         attn_layers = max(0, min(attn_layers, depth))
         blocks = [TransformerBlock(dim, heads, mlp_ratio, residual_scale,
                                    norm_position=attn_norm_position)
                   for _ in range(attn_layers)]
         blocks += [_make_ssm_block(dim, mlp_ratio, residual_scale, ssm_selective,
-                                   ssm_delta_min, ssm_delta_max, ssm_spec_gamma, token_center)
+                                   ssm_delta_min, ssm_delta_max, ssm_spec_gamma, token_center,
+                                   scan_residual_scale)
                    for _ in range(attn_layers, depth)]
         self.blocks = nn.ModuleList(blocks)
         self.norm = nn.LayerNorm(dim)
@@ -391,7 +402,8 @@ class HybridEncoder(nn.Module):
 
 def build_backbone(backbone, dim, heads, depth, mlp_ratio=4.0, attn_layers=2, grad_checkpoint=False,
                    ssm_selective=False, ssm_delta_min=0.001, ssm_delta_max=1.0, ssm_spec_gamma=0.05,
-                   ssm_token_center=0.0, attn_norm_position="pre"):
+                   ssm_token_center=0.0, attn_norm_position="pre",
+                   ssm_scan_residual_scale=1.0):
     """按 §2.2.5 的主干选型返回序列编码器（transformer / mamba / hybrid）。
 
     ssm_selective=True 时 mamba/hybrid 的 SSM 层用 SelectiveSSMBlock（§3.7.4 真选择性扫描，
@@ -402,7 +414,8 @@ def build_backbone(backbone, dim, heads, depth, mlp_ratio=4.0, attn_layers=2, gr
     residual_scale = 0.02 / math.sqrt(2.0 * max(depth, 1))
     ssm_kw = dict(ssm_selective=ssm_selective, ssm_delta_min=ssm_delta_min,
                   ssm_delta_max=ssm_delta_max, ssm_spec_gamma=ssm_spec_gamma,
-                  token_center=ssm_token_center)
+                  token_center=ssm_token_center,
+                  scan_residual_scale=ssm_scan_residual_scale)
     if backbone == "mamba":
         return MambaEncoder(dim, depth, mlp_ratio, grad_checkpoint, residual_scale, **ssm_kw)
     if backbone == "hybrid":
@@ -591,6 +604,7 @@ class ImageEncoder(nn.Module):
                  freeze_vision=True, grad_checkpoint=False, shared_encoder=None,
                  ssm_selective=False, ssm_delta_min=0.001,
                  ssm_delta_max=1.0, ssm_spec_gamma=0.05, ssm_token_center=0.0,
+                 ssm_scan_residual_scale=1.0,
                  shared_vision=None, frontend_depth=None, core_depth=0, core_attn_layers=1,
                  core_norm_position="pre"):
         super().__init__()
@@ -620,6 +634,7 @@ class ImageEncoder(nn.Module):
             ssm_selective=ssm_selective, ssm_delta_min=ssm_delta_min,
             ssm_delta_max=ssm_delta_max, ssm_spec_gamma=ssm_spec_gamma,
             ssm_token_center=ssm_token_center,
+            ssm_scan_residual_scale=ssm_scan_residual_scale,
         )
         self.frontend = build_backbone(
             backbone, hidden_dim, heads, frontend_depth or depth, mlp_ratio,
@@ -722,6 +737,7 @@ class TextEncoder(nn.Module):
                  embed_factor=0, grad_checkpoint=False, shared_encoder=None,
                  ssm_selective=False, ssm_delta_min=0.001,
                  ssm_delta_max=1.0, ssm_spec_gamma=0.05, ssm_token_center=0.0,
+                 ssm_scan_residual_scale=1.0,
                  frontend_depth=None, core_depth=0, core_attn_layers=1,
                  text_frontend="patch", siglip2_text_model="google/siglip2-base-patch16-224",
                  freeze_text_tower=True, shared_text_tower=None,
@@ -757,6 +773,7 @@ class TextEncoder(nn.Module):
             ssm_selective=ssm_selective, ssm_delta_min=ssm_delta_min,
             ssm_delta_max=ssm_delta_max, ssm_spec_gamma=ssm_spec_gamma,
             ssm_token_center=ssm_token_center,
+            ssm_scan_residual_scale=ssm_scan_residual_scale,
         )
         self.frontend = build_backbone(
             backbone, hidden_dim, heads, frontend_depth or depth, mlp_ratio,

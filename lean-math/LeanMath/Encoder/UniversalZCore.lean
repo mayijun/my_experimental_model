@@ -347,4 +347,97 @@ theorem frozen_parameters_do_not_imply_route_invariant :
     (fun sources : ℝ => sources + 1) 0 ≠ (fun sources : ℝ => sources + 1) 1 := by
   norm_num
 
+/-! ## 6. 模态内归一化、零初始化门控与自适应槽位上限 -/
+
+/-- 联合 softmax 中加入其他模态质量 E 后，旧源权重不大于只在旧模态内部
+归一化的权重；这是“模态内归一化不被其他模态稀释”的定量对照。 -/
+theorem joint_weight_le_within_modality_weight (e Zs E : ℝ)
+    (he : 0 ≤ e) (hZs : 0 < Zs) (hE : 0 < E) :
+    e / (Zs + E) ≤ e / Zs := by
+  exact div_le_div_of_nonneg_left he hZs (by linarith)
+
+/-- 多模态消息先在每个模态内归一化，再由非负、和为 1 的模态门控组合。
+这里用标量值表示每个模态已经聚合后的消息。 -/
+noncomputable def gatedModalityMessage {κ : Type*} [Fintype κ]
+    (msg gate : κ → ℝ) : ℝ :=
+  ∑ m, gate m * msg m
+
+theorem gatedModalityMessage_abs_le {κ : Type*} [Fintype κ]
+    (msg gate : κ → ℝ) (M : ℝ) (hM : 0 ≤ M)
+    (hgate_nonneg : ∀ m, 0 ≤ gate m)
+    (hgate_sum : ∑ m, gate m = 1) (hmsg : ∀ m, |msg m| ≤ M) :
+    |gatedModalityMessage msg gate| ≤ M := by
+  unfold gatedModalityMessage
+  calc
+    |∑ m, gate m * msg m| ≤ ∑ m, |gate m * msg m| :=
+      Finset.abs_sum_le_sum_abs _ _
+    _ = ∑ m, gate m * |msg m| := by
+      apply Finset.sum_congr rfl
+      intro m _
+      rw [abs_mul, abs_of_nonneg (hgate_nonneg m)]
+    _ ≤ ∑ m, gate m * M := by
+      apply Finset.sum_le_sum
+      intro m _
+      exact mul_le_mul_of_nonneg_left (hmsg m) (hgate_nonneg m)
+    _ = M := by rw [← Finset.sum_mul, hgate_sum, one_mul]
+
+/-- 零初始化门控在 β=0 时关闭，但对 β 的导数为 γ，不会把标量门控本身冻死。
+这是参数方向的局部导数；不证明完整 attention/encoder/decoder 获得非零梯度。 -/
+noncomputable def tanhGate (γ β : ℝ) : ℝ := γ * Real.tanh β
+
+theorem tanhGate_zero (γ : ℝ) : tanhGate γ 0 = 0 := by
+  simp [tanhGate]
+
+theorem tanhGate_hasDerivAt_zero (γ : ℝ) :
+    HasDerivAt (tanhGate γ) γ 0 := by
+  have hcosh : Real.cosh 0 = 1 := by norm_num [Real.cosh_eq]
+  have htanh : HasDerivAt Real.tanh 1 0 := by
+    have h := (Real.hasDerivAt_sinh 0).div (Real.hasDerivAt_cosh 0) (by norm_num)
+    have htanh_eq : Real.tanh = Real.sinh / Real.cosh := by
+      funext x
+      exact Real.tanh_eq_sinh_div_cosh x
+    rw [htanh_eq]
+    convert h using 1 <;> norm_num [hcosh]
+  have hg := htanh.const_mul γ
+  change HasDerivAt (fun y => γ * Real.tanh y) γ 0
+  simpa [mul_one] using hg
+
+theorem tanhGate_deriv_zero (γ : ℝ) : deriv (tanhGate γ) 0 = γ :=
+  (tanhGate_hasDerivAt_zero γ).deriv
+
+/-- 零门控时，即使新 Adapter 的输出 a 非零，旧残差 f 也严格不变。 -/
+theorem zero_gate_residual_eq (f a γ : ℝ) :
+    f + tanhGate γ 0 * a = f := by
+  rw [tanhGate_zero, zero_mul, add_zero]
+
+/-- 固定旧输出 f 和新 Adapter 输出 a，门控参数在 0 处的导数为 γ*a。
+a≠0 且 γ≠0 时非零；若最后一层也零初始化使 a=0，该方向同样没有梯度。 -/
+theorem zero_gate_residual_hasDerivAt (f a γ : ℝ) :
+    HasDerivAt (fun β => f + tanhGate γ β * a) (γ * a) 0 := by
+  have h := (tanhGate_hasDerivAt_zero γ).mul_const a
+  simpa [mul_assoc] using h.add_const f
+
+theorem zero_gate_residual_deriv_nonzero (f a γ : ℝ)
+    (ha : a ≠ 0) (hγ : γ ≠ 0) :
+    deriv (fun β => f + tanhGate γ β * a) 0 ≠ 0 := by
+  rw [(zero_gate_residual_hasDerivAt f a γ).deriv]
+  exact mul_ne_zero hγ ha
+
+/-- 每个 query 对固定上限 Mmax 个槽位做 softmax，输出是槽位值的凸组合。
+这是固定学习型 query 投影和槽位读取共用的代数。 -/
+theorem slot_message_convex {Mmax : ℕ} (score : Fin Mmax → ℝ)
+    (valid : Fin Mmax → Bool) (h : ∃ j, valid j = true) :
+    (∑ j, weight (ι := Fin Mmax) score valid j = 1) ∧
+    (∀ j, 0 ≤ weight (ι := Fin Mmax) score valid j) :=
+  ⟨weight_sum_one (ι := Fin Mmax) score valid h,
+    weight_nonneg (ι := Fin Mmax) score valid⟩
+
+/-- 自适应槽位的硬上限：激活槽位数不超过 Mmax。具体 top-k/阈值/合并算法
+尚未形式化；该定理只描述任何合法 slot_valid 的基数约束。 -/
+theorem active_slot_count_le_cap {Mmax : ℕ} (slot_valid : Fin Mmax → Bool) :
+    (Finset.univ.filter fun j => slot_valid j = true).card ≤ Mmax := by
+  have h := Finset.card_le_univ (s := (Finset.univ : Finset (Fin Mmax)).filter
+    fun j => slot_valid j = true)
+  simpa [Fintype.card_fin] using h
+
 end UniversalZCore

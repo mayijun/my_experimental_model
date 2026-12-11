@@ -202,12 +202,18 @@ def main(argv=None) -> int:
     raw = model
     encoder = raw.text_online
     head = encoder.head
-    weight = getattr(head, "weight", None)
-    bias = getattr(head, "bias", None)
-    if weight is None or weight.ndim != 2:
-        raise SystemExit("text head has no 2D weight")
-    weight = weight.detach().float()
-    bias = None if bias is None else bias.detach().float()
+    if hasattr(head, "base") and hasattr(head, "u") and hasattr(head, "v"):
+        # Low-rank JL head: effective W = P + U V^T.
+        weight = (head.base.detach().float()
+                  + head.u.detach().float() @ head.v.detach().float().t())
+        bias = None if getattr(head, "bias", None) is None else head.bias.detach().float()
+    else:
+        weight = getattr(head, "weight", None)
+        bias = getattr(head, "bias", None)
+        if weight is None or weight.ndim != 2:
+            raise SystemExit("text head has no 2D weight and is not a low-rank JL head")
+        weight = weight.detach().float()
+        bias = None if bias is None else bias.detach().float()
     dim, hidden = int(weight.shape[0]), int(weight.shape[1])
     if dim != int(cfg.dim) or hidden != int(cfg.hidden_dim or cfg.dim):
         raise SystemExit(f"unexpected head shape {tuple(weight.shape)} for cfg dim={cfg.dim} hidden={cfg.hidden_dim}")

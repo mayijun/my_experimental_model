@@ -3444,6 +3444,30 @@ W=P+UV^\top,\qquad U\in\mathbb R^{d\times r},\ V\in\mathbb R^{D\times r},
 
 **验证计划与否决条件。** 100 步、B=1/g=4、C66-LIF init，A（JL-init dense）与 B（rank 8/16/32）各自单变量；验收 direct 检索、post-core PR、CE32/source16 两窗口、image JEPA/recon 健康度。若只有 PR 上升而 direct 检索/CE 不改善，判为“head 几何保持但未对齐”，停止 head 线，转 core SSM（扫描分支 residual scale、text outer residual）或教师 \(g\)/数据预算。Lean 已过：`HeadGeometry.lean` 的 `lowRank_residual_init`、`rank_lowRank_residual_le`；未形式化：Frobenius 次乘性、梯度非零的一般条件、PR/检索收益。
 
+**C195b 结果（2026-12-11，单 seed、100 步、rank16）。** A `jltrain`（JL-init dense）：head PR 19.44、post-core 11.64、direct 2/256(pre)/1/256(post)、末步 loss 5.030；B `jllr16`：head PR 31.34（几乎保持 JL）、post-core 14.32、direct 2/256/0/256、loss 5.081。B 的逐层 core：head seq PR 26.44 → block2 22.00 → block4 13.97 → core.norm 12.25（−54%），压缩仍集中在 SSM block2–5，attention 只降约 5%。source CE：A other−own +0.0026、zero−own −0.1517；B other−own +0.0111、zero−own +0.0371（C195 系列首次同时为正，但仅 5/16 other 更差、检索仍随机）。结论：low-rank 残差是“可训练但不塌缩”的合理工程形态（初始化精确 JL、秩≤16、参数/算力小），但保 head PR 不足以保 post-core PR/对齐；方向比标量 PR 重要。基类默认 `text_head_lowrank_rank=0`，**0.3b/1b/3b/7b preset 默认 16**（tiny/small/base 仍 0）；这是工程默认，不是对齐修复。head 线停止；下一步转 core SSM 或教师 \(g\)/数据预算。
+
+<a id="sec-2.2.14.32"></a>
+#### 2.2.14.32 C195c：SSM 扫描分支残差缩放（DEV；默认 α=1）
+
+**问题。** C195 的逐层定位显示 core 压缩集中在 SSM block2–5：`SSMBlock.forward` 的扫描分支没有乘 `residual_scale`，而 attention/MLP 残差被 `0.02/√(2·depth)` 缩小；因果前缀和 `b_pref,t=a_t b_pref,t−1+b_t` 对短文本是强低通。最小干预是给扫描分支加一个标量：
+\[
+x\leftarrow x+\alpha\,\mathrm{scan}(\mathrm{norm}_1(x))+\mathrm{mlp}(\mathrm{norm}_2(x)),\qquad \alpha\in[0,1].
+\]
+\(\alpha=1\) 为旧行为，\(\alpha=0\) 等价于去掉扫描分支（只保留 MLP 残差）。
+
+**命题。**
+
+1. **零分支。** \(\alpha=0\Rightarrow x+0\cdot\mathrm{scan}=x\)（Lean `scan_zero`）。
+2. **前缀线性。** 对标量前缀递推 \(s_{n+1}=a_{n+1}s_n+b_{n+1}\)，有
+   \(\mathrm{pref}(a,\alpha b)=\alpha\,\mathrm{pref}(a,b)\)（Lean `pref_scale`）：缩放扫描分支等价于缩放其输入序列，衰减系数 \(a\) 不变。
+3. **幅度界。** \(0\le\alpha\le1\Rightarrow|\alpha s|\le|s|\)（Lean `scan_scale_abs_le`）。
+4. **谱夹层不变。** \(a_t\in(\delta,1-\gamma)\) 的收缩/谱夹层结构不因 \(\alpha\) 改变；\(\alpha\) 只缩放贡献幅度，不改变衰减方向。
+5. **不保证 PR/对齐。** \(\alpha<1\) 减弱低通，但不保证 post-core PR 上升，也不保证 direct 检索/CE 改善；\(\alpha\) 过小可能损失图像长程混合。
+
+**小 batch 与 GPU。** 一次标量乘，无新参数、无 batch 统计；\(B=1,g=1/4\) 有定义；不改变 checkpoint 结构。α 应写入 cfg 并随 ckpt 保存；旧 ckpt 缺失时默认 1.0。
+
+**验证计划。** 以 C195b 的 B（rank16）为 head，控制 α=1（C195b `jllr16`），实验 α=0.5/0.1，各 100 步、B=1/g=4、C66-LIF init；验收 post-core PR、direct 检索、source CE、image JEPA/recon。若只有 PR 上升而检索/CE 不改善，判为“几何改善但未对齐”，停止扫 α；若 α=0.5/0.1 同时改善 PR 与检索，再考虑 α=0 与 rank 8/32 的二维对照。Lean 已过：`SSMScanScale.lean`（`scan_zero`、`pref_scale`、`scan_scale_abs_le`）；未形式化：完整 block、学习到的 gate、图像质量、PR/检索收益。
+
 <a id="math-L2579"></a>
 <a id="sec-2.2.15"></a>
 #### 2.2.15 盲区审计：slow-feature collapse 与时间维条件信息塌缩（借鉴 H-JEPA 附录 L / Sobal 2022）
@@ -5997,6 +6021,141 @@ H(Y\mid Z_m)=H(Y\mid X_m)+I(Y;X_m\mid Z_m)\ge H(Y\mid X_m).
 4. **度量/泛化门**：在固定候选集、多正例规则和统一度量下报告 margin、top1/MRR/G=4、token 级对应与 held-out 结果；参考排序 margin 只作扰动界，不作语义真值。
 
 这些条件不否定方案，但把它从“任意模态自动对齐架构”收窄为“**可扩展的条件读取接口；语义对齐由信息、联合监督、任务等价关系和度量共同决定**”。
+
+<a id="sec-2.15.8"></a>
+#### 2.15.8 新源不稀释旧通路：路由与零初始化 Adapter 建议（DEV，未实现）
+
+**先核对当前变长事实。** 文本由 `ids != pad_id` 得到 `[B,L]` valid，内容位置由 `content_position_ids` 计算；self-attention 使用 key mask，SSM 在 pad 位令 \(a=1,b=0\)，pool/损失按 valid 排除。图像在当前预处理中统一 resize 到 `image_size`，token 数通常固定；JEPA 的 mask token 仍是 valid。SigLIP2 的 `spatial_shapes` 由同一个 \(gh,gw\) 扩展到 batch，并非每样本不同网格。`position_ids` 不是 packing 的 segment id，当前没有跨段 attention 隔离和 SSM 段首重置。因此现有能力是“**定长张量 + 逐样本有效位/文本变长**”，不是完整 ragged、多分辨率或 packing。`SampleAttentionPool` 只用于样本级读出/对比，完整 token Z 仍保留给 JEPA 和 decoder；`CrossModalReader` 整行无有效 source 时会把整个输出置零，而不是只清零消息并保留 query 残差。
+
+**R0：默认路由白名单。** 每个 query 模态 \(q\) 有允许的源集合 \(\mathcal A_q\)，由配置和数据权限共同决定：
+
+\[
+\mathcal A_q\subseteq\mathcal M\cup\mathcal K_{\rm memory},\qquad
+\widetilde v_{q,j}=v_j\cdot\mathbf 1[m_j\in\mathcal A_q]\cdot
+\operatorname{admit}(p_q,k_j).
+\]
+
+新增模态 \(k\) 时，只把 \(k\) 加入显式授权的新 query，**不自动加入旧 \(\mathcal A_q\)**。对旧 query 严格保持旧 source 顺序、类型、位置、时间和版本；不能因为拼接实现把旧 token 的位置 id 或 packing 段改变。若旧 reader/core/EMA 同时冻结，且旧数据与随机性不受新分支影响，则旧前向与旧更新范围保持一致。当前 `update_scope.py` 按 query 归属 reader，新增参数必须显式登记；P 轨不能只冻结 encoder 而让共享 reader、预测器、归一化或 target EMA 被联合更新。
+
+**R1：模态内归一化 + 模态级门控。** 对确需读取多个源模态的新 query，不建议先把所有 token 放进同一个 softmax。第 \(m\) 个模态独立聚合：
+
+\[
+r_{q,m}=\sum_{j\in\mathcal S_{q,m}}\alpha_{q,m,j}W_{V,m}z_j^m,
+\qquad
+\sum_j\alpha_{q,m,j}=1.
+\]
+
+再由有效性掩码和门控产生
+
+\[
+\gamma_{q,m}=\frac{\widetilde v_{q,m}\exp g_\theta(q,m,c)}
+{\sum_n\widetilde v_{q,n}\exp g_\theta(q,n,c)},
+\qquad
+r_q=\sum_m\gamma_{q,m}W_{O,m}r_{q,m}.
+\]
+
+没有有效 token 的模态不进入分母，其消息为 0；全空时整个新消息为 0。这样其他模态的 token 数或指数质量 \(E\) 不会缩放本模态内部的 \(\alpha_{q,m,j}=e_j/Z_s\)：联合 softmax 的 \(e_j/(Z_s+E)\le e_j/Z_s\)（\(e_j\ge0,Z_s>0,E>0\)），而模态内权重保持不变。模态级 \(\gamma\) 仍会随可用模态变化，这是显式的跨模态选择，不是隐式 token 稀释。
+
+若每个 \(\|r_{q,m}\|\le M\) 且 \(\gamma_m\ge0,\sum_m\gamma_m=1\)，则标量/向量凸组合满足 \(\|r_q\|\le M\)（向量证明可由三角不等式直接推广；Lean 已证标量绝对值版本）。实际 LayerNorm、输出投影和残差会改变这个界，不能把 \(M\) 直接当作整个 decoder 的 Lipschitz 常数。
+
+**R2：旧 query 确需新增源时，使用独立残差 Adapter，而不是改写旧 qkv。** 冻结旧通路 \(F_q^{(0)}\)，在其后增加：
+
+\[
+F_q(z;\phi,\beta)=F_q^{(0)}(z)+g_\beta\,A_\phi(z,\mathcal S_k),
+\qquad
+g_\beta=\gamma_{\max}\tanh\beta.
+\]
+
+其中 \(A_\phi\) 是新模态专用 K/V + 低秩 O 的 set reader，使用自己的模态/时间/版本控制，不修改旧 `qkv/out`。\(\beta=0\) 时 \(g_\beta=0\)，所以即使 \(A_\phi\) 随机初始化，初始输出仍严格等于旧通路；同时 \(dg_\beta/d\beta|_0=\gamma_{\max}\ne0\)，门控标量可先获得梯度。不要把 \(A_\phi\) 的最后一层也零初始化后仍期望所有新参数在第一步学习：若 \(A_\phi=0\)，其内部参数在该点的梯度也为 0，只有门控/偏置等直接路径可学。可采用非零小尺度输出投影 + 零门控，或零输出投影 + 可学习输出偏置，并分别记录梯度。
+
+\(g_\beta\) 建议限幅（例如 \(\gamma_{\max}\le1\)，具体值作为待验证配置而非数学最优），并监控 \(|g_\beta|\)、各模态 \(\gamma_{q,m}\)、源有效数、消息/旧输出 RMS 比和旧任务回归。门控只限制新残差尺度，**不保证语义正确、旧任务不退化或梯度不干扰共享 trunk**；若共享 core 仍训练，旧函数本来就会改变，必须另做冻结与联合微调对照。
+
+**R3：不可用/缺失模态的协议。** 区分“该模态不存在”“存在但全 padding”“时间未到”“版本不允许”“检索 top-k 为空”。这些状态都使相应源无效，但统计原因必须分开。旧 query 默认不订阅即完全不受影响；新 query 可回退到仅旧模态或 query-only，但应保留 query 残差和 q_valid，而不是沿用旧 `CrossModalReader` 的整行置零。训练时按真实缺失分布做 modality dropout；不能在只有完整配对的数据上假定模型见过缺失模态。
+
+**实施顺序与验收。** 先 R0（只加白名单和 mask，不加参数），再 R1（新 query 的多源 reader），最后 R2（旧 query 的可选零门控扩展）。每一步都做：
+
+1. 旧 query 不订阅新源时，相同输入/关闭随机分支下与旧输出逐元素一致；
+2. 新源任意打乱/填 pad/换内容但被 mask 时，旧消息不变；
+3. 单模态有效时，模态内权重和为 1，门控退化为该模态；
+4. 空源无 NaN，q_valid 与损失分母一致；
+5. B=1/g=1 前反向、optimizer 跳过冻结参数、EMA/weight decay 不更新旧权重；B=1/g=4 累积、保存/恢复和 resume 后门控/白名单版本一致；
+6. 旧任务 held-out 不退化、新模态下游有收益，再允许联合微调。DDP 下不能用 backward 后的逐 rank 梯度清零冒充归约前冻结；需要 `requires_grad=False` 或经验证的归约前 mask。
+
+<a id="sec-2.15.9"></a>
+#### 2.15.9 自适应变长槽位投影：保留 token、可变有效槽位与覆盖回退（DEV，未实现）
+
+用户选择优先探索自适应槽位，而不是固定 M 个全局 query。这里的“自适应”首先指**每个样本的有效槽位数可变**；第一版仍使用 `[B,Mmax,d] + slot_valid` 的稠密张量，避免动态 shape、ragged kernel 和编译图断裂。完整 token Z 不删除，槽位是额外的事件/语义读出和候选记忆，不是 JEPA/decoder 的唯一瓶颈。
+
+**P1：模态内 token→槽位。** 对模态 \(m\) 的 \(L_m\) 个有效 token \(z_j\)，设置最多 \(M_{\max}\) 个可学习内容 query \(u_r\)（或由 pooled context 条件化的 query）：
+
+\[
+s_{r,j}=\frac{(u_r+q_{\rm ctx})^\top W_Q^\top W_Kz_j}{\sqrt{d_h}}
++b_{\rm type}(m)+b_{\rm time}(t_j),
+\]
+
+\[
+\alpha_{r,j}=\frac{v_j e^{s_{r,j}}}{\sum_\ell v_\ell e^{s_{r,\ell}}},
+\qquad
+c_r=W_O\sum_j\alpha_{r,j}W_Vz_j.
+\]
+
+这与现有 attention pooling 的区别是：有 \(M_{\max}\) 个 query，而不是 1 个；每个槽位保留自己的内容、类型、时间覆盖和使用统计。对 token 集合置换，\(\alpha\) 与 \(c_r\) 等变/不变关系由 query 编号固定：同时置换 source 不改变每个 \(c_r\)，但置换槽位编号会同步置换输出。不同长度不需要补成相同 \(L_m\)，mask 后分母只含有效 token。
+
+**P2：槽位数如何自适应。** 建议把“候选槽位生成”和“离散保留”分开：
+
+1. 总是计算 \(M_{\max}\) 个候选槽位，训练时用软使用度，推理时再 top-k/阈值保留；
+2. 槽位 \(r\) 对源 token 的总质量/最大注意力为 \(a_{b,r}\)，或用最近分配距离、重构残差和重复度形成使用度 \(u_{b,r}\)；
+3. 按 \(u_{b,r}\) 排序，保留满足阈值的前 \(K_b\le K_{\max}\) 个，且 \(K_b\le M_{\max}\)；`slot_valid` 标记保留项，其余槽位在读取、对比和损失中排除；
+4. 离散 top-k/阈值不进入梯度路径：反向使用 soft 权重、straight-through 或直接对候选 query 的连续损失训练，并明确所选索引不可微。不能声称阈值选择本身有梯度；训练后期应按采样的 \(K_b\) 或模拟阈值做 slot dropout/mask 微调，避免“训练始终使用全部候选、推理突然硬裁剪”的 train–inference mismatch；
+5. 为避免所有槽位坍缩到同一区域，训练时加入槽位使用熵/覆盖或重构目标，但权重默认 0，只有小 batch 可定义时才启用。跨样本“槽位使用率”在 B=1 时不可估计，应使用逐样本的源覆盖率、注意力熵或跨 optimizer step 的 EMA，并在 resume 时恢复；不能把 batch 内槽位方差当作必需反塌缩信号。
+
+**P3：用覆盖/重构误差决定是否回退，而不是只凭门控。** 对需要保留原 token 信息的任务，可从槽位重建/读取原 Z：
+
+\[
+\widehat z_j=\sum_{r\in\mathcal K_b}\beta_{j,r}W_Rc_r.
+\]
+
+其中 \(\beta_{j,r}\) 是目标 token \(j\) 对已保留槽位的归一化读取权重，\(\bar z_b=\sum_jv_jz_j/\sum_jv_j\) 为逐样本 masked mean。定义
+
+\[
+\mathcal E_b=\frac{\sum_jv_j\|\widehat z_j-z_j\|^2}
+{\sum_jv_j\|z_j-\bar z_b\|^2+\epsilon}.
+\]
+
+当 \(K_b\le K_{\max}\) 且 \(\mathcal E_b\le\varepsilon_{\rm cover}\) 时接受该槽位集合；达到 \(K_{\max}\) 仍超过阈值时标记 `capacity_cap`，对该样本回退到完整 token reader 或增大 \(M_{\max}\)，而不是静默丢弃。该阈值是**当前 Z 的重构覆盖判据**，不是语义正确性证明：重构得好只说明 Z 信息可由槽位保留，不说明 Z 本身包含正确跨模态信息。
+
+还需区分“覆盖 Z”与“覆盖任务”。若下游目标只有 \(Y\)，平方损失的最优读出是 \(\mathbb E[Y\mid Z]\)，槽位 \(C\) 只需保留该条件预测即可，不必重建所有 token。因此应同时报告：
+
+- **重构覆盖**：原 token/细节信息是否保留，适合记忆与通用 Z 接入；
+- **任务充分性**：从 \(C\) 预测 \(Y\) 的 held-out 风险是否接近从完整 \(Z\) 预测；若 \(Y\) 是配对身份，则用同一候选集的检索/条件预测指标，而不是只看 MSE。
+
+重构误差高但任务指标不变，可能只是丢弃了无关细节；重构误差低但跨模态检索差，说明信息虽在 Z 中却未被配对目标组织成可用度量。
+
+若使用覆盖项，\(\bar z_b\) 必须是逐样本 masked mean，空集和分母过小时按无效处理；B=1 可以计算，但 \(n=1\) 或分母接近 0 时比值没有可靠意义，应只记录绝对误差/无效标志，不能伪造归一化覆盖信号。
+
+**P4：槽位如何形成跨模态对齐。** 槽位只提供可学习的信息瓶颈和候选对应地址。对同一事件 \(e\)，模态 m 产生 \(\{c_{b,r}^m\}\) 及时间/类型/覆盖控制。P 轨可用的监督包括：
+
+- 事件级：配对事件的 pooled slot 集合做对称的多正例对比/蒸馏；
+- 槽位级：只有存在区域—短语、帧—事件或同步结果标注时，才定义槽位—目标正例；
+- 预测级：目标 query 从源槽位读取并预测目标 Z/token/动作结果；
+- 时序级：用真实时间戳和动作—结果窗口约束槽位对应的事件区间。
+
+若只有样本级配对，损失可以训练事件检索和条件预测，但**不能识别每个槽位对应哪个局部对象**；槽位可能学成时间片段、对象、背景或多个语义的混合。多对多事件必须使用任务等价类 \(\mathcal P(e)\) 的多正例损失，不能把同事件其他窗口/描述一律当负例。U 轨的槽位只能做模态内压缩、时序预测和记忆，不能宣称跨模态语义对应。
+
+**P5：长度、容量、置换与小 batch 的数学边界。** 对固定 \(M_{\max}\)，槽位 cross-attention 的主成本为 \(O(L_mM_{\max}d)\)，远小于把所有模态 token 两两拼接后的 \(O((\sum_mL_m)^2d)\)（若不做额外自注意力）；但候选槽位生成后若再做槽位自注意力，仍有 \(O(M_{\max}^2d)\)。显存还取决于是否保存 \(L_m\times M_{\max}\) 注意力矩阵，SDPA 可避免显式物化。总读取成本仍随源 token 总数增长，与 K 并非无关。
+
+槽位数量上界为 \(M_{\max}\)，激活数满足 \(K_b\le M_{\max}\)；被 mask 的槽位值不参与 softmax，非空时读取权重和为 1（Lean `slot_message_convex`、`active_slot_count_le_cap`）。但有限 \(K_b\) 的槽位集合不是原序列的单射：多个 token 可被同一注意力混合，重复/对称内容也可能不可区分。故必须保留完整 token 通路和覆盖回退，不能把“槽位数自适应”夸大为无损压缩。
+
+B=1/g=1 下，每个样本可独立生成槽位、计算覆盖和读取，不依赖跨样本负例；若使用跨样本对比，仍需队列/累积并处理假负例。不同 \(L_m\) 在同一 batch 内仍需 pad 到该 batch 最大长度或预设上限；只有真正 ragged/packing 才能进一步减少 padding，但那需要 segment mask、段首 SSM reset、逐段位置和 loss 分母，不能由 `slot_valid` 自动解决。
+
+**P6：建议的最小实验顺序。** 先不做跨模态检索，只验证“自适应槽位能否保留 Z 中已有信息”：
+
+1. 固定 checkpoint 和 Z，训练 slot projector + 轻量 decoder 重建/预测原 token，比较 masked mean、固定 M 槽位和自适应 K；
+2. 在相同 \(M_{\max}\) 下报告 K 分布、覆盖率、`capacity_cap`、原 token 重建误差和 held-out 事件检索；
+3. 冻结 encoder，只训练槽位与 reader，再做 P 轨配对事件/结果目标；U 轨不加入跨模态实例损失；
+4. 最后才把槽位接入 JEPA/decoder 并进行 B=1/g=4 短程训练。若固定集都不能重建/预测，先增大信息容量或修 encoder；若固定集可拟合而 held-out 失败，是泛化/数据问题，不能靠继续增加槽位或扫描阈值掩盖。
+
+**Lean 证据边界。** `UniversalZCore.lean` 新增 `joint_weight_le_within_modality_weight`、`gatedModalityMessage_abs_le`、`tanhGate_zero`、`tanhGate_hasDerivAt_zero`、`tanhGate_deriv_zero`、`zero_gate_residual_eq`、`zero_gate_residual_hasDerivAt/deriv_nonzero`、`slot_message_convex` 和 `active_slot_count_le_cap`，已通过单文件编译。它们不证明门控网络会学到有用路由、上游损失梯度非零、离散选择可微、覆盖率阈值最优、槽位无语义坍缩、重构无损或跨模态对齐/泛化。
 
 <a id="math-L2703"></a>
 <a id="sec-2.3"></a>

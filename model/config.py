@@ -70,6 +70,9 @@ class MJEPAConfig:
     text_head_lowrank_rank: int = 0  # >0：P + U Vᵀ 可训练低秩残差（C195b）
     text_head_jl_seed: int = 20261211
     freeze_text_head: bool = False
+    # C196：每个 optimizer step 后把在线文本 head 回拉到行正交 polar 因子；
+    # 默认关闭。只约束 W 的 Gram，不保持能量/PR/语义，也不重置 Adam 状态。
+    text_head_polar_retract: bool = False
     image_frontend: str = "patch"
     siglip2_model: str = "google/siglip2-base-patch16-224"
     freeze_vision: bool = True  # 冻结 SigLIP-2 视觉编码器（LLaDA-V 默认冻结，只训 MLP 投影 + 主干）。
@@ -95,6 +98,10 @@ class MJEPAConfig:
     # JEPA 逐 token 目标：cosine=旧行为；ln_l1/ln_l2=V-JEPA 式先 LayerNorm
     # 再 L1/L2，去掉尺度自由方向。默认 cosine。
     jepa_loss_kind: str = "cosine"  # cosine | ln_l1 | ln_l2
+    # P0 最小 JEPA 阶梯（默认 full=现行完整配方）：
+    #   image → text → shared → cross → decoder。
+    # 非 full 时只保留对应阶段的自监督/重建项，其余辅助损失整体关闭。
+    ladder_stage: str = "full"
     recon_weight: float = 1.0
     cross_weight: float = 0.5   # 硬对齐（双向重建）权重。
     # C120：图像重建失真归约。pixel_mean=旧 F.mse_loss（对 B*C*H*W 平均）；
@@ -540,6 +547,8 @@ class MJEPAConfig:
     ssm_delta_max: float = 1.0       # Δ clip 上界：与 A∈[A_lo,A_hi] 一起把 Ā 夹进谱夹层（命题1）
     ssm_spec_gamma: float = 0.05     # L_spec 上界余量 γ：软惩罚 Ā>1-γ（§3.7.4，默认 0 权重=关闭）
     ssm_spec_weight: float = 0.0     # L_spec 权重（>0 时兜底上界远离 1；默认 0 逐字等价旧行为）
+    # C195c：SSM 扫描分支残差缩放。1.0=旧行为；<1 减弱因果低通 token mixing。
+    ssm_scan_residual_scale: float = 1.0
     # C12：SSM norm1 前逐序列有效 token 共模插值 x-λ·mean(x)；0=旧路径，1=完整去共模。
     # 只改变扫描分支输入，不改残差主路；不是跨样本统计或新的反塌缩损失（DEV §2.2.16-c12）。
     ssm_token_center: float = 0.0
@@ -621,15 +630,19 @@ PRESETS = {
     # 不能再用旧的 depth=24/32 推断主干层数。--attn-layers 只覆盖前端，核心由 core_attn_layers 控制。
     # 基类 attn_layers 默认 2 留给 tiny/small/base 冒烟档（保留 SSM 路径覆盖）；build_backbone 会钳位到前端深度。
     "0.3b": dict(image_size=256, patch_size=8, hidden_dim=1024, dim=256, depth=24, heads=16, share_trunk=True,
+                text_head_lowrank_rank=16,
                 text_max_len=1024, frontend_depth=8, core_depth=6, core_attn_layers=2, attn_layers=6,
                 embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True),
     "1b": dict(image_size=256, patch_size=8, hidden_dim=2048, dim=512, depth=24, heads=16, share_trunk=True,
+               text_head_lowrank_rank=16,
                text_max_len=1024, frontend_depth=8, core_depth=6, core_attn_layers=2, attn_layers=6,
                embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True),
     "3b": dict(image_size=512, patch_size=8, hidden_dim=3072, dim=768, depth=32, heads=32, share_trunk=True,
+               text_head_lowrank_rank=16,
                text_max_len=4096, frontend_depth=10, core_depth=8, core_attn_layers=2, attn_layers=8,
                embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True),
     "7b": dict(image_size=512, patch_size=8, hidden_dim=4096, dim=1024, depth=32, heads=32, share_trunk=True,
+               text_head_lowrank_rank=16,
                text_max_len=4096, frontend_depth=14, core_depth=8, core_attn_layers=2, attn_layers=10,
                embed_factor=128, flow_depth=12, flow_adaln=True, flow_steps=20, grad_checkpoint=True),
 }

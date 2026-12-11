@@ -91,6 +91,27 @@ class HeadGeometryTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(loss))
         self.assertNotIn("text_online.head.jl_proj", model.state_dict())
 
+    def test_polar_retraction_sets_row_orthonormal_gram(self):
+        torch.manual_seed(0)
+        model = MultimodalJEPA(_cfg(text_head_polar_retract=True), 32)
+        head = model.text_online.head
+        with torch.no_grad():
+            head.weight.copy_(torch.randn_like(head.weight) * 3.0)
+        stats = model.retract_text_head_polar()
+        w = head.weight.detach().float()
+        err = (w @ w.t() - torch.eye(w.shape[0])).abs().max().item()
+        self.assertLess(err, 1e-4)
+        self.assertLess(stats["after_gram_max_err"], 1e-4)
+        # Adam state is intentionally untouched by the retraction helper.
+        self.assertTrue(head.weight.requires_grad)
+
+    def test_polar_retraction_default_is_noop(self):
+        torch.manual_seed(0)
+        model = MultimodalJEPA(_cfg(), 32)
+        before = model.text_online.head.weight.detach().clone()
+        self.assertEqual(model.retract_text_head_polar(), {})
+        self.assertTrue(torch.equal(before, model.text_online.head.weight))
+
     def test_old_checkpoint_loads_into_norm_branch(self):
         torch.manual_seed(0)
         base = MultimodalJEPA(_cfg(), 32)
@@ -128,6 +149,26 @@ class HeadGeometryTests(unittest.TestCase):
         self.assertIsNotNone(model.text_online.head.v.grad)
         self.assertGreater(float(model.text_online.head.v.grad.abs().sum()), 0.0)
         self.assertNotIn("text_online.head.base", model.state_dict())
+
+    def test_production_presets_use_lowrank_head(self):
+        self.assertEqual(build_config("0.3b").text_head_lowrank_rank, 16)
+        self.assertEqual(build_config("1b").text_head_lowrank_rank, 16)
+        self.assertEqual(build_config("tiny").text_head_lowrank_rank, 0)
+
+    def test_ssm_scan_scale_changes_forward_and_validates_range(self):
+        torch.manual_seed(0)
+        on = MultimodalJEPA(_cfg(core_depth=2, core_attn_layers=0, ssm_scan_residual_scale=1.0), 32)
+        torch.manual_seed(0)
+        off = MultimodalJEPA(_cfg(core_depth=2, core_attn_layers=0, ssm_scan_residual_scale=0.0), 32)
+        img = torch.randn(1, 3, 16, 16)
+        txt = torch.tensor([[1, 2, 3, 4, 5, 6, 0, 0]])
+        with torch.no_grad():
+            z_on, _ = on.text_online(txt, pad_id=0)
+            z_off, _ = off.text_online(txt, pad_id=0)
+        self.assertFalse(torch.allclose(z_on, z_off))
+        with self.assertRaises(ValueError):
+            MultimodalJEPA(_cfg(core_depth=2, core_attn_layers=0,
+                                ssm_scan_residual_scale=1.5), 32)
 
 
 

@@ -750,6 +750,7 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--text-head-lowrank-rank", getattr(args, "text_head_lowrank_rank", None)),
         ("--text-head-jl-seed", getattr(args, "text_head_jl_seed", None)),
         ("--freeze-text-head", getattr(args, "freeze_text_head", None)),
+        ("--text-head-polar-retract", getattr(args, "text_head_polar_retract", None)),
         ("--depth", args.depth),
         ("--pac-new-lr-scale", getattr(args, "pac_new_lr_scale", None)),
         ("--pac-z-lr-scale", getattr(args, "pac_z_lr_scale", None)),
@@ -815,6 +816,7 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--token-c17-r-cap", getattr(args, "token_c17_r_cap", None)),
         ("--token-c17-eps", getattr(args, "token_c17_eps", None)),
         ("--ssm-token-center", getattr(args, "ssm_token_center", None)),
+        ("--ssm-scan-residual-scale", getattr(args, "ssm_scan_residual_scale", None)),
         ("--text-embedding-init", getattr(args, "text_embedding_init", None)),
         ("--text-embedding-init-path", getattr(args, "text_embedding_init_path", None)),
         ("--text-embedding-projection", getattr(args, "text_embedding_projection", None)),
@@ -1012,6 +1014,7 @@ def parse_args():
     p.add_argument("--text-head-lowrank-rank", type=int, default=None)
     p.add_argument("--text-head-jl-seed", type=int, default=None)
     p.add_argument("--freeze-text-head", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
+    p.add_argument("--text-head-polar-retract", type=lambda s: s.lower() in ("1", "true", "yes"), default=None)
     p.add_argument("--steps", type=int, default=10000)
     p.add_argument("--schedule-steps", type=int, default=None,
                    help="课程/PAC/交叉掩码归一化分母（默认=steps）；短程复现长训练课程时设为原总步数")
@@ -1209,6 +1212,7 @@ def parse_args():
     p.add_argument("--token-c17-r-cap", type=int, default=None)
     p.add_argument("--token-c17-eps", type=float, default=None)
     p.add_argument("--ssm-token-center", type=float, default=None)
+    p.add_argument("--ssm-scan-residual-scale", type=float, default=None)
     p.add_argument("--text-embedding-init", choices=["random", "llada_pca"], default=None)
     p.add_argument("--text-embedding-init-path", type=str, default=None)
     p.add_argument("--text-embedding-projection", choices=["random_orthogonal", "prefix"], default=None)

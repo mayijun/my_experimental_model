@@ -100,7 +100,9 @@ class JLResidualHead(nn.Module):
         if self.bias is not None:
             out = out + self.bias
         if self.scale:
-            residual = (h.float() @ self.jl_proj.t()).to(dtype=h.dtype)
+            # Keep the fixed JL branch in fp32 regardless of model dtype; cast back.
+            p = self.jl_proj.to(device=h.device, dtype=torch.float32)
+            residual = (h.float() @ p.t()).to(dtype=h.dtype)
             out = out + self.scale * residual
         return out
 
@@ -132,9 +134,12 @@ class LowRankJLHead(nn.Module):
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         hf = h.float()
-        out = hf @ self.base.t()
+        base = self.base.to(device=h.device, dtype=torch.float32)
+        out = hf @ base.t()
         # V is zero at init, so U Vᵀ is exactly zero; V gets gradient first.
-        out = out + (hf @ self.v) @ self.u.t()
+        v = self.v.to(device=h.device, dtype=torch.float32)
+        u = self.u.to(device=h.device, dtype=torch.float32)
+        out = out + (hf @ v) @ u.t()
         out = out.to(dtype=h.dtype)
         if self.bias is not None:
             out = out + self.bias

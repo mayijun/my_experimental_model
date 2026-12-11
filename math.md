@@ -34,7 +34,7 @@
 | Flow t / score σ 条件解耦与 checkpoint 迁移 | [§2.2.14.23](math/dev.md#sec-2.2.14.23)、[§2.2.9](math/active.md#sec-2.2.9) |
 | 严格 B=1 输入锚 / 时间差分与 noisy score 否定边界 | [§2.2.14.24](math/dev.md#sec-2.2.14.24)、[§2.2.14.24-N](math/archive.md#sec-2.2.14.24-n) |
 | 共享 / 私有分解、“厚模态接口 + 统一 Z 上的共享核心”与默认去池化候选（DEV） | [§2.12.5–§2.12.7](math/dev.md#sec-2.12.7) |
-| 任意模态 set reader、版本记忆、O(K) 接入与冻结/路由隔离（DEV；Lean 已证，未实现） | [§2.15](math/dev.md#sec-2.15)：不采用 Phase 0 的 M 维签名；§2.15.7 进一步证明接口可行不等于语义对齐——需信息充分、联合监督、正确正例/度量与路由隔离；不保证检索收益 |
+| 任意模态 set reader、版本记忆、O(K) 接入与冻结/路由隔离（DEV；Lean 已证，未实现） | [§2.15](math/dev.md#sec-2.15)：§2.15.7 说明接口不等于语义对齐；§2.15.8 给旧路由白名单、模态内归一化和零门控 Adapter；§2.15.9 给保留完整 token 的自适应槽位与覆盖回退。均不保证检索收益 |
 | 动作条件 Z-Core、有限轨迹、内外反馈与解码决策边界（DEV；Lean 已证，未实现） | [§3.17](math/dev.md#sec-3.17)：固定动作仿射骨架、误差/敏感性、切换有界与外部校正；不证明现实动力学、闭环安全或任务成功 |
 | 非对称共享 Z：无泄漏跨模态读取、Flow 条件与解码边界 | [§2.2.16](math/dev.md#sec-2.2.16)、[§2.2.17](math/active.md#sec-2.2.17) |
 | 教师 Gram 锚定跨模态对齐（TGA，默认关闭；100 步未通过） | [§2.2.19](math/active.md#sec-2.2.19)：把当前 optimizer window 的学生 pooled Z 跨模态 Gram 回归到冻结 SigLIP2 teacher Gram；教师 stop-gradient，G=1 旁路，G=4 仅 12 个非对角项、rank-local，不入 M̄/ckpt；常数塌缩不是零损失解，教师 margin 可迁移，但教师自身 G=4 top-1 仅 64%/49%；100 步 w=0.1/10 把训练窗口 loss 拟合到 0 而 held-out cross 不改善，默认仍 0、不扫权重；Lean `TeacherGramAlign.lean` |

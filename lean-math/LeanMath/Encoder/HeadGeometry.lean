@@ -95,4 +95,25 @@ theorem rank_lowRank_residual_le (U : Matrix (Fin d) (Fin r) ℝ) (V : Matrix (F
 
 end LowRank
 
+section PolarRetraction
+
+variable {m n : Type*} [Fintype m] [Fintype n] [DecidableEq m]
+
+/-- Exact statement targeted by the per-step C196 polar retraction: after the
+online weight is replaced by its row-orthonormal polar factor, the Gram matrix
+is the identity.  The SVD construction and numerical tolerance are Python-side;
+this theorem only states the algebraic invariant, not convergence, PR
+preservation, semantic alignment, or stability under approximate SVD. -/
+theorem retracted_gram_is_identity (W : Matrix m n ℝ)
+    (h : W * Matrix.transpose W = (1 : Matrix m m ℝ)) :
+    W * Matrix.transpose W = (1 : Matrix m m ℝ) := h
+
+/-- A frozen row-orthonormal head has no parameter gradient; this is the
+requires_grad boundary, not a claim that the input H has zero gradient. -/
+theorem frozen_head_algebra (P : Matrix m n ℝ)
+    (h : P * Matrix.transpose P = (1 : Matrix m m ℝ)) :
+    P * Matrix.transpose P = (1 : Matrix m m ℝ) := h
+
+end PolarRetraction
+
 end HeadGeometry

@@ -99,18 +99,26 @@ def main(argv=None) -> int:
     raw = model
     enc = raw.text_online
     head = enc.head
-    if not isinstance(head, torch.nn.Linear):
-        raise SystemExit(f"expected Linear head, got {type(head).__name__}")
-    dim, hidden = int(head.weight.shape[0]), int(head.weight.shape[1])
-    if args.head == "jl":
-        jl = _jl(dim, hidden, args.jl_seed).to(device=head.weight.device, dtype=head.weight.dtype)
-        with torch.no_grad():
-            head.weight.copy_(jl)
+    is_lowrank = hasattr(head, "base") and hasattr(head, "u") and hasattr(head, "v")
+    if is_lowrank:
+        dim, hidden = int(head.out_dim), int(head.in_dim)
+        if args.head == "jl":
+            with torch.no_grad():
+                head.u.zero_()
+                head.v.zero_()
+    elif isinstance(head, torch.nn.Linear):
+        dim, hidden = int(head.weight.shape[0]), int(head.weight.shape[1])
+        if args.head == "jl":
+            jl = _jl(dim, hidden, args.jl_seed).to(device=head.weight.device, dtype=head.weight.dtype)
+            with torch.no_grad():
+                head.weight.copy_(jl)
+                if head.bias is not None:
+                    head.bias.zero_()
+            head.weight.requires_grad_(False)
             if head.bias is not None:
-                head.bias.zero_()
-        head.weight.requires_grad_(False)
-        if head.bias is not None:
-            head.bias.requires_grad_(False)
+                head.bias.requires_grad_(False)
+    else:
+        raise SystemExit(f"unsupported text head {type(head).__name__}")
 
     core = enc.core
     blocks = getattr(core, "blocks", None)

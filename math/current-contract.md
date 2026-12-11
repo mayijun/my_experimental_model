@@ -364,7 +364,7 @@ P_z=V_rV_r^\top,\qquad v\leftarrow P_zv.
 | 旧等长交叉掩码、DINOv3 全局 align、CLS/readout 锚 | 模型、训练 total 与配置字段已移除；旧 checkpoint cfg 字段恢复时过滤，旧权重仍按不兼容规则拒绝 |
 | gauss 谱势、escape、边际四阶 | 配置开启；统一观察有效 token Z，只由 `token_spectral_weight` 控制谱势权重 |
 | 样本级对比头（InfoNCE 默认 / SigLIP 可选）+ FIFO 队列 / 样本级 VICReg（相关归一） | 默认 `sample_contrast_weight=0`、`sample_anticollapse_weight=0`、`sample_window_weight=0`；B=1 由队列提供负样本，当前窗口检测即时塌缩；`N>=d+1` 前反塌缩零集不可达，不得写成成功；300 步远程对照未通过，queue anti 尺度不稳定，默认保持 0；共享投影头（`sample_contrast_shared=1`）100 步也未改善 Z 探针 |
-| C195 文本 head 几何（`text_head_input_norm` / `text_head_residual_scale` / `text_head_lowrank_rank` / `freeze_text_head`） | 默认 `none`/`0`/`0`/`False`，即原 `Linear(1024→256)`；running_std、JL 残差、JL+低秩残差和固定 JL 头均为默认关闭实验开关；只读探针显示 256 维不是 PR 上限（slice/random PR≈32–34），whiten/polar 可保住约 2× control 的 PR 但 direct 检索仍 0–2/256，JL 残差会被 W 抵消，jlfix 的 core 又把 PR 压到 20.18；不转默认，不据此改 head 宽度，见 [DEV §2.2.14.30](dev.md#sec-2.2.14.30) 与 [§2.2.14.31](dev.md#sec-2.2.14.31) |
+| C195 文本 head 几何（`text_head_input_norm` / `text_head_residual_scale` / `text_head_lowrank_rank` / `freeze_text_head`） | 基类默认 `none`/`0`/`0`/`False`；**0.3b/1b/3b/7b preset 默认 `text_head_lowrank_rank=16`（C195b B）**，tiny/small/base 仍为 0（hidden_dim==dim 时 head 为 Identity）；旧 ckpt 缺字段时按 0 恢复，保持 `Linear`；C195b 的 B 只保证 head 几何（PR 31.34），post-core 14.32、direct 0–2/256，不保证对齐；running_std、JL 残差、固定 JL 头均为默认关闭实验开关，见 [DEV §2.2.14.30](dev.md#sec-2.2.14.30) 与 [§2.2.14.31](dev.md#sec-2.2.14.31) |
 | EMA target-key 队列（P1-EMA） | 默认 `sample_contrast_key_source="online"`；`target` 时队列 key 用 EMA target pooled Z，online query 经共享头，正 key 为当前配对 target；100 步 queue 256/min 32、contrast≈3.1 均匀 floor，held-out cross 约 0.009/0.005、direct cross 仍随机；默认 online，不扫队列/温度 |
 | 线性等距前端投影（`frontend_proj_kind`） | 默认 `mlp`；`linear_iso` 用共享冻结 W（WᵀW=I，QR 生成）把 image/text teacher 特征等距映射到 hidden_dim，保教师内积/Gram；1 步 self image 0.315/96.1%、text 0.327/73.8%、head cross own−other +0.0071，但 100 步 direct final own−other 转负；默认 mlp，不转默认 |
 | JEPA LN 后 L1/L2 目标（`jepa_loss_kind`） | 默认 `cosine`；`ln_l1`/`ln_l2` 逐 token 无仿射 LayerNorm 后 L1/L2，target detach，B=1 有定义；100 步 `ln_l1` cross R² 0.0097/0.0084、direct G=4 28%/29%、own−other +0.0018，与 control 无实质差异；默认 cosine，不转默认 |
@@ -374,7 +374,7 @@ P_z=V_rV_r^\top,\qquad v\leftarrow P_zv.
 | \(\bar M\) window、fast/slow 矩 | 开启；快慢差按需供门控或离线诊断，默认不写逐空间 TB 曲线 |
 | adapt gate、M̄ Δ 阈值参与课程 | 关闭；Δ 仅为启发式尺度差，非平稳证书 |
 | 逐 token \(\Psi\)、固定逐位置系数扫描 | 已接入有效 token 损失与统计；MLP 残差关闭，token 行数不是独立样本数 |
-| 手写对角 SSM | 默认；`ssm_selective=False` |
+| 手写对角 SSM | 默认；`ssm_selective=False`；`ssm_scan_residual_scale=1.0`（C195c 默认旧行为，α∈[0,1] 可减弱扫描分支） |
 | 逐 token 条件 Flow reader / score 头 | Flow 已传 source/target valid；主预训 Flow 默认门控为 0；score/DSM 的 `score_valid_mask` 为默认关闭实验项，开启时同时屏蔽主干无效 key 并按有效元素归一化，C151 百步 A/B 无稳定配对/反塌缩收益，保持关闭 |
 | 课程动态推进与最大步强制回退 | 开启 |
 | 核谱势、GSP、CARO、Looped、STH、液态、ZHierarchy、可选 pooled readout | 未启用但仍有开放问题或候选价值，见 DEV |

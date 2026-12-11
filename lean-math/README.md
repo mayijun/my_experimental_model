@@ -163,7 +163,7 @@
 | `LeanMath/Encoder/SharedZBoundary.lean` | [active §2.2.17](../math/active.md#sec-2.2.17)：相同共同 Z 与控制输入下解码不依赖 Z 前前端 hidden；逐位置 predictor 长度无关；逐 token PSCO 系数在 N 步扫描中固定；有限碰撞 witness 说明 Z 投影不要求单射。不证明信息无损、语义对齐、共享正迁移、PyTorch 计算图或训练收敛 |
 | `LeanMath/Encoder/BackboneArchitecture.lean` | §2.13：$L^2d$ 与 $Ld^2$ 的交叉/preset 代数、固定线性映射不能实现指定内容交换、局部层 reach 复合与深度下界；完整主干成本、attention 唯一性和深度经验最优未证 |
 | `LeanMath/Encoder/RelationField.lean` | [DEV §2.14](../math/dev.md#sec-2.14)：sigmoid 的 \([0,1]\) 与 \(1/4\)-Lipschitz、有限有效源集合的同步置换不变/query 等变/空集零消息、标量平均幅度界、阻尼非扩张与收缩因子、pair/参数计数及平均消息非单射 witness；不证明完整向量算子范数、真实 mask kernel、参数梯度非零、训练收敛、语义对应或 GPU 收益 |
-| `LeanMath/Encoder/UniversalZCore.lean` | [DEV §2.15](../math/dev.md#sec-2.15)：任意模态有限源读取的非负/归一权重、无效值无关、全空零消息、命名空间/版本/未来拒绝、置换不变、单源读取、值路径条件导数与空源零导数、非单射/同一 Z 不能恢复不同目标 witness、新源 softmax 权重稀释恒等式、两两 reader 计数、冻结参数及旧路由隔离。未实现通用模态接口；不证真实 SDPA/Jacobian/Adam、检索语义、泛化、收敛、checkpoint 或 GPU 收益 |
+| `LeanMath/Encoder/UniversalZCore.lean` | [DEV §2.15](../math/dev.md#sec-2.15)：任意模态有限源读取的非负/归一权重、无效值无关、全空零消息、命名空间/版本/未来拒绝、置换不变、单源读取、值路径条件导数与空源零导数、非单射/同一 Z 不能恢复不同目标 witness、新源 softmax 权重稀释、联合权重≤模态内权重、模态门控幅度界、零初始化 tanh 门控的零值/非零导数、槽位权重和/数量上限、两两 reader 计数、冻结参数及旧路由隔离。未实现通用模态接口；不证离散槽位选择、覆盖重构、真实 SDPA/Jacobian/Adam、检索语义、泛化、收敛、checkpoint 或 GPU 收益 |
 
 ### `LeanMath/Reasoning/` — 阶段二·对齐与推理 / 算子谱系（§3.4 / §3.7 / §3.9–§3.17）
 

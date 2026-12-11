@@ -64,6 +64,7 @@ class MultimodalJEPA(nn.Module):
             ssm_selective=cfg.ssm_selective, ssm_delta_min=cfg.ssm_delta_min,
             ssm_delta_max=cfg.ssm_delta_max, ssm_spec_gamma=cfg.ssm_spec_gamma,
             ssm_token_center=getattr(cfg, "ssm_token_center", 0.0),
+            ssm_scan_residual_scale=getattr(cfg, "ssm_scan_residual_scale", 1.0),
         )
         # —— 共享主干（§2.8 共享 E）：图文复用同一条 trunk，薄接口每模态一份 ——
         if cfg.share_trunk:
@@ -658,6 +659,31 @@ class MultimodalJEPA(nn.Module):
         self._native_pool_teachers = None
         if self._native_pool_pending is not None:
             self._native_pool_pending = {}
+
+    def retract_text_head_polar(self) -> dict:
+        """C196：把在线文本 head 的 W 替换为极分解 UVᵀ。
+
+        必须在 ``optimizer.step()`` 之后、target EMA 之前调用。SVD 在 fp32
+        no_grad 下执行；Adam 的 exp_avg/exp_avg_sq 不重置，因此下一步的一阶/
+        二阶矩仍对应回拉前的梯度。只支持普通 2D ``nn.Linear``。
+        """
+        if not bool(getattr(self.cfg, "text_head_polar_retract", False)):
+            return {}
+        head = self.text_online.head
+        weight = getattr(head, "weight", None)
+        if weight is None or weight.ndim != 2:
+            raise ValueError("text_head_polar_retract 需要普通 2D text head.weight")
+        if not weight.requires_grad:
+            raise ValueError("text_head_polar_retract 与 freeze_text_head 不能同时使用")
+        with torch.no_grad():
+            w = weight.detach().float()
+            u, _s, vh = torch.linalg.svd(w, full_matrices=False)
+            projected = (u @ vh).to(dtype=weight.dtype)
+            before = float((w @ w.t() - torch.eye(w.shape[0], device=w.device)).abs().max())
+            weight.copy_(projected)
+            after = float((weight.detach().float() @ weight.detach().float().t()
+                           - torch.eye(w.shape[0], device=w.device)).abs().max())
+        return {"before_gram_max_err": before, "after_gram_max_err": after}
 
     def commit_sample_queue(self):
         """optimizer step 后把本 step 的全局 pooled Z 行提交到 B=1 FIFO 队列。

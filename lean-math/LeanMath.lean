@@ -105,6 +105,7 @@ import LeanMath.Encoder.CrossPoolDistill
 import LeanMath.Encoder.TeacherMemoryDistill
 import LeanMath.Encoder.IsometricProjection
 import LeanMath.Encoder.HeadGeometry
+import LeanMath.Encoder.SSMScanScale
 import LeanMath.Encoder.JepaTarget
 import LeanMath.Encoder.LinearSourceReader
 import LeanMath.Encoder.LinearContrastHead

@@ -224,6 +224,32 @@ def masked_mse(pred, target, valid=None):
     return torch.where(denom > 0, squared_error.sum() / denom.clamp_min(1.0), zero)
 
 
+def ladder_gates(stage):
+    """P0 最小 JEPA 阶梯的阶段门（§2.2.35）。
+
+    image → text → shared → cross → decoder 逐级打开：
+    - image:   仅图像 self-JEPA；
+    - text:    图像 + 文本 self-JEPA（shared 与 text 相同，共享与否由 share_trunk 控制）；
+    - shared:  同 text，用于共享核心对照；
+    - cross:   + 跨模态预测/重建（cross、cross_pred）；
+    - decoder: + 自重建 decoder（recon）；
+    - full:    现行完整配方，不做任何重加权。
+    非 full 阶段的其余辅助损失在 forward 中整体置零。
+    """
+    stage = str(stage or "full")
+    if stage == "full":
+        return {"image": 1.0, "text": 1.0, "cross": 1.0, "decoder": 1.0}
+    if stage not in ("image", "text", "shared", "cross", "decoder"):
+        raise ValueError(
+            "ladder_stage 只支持 full|image|text|shared|cross|decoder")
+    return {
+        "image": 1.0,
+        "text": 1.0 if stage in ("text", "shared", "cross", "decoder") else 0.0,
+        "cross": 1.0 if stage in ("cross", "decoder") else 0.0,
+        "decoder": 1.0 if stage == "decoder" else 0.0,
+    }
+
+
 def observe_valid_rows(model, modality, space, tokens, valid=None, use_history=True,
                        sequence_decomp=None):
     """把有效 token 行交给 M̄；空集合也走同一 observe/DDP 合并路径。
@@ -4234,6 +4260,21 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "score_dsm": cfg.score_dsm_weight * mscale(score_dsm_i, score_dsm_t),
         "score_anchor": cfg.score_anchor_weight * mscale(score_anchor_i, score_anchor_t),
     }
+    # —— P0 最小 JEPA 阶梯：只保留当前阶段的损失，其余辅助项整体关闭 ——
+    _ladder = ladder_gates(getattr(cfg, "ladder_stage", "full"))
+    if _ladder != {"image": 1.0, "text": 1.0, "cross": 1.0, "decoder": 1.0}:
+        base["jepa"] = cfg.jepa_weight * (
+            _ladder["image"] * image_gate * jepa_i
+            + _ladder["text"] * text_gate * jepa_t)
+        base["recon"] = cfg.recon_weight * mscale(
+            _ladder["decoder"] * recon_img_self,
+            _ladder["decoder"] * recon_txt_self)
+        base["cross"] = _ladder["cross"] * base["cross"]
+        if "cross_pred" in base:
+            base["cross_pred"] = _ladder["cross"] * base["cross_pred"]
+        for _key in list(base):
+            if _key not in ("jepa", "recon", "cross", "cross_pred"):
+                base[_key] = base[_key] * 0.0
     # 谱势、escape 与高阶项只计算有效 token 空间，并按 DDP 全局矩口径缩放。
     total = (
         base["jepa"]
@@ -4315,14 +4356,18 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["score_anchor"] * gates["score_anchor"]
     )
     parts = {
-        "jepa": jepa_i + jepa_t, "jepa_img": jepa_i.detach(), "jepa_txt": jepa_t.detach(),
-        "recon_img": recon_img_self, "recon_txt": recon_txt_self,
-        "image_flow": image_flow_raw,
-        "cross_img": recon_img_cross, "cross_txt": recon_txt_cross,
-        "cross_cf": cross_cf_loss,
-        "target_logit": target_logit_loss,
-        "cross_ms": cross_ms_loss,
-        "cross_zero_util": zero_util_loss,
+        "jepa": (_ladder["image"] * jepa_i + _ladder["text"] * jepa_t),
+        "jepa_img": jepa_i.detach(),
+        "jepa_txt": jepa_t.detach() * _ladder["text"],
+        "recon_img": recon_img_self * _ladder["decoder"],
+        "recon_txt": recon_txt_self * _ladder["decoder"],
+        "image_flow": image_flow_raw * (0.0 if _ladder["decoder"] == 0 else 1.0),
+        "cross_img": recon_img_cross * _ladder["cross"],
+        "cross_txt": recon_txt_cross * _ladder["cross"],
+        "cross_cf": cross_cf_loss * _ladder["cross"],
+        "target_logit": target_logit_loss * _ladder["cross"],
+        "cross_ms": cross_ms_loss * _ladder["cross"],
+        "cross_zero_util": zero_util_loss * _ladder["cross"],
         "native_pool": native_pool_loss,
         "native_pool_residual": native_pool_residual_loss,
         "native_token": native_token_loss,

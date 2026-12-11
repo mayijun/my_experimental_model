@@ -829,6 +829,9 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
             if max_grad_norm > 0 or writer is not None else None
         )
         optimizer.step()
+        polar_stats = raw.retract_text_head_polar()
+        if polar_stats and full_diagnostics:
+            stats.update({f"text_head_polar_{k}": v for k, v in polar_stats.items()})
         raw.commit_sample_queue()
         raw.commit_teacher_memory()
         raw.commit_sequence_mean_memory(step)
@@ -1414,6 +1417,8 @@ def main():
                         help="C195：固定 JL 残差/固定头种子；默认 20261211")
     parser.add_argument("--freeze-text-head", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="C195：冻结文本 head（配合固定 JL 头 ckpt）；默认 0")
+    parser.add_argument("--text-head-polar-retract", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
+                        help="C196：每个 optimizer step 后回拉文本 head 到行正交 polar 因子；默认 0")
     # 训练编排默认值集中在 model/config.py（单一事实源；training/train_config.py 为兼容 re-export）；以下一律 default=None，
     # parse 后由 DEFAULTS 回填。不要在这里写死数值，避免与入口脚本漂移。
     parser.add_argument("--steps", type=int, default=None)
@@ -1523,6 +1528,10 @@ def main():
                         help="JEPA 总权重（默认 None→cfg=1.0）")
     parser.add_argument("--jepa-loss-kind", choices=["cosine", "ln_l1", "ln_l2"],
                         default=None, help="cosine=旧行为；ln_l1/ln_l2=V-JEPA 式")
+    parser.add_argument("--ladder-stage",
+                        choices=["full", "image", "text", "shared", "cross", "decoder"],
+                        default=None,
+                        help="P0 最小 JEPA 阶梯阶段；默认 full（完整配方）")
     parser.add_argument("--ema-decay-schedule", choices=["constant", "cosine"],
                         default=None, help="§2.2.31 目标 EMA 的 cosine 调度，默认 constant")
     parser.add_argument("--ema-decay-start", type=float, default=None,
@@ -1790,6 +1799,8 @@ def main():
                         help="L_spec 谱正则权重（软推 Ā 上界远离 1，默认 0.0 关闭）")
     parser.add_argument("--ssm-token-center", type=float, default=None,
                         help="C12：SSM norm1 前逐序列 token 共模插值 λ∈[0,1]；默认 None→cfg=0 旧路径")
+    parser.add_argument("--ssm-scan-residual-scale", type=float, default=None,
+                        help="C195c：SSM 扫描分支残差缩放 α∈[0,1]；默认 None→cfg=1.0 旧行为")
     # 平稳性门控多阶段课程（§3.4.2；默认开启，传 0 退回旧行为）
     parser.add_argument("--curriculum-enabled", type=lambda s: s.lower() in ("1", "true", "yes"), default=None,
                         help="平稳性门控多阶段课程（默认开启；传 0 关闭，退回旧行为）")
@@ -1954,6 +1965,7 @@ def main():
         text_head_lowrank_rank=args.text_head_lowrank_rank,
         text_head_jl_seed=args.text_head_jl_seed,
         freeze_text_head=args.freeze_text_head,
+        text_head_polar_retract=args.text_head_polar_retract,
         anchor_frozen=args.anchor_frozen,
         block_mask=args.block_mask,
         block_mask_num=args.block_mask_num,
@@ -2074,6 +2086,7 @@ def main():
         token_c17_r_cap=args.token_c17_r_cap,
         token_c17_eps=args.token_c17_eps,
         ssm_token_center=args.ssm_token_center,
+        ssm_scan_residual_scale=args.ssm_scan_residual_scale,
         gram_max_tokens=args.gram_max_tokens,
         cross_mask=args.cross_mask,
         cross_mask_weight=args.cross_mask_weight,
@@ -2145,6 +2158,7 @@ def main():
         rgb_stats_sha256=(str(rgb_stats.get("sha256", "")) if rgb_stats else ""),
         jepa_weight=args.jepa_weight,
         jepa_loss_kind=args.jepa_loss_kind,
+        ladder_stage=args.ladder_stage,
         ema_decay_schedule=args.ema_decay_schedule,
         ema_decay_start=args.ema_decay_start,
         ema_decay_end=args.ema_decay_end,
@@ -2300,6 +2314,9 @@ def main():
     if args.ssm_token_center is not None:
         cfg.ssm_token_center = float(args.ssm_token_center)
     assert 0.0 <= float(cfg.ssm_token_center) <= 1.0
+    if args.ssm_scan_residual_scale is not None:
+        cfg.ssm_scan_residual_scale = float(args.ssm_scan_residual_scale)
+    assert 0.0 <= float(cfg.ssm_scan_residual_scale) <= 1.0
     assert cfg.width % cfg.heads == 0, f"前端宽度 ({cfg.width}) 必须能被 heads ({cfg.heads}) 整除"
     assert cfg.dim % cfg.heads == 0, f"Z/核心宽度 ({cfg.dim}) 必须能被 heads ({cfg.heads}) 整除"
     assert cfg.image_size % cfg.vision_patch == 0, "image_size 必须能被前端 patch 边长整除"
