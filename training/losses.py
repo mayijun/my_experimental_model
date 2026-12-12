@@ -19,7 +19,10 @@ from model.encoder import content_position_ids, masked_token_mean
 from model.sample_contrast import (
     queue_vicreg,
     sample_level_losses,
+    source_margin_loss,
+    frozen_bank_contrast_loss,
     target_key_contrast_loss,
+    teacher_key_contrast_loss,
 )
 from model.teacher_cross_gram import teacher_cross_gram_loss
 from model.teacher_memory_distill import teacher_memory_distill_loss
@@ -2096,6 +2099,125 @@ def counterfactual_source_ranking_loss(reader, decoder, query_z, target_ids, ce_
     return loss, info
 
 
+def hard_pair_token_routing_loss(reader, decoder, query_z, target_ids, ce_valid,
+                                 own_ce, query_valid, query_key, bank, *,
+                                 margin=0.1, pad_id=0, decoder_valid=False,
+                                 teacher_query=None, teacher_gate=True,
+                                 teacher_fn_tau=0.9, min_count=1):
+    """B=1 hard-pair token-level 路由：从 token replay 选最难源，复用反事实 CE。
+
+    只支持 B=1（``query_z.size(0)==1``）；B>1 精确旁路。bank 存源图像 token Z，
+    用 pooled key 选择最难源，再调用 ``counterfactual_source_ranking_loss``。
+    教师 gate 只屏蔽教师相似度 >= ``teacher_fn_tau`` 的源，不证明剩余源正确。
+    """
+    zero = query_z.sum() * 0.0
+    info = {"valid": False, "n_sources": 0, "teacher_blocked": 0,
+            "hard_sim": None, "hard_index": None}
+    if bank is None or int(bank.count) < int(min_count):
+        return zero, info
+    if int(query_z.size(0)) != 1:
+        return zero, info
+    tokens, valid, keys, teacher_keys, teacher_valid = bank.snapshot()
+    if int(tokens.size(0)) < int(min_count):
+        return zero, info
+    with torch.no_grad():
+        q = F.normalize(query_key.reshape(1, -1).float(), dim=-1, eps=1e-8)
+        k = F.normalize(keys.float().to(q), dim=-1, eps=1e-8)
+        sim = (q @ k.t()).reshape(-1)
+        allowed = torch.ones_like(sim, dtype=torch.bool)
+        if (teacher_gate and teacher_query is not None
+                and teacher_valid is not None and bool(teacher_valid.any())):
+            tq = F.normalize(
+                teacher_query.reshape(1, -1).float().to(q), dim=-1, eps=1e-8)
+            tk = F.normalize(
+                teacher_keys.float().to(q), dim=-1, eps=1e-8)
+            tsim = (tq @ tk.t()).reshape(-1)
+            allowed = (~teacher_valid.to(q.device)) | (tsim < float(teacher_fn_tau))
+            info["teacher_blocked"] = int(
+                (teacher_valid.to(q.device) & ~allowed).sum().item())
+        if not bool(allowed.any()):
+            return zero, info
+        masked = sim.masked_fill(~allowed, float("-inf"))
+        idx = int(masked.argmax().item())
+        info["hard_sim"] = float(sim[idx].item())
+        info["hard_index"] = idx
+    other_z = tokens[idx:idx + 1].to(query_z)
+    other_valid = valid[idx:idx + 1].to(query_z.device)
+    loss, cf_info = counterfactual_source_ranking_loss(
+        reader, decoder, query_z, target_ids, ce_valid, own_ce,
+        other_z, other_valid, float(margin), other_detach=True,
+        pad_id=pad_id, query_valid=query_valid, decoder_valid=decoder_valid)
+    info.update(cf_info)
+    info["n_sources"] = int(tokens.size(0))
+    return loss, info
+
+
+def hard_pair_text_token_routing_loss(reader, decoder, query_z, target_img, valid,
+                                      own_mse, query_valid, query_key, bank, cfg, *,
+                                      margin=0.0, teacher_query=None,
+                                      teacher_gate=True, teacher_fn_tau=0.9,
+                                      min_count=1):
+    """B=1 对称 image→text token 路由：从文本 token replay 选最难源，做图像重建反事实。
+
+    ``reader``/``decoder`` 应为 ``img_from_txt``/``image_decoder``；bank 存历史
+    文本 token Z、valid mask、文本 pooled key 与教师文本 key。当前图像 pooled key
+    选最难源（可选教师 gate），在 ``no_grad`` 下用该源重建当前图像，与 own MSE
+    组成 ``softplus(margin + own - other)``。只支持 B=1；B>1、bank 不足
+    ``min_count`` 或无有效源时返回连接 ``query_z`` 的精确零。MSE 单位与文本 CE
+    的 nats 不同，margin 必须单独标定，不能沿用 ``hard_pair_token_margin``。
+    """
+    zero = query_z.sum() * 0.0
+    info = {"valid": False, "n_sources": 0, "teacher_blocked": 0,
+            "hard_sim": None, "hard_index": None}
+    if bank is None or int(bank.count) < int(min_count):
+        return zero, info
+    if int(query_z.size(0)) != 1:
+        return zero, info
+    if int(valid.sum().detach().cpu()) == 0:
+        return zero, info
+    tokens, token_valid, keys, teacher_keys, teacher_valid = bank.snapshot()
+    if int(tokens.size(0)) < int(min_count):
+        return zero, info
+    with torch.no_grad():
+        q = F.normalize(query_key.reshape(1, -1).float(), dim=-1, eps=1e-8)
+        k = F.normalize(keys.float().to(q), dim=-1, eps=1e-8)
+        sim = (q @ k.t()).reshape(-1)
+        allowed = torch.ones_like(sim, dtype=torch.bool)
+        if (teacher_gate and teacher_query is not None
+                and teacher_valid is not None and bool(teacher_valid.any())):
+            tq = F.normalize(
+                teacher_query.reshape(1, -1).float().to(q), dim=-1, eps=1e-8)
+            tk = F.normalize(
+                teacher_keys.float().to(q), dim=-1, eps=1e-8)
+            tsim = (tq @ tk.t()).reshape(-1)
+            allowed = (~teacher_valid.to(q.device)) | (tsim < float(teacher_fn_tau))
+            info["teacher_blocked"] = int(
+                (teacher_valid.to(q.device) & ~allowed).sum().item())
+        if not bool(allowed.any()):
+            return zero, info
+        masked = sim.masked_fill(~allowed, float("-inf"))
+        idx = int(masked.argmax().item())
+        info["hard_sim"] = float(sim[idx].item())
+        info["hard_index"] = idx
+    other_z = tokens[idx:idx + 1].to(query_z)
+    other_valid = token_valid[idx:idx + 1].to(query_z.device)
+    with torch.no_grad():
+        other_read = reader(query_z.detach(), other_z, q_valid=query_valid,
+                            source_valid=other_valid)
+        if query_valid is not None:
+            other_read = other_read * query_valid.to(
+                dtype=other_read.dtype).unsqueeze(-1)
+        other_pred = decoder(other_read, valid=valid)
+        other_mse = image_reconstruction_mse(cfg, other_pred, target_img)
+    x = float(margin) + own_mse.float() - other_mse.float()
+    loss = F.softplus(x).to(own_mse.dtype)
+    info.update(valid=True, own_mse=float(own_mse.detach()),
+                other_mse=float(other_mse.detach()),
+                x=float(x.detach()))
+    info["n_sources"] = int(tokens.size(0))
+    return loss, info
+
+
 def multi_source_ranking_loss(reader, decoder, query_z, target_ids, ce_valid,
                              own_ce, source_blocks, pad_id=0, query_valid=None,
                              decoder_valid=False, other_detach=False):
@@ -2528,14 +2650,20 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     _tcg_w = float(getattr(cfg, "teacher_cross_gram_weight", 0.0) or 0.0)
     _cpd_w = float(getattr(cfg, "cross_pool_distill_weight", 0.0) or 0.0)
     _tmd_w = float(getattr(cfg, "teacher_memory_distill_weight", 0.0) or 0.0)
+    _tk_w = float(getattr(cfg, "teacher_key_contrast_weight", 0.0) or 0.0)
+    _tk_src = str(getattr(cfg, "teacher_key_query_source", "content"))
+    _tk_tokens = _tk_w > 0.0 and _tk_src == "tokens"
+    _fb_w = float(getattr(cfg, "frozen_bank_weight", 0.0) or 0.0)
+    global_i = global_t = None
     if (_np_w > 0.0 or _np_rw > 0.0 or _nt_w > 0.0
-            or _tcg_w > 0.0 or _cpd_w > 0.0 or _tmd_w > 0.0 or _tgt_w > 0.0):
+            or _tcg_w > 0.0 or _cpd_w > 0.0 or _tmd_w > 0.0 or _tgt_w > 0.0
+            or _tk_w > 0.0 or _fb_w > 0.0):
         native_teachers = {}
         global_i = global_t = None
 
         def _capture_native_pool(mod, args, output, key):
             native_teachers[key] = output.pooler_output.detach()
-            if _nt_w > 0.0 or _tta_w > 0.0:
+            if _nt_w > 0.0 or _tta_w > 0.0 or _tk_tokens:
                 native_teachers[key + "_tokens"] = output.last_hidden_state.detach()
 
         h_i = model.image_target.patch_embed.vision.register_forward_hook(
@@ -2659,6 +2787,77 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 eps=float(getattr(cfg, "teacher_global_pred_anti_eps", 1e-6)),
                 use_scale=False)
             _q.enqueue(q_current.detach())
+
+    # —— §2.2.36 教师键控样本级对比：query=掩码内容池化，key=冻结教师 g ——
+    teacher_key_contrast = torch.zeros((), device=device)
+    teacher_key_energy = torch.zeros((), device=device)
+    tk_info = {"valid": False}
+    if _tk_w > 0.0 and model.training:
+        _tk_head = getattr(model, "teacher_key_head", None)
+        if global_i is None or (_tk_head is None and not _tk_tokens):
+            raise RuntimeError(
+                "teacher_key_contrast_weight>0 需要教师 g 与 teacher_key_head/token readout")
+        _tk_paired = valid_i.any(dim=1) & valid_t.any(dim=1)
+        if _tk_tokens:
+            _tk_read_i = getattr(model, "token_readout_image", None)
+            _tk_read_t = getattr(model, "token_readout_text", None)
+            if _tk_read_i is None or _tk_read_t is None:
+                raise RuntimeError("teacher_key_query_source=tokens 但模型缺少 token readout")
+            if "image_tokens" not in native_teachers or "text_tokens" not in native_teachers:
+                raise RuntimeError("teacher_key_query_source=tokens 但未捕获教师 token")
+            _tk_pool_i = _tk_read_i(native_teachers["image_tokens"], valid_i)
+            _tk_pool_t = _tk_read_t(native_teachers["text_tokens"], valid_t)
+        elif str(getattr(cfg, "sample_pool_kind", "mean")) == "attn":
+            _tk_pool_i = sample_pooled(model, img_tokens, valid_i)
+            _tk_pool_t = sample_pooled(model, txt_tokens, valid_t)
+        else:
+            _tk_pool_i = masked_token_mean(img_tokens, valid_i)
+            _tk_pool_t = masked_token_mean(txt_tokens, valid_t)
+        (teacher_key_contrast, teacher_key_energy, tk_info,
+         _tk_g_i, _tk_g_t, _tk_q_i, _tk_q_t) = teacher_key_contrast_loss(
+            _tk_head,
+            _tk_pool_i,
+            _tk_pool_t,
+            global_i, global_t, _tk_paired,
+            model.teacher_key_queue_image, model.teacher_key_queue_text,
+            model.teacher_key_q_queue_image, model.teacher_key_q_queue_text,
+            temperature=float(getattr(cfg, "teacher_key_contrast_temperature", 0.07)),
+            bias=float(getattr(cfg, "teacher_key_contrast_bias", -10.0)),
+            min_queue=int(getattr(cfg, "teacher_key_contrast_min_queue", 32)),
+            loss_mode=str(getattr(cfg, "teacher_key_contrast_loss", "siglip")),
+            center=bool(getattr(cfg, "teacher_key_contrast_center", True)),
+            energy_weight=float(getattr(
+                cfg, "teacher_key_contrast_energy_weight", 0.0) or 0.0),
+            energy_gamma=float(getattr(
+                cfg, "teacher_key_contrast_energy_gamma", 0.2)),
+            eps=1e-6)
+        for _tk_name, _tk_rows in (("g_image", _tk_g_i), ("g_text", _tk_g_t),
+                                   ("q_image", _tk_q_i), ("q_text", _tk_q_t)):
+            if _tk_rows.numel():
+                model._teacher_key_pending[_tk_name].append(_tk_rows)
+
+    # —— §2.2.36 4f / §2.2.38 P0 冻结教师 pooled 特征 + 可学习 projection + B=1 bank ——
+    _fb_w = float(getattr(cfg, "frozen_bank_weight", 0.0) or 0.0)
+    frozen_bank = torch.zeros((), device=device)
+    fb_info = {"valid": False}
+    if _fb_w > 0.0 and model.training:
+        _fb_head = getattr(model, "frozen_bank_head", None)
+        if _fb_head is None:
+            raise RuntimeError("frozen_bank_weight>0 需要模型内 frozen_bank_head")
+        _fb_paired = valid_i.any(dim=1) & valid_t.any(dim=1)
+        frozen_bank, fb_info, _fb_p_i, _fb_p_t = frozen_bank_contrast_loss(
+            _fb_head, native_teachers["image"].detach(),
+            native_teachers["text"].detach(), _fb_paired,
+            model.frozen_bank_queue_image, model.frozen_bank_queue_text,
+            temperature=float(getattr(cfg, "frozen_bank_temperature", 0.07)),
+            bias=float(getattr(cfg, "frozen_bank_bias", 0.0)),
+            min_queue=int(getattr(cfg, "frozen_bank_min_queue", 32)),
+            loss_mode=str(getattr(cfg, "frozen_bank_loss", "siglip")),
+            center=bool(getattr(cfg, "frozen_bank_center", True)),
+            eps=1e-6)
+        for _fb_mod, _fb_rows in (("image", _fb_p_i), ("text", _fb_p_t)):
+            if _fb_rows.numel():
+                model._frozen_bank_pending[_fb_mod].append(_fb_rows)
 
     def mscale(img_term, txt_term):
         """按目标模态应用 PAC 门控（损失权重近似单模态投喂，§3.4.2 的调度边界）。"""
@@ -2785,6 +2984,14 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                "other_weights": None, "max_violation": None}
     zero_util_loss = torch.zeros((), device=device)
     zero_util_info = {"valid": False, "own_ce": None, "zero_ce": None, "x": None}
+    hard_pair_token_loss = torch.zeros((), device=device)
+    hp_info = {"valid": False, "n_sources": 0, "teacher_blocked": 0,
+               "hard_sim": None, "hard_index": None}
+    hard_pair_text_token_loss = torch.zeros((), device=device)
+    hpt_info = {"valid": False, "n_sources": 0, "teacher_blocked": 0,
+                "hard_sim": None, "hard_index": None}
+    _hp_w = float(getattr(cfg, "hard_pair_token_weight", 0.0) or 0.0)
+    _hpt_w = float(getattr(cfg, "hard_pair_text_token_weight", 0.0) or 0.0)
     _zero_util_w = float(getattr(cfg, "cross_zero_util_weight", 0.0) or 0.0)
     _cf_w = float(getattr(cfg, "cross_cf_weight", 0.0) or 0.0)
     _tl_w = float(getattr(cfg, "cross_target_logit_weight", 0.0) or 0.0)
@@ -2831,6 +3038,30 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             cross_ce_valid, recon_txt_cross, img_tokens, valid_i,
             float(getattr(cfg, "cross_zero_util_margin", 0.1)), pad_id=pad_id,
             query_valid=valid_t, decoder_valid=_cross_decoder_valid)
+    if _hp_w > 0.0 and model.training:
+        hard_pair_token_loss, hp_info = hard_pair_token_routing_loss(
+            model.txt_from_img, model.text_decoder, txt_cross_ctx, txt,
+            cross_ce_valid, recon_txt_cross, valid_t,
+            masked_token_mean(txt_tokens, valid_t),
+            getattr(model, "hard_pair_token_bank", None),
+            margin=float(getattr(cfg, "hard_pair_token_margin", 0.1)),
+            pad_id=pad_id, decoder_valid=_cross_decoder_valid,
+            teacher_query=global_t,
+            teacher_gate=bool(getattr(cfg, "hard_pair_token_teacher_gate", True)),
+            teacher_fn_tau=float(getattr(cfg, "teacher_audit_fn_tau", 0.9)),
+            min_count=int(getattr(cfg, "hard_pair_token_min_count", 1)))
+    if _hpt_w > 0.0 and model.training:
+        hard_pair_text_token_loss, hpt_info = hard_pair_text_token_routing_loss(
+            model.img_from_txt, model.image_decoder, img_cross_q, img, valid_i,
+            recon_img_cross, valid_i,
+            masked_token_mean(img_tokens, valid_i),
+            getattr(model, "hard_pair_text_token_bank", None), cfg,
+            margin=float(getattr(cfg, "hard_pair_text_token_margin", 0.0)),
+            teacher_query=global_i,
+            teacher_gate=bool(getattr(
+                cfg, "hard_pair_text_token_teacher_gate", True)),
+            teacher_fn_tau=float(getattr(cfg, "teacher_audit_fn_tau", 0.9)),
+            min_count=int(getattr(cfg, "hard_pair_text_token_min_count", 1)))
 
     _within_w = float(getattr(cfg, "token_within_weight", 0.0) or 0.0)
     _pmpr_w = float(getattr(cfg, "pooled_mean_pr_weight", 0.0) or 0.0)
@@ -3316,6 +3547,23 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             stats["teacher_global_pred_anti_cov"] = float(tgp_anti_info["cov_term"])
             stats["teacher_global_pred_anti_cov_eff"] = float(
                 tgp_anti_info["cov_weight_effective"])
+        if _tk_w > 0.0 and tk_info.get("valid"):
+            stats["teacher_key_contrast_n"] = int(tk_info["n_query"])
+            stats["teacher_key_contrast_keys"] = int(tk_info["n_key"])
+            if tk_info["pos_logit"] is not None:
+                stats["teacher_key_contrast_pos"] = float(tk_info["pos_logit"])
+                stats["teacher_key_contrast_neg"] = float(tk_info["neg_logit"])
+            if tk_info["q_energy_image"] is not None:
+                stats["teacher_key_contrast_energy_img"] = float(
+                    tk_info["q_energy_image"])
+                stats["teacher_key_contrast_energy_txt"] = float(
+                    tk_info["q_energy_text"])
+        if _fb_w > 0.0 and fb_info.get("valid"):
+            stats["frozen_bank_n"] = int(fb_info["n_query"])
+            stats["frozen_bank_keys"] = int(fb_info["n_key"])
+            if fb_info["pos_logit"] is not None:
+                stats["frozen_bank_pos"] = float(fb_info["pos_logit"])
+                stats["frozen_bank_neg"] = float(fb_info["neg_logit"])
     if _tcg_w > 0.0 and full_diagnostics:
         stats["teacher_cross_gram_valid"] = int(bool(tcg_info["valid"]))
         stats["teacher_cross_gram_g"] = int(tcg_info["g"])
@@ -3386,22 +3634,61 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     sample_contrast_anti = torch.zeros((), device=device)
     sample_anti = torch.zeros((), device=device)
     sample_window_anti = torch.zeros((), device=device)
+    source_margin = torch.zeros((), device=device)
     sample_info = {}
+    source_margin_info = {}
     window_info = {"valid": False, "image": {}, "text": {}}
     _sc_w = float(getattr(cfg, "sample_contrast_weight", 0.0) or 0.0)
     _sa_w = float(getattr(cfg, "sample_anticollapse_weight", 0.0) or 0.0)
     _sw_w = float(getattr(cfg, "sample_window_weight", 0.0) or 0.0)
     _sca_w = float(getattr(cfg, "sample_contrast_anti_weight", 0.0) or 0.0)
-    if (_sc_w > 0.0 or _sa_w > 0.0 or _sw_w > 0.0) and model.training:
+    _sm_w = float(getattr(cfg, "source_margin_weight", 0.0) or 0.0)
+    _ta_enable = bool(getattr(cfg, "teacher_audit_enable", False))
+    _hp_w = float(getattr(cfg, "hard_pair_token_weight", 0.0) or 0.0)
+    _hpt_w = float(getattr(cfg, "hard_pair_text_token_weight", 0.0) or 0.0)
+    if (_sc_w > 0.0 or _sa_w > 0.0 or _sw_w > 0.0 or _sm_w > 0.0
+            or _hp_w > 0.0 or _hpt_w > 0.0) and model.training:
         if _sc_w > 0.0 and getattr(model, "sample_contrast", None) is None:
             raise ValueError("sample_contrast_weight>0 需要 sample_contrast 头")
-        if _tgt_w > 0.0 and global_i is not None:
-            # §2.2.30：样本级读出使用确定性教师全局 token，对齐由构造保证。
+        _use_teacher_global = bool(getattr(
+            cfg, "sample_contrast_use_teacher_global", True))
+        if _tgt_w > 0.0 and global_i is not None and _use_teacher_global:
+            # §2.2.30：旧配方可直接使用确定性教师全局 token；C197 关闭此路径，
+            # 让学生 Z 接收 InfoNCE/source-margin 梯度并作为条件记忆行。
             pool_i, pool_t = global_i, global_t
         else:
             pool_i = sample_pooled(model, img_tokens, valid_i)
             pool_t = sample_pooled(model, txt_tokens, valid_t)
         paired = valid_i.any(dim=1) & valid_t.any(dim=1)
+        if _ta_enable:
+            if global_i is None or global_t is None:
+                raise RuntimeError(
+                    "teacher_audit_enable 需要 teacher_global_token=True 的教师 g")
+            _ta_paired = paired
+            if bool(_ta_paired.any()):
+                model._teacher_audit_pending["teacher_image"].append(
+                    global_i[_ta_paired].detach())
+                model._teacher_audit_pending["teacher_text"].append(
+                    global_t[_ta_paired].detach())
+                model._teacher_audit_pending["student_image"].append(
+                    masked_token_mean(img_tokens, valid_i)[_ta_paired].detach())
+                model._teacher_audit_pending["student_text"].append(
+                    masked_token_mean(txt_tokens, valid_t)[_ta_paired].detach())
+        if _hp_w > 0.0 and getattr(model, "hard_pair_token_bank", None) is not None:
+            _hp_key = masked_token_mean(img_tokens, valid_i).detach()
+            model._hard_pair_pending["tokens"].append(img_tokens.detach())
+            model._hard_pair_pending["valid"].append(valid_i.detach())
+            model._hard_pair_pending["keys"].append(_hp_key)
+            if global_i is not None and int(global_i.size(0)) == int(img_tokens.size(0)):
+                model._hard_pair_pending["teacher"].append(global_i.detach())
+        if _hpt_w > 0.0 and getattr(
+                model, "hard_pair_text_token_bank", None) is not None:
+            _hpt_key = masked_token_mean(txt_tokens, valid_t).detach()
+            model._hard_pair_text_pending["tokens"].append(txt_tokens.detach())
+            model._hard_pair_text_pending["valid"].append(valid_t.detach())
+            model._hard_pair_text_pending["keys"].append(_hpt_key)
+            if global_t is not None and int(global_t.size(0)) == int(txt_tokens.size(0)):
+                model._hard_pair_text_pending["teacher"].append(global_t.detach())
         _auto_ctx = (torch.autocast(device_type=device.type, enabled=False)
                      if device.type in ("cuda", "cpu") else nullcontext())
         _key_source = str(getattr(cfg, "sample_contrast_key_source", "online"))
@@ -3441,10 +3728,24 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 if _pending_t.numel():
                     model._sample_pending["text"].append(_pending_t)
             elif _sc_w > 0.0 or _sa_w > 0.0:
+                _cond = getattr(model, "conditional_memory", None)
+                if _cond is not None:
+                    if _key_source != "online":
+                        raise ValueError(
+                            "conditional_memory 只支持 sample_contrast_key_source=online")
+                    _queue_i = _cond.contrast_queue("image")
+                    _queue_t = _cond.contrast_queue("text")
+                    _anti_queue_i = _cond.stats_queue("image")
+                    _anti_queue_t = _cond.stats_queue("text")
+                else:
+                    _queue_i = model.sample_queue_image
+                    _queue_t = model.sample_queue_text
+                    _anti_queue_i = None
+                    _anti_queue_t = None
                 (sample_contrast, sample_anti, sample_info,
                  _pending_i, _pending_t) = sample_level_losses(
                     getattr(model, "sample_contrast", None), pool_i, pool_t, paired,
-                    model.sample_queue_image, model.sample_queue_text,
+                    _queue_i, _queue_t,
                     contrast_weight=_sc_w, anti_weight=_sa_w,
                     temperature=float(getattr(cfg, "sample_contrast_temperature", 0.07)),
                     bias=float(getattr(cfg, "sample_contrast_bias", -10.0)),
@@ -3453,11 +3754,33 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                     cov_weight=float(getattr(cfg, "sample_anticollapse_cov_weight", 1.0)),
                     min_count=int(getattr(cfg, "sample_anticollapse_min_count", 16)),
                     eps=float(getattr(cfg, "sample_anticollapse_eps", 1e-6)),
-                    loss_mode=str(getattr(cfg, "sample_contrast_loss", "infonce")))
+                    loss_mode=str(getattr(cfg, "sample_contrast_loss", "infonce")),
+                    anti_queue_i=_anti_queue_i,
+                    anti_queue_t=_anti_queue_t,
+                    center=bool(getattr(cfg, "sample_contrast_center", False)))
                 if _pending_i.numel():
                     model._sample_pending["image"].append(_pending_i)
                 if _pending_t.numel():
                     model._sample_pending["text"].append(_pending_t)
+                if _sm_w > 0.0:
+                    if _cond is None:
+                        raise ValueError(
+                            "source_margin_weight>0 需要 conditional_memory")
+                    _cf_i, _cf_ti = _cond.cf_negatives_with_teacher("image")
+                    _cf_t, _cf_tt = _cond.cf_negatives_with_teacher("text")
+                    source_margin, source_margin_info = source_margin_loss(
+                        getattr(model, "sample_contrast", None),
+                        pool_i, pool_t, paired,
+                        _cf_i, _cf_t,
+                        margin=float(getattr(cfg, "source_margin_margin", 0.1)),
+                        mode=str(getattr(cfg, "source_margin_mode", "both")),
+                        query_teacher_i=global_i,
+                        query_teacher_t=global_t,
+                        neg_i_teacher=_cf_ti, neg_t_teacher=_cf_tt,
+                        teacher_fn_tau=float(getattr(
+                            cfg, "teacher_audit_fn_tau", 0.9)),
+                        teacher_gate=bool(getattr(
+                            cfg, "source_margin_teacher_gate", True)))
             if _sw_w > 0.0:
                 local_i = pool_i.float()[paired]
                 local_t = pool_t.float()[paired]
@@ -3550,6 +3873,29 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                         stats[f"sample_window_corr_{_mod}"] = _wi["cov_term"]
                         stats[f"sample_window_corr_eff_{_mod}"] = _wi["cov_weight_effective"]
                         stats[f"sample_window_scale_{_mod}"] = _wi["scale"]
+            _cond_diag = getattr(model, "conditional_memory", None)
+            if _cond_diag is not None:
+                stats.update(_cond_diag.diagnostics())
+            if _sm_w > 0.0:
+                stats["source_margin_valid"] = int(
+                    source_margin_info.get("valid", False))
+                stats["source_margin_n_query"] = int(
+                    source_margin_info.get("n_query", 0))
+                stats["source_margin_n_neg_image"] = int(
+                    source_margin_info.get("n_neg_image", 0))
+                stats["source_margin_n_neg_text"] = int(
+                    source_margin_info.get("n_neg_text", 0))
+                if source_margin_info.get("valid", False):
+                    for _k in ("txt_from_img", "img_from_txt",
+                               "pos_sim_t2i", "neg_sim_t2i",
+                               "pos_sim_i2t", "neg_sim_i2t",
+                               "teacher_gate", "teacher_blocked_t2i",
+                               "teacher_blocked_i2t",
+                               "teacher_available_t2i",
+                               "teacher_available_i2t"):
+                        _v = source_margin_info.get(_k)
+                        if _v is not None:
+                            stats[f"source_margin_{_k}"] = _v
     escape_loss = torch.zeros((), device=device)
     align_higher = torch.zeros((), device=device)
     if full_diagnostics:
@@ -3563,6 +3909,25 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             stats["cross_cf_own_ce"] = cf_info["own_ce"]
             stats["cross_cf_other_ce"] = cf_info["other_ce"]
             stats["cross_cf_violation"] = cf_info["x"]
+        stats["hard_pair_token_valid"] = int(hp_info.get("valid", False))
+        stats["hard_pair_token_n_sources"] = int(hp_info.get("n_sources", 0))
+        stats["hard_pair_token_teacher_blocked"] = int(
+            hp_info.get("teacher_blocked", 0))
+        if hp_info.get("valid", False):
+            stats["hard_pair_token_own_ce"] = hp_info.get("own_ce")
+            stats["hard_pair_token_other_ce"] = hp_info.get("other_ce")
+            stats["hard_pair_token_violation"] = hp_info.get("x")
+            stats["hard_pair_token_hard_sim"] = hp_info.get("hard_sim")
+        stats["hard_pair_text_token_valid"] = int(hpt_info.get("valid", False))
+        stats["hard_pair_text_token_n_sources"] = int(
+            hpt_info.get("n_sources", 0))
+        stats["hard_pair_text_token_teacher_blocked"] = int(
+            hpt_info.get("teacher_blocked", 0))
+        if hpt_info.get("valid", False):
+            stats["hard_pair_text_token_own_mse"] = hpt_info.get("own_mse")
+            stats["hard_pair_text_token_other_mse"] = hpt_info.get("other_mse")
+            stats["hard_pair_text_token_violation"] = hpt_info.get("x")
+            stats["hard_pair_text_token_hard_sim"] = hpt_info.get("hard_sim")
         stats["cross_ms_valid"] = int(ms_info["valid"])
         stats["cross_ms_sources"] = int(ms_info["sources"])
         if ms_info["valid"]:
@@ -4190,6 +4555,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                           if getattr(cfg, "cross_txt_weight", None) is not None
                           else cfg.cross_weight) * text_gate * recon_txt_cross),
         "cross_cf": _cf_w * text_gate * cross_cf_loss,
+        "hard_pair_token": _hp_w * text_gate * hard_pair_token_loss,
+        "hard_pair_text_token": (
+            _hpt_w * image_gate * hard_pair_text_token_loss),
         "target_logit": _tl_w * text_gate * target_logit_loss,
         "cross_ms": _ms_w * text_gate * cross_ms_loss,
         "cross_zero_util": _zero_util_w * zero_util_loss,
@@ -4199,6 +4567,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "teacher_token_anchor": _tta_w * teacher_token_anchor,
         "teacher_global_pred": _tgp_w * teacher_global_pred,
         "teacher_global_pred_anti": _tgp_anti_w * teacher_global_pred_anti,
+        "teacher_key_contrast": _tk_w * (teacher_key_contrast + teacher_key_energy),
+        "frozen_bank": _fb_w * frozen_bank,
         "cross_pool_distill": _cpd_w * cross_pool_distill,
         "teacher_memory_distill": _tmd_w * teacher_memory_distill,
         "teacher_cross_gram": _tcg_w * teacher_cross_gram,
@@ -4218,6 +4588,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "paired_hsic": _hsic_w * paired_hsic,
         "paired_contrast": _pc_w * _pc_ramp * paired_contrast,
         "sample_contrast": _sc_w * sample_contrast,
+        "source_margin": _sm_w * source_margin,
         "sample_contrast_anti": _sca_w * sample_contrast_anti,
         "sample_anti": _sa_w * sample_anti,
         "sample_window_anti": _sw_w * sample_window_anti,
@@ -4322,6 +4693,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["stat_pred_txt"]
         + base["cross_center"]
         + base["cross_cf"]
+        + base["hard_pair_token"]
+        + base["hard_pair_text_token"]
         + base["target_logit"]
         + base["cross_ms"]
         + text_gate * base["cross_zero_util"]
@@ -4331,12 +4704,15 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["teacher_token_anchor"]
         + base["teacher_global_pred"]
         + base["teacher_global_pred_anti"]
+        + base["teacher_key_contrast"]
+        + base["frozen_bank"]
         + base["cross_pool_distill"]
         + base["teacher_memory_distill"]
         + base["teacher_cross_gram"]
         + base["paired_hsic"]  # rank-local 配对统计，不乘 DDP world size
         + base["paired_contrast"]  # 同为 rank-local 窗口配对，不跨 rank 归并
         + base["sample_contrast"]  # 样本级对比；DDP 只平均 local query 梯度
+        + base["source_margin"]    # 反事实源 margin；错误源 detach，rank-local
         + base["sample_contrast_anti"]  # P2：target 队列投影后的 VICReg，rank-local
         + base["sample_anti"]      # 样本级队列 VICReg；同样不乘 world size
         + base["sample_window_anti"]  # 当前 step 窗口 VICReg；rank-local
@@ -4365,6 +4741,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "cross_img": recon_img_cross * _ladder["cross"],
         "cross_txt": recon_txt_cross * _ladder["cross"],
         "cross_cf": cross_cf_loss * _ladder["cross"],
+        "hard_pair_token": hard_pair_token_loss * _ladder["cross"],
+        "hard_pair_text_token": hard_pair_text_token_loss * _ladder["cross"],
         "target_logit": target_logit_loss * _ladder["cross"],
         "cross_ms": cross_ms_loss * _ladder["cross"],
         "cross_zero_util": zero_util_loss * _ladder["cross"],
@@ -4374,6 +4752,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "teacher_token_anchor": teacher_token_anchor,
         "teacher_global_pred": teacher_global_pred,
         "teacher_global_pred_anti": teacher_global_pred_anti,
+        "teacher_key_contrast": teacher_key_contrast + teacher_key_energy,
+        "frozen_bank": frozen_bank,
         "cross_pool_distill": cross_pool_distill,
         "teacher_memory_distill": teacher_memory_distill,
         "teacher_cross_gram": teacher_cross_gram,
@@ -4392,6 +4772,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "paired_hsic": paired_hsic,  # -HSIC；paired_hsic_value 是原始正值
         "paired_contrast": paired_contrast,
         "sample_contrast": sample_contrast,
+        "source_margin": source_margin,
         "sample_contrast_anti": sample_contrast_anti,
         "sample_anti": sample_anti,
         "sample_window_anti": sample_window_anti,
@@ -4915,6 +5296,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             # base["cross_cf"] 已在上面乘过一次 text_gate；total 直接加
             # base["cross_cf"]，这里不得再次门控，否则 weighted 归因变成 g_T²。
             "cross_cf": 1.0,
+            "hard_pair_token": 1.0,
+            "hard_pair_text_token": 1.0,
             # base["target_logit"] 与 C1 一样已经乘过文本门，不得二次门控。
             "target_logit": 1.0,
             "cross_ms": 1.0,
@@ -4925,6 +5308,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             "teacher_token_anchor": 1.0,
             "teacher_global_pred": 1.0,
             "teacher_global_pred_anti": 1.0,
+            "teacher_key_contrast": 1.0,
+            "frozen_bank": 1.0,
             "cross_pool_distill": 1.0,
             "teacher_memory_distill": 1.0,
             "teacher_cross_gram": 1.0,
@@ -4935,7 +5320,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             "token_within_pr": 1.0, "token_pos_pr": 1.0,
             "token_within_energy": 1.0, "token_pos_energy": 1.0,
             "paired_hsic": 1.0, "paired_contrast": 1.0,
-            "sample_contrast": 1.0, "sample_contrast_anti": 1.0, "sample_anti": 1.0,
+            "sample_contrast": 1.0, "source_margin": 1.0,
+            "sample_contrast_anti": 1.0, "sample_anti": 1.0,
             "sample_window_anti": 1.0,
             "escape_loss": world, "align_higher": world,
             "ssm_spec": 1.0, "gram_anchor": 1.0, "token_anchor": 1.0,
@@ -5012,6 +5398,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 "teacher_memory_distill": base["teacher_memory_distill"],
                 "teacher_cross_gram": base["teacher_cross_gram"],
                 "sample_contrast": base["sample_contrast"],
+                "source_margin": base["source_margin"],
                 "sample_contrast_anti": base["sample_contrast_anti"],
                 "sample_anti": base["sample_anti"],
                 "sample_window_anti": base["sample_window_anti"],

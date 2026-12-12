@@ -52,6 +52,7 @@ import LeanMath.AntiCollapse.SecondOrder.SequenceMeanMemoryContract
 import LeanMath.AntiCollapse.SecondOrder.SequenceMeanFifo
 import LeanMath.AntiCollapse.SecondOrder.UncenteredSpectral
 import LeanMath.AntiCollapse.SecondOrder.SampleQueueReg
+import LeanMath.AntiCollapse.SecondOrder.ConditionalMemory
 import LeanMath.AntiCollapse.SecondOrder.TokenVarianceFloor
 
 -- 反塌缩：谱势族推广
@@ -111,6 +112,7 @@ import LeanMath.Encoder.LinearSourceReader
 import LeanMath.Encoder.LinearContrastHead
 import LeanMath.Encoder.MaskedAttentionPool
 import LeanMath.Encoder.TeacherTokenAnchor
+import LeanMath.Encoder.TeacherKeyContrast
 import LeanMath.Encoder.EmaCosineSchedule
 import LeanMath.Encoder.LossWeightScaling
 import LeanMath.Encoder.PacSpectralGate

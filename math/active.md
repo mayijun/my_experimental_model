@@ -2325,7 +2325,7 @@ v_{s,j}=\frac1{N_s}\sum_{i\in \mathrm{valid}}r_{s,i,j}^2,\qquad
 <a id="sec-2.2.35"></a>
 #### 2.2.35 P0 最小 JEPA 阶梯（诊断用阶段门）
 
-> **状态（2026-12-11）：已实现、默认 full；5 个 100 步臂 ladder1–5 运行中。** 目的不是新机制，而是按 image → text → shared → cross → decoder 逐级打开损失，定位内容/跨模态身份在哪一步丢失。此前所有结论都来自完整配方；阶梯给出单模态与共享/跨模态阶段的干净对照。
+> **状态（2026-12-11）：已实现、默认 full；ladder1–5 与 share_trunk=0 复跑均完成。** 目的不是新机制，而是按 image → text → shared → cross → decoder 逐级打开损失，定位内容/跨模态身份在哪一步丢失。此前所有结论都来自完整配方；阶梯给出单模态与共享/跨模态阶段的干净对照。
 
 **1. 定义。** 配置 `ladder_stage ∈ {full,image,text,shared,cross,decoder}`，阶段门 \(g_I,g_T,g_C,g_D\)：
 - `image`: (1,0,0,0)，仅图像 self-JEPA；
@@ -2343,6 +2343,252 @@ v_{s,j}=\frac1{N_s}\sum_{i\in \mathrm{valid}}r_{s,i,j}^2,\qquad
 - `image` 阶段的文本分支不接收梯度，其探针指标无意义；同理 `text` 阶段没有 cross/decoder，不能报告跨模态检索。
 
 **3. 实现与验收。** `model/config.py` 的 `ladder_stage`、`training/train.py` 的 `--ladder-stage`、`training/losses.py` 的 `ladder_gates` 与 base/parts 门控；`tests/test_ladder_stage.py` 覆盖阶段门、非法值与配置。实验臂 `ladder1..5` 关闭 Gram/居中锚/NP/对比等辅助项，100 步；分析各臂的 jepa/energy/self R²，以及 cross 阶段的 direct 检索与 decoder 阶段的重建。
+
+**4. 100 步结果（2026-12-11，B=1/g=4，每臂 400 次配对采样）。** 探针为 `--sample-pooling mean`，512 条 eval（train/val/holdout=307/102/103），下表为 final 深度；self/cross 为 holdout R²，括号为 cross 的 train R²，direct 为 103 候选 i2t/t2i：
+
+| 臂 | 阶段 | share_trunk | img self | txt self | img cross ho (tr) | txt cross ho (tr) | direct |
+|---|---|---|---|---|---|---|---|
+| ladder1 | image | 1 | 0.264 | 0.315 | 0.009 (0.041) | 0.012 (0.053) | 1.9/0.0 |
+| ladder2b | text | 0 | 0.257 | 0.317 | 0.009 (0.039) | 0.013 (0.143) | 1.9/0.0 |
+| ladder3 | shared | 1 | 0.266 | 0.315 | 0.009 (0.041) | 0.011 (0.050) | 1.0/1.0 |
+| ladder4 | cross | 1 | 0.281 | 0.317 | 0.009 (0.043) | 0.011 (0.050) | 1.0/1.0 |
+| ladder5 | decoder | 1 | 0.275 | 0.321 | 0.007 (0.047) | 0.011 (0.051) | 0.0/1.0 |
+
+训练轨迹（step 1→100）：各臂 image jepa cos 均从 0.917 起步；ladder1/2b/3 漂到 0.79–0.80，ladder4/5 因 cross 项稳定在 0.90。text jepa cos 从 0.144 升到 0.97/0.90/0.89/0.88（ladder2b/3/4/5）。ladder4 的 `cross_txt` CE 6.82→4.82、`cross_img` 0.072→0.052；ladder5 的 `recon_txt` CE 8.67→4.80、`recon_img` 0.071→0.052；全部臂无 NaN，`var` 诊断在 0.9–1.6 间波动。
+
+**结论。** (a) 模态内身份在每一阶段都稳定（img self≈0.26–0.28、txt self≈0.32，与 `control_s1600` 的 0.299/0.316 同量级），说明 400 次采样足以保留单模态教师身份，瓶颈不在容量或预算。(b) 跨模态 pooled 身份在所有阶段都没有出现：cross R² holdout 0.007–0.013、train 0.039–0.143（ladder2b 的 text train 0.143 未迁移），direct 0–1.9%；cross 阶段（ladder4）与 decoder（ladder5）相对 image 阶段没有可辨改善，且 1600 步完整配方的 holdout 也只有 1.4%/1.8%。(c) 共享主干不是原因：ladder2b（separate）与 ladder3（shared）差异在噪声内。(d) cross_pred 的高 pooled cos（0.95/0.90）是共模，`cross_txt` CE 4.8 只说明拟合条件均值，与 §2.2.32/§2.2.34 一致。(e) cross 项减少的是 jepa 漂移，不是样本身份。
+
+**边界。** 每臂 100 步只覆盖 400 次配对采样，单看阶梯不能否定更长训练；但 ladder4 与 `control_s1600`（6400 次采样）的 pooled 指标一致，故“cross 损失在 6400 次采样内不写入身份”有长程支持。probe 的 cross R² train 在 d=256、307 样本上可过拟合，holdout 与 direct 是主指标。`image` 臂的文本分支不接收梯度，其 text 指标无意义；阶梯只改变损失组合，不改变结构。
+
+**5. `share_trunk=0` 初始化的 target/anchor 映射（实现修复，非机制）。** 从 `share_trunk=1` 的 ckpt 切到 `share_trunk=0` 做对照时，`state_dict_for_save` 只保存 `shared_target.*`（模态 target core 被省略），而 `restore_missing_targets_from_online` 仅检查 `image_target.` 前缀；由于 ckpt 仍含 `image_target.patch_embed.*`，target core 不会被重建，停在随机初始化。证据：修复前 ladder2 第 1 步 `jepa_cos_img=0.121`，target core 与 c66 `shared_target` 差 0.127，而 online 只差 0.0037。修复：`load_state_dict_for_restore` 在 `share_trunk=False` 时把 `shared_target.*` 复制到 `image_target.core.*` 与 `text_target.core.*`，并把 `anchor_image.core.*` 复制到 `anchor_text.core.*`（文本锚在 shared ckpt 中复用图像核心）。回归测试 `test_shared_checkpoint_init_separate_trunk_restores_target_and_anchor_core`；修复后 ladder2b 第 1 步 `jepa_cos_img=0.917`，target 与 c66 `shared_target` 逐位相等。该修复不改变数学口径，只保证跨结构初始化对照有效。
+
+<a id="sec-2.2.36"></a>
+#### 2.2.36 教师键控的样本级对比（P1 变体，默认关闭）
+
+> **状态（2026-12-11）：数学与 Lean 门禁通过；实现为 opt-in、默认 0；100/400/800/B=4 步均否定（held-out head 检索 0–1%，内容 direct 1.9%，未达 3% 门禁），不转默认、不扫权重。** 这不是新主干结构，而是把 §2.2.30 的确定性教师 \(g\) 从“回归目标”改为“对比 key”，直接优化样本级排序 margin；诊断依据是 §2.2.32/§2.2.34 的共模常数解与 §2.2.35 的阶梯阴性。
+
+**1. 动机。** 已有的样本级对比都用学生自己的 pooled Z 作 key：`sample_contrast`（在线键）、`target_key_contrast`（EMA 学生键）、§2.2.34 的 predictor 队列。它们共同的失败模式是 key 与 query 同源、共模占主导，头空间可分但教师身份检索仍随机；cos-only 目标（§2.2.32）更可以直接用共模把损失压低。冻结教师 \(g=\mathrm{LN}(R\,t_{\text{pooler}})\) 在 103 候选零样本 i2t/t2i = 8.7%/3.9%、own−other 0.0187（§2.2.30），是全项目唯一稳定的样本身份信号。把 \(g\) 用作 key 有三点结构优势：
+
+1. key 固定且来自教师，不存在学生键队列的陈旧编码器或“key 与 query 一起塌缩”问题；
+2. SigLIP pairwise / InfoNCE 直接优化正负排序，不要求逐维回归，也不要求 \(\|q\|\approx\|g\|\)；
+3. 常数 query 在固定 key 上退化为 1D 打分器；它不能像 cos-only 目标那样靠共模取得低损失（softplus 严格正，见命题 C）。
+
+**2. 定义。** 学生内容池化 \(z^I,z^T\)（默认取**干净输入**的 masked-mean 读出；掩码上下文池化在 §2.2.32 已证明逐样本 std 仅 0.03，不适合作为对比 query；该分支只作样本级读出、不进入 JEPA 目标/decoder，故不构成全图泄漏），共享投影头 \(P\)（无 bias 线性或 MLP），教师 key FIFO \(\mathcal K^T=\{g^T_{n-k}\}\)、\(\mathcal K^I=\{g^I_{n-k}\}\)，query FIFO \(\mathcal Q^I,\mathcal Q^T\) 只用于估计 query 均值。对每条配对样本：
+
+\[
+q^I=\mathrm{norm}\big(Pz^I-\mu_q^I\big),\quad q^T=\mathrm{norm}\big(Pz^T-\mu_q^T\big),
+\]
+\[
+k^T=\mathrm{norm}\big(g^T-\mu_k^T\big),\quad k^I=\mathrm{norm}\big(g^I-\mu_k^I\big),
+\]
+\[
+\mathcal L=\tfrac12\big[\mathcal L_{\text{SigLIP}}(q^I,\mathcal K^T\cup\{g^T\})+\mathcal L_{\text{SigLIP}}(q^T,\mathcal K^I\cup\{g^I\})\big],
+\]
+\[
+\mathcal L_{\text{SigLIP}}(q,\mathcal K)=-\frac1N\sum_{i=1}^N\log\sigma\big(y_{ij}(s\,q_i\cdot k_j+b)\big),
+\]
+
+其中 \(y_{ij}=+1\) 当且仅当 \(k_j\) 是样本 \(i\) 的配对教师 key。\(\mu_k,\mu_q\) 取队列均值（detach，不含当前行，B=1 无自指）；当前 \(g\) 行与投影 query 行在 optimizer step 末入队。默认 `infonce`（`siglip` 因命题 D 的 1/N 正样本稀释不用于 B=1 + 队列）、\(s=1/0.07\)、\(b=-10\)、队列 256、`min_queue=32`。
+
+**3. 命题与边界。**
+
+- **命题 A（key 中心化是逐 query 偏置）**：对固定 \(q\)，\(\langle q,k-\mu\rangle=\langle q,k\rangle-\langle q,\mu\rangle\)。因此中心化不改变同一 query 下各 key 的排序，但会去掉“共模 key 均值 × query”的逐 query 饱和项；在 \(g_j=\mu+r_j\) 的精确分解下，中心化后的 logit 只依赖残差 \(r_j\)。Lean：`centered_inner`。
+- **命题 B（条件性 margin 保持）**：若教师 key 满足 \(\|k_{\text{pos}}\|,\|k_{\text{neg}}\|\le1\)，真实 query 的配对 margin \(\langle u,k_{\text{pos}}\rangle-\langle u,k_{\text{neg}}\rangle\ge m\)，学生 query 满足 \(\|p-u\|\le\varepsilon\)，则 \(2\varepsilon<m\) 时 \(\langle p,k_{\text{pos}}\rangle>\langle p,k_{\text{neg}}\rangle\)。Lean：`margin_preserved`（Cauchy–Schwarz，逐侧误差 \(\varepsilon\)）。**边界**：这是条件性结论，不证明学生能学到该 query；教师 \(g\) 本身在 512 候选只有约 1.8%/1.2%，所以该目标的上限是教师级，不是任意高。
+- **命题 C（softplus 严格正）**：任意有限 logit 下 \(\log(1+e^{x})>0\)，故有限参数不存在零损失平凡解；常数 query 只能得到 1D 打分器，不能把损失压到 0。Lean：`softplus_pos`。
+- **命题 D（pairwise sigmoid 的 1/N 稀释，实现边界）**：单正样本、\(N-1\) 负样本时，pairwise sigmoid 对正样本的梯度是 \(\sigma(-\text{logit}_{\text{pos}})\)，平均到 \(N\) 个 key 后被 \(1/N\) 稀释；当 \(\text{logit}\approx b=-10\) 时 \(\sigma(10)\approx4.5\times10^{-5}\)，正样本梯度比 InfoNCE 小约 \(N\) 倍。因此 B=1 + 队列的默认应是 `infonce`；`siglip` 只在正负平衡或正样本重加权时使用。100 步 siglip 实测：loss 从约 10 降到 0.037 后不再下降，head 检索 i2t/t2i 0.0–1.9%（随机），正是该常数解。
+- **命题 D 的实现边界（balanced siglip）**：把正负项分别取均值再 0.5 加权可去掉 1/N 稀释，但负样本的 `softplus(logit_neg)` 会惩罚“假阳性”，在 key 集拥挤（d 小、queue 大）时可能让常数 query 反而更优。d=16/64/256、128 keys 的合成检查：对齐 query 的损失 0.87/0.51/0.39，常数 query 0.69——只有 d=256 时对齐更优。因此 balanced siglip 只在 d 相对 queue 足够大时可用；B=1 队列建议 bias=0（b=−10 时初始 σ(−10)≈4.5e−5，正样本梯度消失）。
+- **队列边界**：key 是冻结教师的输出，不是历史学生状态，因此没有陈旧编码器问题；但队列有限（默认 256）、来自同一数据分布，仍不是当前 batch 的无偏样本。\(\mu_k,\mu_q\) 是队列均值，队列太短（`min_queue`）时精确旁路；教师分布漂移会让中心化均值失配。
+- **B=1 边界**：每 microbatch 只有 1 条正样本，负样本全部来自队列；梯度方差高，这是项目要求的最小 batch 路径，不声明稳定收敛。query 行与 key 行分开入队，队列状态随 checkpoint 保存/恢复。
+- **池化边界（400 步实测）**：把 query 从 mean 换成可学习 attention pool（熵 0.998–0.9997，10× query lr）后，loss 轨迹与 mean 臂几乎重合，head 检索仍 0–1%、内容 direct 1.9%/1.0%。因此“mean pooling 丢身份”不是唯一瓶颈；可学习池化在该预算下同样学不到选择性。
+- **不声称**：该损失不保证内容 Z 一定学到身份；若 pooled 内容本身没有可提取的配对信息，head 无法凭空恢复（§2.2.29 的 5% train/1% holdout 上限）。也不保证不损伤 JEPA/自重建；验收必须同时看 self R²、token 能量与 jepa 轨迹。
+
+**4. 实现。** `teacher_key_contrast_weight/queue/min_queue/temperature/bias/loss/shared/kind/center/energy_weight/energy_gamma`；模型内 `teacher_key_head`、两组教师 key 队列（dim=d）与两组 query 均值队列（dim=proj）；`commit_teacher_key_queue` 在 optimizer step 末提交。`training/losses.py` 只在权重>0 且训练时计算；stats 记录 `valid/n_query/n_key/pos_logit/neg_logit/q_energy/center_norm`。单测覆盖：常数 query 的高损失、队列未满旁路、中心化平移不变、B=1 形状、梯度有限。
+
+**4b. 实验结果（2026-12-11，否定）。** `siglip` 100 步：loss 10→0.037 后不再降，head 检索 all i2t 0.20%、t2i 0%、holdout own−other −0.0020；这是命题 D 的常数解。`infonce` 100 步（clean query、energy floor 0.1）：loss 在 5.32–5.95 间震荡（K≈100–257，log K 附近），q 残差 RMS 0.2–0.28，head 梯度范数 2.2–3.7；400 步（1600 次采样）：loss 5.06–6.12 无趋势；800 步（3200 次采样）：loss 4.58–6.12 仍无趋势，self R² holdout 0.270/0.313、cross 0.016/0.027、direct 1.9%/1.0%、head 检索 0–1%；B=4/g=4、400 步（6400 次采样）：loss 5.60→4.93（仅低于 log 257 0.6 nat），head 检索仍 0–1%、own−other −0.0055、内容 direct 1.9%/1.0%，0.6 nat 是共模不是身份，self R² holdout 0.273/0.316、cross 0.015/0.019、direct 1.9%/1.9%（own−other +0.0157）、head 检索 0–1%（own−other −0.0004），jepa 0.143、无 NaN。合成对照（query 直接含配对身份）300 步可把 loss 从 3.5 降到 1.1，排除实现 bug。结论：瓶颈是内容 pooled 表示缺少跨模态样本身份，而不是 key 质量、聚合口径或映射容量；下一步转 (a) ≥6400 次采样或 (b) 表示接口（教师 g 作为一等 Z 分量 / token 级对应）。
+
+**4c. 内容 bank 对照（linear 100 步，否定）。** 为响应用户方向，另跑一条不使用教师 key 的臂：query/key 都是内容 pooled Z，FIFO 256 负样本，线性共享头 + 队列均值中心化 + InfoNCE。训练 contrast 2.80→1.76（对 400 个已见配对可分），但 head 空间 held-out 检索 0.97%/1.94%、own−other +0.0010，内容 direct 1.0%/1.0%；同时 jepa 0.33、native_pool 0.905，对比与自监督互相干扰。MLP 头 400 步同样失败：head 的 own/other cos 0.947/0.947（退化为近常数），holdout 检索 0.97%/0.97%，内容 direct 1.0%/1.0%、cross 0.010/0.008。说明 B=1 bank 本身不足以让内容 Z 获得可泛化的跨模态身份；该线停止，不再扫权重/头类型。
+
+**4d. 样本级 Z 接口（hybrid，2026-12-11）。** 定义 \(Z_{\text{hy}}=[\mathrm{norm}(g);\,w\,\mathrm{norm}(z_{\text{content}})]\)。103 候选 holdout：\(w=0\) 8.7%/3.9%、\(w=0.5\) 8.7%/2.9%、\(w=1.0\) 6.8%/1.0%；own−other 0.0187/0.0152/0.0099。\(w=0.5\) 保留 g 信号并把内容纳入接口；`model.representation.hybrid_sample_z` 固化该定义。边界：只用于样本级读出/检索，g 与内容都不进入 JEPA 目标/decoder；不声称内容 encoder 对齐。
+
+**4e. balanced siglip + EMA target queue（P1，100 步弱正向）。** 正负项分别平均、bias=0、linear shared 128、queue 256、center、无 anti；contrast 0.62→0.53（常数解 0.69），jepa 0.204、cos 0.896/0.900、var 1.48、无 NaN。head 空间 holdout i2t 2.91%/t2i 0.97%、own−other +0.0018、own/other cos 0.401/0.399（未塌缩）；内容 direct 1.0%/1.0%、cross 0.009/0.012。弱正向、未达 3% 门禁，按协议延长 200 步：contrast 0.508、jepa 0.148、cos 0.926/0.926、var 1.47，head holdout i2t 0.97%/t2i 1.94%、own−other +0.0063、cos 0.270/0.264，内容 direct 1.0%/1.0%；100 步的 2.91% 未复现，回落到随机。balanced siglip 修掉了稀释与塌缩，但检索不随步数增长，否定、不转默认。
+
+> **2026-12-12 审计更正：** 4e 的“head 空间 2.91%/0.97%、0.97%/1.94%”由当时探针的**随机 `sample_contrast` 头**计算（`model/jepa.py` 投影头加载 bug），不能作为头学到/未学到对齐的证据；内容 direct 1.0%/1.0% 与 cross \(R^2\) 0.009/0.012 不受影响，否定仍以内容 direct/门禁为准。修复与影响范围见 [head-load 审计](../experiments/2026-12-12_head-load-audit/README.md)。
+
+**4f. P0 冻结特征 bank（2026-12-12；2026-12-12 二次复核）。** 冻结 SigLIP pooler 特征（768, detach）经 linear shared projection 到 d，queue 256 保存原始特征并按当前头重投影，中心化 + balanced siglip + bias 0；只训头、不回传 encoder。修复 `frozen_bank_head` 加载 bug 后，固定 eval 集（512 对，307/102/103）复现：all 512 候选 **5.47%/4.49%**、holdout 103 候选 **10.68%/8.74%**、holdout own−other **0.0916**（all 0.0969）。旧 4.85%/0.0783 是探针用随机头的错误结果；旧 14.56%/7.77% 是另一个 eval draw。结论：强特征 + B=1 queue 可学；内容 Z 的 0–1% 是表示瓶颈；该 projection 的 margin 约为 g 的 5 倍，可作为内容蒸馏目标。
+
+**5. 验收。** 100 步 B=1/g=4、c66 init、`teacher_global_token=1`。主指标：教师 key 空间下新头的 held-out 检索、内容 direct 检索（103 候选）、self R² 与 token 能量。门禁：内容 direct 至少达到基线的 3 倍（约 3%）且 self R² 不下降超过 0.05、能量不塌缩，才允许扩到 400/800 步；否则否定、不扫权重、不转默认。
+
+<a id="sec-2.2.37"></a>
+#### 2.2.37 条件样本记忆：fresh / hard / stats 三层（默认关闭）
+
+> **状态（2026-12-11）：实现为 opt-in，默认关闭；有限代数/反例已 Lean 化，B=1/g=4 训练收益未验证。2026-12-12 补充对称 image→text token 路由（3f），同样默认关闭、尚无训练实验。** 本节不声称语义对齐、无偏 replay 或收敛；启用前仍需短程实验。
+
+**1. 动机。** §2.2.18 的单一 FIFO 同时承担“提供负样本”和“估计样本级反塌缩统计”。一旦按难度做条件更新，队列不再代表数据分布：hard 行会偏向难例，拿去估计方差/协方差会制造“看起来满秩、实际低秩”的假象。因此把职责拆开：
+
+- `fresh`：无条件 FIFO，标准 InfoNCE 的近期负样本；
+- `hard`：只插入“与现有另一模态记忆的余弦超过阈值”的行，按优先级保留、按年龄淘汰；
+- `stats`：无条件 FIFO，只做 `queue_vicreg`/谱统计，不能与 `hard` 共用。
+
+**2. 更新规则。** 设 optimizer step 末的配对行 \(u^I_i,u^T_i\)，已有 fresh/hard 记忆 \(\mathcal K^T,\mathcal K^I\)。hard 插入条件为
+
+\[
+m^I_i=\max_{k\in\mathcal K^T,\, \mathrm{id}(k)\ne \mathrm{id}(u^I_i)}
+\cos(u^I_i,k)\ge \tau_h,
+\]
+
+文本方向对称；插入优先级为 \(m_i\)，并受每簇配额与最大年龄约束。`fresh/stats` 无条件入队。hard 选择当前使用原始 pooled \(Z\) 余弦，不是投影头空间；没有 image/caption ID 时只按 sample_id 排除同一行，不能证明选中的是语义负例。
+
+**3. 有限命题（Lean：`ConditionalMemory.lean`）。**
+
+- **假负例下界**：正 key 与一个完全相同的假负 key 并列时，正样本 softmax 概率为 \(1/2\)，InfoNCE 损失为 \(\log 2\)，不是零。`dupLoss_eq_log_two`。
+- **优先级纠偏的有限代数**：非零概率 \(p_i\) 下，\(\sum_i p_i\,(1/p_i)x_i=\sum_i x_i\)。`weightedSum_eq_sum`。它只说明逆概率加权的代数恒等，不证明实际优化器更新或方差性质。
+- **统计污染反例**：硬子集第二坐标方差为 0，而完整数据第二坐标方差为正；故 hard bank 不能替代 uniform stats ring。`hard_var_zero_full_var_pos`。
+- **source margin 有限性质**：`softplus_pos` 证明有限 logit 下 margin 损失无零解；`hardest_negative_loss_ge` 证明在有限负样本集合中选最大（最难）负样本不会低于任取一个负样本。二者不证明训练收益或语义负例正确性。
+
+**3b. 反事实源 bank 与 source margin。** `cf_image/cf_text` 与 hard bank 分开，使用独立阈值 \(\tau_{cf}\)、容量与年龄；更新条件与 hard 相同，但只服务 source margin。每条 cf 行可同时保存教师 key；对当前 query \(q\)、正确源 \(k^+\)、最错误源 \(k^-\)，损失为
+
+\[
+\mathcal L_{\text{src}}=\operatorname{softplus}\big(m+s(q,k^-)-s(q,k^+)\big),
+\]
+
+其中 \(k^-\) detach，只有 query/positive 与投影头接收梯度；`mode` 可选 `txt_from_img`、`img_from_txt` 或 `both`。若 bank 为空或不足 `cf_min_count`，精确旁路。启用 `source_margin_teacher_gate` 且 cf 行带教师 key 时，教师相似度 \(\ge\tau_{\text{fn}}\) 的负源视为疑似同语义并屏蔽；若某方向所有负源都被屏蔽，该方向精确旁路。教师 gate 只降低假负例风险，不保证剩余负例都是语义负例。
+
+**3c. 教师审计 bank（首版只审计，不直接训练）。** 需要 `teacher_global_token=True` 的教师 \(g\)。对每条配对样本记录 teacher/student 双 key 与一致度
+
+\[
+a=\tfrac12\big(\cos(s^I,g^I)+\cos(s^T,g^T)\big),
+\]
+
+\(a\ge\tau_{\text{agree}}\) 进入 anchor，\(a\le\tau_{\text{disagree}}\) 进入 audit；若不同样本的教师图文 key 相似度超过 \(\tau_{\text{fn}}\)，标记为教师疑似假负例并进入 audit。首版只提供计数、均值与隔离记录，不把 teacher key 作为蒸馏目标，也不自动改写 source margin 的负样本；这是为了避免把教师偏差直接写入学生。后续可在 teacher audit 过滤通过后再用 cf 负样本。
+
+**3d. hard-pair token-level 路由（默认关闭，仅 B=1）。** `HardPairTokenBank` 保存近期源图像 token \(Z^I\)、valid mask 与 pooled key；当前文本 query 用 pooled key 选 bank 中最难源（可选教师 gate），再调用 §2.2.16 的 `counterfactual_source_ranking_loss`，以该源作为反事实源计算 token-level CE：
+
+\[
+\mathcal L_{\text{hp}}=\operatorname{softplus}\big(m+\mathrm{CE}(q,Z^+_{\text{own}})-\mathrm{CE}(q,Z^-_{\text{bank}})\big).
+\]
+
+它把“记忆选难 pair”和“现有 reader/decoder 做细粒度 CE”接起来，但 bank 是有限 replay，不保证选中的源是语义负例；\(B>1\) 或没有有效源时精确旁路。该目标只作用于 `txt_from_img` 方向，不改变默认 token CE、自重建或 JEPA。
+
+**3e. 学生/教师 query 路径（C197 实现边界）。** 旧配置在 `teacher_global_token=True` 时直接把教师 \(g^I,g^T\) 用作样本对比 query/key；这不会给学生 pooled \(Z\) 该损失的梯度，也会让 conditional bank 保存教师行。新增 `sample_contrast_use_teacher_global`，默认 `True` 保持旧行为；显式置 0 时改用学生 `sample_pooled`，教师 \(g\) 只进入 audit/source gate 与 hard-pair gate。C197 四臂统一置 0，故其结论只适用于学生 Z 对比，不能与旧教师 g 队列实验混为同一变量。
+
+**3f. 对称 image→text token 路由（默认关闭，仅 B=1）。** 3d 只覆盖“文本 query 选历史图像源、做文本 CE”的方向；对称方向用图像 query \(q=E_I(\text{全 mask }x)\) 读取历史文本 token 源 \(s^-\in\mathcal B^T\)，并以连续图像重建误差作为反事实分数：
+
+\[
+M^+=\mathrm{MSE}\big(D_I(R_I(q,s^+)),x\big),\qquad
+M^-=\mathrm{MSE}\big(D_I(R_I(\mathrm{sg}(q),s^-)),x\big),
+\]
+\[
+\mathcal L_{\text{hp-sym}}=\operatorname{softplus}\big(m_I+M^+-\mathrm{sg}(M^-)\big).
+\]
+
+源选择与 3d 对称：当前图像 pooled key \(k=\mathrm{mean}(Z^I)\) 与 bank 中历史文本 key \(\mathrm{mean}(Z^T_j)\) 取最大余弦，教师 gate 用 \(\cos(g^I,g^T_j)\) 屏蔽疑似同语义源。bank 只存源文本 token、valid mask、文本 pooled key 与教师文本 key；\(B>1\)、bank 不足 `min_count` 或无有效源时精确旁路并返回连接 query 的零。反事实分支在 `no_grad` 下计算，源 token detach；own 分支保留 query/reader/decoder/文本源的梯度。
+
+**有限命题（Lean：`ConditionalMemory.lean` 的 `SymmetricTokenRouting`）。**
+
+- **共同平移不变**：对任意常数 \(c\)，\(\operatorname{softplus}(m+(M^++c)-(M^-+c))=\operatorname{softplus}(m+M^+-M^-)\)，故图像整体难度（同时抬高两侧 MSE）不改变损失，只有配对优势进入目标。`common_shift`。
+- **严格单调**：固定 \(M^-\) 时损失随 \(M^+\) 严格递增；固定 \(M^+\) 时随 \(M^-\) 严格递减。`strict_mono_own`、`strict_antitone_other`。
+- **无零损失解**：有限输入下损失严格正；在 \(M^++m_I=M^-\) 处等于 \(\log 2\)。`counterfactual_loss_pos`、`loss_at_equality`。
+- **源盲退化**：若两个源经 reader/decoder 得到相同预测，则 \(M^+=M^-\)，反事实差恰为零，损失退化为常数 \(\operatorname{softplus}(m_I)\)；此时该损失不提供源选择信号。`source_blind_loss_eq`。因此“reader/decoder 实际使用文本源”是启用前必须用探针验证的前提，不由本损失保证。
+- **最难源性质**：对任意有限反事实分数集合，取最大分数源的 margin 损失不小于任取一个源；该命题与分数是 CE 还是 MSE 无关。复用 `hardest_negative_loss_ge`。
+
+**边界。** (i) `other_detach=True` 时 \(M^-\) 是常数，梯度为 \(\sigma(m_I+M^+-M^-)\partial M^+/\partial\theta\)，本质是“难例加权的 own 重建”，不会直接把错误源推远；这与 3d 的文本 CE 版本一致，不能在实验里宣称强负例排斥。(ii) MSE 与文本 CE 的单位不同：文本 margin 以 nats 计，图像 margin 以像素/位置均方计，同一个数值 \(m\) 不可跨模态复用；本实现默认 \(m_I=0\)，实验须按 own MSE 量级单独标定。(iii) 图像 decoder 输出连续像素，不引入 codebook/量化目标，保持 \(Z\) 连续与训练/推理解耦。(iv) 只支持 \(B=1\)；bank 是 rank-local 有限 replay，DDP 不跨 rank 合并，重复出现的同一配对样本可能被当成反事实源。(v) 未实现“源对（counterfactual tuple）持久化”；bank 只保存单侧源 token 与 key，不保存与当前 query 的 image/caption ID 对齐信息。
+
+**代价。** 每个 optimizer step 只增加一次 `no_grad` 的 `img_from_txt` + `image_decoder` 前向（仅 \(B=1\)），bank 为 \(16\times L_T\times d\) 的 buffer；没有新增 kernel，GPU 走既有 SDPA reader/decoder 路径，CPU tiny 也可运行。与文本方向相同，它不改变默认配方，只在显式启用时付费。
+
+**4. 边界。** hard/cf 选择是有偏的、replay 的；它们降低“负样本太简单”的问题，但不能给出无偏对比估计。\(B=1\) 时插入依赖历史 fresh 行，队列未满时精确旁路；DDP 下各 rank 用同一组 all-gather 全局行更新，但浮点边界可能让阈值附近的插入不一致。当前 cf bank 没有与当前 query 做 image/caption ID 对齐，同一配对样本在窗口内重复出现时可能被误当错误源；teacher audit 的 teacher/student 行是 rank-local 采集，DDP 下不做跨 rank 合并；3d 的 hard-pair token bank 只存源图像 token，3f 的对称 bank 只存源文本 token，容量都很小且只在 B=1 有定义；counterfactual tuple 存储尚未实现。
+
+**5. C197 短程实验裁决（2026-12-11）。** 四臂 control / conditional+source-margin / +teacher-gate / +hard-pair-token 均从 c66 初始化完成 100 optimizer steps、\(B=1,g=4\)。机制均实际激活：source margin 99 个记录步有效，gate 两方向分别在 47/31 步非零屏蔽，token 路由 99 步有效且使用 16 源；但双 eval 窗口没有跨窗口一致的检索或 CE 改善。memory/gate 的 source256 `other−own` 从 control 的正值转为负值，pooled 与 sample-contrast 投影头检索均接近随机，token 臂没有增量。故**不扩到 200/300 步、不转默认、不继续扫同一权重/阈值**；本组构造保留在 DEV，结论仅限单 seed、100 步和当前数据/探针，不证明长训或其他数据无效。原始证据与数值见本地 `experiments/2026-12-11_c197-conditional-memory-ab/README.md`。
+
+**6. 实现。** `model/conditional_memory.py`（`FIFOBank`/`ReservoirBank`/`HardPairTokenBank`/`TeacherRecordBank`/`ConditionalSampleMemory`，含 `cf_image/cf_text` 教师 aux 与 teacher anchor/audit）；`model/sample_contrast.py` 的 `source_margin_loss`（可选 teacher gate）；`training/losses.py` 的 `hard_pair_token_routing_loss`（3d）与 `hard_pair_text_token_routing_loss`（3f，复用 `HardPairTokenBank` 存文本源 token）；`model/config.py` 的 `conditional_memory_*`、`source_margin_*`、`teacher_audit_*`、`hard_pair_token_*` 与 `hard_pair_text_token_*`（默认关闭）；`training/losses.py` 用 `contrast_queue` 拼接 fresh+hard、用 `stats_queue` 做 anti、用 `cf_*` 做 source margin、采集 teacher/student 审计行与两个方向的 token replay；`model/jepa.py` 的 `commit_sample_queue` 在 optimizer step 末提交 `hard_pair_token_bank` 与 `hard_pair_text_token_bank`。单测覆盖 fresh/hard/stats 分离、阈值、年龄、簇配额、状态恢复、B=1/g=4 前反向、source margin 排序/旁路/教师 gate、teacher anchor/audit、假负例计数、3d hard-pair token 路由与 3f 对称重建路由；两个 `min_count` 都在快照前生效。从不含新 bank 的旧 checkpoint 初始化时，`conditional_memory.*`、`hard_pair_token_bank.*` 与 `hard_pair_text_token_bank.*` 作为空运行状态允许缺失；其他权重仍按原规则校验。
+
+<a id="sec-2.2.38"></a>
+#### 2.2.38 冻结教师线性 key 映射（P0 frozen bank；默认关闭）
+
+> **状态（2026-12-12）：P0 冻结 bank 头已训练；修复 `frozen_bank_head` 加载 bug 后，固定 eval 集上 holdout 103 候选为 10.68%/8.74%、own−other 0.0916（all 512 为 5.47%/4.49%，margin 0.0969）。旧 4.85%/0.0783 是随机头加载错误，旧 14.56%/7.77% 是另一个 eval draw；两者均不再作为当前值。`fbkey_fix` 100 步（内容 query）在修复后探针上 key 空间 holdout 为 1.94%/2.91%、own−other +0.0085/+0.0052，仍低于 3% 门禁；内容 direct 0.97%、contrast 围绕 \(\ln257\)。默认关闭，不进入主路径。**
+
+**1. 定义。** 冻结教师最终 pooler 为 \(t^I,t^T\in\mathbb R^D\)（\(D=768\)）。P0 bank 用共享无 bias 线性头 \(W\in\mathbb R^{d\times D}\) 在 detach 的冻结特征上训练 balanced SigLIP + 队列中心化（§2.2.36 4f）；训练后固定 \(W\)，定义教师 key
+\[
+k^I=\mathrm{norm}\big(Wt^I-\mu_k^I\big),\qquad
+k^T=\mathrm{norm}\big(Wt^T-\mu_k^T\big),
+\]
+其中 \(\mu_k\) 是 key 队列均值（detach，不含当前行）。学生内容 pooled \(z^I,z^T\) 经可训练无 bias 线性头 \(P\in\mathbb R^{d\times d}\) 得 query
+\[
+q^I=\mathrm{norm}\big(Pz^I-\mu_q^I\big),\qquad
+q^T=\mathrm{norm}\big(Pz^T-\mu_q^T\big),
+\]
+损失为 \(\mathcal L=\tfrac12[\mathrm{InfoNCE}(q^I,\mathcal K^T)+\mathrm{InfoNCE}(q^T,\mathcal K^I)]\)，正样本是同一配对样本的 key，负样本来自 FIFO。\(W\) 从已有 ckpt 恢复并冻结（buffer `teacher_global_proj`），只有 \(P\)（`teacher_key_head`）接收该损失梯度。
+
+**2. 命题。**
+
+- **(P1) 固定 key 的排序目标。** \(W\) 固定后 key 几何不随学生漂移，§2.2.36 命题 A（中心化是逐 query 偏置）、B（margin 保持）、C（有限 logit 下 softplus 无零解）逐条适用。Lean 对应 `centered_inner`/`margin_preserved`/`softplus_pos`。
+- **(P2) margin 保持的定量门槛。** P0 头在固定 eval 集 holdout 的 own−other 为 \(m=0.0916\)（all 0.0969）。若学生 query 与理想 query 的单位误差 \(\|q-u\|\le\varepsilon\)，Cauchy–Schwarz 给出每个内积的扰动 \(\le2\varepsilon\)，保序需
+  \[
+  2\varepsilon<m \quad\Longrightarrow\quad \varepsilon<0.0458 .
+  \]
+  `sharednp` 1600 步的 \(\cos\approx0.86\) 对应单位误差 \(\sqrt{2(1-0.86)}\approx0.53\)，比该门槛大一个量级。故本实验检验的不是“key 是否够强”，而是“内容表示能否把映射误差压到 \(0.046\) 以下”。
+- **(P3) 信息上限。** \(W\) 是 \(t\) 的确定性函数，不增加关于配对身份的信息；若内容 pooled \(Z\) 在给定预算下不含可提取的配对身份（P0 阶梯与 1600 步 `control` 的 train cross \(R^2\approx5\%\)），任何线性 \(P\) 都不能凭空恢复。该结论是数据处理的直接推论；它不证明有限样本下不可学，只说明上限来源。
+
+**3. 实验与门禁。** `fbkey`：c66 init、0.3B、B=1/g=4、Flickr-only、100 步；`teacher_global_token=1`，`teacher_global_proj` 从 `fb_s100.pt` 的 `frozen_bank_head.shared_proj.net.weight`（\(256\times768\)）复制并冻结；`teacher_key_contrast_weight=1.0`、`infonce`、shared linear、queue 256、min_queue 32、temperature 0.07、bias 0、center。对照 `fbkey0` 同 R、同配方、weight 0。主指标沿用 §2.2.36：**内容 direct（103 候选）≥3%** 且 self \(R^2\) 下降不超过 0.05、token 能量不塌缩；同时报告 key 空间 holdout 检索（g-key 臂为 0–1%）作为诊断。未过门禁则否定本族，不再扫 key 头/权重/队列。
+
+**4. 边界与不声称。** \(W\) 只在 400 个配对样本上训练，0.0916 是固定 eval 集 holdout 估计（all 0.0969），不是语义真值；key 与 \(g\) 同源（教师最终 pooler），不是新信息源；\(P\) 空间对齐不等于原始 \(Z\) 余弦对齐，也不等于 encoder 核心学到身份；内容 direct 与 key 空间检索必须同时报告；不声称语义 grounding、跨数据域泛化或长训收益。
+
+**5. `fbkey` 100 步结果（2026-12-12，否定）。** 两臂同一 c66 初始化、同一冻结 \(R\)（`fb_s100.pt` 的 `frozen_bank_head` 权重）、\(B=1,g=4\)、100 步：
+
+| 臂 | 内容 direct holdout i2t/t2i | 内容 cross \(R^2\) holdout | 内容 self \(R^2\) | key 空间 holdout i2t/t2i | key own−other |
+|---|---:|---:|---:|---:|---:|
+| `fbkey0`（weight 0） | 1.94% / 0.97% | 0.0088 / 0.0120 | 0.278 / 0.319 | 不适用（无 query 头） | — |
+| `fbkey`（weight 1.0） | 0.97% / 0.97% | 0.0130 / 0.0123 | 0.296 / 0.325 | 0.97% / 0.00% | +0.0003 |
+
+- `fbkey_fix`（修复后重跑）的 `teacher_key_contrast` 在 step25/50/75/100 为 4.914/5.629/5.945/5.242，围绕 257 键均匀 floor \(\ln257=5.55\) 震荡，没有下降趋势；训练轨迹有效。
+- **key 空间检索（修复后有效）**：holdout i2t（图 query→文 key）**1.94%**（2/103）、t2i（文 query→图 key）**2.91%**（3/103），own−other +0.0085/+0.0052；all 512 约 0.2–0.4%。头确实学到一点配对 margin，但低于 3% 门禁。
+- 修复前记录的 0.97%/0.0003 来自随机 `teacher_key_head`（结构匹配 bug），已撤回；内容 direct 与训练轨迹不受影响。
+- 训练健康：`jepa` 0.144、`native_pool` 0.676、`var` 1.67、无 NaN/OOM；内容 self \(R^2\) 没有退化。但内容 direct 从 1.94% 降到 0.97%，cross \(R^2\) 仅从 0.0088/0.0120 升到 0.0130/0.0123。
+- 结论（内容侧）：**把 key margin 提高到 0.0916 仍没有把身份写进内容 \(Z\)**；误差门槛 \(\varepsilon<0.0458\) 没有被满足。该结果与 §2.2.36 的 400/800/6400 次采样阴性一致，说明瓶颈是内容表示而不是 key 质量/队列/头容量。key 空间头只学到很小的可迁移 margin，仍不足以检索。
+- 诊断：固定 eval 集上 P0 头空间 holdout 为 10.68%/8.74%（own−other 0.0916），fb head + LN 的 `g_only` 为 9.71%/0.97%，说明 LayerNorm/中心化路径主要损失 t2i 实例方向；这不是内容 direct 的替代。
+
+**6. 可训练 token 读出（§2.2.39 的前置结论）。** 上述否定把唯一未测的表示路径指向“冻结 token 上的可训练池化”：用掩码 attention pooling + 线性投影从冻结 SigLIP token 读出样本向量，key 仍用冻结 \(W\)。§2.2.28 的 `MaskedAttentionPool.lean` 已证权重非负、和为 1、范数界与空掩码零输出；C196 的只读 `token_readout_bound` 给出线性 flatten readout 在 307 train/103 holdout 上 2.91%/4.85%（i2t）的经验上界。该路线只服务样本级读出，不进 JEPA/decoder；若 100 步 key 空间 holdout 仍 <3%，则冻结 token 路线在本预算下也被否定，剩余可靠对齐只有确定性教师 pooler \(g\)。
+
+**7. 样本级接口对照（2026-12-12，opt-in）。** 固定 eval 集 512 对、`fb_s100`，比较 JL+LN 与 P0 bank 头：
+
+| 表示 | holdout i2t/t2i | i2t semantic share | t2i semantic share |
+|---|---:|---:|---:|
+| `g_jl_ln`（旧固定 JL+LN） | 8.74% / 3.88% | 52.25% | 22.70% |
+| `g_only`（bank+LN） | 9.71% / 0.97% | 55.97% | 30.92% |
+| `hybrid_l2_0.5` | 6.80% / 0.97% | 58.51% | 37.57% |
+| **`bank_centered`** | **10.68% / 8.74%** | **50.68%** | **42.07%** |
+| **`hybrid_bank_0.5`** | **10.68% / 5.83%** | **50.29%** | **42.86%** |
+| 随机 | 0.97% / 0.97% | 30.62% | 30.62% |
+
+- `bank_centered = normalize(Wt-μ)`（P0 头 + bank 队列均值，无 LayerNorm）；`hybrid_bank = [bank; 0.5*normalize(content)]`。二者在 i2t 与 t2i 的 caption 词 share 都高于随机，是本项目首个双向高于随机的样本级接口。
+- LayerNorm 是 t2i 实例/语义缺口的主要来源之一：bank+LN 的 t2i 实例 0.97%、share 30.92%；去 LN 后 8.74%、42.07%。
+- 实现：`model/representation.py:teacher_bank_key`（opt-in；默认 `hybrid_sample_z` 仍用 JL+LN）。它只服务样本级读出/检索，不进入 JEPA/decoder；不改变内容 encoder 未对齐的事实，也不声称组合/蕴含语义。
+- 边界：bank 头依赖 400 次配对采样与 train split 的队列均值；换域/长训需重新确认；t2i 实例仍低于 i2t。
+
+<a id="sec-2.2.39"></a>
+#### 2.2.39 冻结 token 上的可训练读出（token readout；默认关闭）
+
+> **状态（2026-12-12）：已实现、默认 `content`；`tokens` 100 步实验已跑并否定（见第 5 条）。** 动机是 §2.2.38 的 `fbkey` 内容侧否定：内容 pooled \(Z\) 无法把误差压到 \(0.0458\) 以下，而冻结 token 的只读线性界在 103 holdout 上仍有约 4.85%/13.59%（teacher token control，见本轮 `readout_fbkey.json`）。本机制不改变 JEPA/decoder，只把样本级 query 换成冻结 token 的可训练池化。
+
+**1. 定义。** 对冻结 SigLIP token 序列 \(z_j\in\mathbb R^D\)（图像 patch / 文本 token，\(D=768\)）和有效掩码 \(m_j\in\{0,1\}\)，可训练读出为
+\[
+s_j=\frac{\langle q,\mathrm{LN}(z_j)\rangle}{\sqrt D},\qquad
+w_j=\frac{m_j e^{s_j}}{\sum_{k}m_k e^{s_k}},\qquad
+p=\sum_j w_j z_j,\qquad
+u=Pp,
+\]
+其中 \(q\in\mathbb R^D\) 是每模态独立的可训练 query，\(P\in\mathbb R^{d\times D}\) 是无 bias 线性投影。\(u\) 作为 §2.2.36/§2.2.38 教师 key 的 query，key 仍是冻结 \(W t_{\text{pooler}}\)。全空掩码行输出零，损失按 paired 旁路；B=1 逐样本 softmax，不使用任何 batch 统计。
+
+**2. 命题（核心已在 Lean 中）。**
+- **(P1) 凸组合。** 非空掩码下 \(w_j\ge0\)、\(\sum_j w_j=1\)，故 \(p\) 位于有效 token 的凸包内；全空掩码时 \(p=0\)。Lean：`MaskedAttentionPool.alpha_nonneg` / `alpha_sum_one` / `pooled_of_mask_zero`。
+- **(P2) 范数界。** \(\|p\|\le\sum_j\|w_j z_j\|\)，即读出的范数不超过逐 token 范数的加权平均。Lean：`MaskedAttentionPool.norm_pooled_le`。该界不证明检索收益或梯度有界。
+- **(P3) 存在性，不保证可学。** 教师最终 pooler 本身就是“attention pooling + LN + MLP”的输出，因此存在一组 \((q,P)\)（以及更强的 MLP 形式）使 \(u\) 接近教师 key；这是存在性陈述，不证明 400/1600 次采样内优化可达，也不证明误差能压到 §2.2.38 的 \(0.045\) 门槛。
+- **(P4) 信息边界。** 读出只使用冻结 token，不能增加 token 中不存在的信息；C196 的线性 flatten readout 2.91%/4.85%（i2t，307 train/103 holdout）是经验参照，不是定理上界。本轮 `readout_fbkey.json` 的 teacher token control 为 4.85%/13.59%（i2t/t2i），说明 token 中仍存有可线性提取的跨模态身份。
+
+**3. 实验与门禁。** `tokenread`：c66 init、0.3B、Flickr-only、B=1/g=4、100 步；`teacher_global_token=1`，`teacher_global_proj` 复制 `fb_s100` 的冻结线性头；`teacher_key_contrast_weight=1.0`、`infonce`、queue 256、min_queue 32、temperature 0.07、bias 0、center、`--teacher-key-query-source tokens`。主指标：**key 空间 holdout i2t ≥3%** 且 own−other >0；同时报告内容 direct、self \(R^2\)、token 能量与训练健康。若 100 步达标，扩到 200/300/400；若仍 <3%，则冻结 token 路线在本预算下否定，停止该族，不再扫 pooling 结构/权重。
+
+**4. 边界与不声称。** 读出读取的是冻结教师 token（与学生前端同源），不是共享 core 的输出；它只服务样本级读出/检索，不进入 JEPA 目标、掩码重建、reader 或 decoder，因此不构成全图泄漏。读出空间对齐不等于原始 \(Z\) 余弦对齐，也不等于 encoder 核心学到身份；不声称语义 grounding、跨域泛化或长训收益。单 seed、100 步、单一 Flickr 域。
+
+**5. `tokenread` 100 步结果（2026-12-12，否定）。** c66 init、\(B=1,g=4\)、100 步：`teacher_key_contrast` 在 step25/50/75/100 为 5.566/5.570/6.070/5.031，围绕 \(\ln257=5.55\) 震荡，无下降趋势；key 空间 holdout i2t/t2i = 0.97%/0.97%（随机 0.97%），own−other 仅 +0.0040/+0.0053；内容 direct 0.97%/0.97%，cross \(R^2\) 0.0079/0.0116，self \(R^2\) 0.280/0.319；`jepa` 0.229、`native_pool` 0.407、`var` 1.35，训练健康。对照：只读 teacher token 线性 control 为 4.85%/13.59%，说明 token 中有可线性提取的身份；但 400 次采样下的单 query attention-pool + 线性投影没有学出来。**裁决：不扩步、不扫 pooling 结构/权重，冻结 token 路线在当前预算下否定；剩余可靠样本级对齐仍是确定性教师 pooler \(g\)。** 该否定不覆盖 6400 次采样、更强读出（多头/MLP）或从教师 pooler 初始化的变体。
 
 <a id="math-L3710"></a>
 <a id="sec-3.1"></a>

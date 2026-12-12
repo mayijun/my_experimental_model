@@ -1,5 +1,5 @@
 import unittest; import torch
-from dev.probe_source_gradient_identity import accumulate_vectors, averaged_vectors, difference_retention, direction_metrics, flatten_group_gradients, pair_metrics, parameter_groups
+from dev.probe_source_gradient_identity import _paired_stats, accumulate_vectors, averaged_vectors, difference_retention, direction_metrics, flatten_group_gradients, pair_metrics, parameter_groups
 class SourceGradientVectorTests(unittest.TestCase):
     def test_none_gradients_become_aligned_zero_coordinates(self):
         first = torch.nn.Parameter(torch.tensor([1.0, 2.0])); second = torch.nn.Parameter(torch.tensor([3.0])); rows = [('first', first), ('second', second)]
@@ -47,6 +47,21 @@ class SourceGradientVectorTests(unittest.TestCase):
         g2 = torch.autograd.grad(loss2, x, retain_graph=True)[0]; accum = {}; accumulate_vectors(accum, {'own': g1}); accumulate_vectors(accum, {'own': g2})
         separate = averaged_vectors(accum, 2)['own']; combined = torch.autograd.grad((loss1 + loss2) / 2.0, x)[0]
         torch.testing.assert_close(separate, combined)
+    def test_paired_stats_sign_counts_and_zero_bootstrap(self):
+        rows = [
+            {'own_mse': 1.0, 'other_mse': 1.5, 'zero_attention_mse': 1.2},
+            {'own_mse': 2.0, 'other_mse': 1.8, 'zero_attention_mse': 2.0},
+            {'own_mse': 1.0, 'other_mse': 1.0, 'zero_attention_mse': 0.9},
+        ]
+        stats = _paired_stats(rows, 'own_mse', 'other_mse', bootstrap_draws=0)
+        self.assertEqual(stats['n'], 3)
+        self.assertAlmostEqual(stats['mean_delta_other_minus_own'], 0.1)
+        self.assertEqual(stats['worse_count'], 1)
+        self.assertEqual(stats['improved_count'], 1)
+        self.assertEqual(stats['unchanged_count'], 1)
+        self.assertIsNone(stats['bootstrap_mean_ci95'])
+        empty = _paired_stats([], 'own_mse', 'other_mse')
+        self.assertEqual(empty, {'n': 0})
     def test_difference_retention_cancellation_and_alignment(self):
         own = torch.stack([torch.tensor([2.0, 0.0]), torch.tensor([1.0, 1.0])]); other = torch.stack([torch.tensor([0.0, 0.0]), torch.tensor([0.0, 0.0])])
         diffs = [2.0, 2.0 ** 0.5]; aligned = difference_retention(own.sum(0), other.sum(0), diffs); expected = float(own.sum(0).norm()) / sum(diffs)

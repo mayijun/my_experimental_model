@@ -50,6 +50,15 @@ def normalize_state_dict_keys(state_dict):
     return out
 
 
+def prefixed_module_keys(module, prefix):
+    """子模块 state_dict 键加上 checkpoint 前缀，供“结构是否匹配”检查使用。
+
+    直接对子模块调用 ``state_dict()`` 得到的键没有父模块前缀；而 checkpoint
+    键带前缀。比较前必须统一，否则会把已训练的头误判为结构不匹配并静默丢弃。
+    """
+    return {prefix + normalize_state_dict_key(k) for k in module.state_dict()}
+
+
 class MultimodalJEPA(nn.Module):
     """图像 + 文本共享 Z 的完整模型：双在线/目标编码器 + 预测器 + 共享双解码器。"""
 
@@ -304,12 +313,120 @@ class MultimodalJEPA(nn.Module):
             _qsize = int(getattr(cfg, "sample_contrast_queue_size", 1024))
             self.sample_queue_image = SampleQueue(_qsize, cfg.dim)
             self.sample_queue_text = SampleQueue(_qsize, cfg.dim)
+        # 条件样本记忆（默认关闭）：fresh/hard/stats 三层；只有显式启用才创建。
+        self.conditional_memory = None
+        if bool(getattr(cfg, "conditional_memory_enable", False)):
+            from .conditional_memory import ConditionalSampleMemory
+            self.conditional_memory = ConditionalSampleMemory(
+                cfg.dim,
+                fresh_size=int(getattr(cfg, "conditional_memory_fresh_size", 256)),
+                hard_size=int(getattr(cfg, "conditional_memory_hard_size", 128)),
+                stats_size=int(getattr(cfg, "conditional_memory_stats_size", 256)),
+                hard_tau=float(getattr(cfg, "conditional_memory_hard_tau", 0.9)),
+                hard_max_age=int(getattr(cfg, "conditional_memory_hard_max_age", 512)),
+                hard_max_per_cluster=int(getattr(
+                    cfg, "conditional_memory_hard_max_per_cluster", 32)),
+                min_count=int(getattr(cfg, "conditional_memory_min_count", 2)),
+                cf_size=int(getattr(cfg, "conditional_memory_cf_size", 128)),
+                cf_tau=float(getattr(cfg, "conditional_memory_cf_tau", 0.8)),
+                cf_max_age=int(getattr(cfg, "conditional_memory_cf_max_age", 512)),
+                cf_max_per_cluster=int(getattr(
+                    cfg, "conditional_memory_cf_max_per_cluster", 32)),
+                cf_min_count=int(getattr(cfg, "conditional_memory_cf_min_count", 2)),
+                teacher_audit_enable=bool(getattr(cfg, "teacher_audit_enable", False)),
+                teacher_anchor_size=int(getattr(
+                    cfg, "teacher_audit_anchor_size", 128)),
+                teacher_audit_size=int(getattr(
+                    cfg, "teacher_audit_audit_size", 128)),
+                teacher_tau_agree=float(getattr(
+                    cfg, "teacher_audit_tau_agree", 0.9)),
+                teacher_tau_disagree=float(getattr(
+                    cfg, "teacher_audit_tau_disagree", 0.5)),
+                teacher_fn_tau=float(getattr(cfg, "teacher_audit_fn_tau", 0.9)),
+                teacher_audit_max_age=int(getattr(
+                    cfg, "teacher_audit_max_age", 512)),
+                teacher_audit_max_per_cluster=int(getattr(
+                    cfg, "teacher_audit_max_per_cluster", 32)))
+        # hard-pair token-level 路由：token 级 replay 只存源图像 Z，默认关闭。
+        self.hard_pair_token_bank = None
+        if bool(getattr(cfg, "hard_pair_token_enable", False)):
+            from .conditional_memory import HardPairTokenBank
+            self.hard_pair_token_bank = HardPairTokenBank(
+                int(getattr(cfg, "hard_pair_token_capacity", 16)),
+                cfg.dim, int(cfg.n_patches))
+        self._hard_pair_pending = {
+            "tokens": [], "valid": [], "keys": [], "teacher": []}
+        # 对称 image→text token 路由：token 级 replay 存源文本 Z，默认关闭。
+        self.hard_pair_text_token_bank = None
+        if bool(getattr(cfg, "hard_pair_text_token_enable", False)):
+            from .conditional_memory import HardPairTokenBank
+            self.hard_pair_text_token_bank = HardPairTokenBank(
+                int(getattr(cfg, "hard_pair_text_token_capacity", 16)),
+                cfg.dim, int(cfg.text_max_len))
+        self._hard_pair_text_pending = {
+            "tokens": [], "valid": [], "keys": [], "teacher": []}
+        # §2.2.36：教师键控样本级对比（默认关闭）。key 是冻结教师 g（dim），
+        # query 均值队列只存投影后的当前 query（dim），用于 B=1 去共模。
+        self.teacher_key_head = None
+        self.token_readout_image = None
+        self.token_readout_text = None
+        self.teacher_key_queue_image = None
+        self.teacher_key_queue_text = None
+        self.teacher_key_q_queue_image = None
+        self.teacher_key_q_queue_text = None
+        _tk_w = float(getattr(cfg, "teacher_key_contrast_weight", 0.0) or 0.0)
+        _tk_src = str(getattr(cfg, "teacher_key_query_source", "content"))
+        if _tk_w > 0.0:
+            from .sample_contrast import (
+                SampleContrastiveHead, SampleQueue, TokenIdentityReadout)
+            if _tk_src == "tokens":
+                _vis = getattr(self.image_target.patch_embed, "vision", None)
+                _txt_tower = getattr(self.text_target.patch_embed, "text", None)
+                _D_i = int(getattr(getattr(_vis, "config", None), "hidden_size", cfg.dim))
+                _D_t = int(getattr(getattr(_txt_tower, "config", None), "hidden_size", cfg.dim))
+                self.token_readout_image = TokenIdentityReadout(_D_i, cfg.dim)
+                self.token_readout_text = TokenIdentityReadout(_D_t, cfg.dim)
+            else:
+                self.teacher_key_head = SampleContrastiveHead(
+                    cfg.dim, cfg.dim,
+                    shared=bool(getattr(cfg, "teacher_key_contrast_shared", True)),
+                    kind=str(getattr(cfg, "teacher_key_contrast_kind", "linear")))
+            _tk_q = int(getattr(cfg, "teacher_key_contrast_queue", 256))
+            self.teacher_key_queue_image = SampleQueue(_tk_q, cfg.dim)
+            self.teacher_key_queue_text = SampleQueue(_tk_q, cfg.dim)
+            self.teacher_key_q_queue_image = SampleQueue(_tk_q, cfg.dim)
+            self.teacher_key_q_queue_text = SampleQueue(_tk_q, cfg.dim)
+        self._teacher_key_pending = {
+            "g_image": [], "g_text": [], "q_image": [], "q_text": []}
+        self._teacher_audit_pending = {
+            "teacher_image": [], "teacher_text": [],
+            "student_image": [], "student_text": []}
+        # §2.2.36 4f / §2.2.38：P0 冻结教师 pooled 特征 + 可学习 projection + B=1 bank。
+        # 只训 projection 头，不回传 encoder；队列保存原始教师特征，按当前头重投影。
+        self.frozen_bank_head = None
+        self.frozen_bank_queue_image = None
+        self.frozen_bank_queue_text = None
+        _fb_w = float(getattr(cfg, "frozen_bank_weight", 0.0) or 0.0)
+        if _fb_w > 0.0:
+            from .sample_contrast import SampleContrastiveHead, SampleQueue
+            _fb_vision = getattr(self.image_target.patch_embed, "vision", None)
+            _fb_h = int(getattr(getattr(_fb_vision, "config", None),
+                               "hidden_size", 768))
+            self.frozen_bank_head = SampleContrastiveHead(
+                _fb_h, cfg.dim,
+                shared=bool(getattr(cfg, "frozen_bank_shared", True)),
+                kind=str(getattr(cfg, "frozen_bank_head_kind", "linear")))
+            _fb_q = int(getattr(cfg, "frozen_bank_queue", 256))
+            self.frozen_bank_queue_image = SampleQueue(_fb_q, _fb_h)
+            self.frozen_bank_queue_text = SampleQueue(_fb_q, _fb_h)
+        self._frozen_bank_pending = {"image": [], "text": []}
         # §2.2.28 item 6：样本级读出也可能只由 C42/C43 稠密教师蒸馏驱动（无对比），
         # 所以 attention pool 的存在条件不能只绑 sample_contrast。
         if self.sample_pool is None:
             _np_w = float(getattr(cfg, "native_pool_distill_weight", 0.0) or 0.0)
             _np_rw = float(getattr(cfg, "native_pool_residual_weight", 0.0) or 0.0)
-            if ((_np_w > 0.0 or _np_rw > 0.0)
+            _tk_pool_w = float(getattr(cfg, "teacher_key_contrast_weight", 0.0) or 0.0)
+            if ((_np_w > 0.0 or _np_rw > 0.0 or _tk_pool_w > 0.0)
                     and str(getattr(cfg, "sample_pool_kind", "mean")) == "attn"):
                 self.sample_pool = SampleAttentionPool(cfg.dim)
         self._sample_pending = {"image": [], "text": []}
@@ -651,6 +768,9 @@ class MultimodalJEPA(nn.Module):
         self._teacher_cross_gram_rows = []
         self._sample_pending = {"image": [], "text": []}
         self._sample_step_rows = {"image": [], "text": []}
+        self._teacher_key_pending = {
+            "g_image": [], "g_text": [], "q_image": [], "q_text": []}
+        self._frozen_bank_pending = {"image": [], "text": []}
         self._teacher_memory_pending = []
         self._cross_cf_prev_image = None
         self._cross_ms_images = []
@@ -693,12 +813,106 @@ class MultimodalJEPA(nn.Module):
         """
         if self.sample_queue_image is None:
             return
+        if self.hard_pair_token_bank is not None:
+            hp = self._hard_pair_pending
+            if hp.get("tokens"):
+                tokens = torch.cat(hp["tokens"], dim=0)
+                valid = torch.cat(hp["valid"], dim=0)
+                keys = torch.cat(hp["keys"], dim=0)
+                teacher = None
+                if hp.get("teacher"):
+                    teacher = torch.cat(hp["teacher"], dim=0)
+                    if int(teacher.size(0)) != int(tokens.size(0)):
+                        teacher = None
+                self.hard_pair_token_bank.update(tokens, valid, keys, teacher)
+            self._hard_pair_pending = {
+                "tokens": [], "valid": [], "keys": [], "teacher": []}
+        if self.hard_pair_text_token_bank is not None:
+            hpt = self._hard_pair_text_pending
+            if hpt.get("tokens"):
+                tokens = torch.cat(hpt["tokens"], dim=0)
+                valid = torch.cat(hpt["valid"], dim=0)
+                keys = torch.cat(hpt["keys"], dim=0)
+                teacher = None
+                if hpt.get("teacher"):
+                    teacher = torch.cat(hpt["teacher"], dim=0)
+                    if int(teacher.size(0)) != int(tokens.size(0)):
+                        teacher = None
+                self.hard_pair_text_token_bank.update(
+                    tokens, valid, keys, teacher)
+            self._hard_pair_text_pending = {
+                "tokens": [], "valid": [], "keys": [], "teacher": []}
+        if getattr(self, "conditional_memory", None) is not None:
+            rows_i = self._sample_pending.get("image") or []
+            rows_t = self._sample_pending.get("text") or []
+            if rows_i and rows_t:
+                ii = torch.cat(rows_i, dim=0)
+                tt = torch.cat(rows_t, dim=0)
+                n = min(int(ii.size(0)), int(tt.size(0)))
+                if n > 0:
+                    ta = self._teacher_audit_pending
+                    ta_ready = (
+                        bool(ta.get("teacher_image")) and bool(ta.get("teacher_text"))
+                        and bool(ta.get("student_image")) and bool(ta.get("student_text")))
+                    if ta_ready:
+                        ti = torch.cat(ta["teacher_image"], dim=0)
+                        ttg = torch.cat(ta["teacher_text"], dim=0)
+                        si = torch.cat(ta["student_image"], dim=0)
+                        st = torch.cat(ta["student_text"], dim=0)
+                        if min(int(ti.size(0)), int(ttg.size(0)),
+                               int(si.size(0)), int(st.size(0))) >= n:
+                            self.conditional_memory.update(
+                                ii[:n], tt[:n],
+                                teacher_image=ti[:n], teacher_text=ttg[:n],
+                                student_image=si[:n], student_text=st[:n])
+                        else:
+                            self.conditional_memory.update(ii[:n], tt[:n])
+                    else:
+                        self.conditional_memory.update(ii[:n], tt[:n])
+            self._sample_pending["image"] = []
+            self._sample_pending["text"] = []
+            self._teacher_audit_pending = {
+                "teacher_image": [], "teacher_text": [],
+                "student_image": [], "student_text": []}
+            return
         for mod, queue in (("image", self.sample_queue_image),
                           ("text", self.sample_queue_text)):
             rows = self._sample_pending.get(mod) or []
             if rows:
                 queue.enqueue(torch.cat(rows, dim=0))
             self._sample_pending[mod] = []
+
+    def commit_teacher_key_queue(self):
+        """optimizer step 后提交 §2.2.36 的教师 g 与投影 query 行。
+
+        key 队列保存冻结教师 g，query 队列只用于中心化均值；两者都只在训练
+        前向中累积，eval/推理不调用本函数。
+        """
+        if self.teacher_key_head is None and self.token_readout_image is None:
+            self._teacher_key_pending = {
+                "g_image": [], "g_text": [], "q_image": [], "q_text": []}
+            return
+        for name, queue in (
+                ("g_image", self.teacher_key_queue_image),
+                ("g_text", self.teacher_key_queue_text),
+                ("q_image", self.teacher_key_q_queue_image),
+                ("q_text", self.teacher_key_q_queue_text)):
+            rows = self._teacher_key_pending.get(name) or []
+            if rows:
+                queue.enqueue(torch.cat(rows, dim=0))
+            self._teacher_key_pending[name] = []
+
+    def commit_frozen_bank_queue(self):
+        """optimizer step 后提交 §2.2.36 4f / §2.2.38 的原始教师 pooled 特征行。"""
+        if self.frozen_bank_head is None:
+            self._frozen_bank_pending = {"image": [], "text": []}
+            return
+        for mod, queue in (("image", self.frozen_bank_queue_image),
+                           ("text", self.frozen_bank_queue_text)):
+            rows = self._frozen_bank_pending.get(mod) or []
+            if rows:
+                queue.enqueue(torch.cat(rows, dim=0))
+            self._frozen_bank_pending[mod] = []
 
     def commit_teacher_memory(self):
         """optimizer step 后把本 step 的配对学生/教师行提交到冻结教师记忆。"""
@@ -898,9 +1112,7 @@ class MultimodalJEPA(nn.Module):
             # 投影头类型/共享方式变化时参数名与语义不同（MLP net.0.* vs 线性
             # net.weight；shared_proj vs image_proj/text_proj），整块丢弃并由
             # 当前初始化重建，不把旧头权重塞进新结构。
-            _cur_head_keys = {
-                normalize_state_dict_key(k)
-                for k in self.sample_contrast.state_dict()}
+            _cur_head_keys = prefixed_module_keys(self.sample_contrast, "sample_contrast.")
             _ckpt_head_keys = {
                 k for k in normalized if k.startswith("sample_contrast.")}
             if _ckpt_head_keys and not (_ckpt_head_keys & _cur_head_keys):
@@ -908,6 +1120,33 @@ class MultimodalJEPA(nn.Module):
                 _sample_head_mismatch = True
         if getattr(self, "sample_queue_image", None) is None:
             _drop_prefixes.extend(("sample_queue_image.", "sample_queue_text."))
+        if getattr(self, "conditional_memory", None) is None:
+            _drop_prefixes.append("conditional_memory.")
+        if getattr(self, "hard_pair_token_bank", None) is None:
+            _drop_prefixes.append("hard_pair_token_bank.")
+        if getattr(self, "hard_pair_text_token_bank", None) is None:
+            _drop_prefixes.append("hard_pair_text_token_bank.")
+        if getattr(self, "teacher_key_head", None) is None:
+            _drop_prefixes.append("teacher_key_head.")
+            _drop_prefixes.extend((
+                "teacher_key_queue_image.", "teacher_key_queue_text.",
+                "teacher_key_q_queue_image.", "teacher_key_q_queue_text."))
+        else:
+            _cur_tk_keys = prefixed_module_keys(self.teacher_key_head, "teacher_key_head.")
+            _ckpt_tk_keys = {
+                k for k in normalized if k.startswith("teacher_key_head.")}
+            if _ckpt_tk_keys and not (_ckpt_tk_keys & _cur_tk_keys):
+                _drop_prefixes.append("teacher_key_head.")
+        if getattr(self, "frozen_bank_head", None) is None:
+            _drop_prefixes.append("frozen_bank_head.")
+            _drop_prefixes.extend((
+                "frozen_bank_queue_image.", "frozen_bank_queue_text."))
+        else:
+            _cur_fb_keys = prefixed_module_keys(self.frozen_bank_head, "frozen_bank_head.")
+            _ckpt_fb_keys = {
+                k for k in normalized if k.startswith("frozen_bank_head.")}
+            if _ckpt_fb_keys and not (_ckpt_fb_keys & _cur_fb_keys):
+                _drop_prefixes.append("frozen_bank_head.")
         if getattr(self, "sample_pool", None) is None:
             _drop_prefixes.append("sample_pool.")
         elif not any(k.startswith("sample_pool.") for k in normalized):
@@ -975,6 +1214,24 @@ class MultimodalJEPA(nn.Module):
                            "teacher_memory_distill.",
                            "sample_contrast.", "sample_queue_image.",
                            "sample_queue_text.")
+        if getattr(self, "conditional_memory", None) is not None:
+            # §2.2.37 条件记忆是新增运行状态；从旧 checkpoint 初始化时从空 bank 开始。
+            allowed_missing += ("conditional_memory.",)
+        if getattr(self, "hard_pair_token_bank", None) is not None:
+            # token replay 同样只属于当前实验运行状态，旧 ckpt 不包含历史源 token。
+            allowed_missing += ("hard_pair_token_bank.",)
+        if getattr(self, "hard_pair_text_token_bank", None) is not None:
+            allowed_missing += ("hard_pair_text_token_bank.",)
+        if (getattr(self, "teacher_key_head", None) is not None
+                or getattr(self, "token_readout_image", None) is not None):
+            # §2.2.36/§2.2.39 头、token 读出与队列是新模块；旧 ckpt 从当前初始化/空队列开始。
+            allowed_missing += ("teacher_key_head.",
+                                "token_readout_image.", "token_readout_text.",
+                                "teacher_key_queue_image.", "teacher_key_queue_text.",
+                                "teacher_key_q_queue_image.", "teacher_key_q_queue_text.")
+        if getattr(self, "frozen_bank_head", None) is not None:
+            allowed_missing += ("frozen_bank_head.",
+                                "frozen_bank_queue_image.", "frozen_bank_queue_text.")
         # C79 新模块只在权重>0时创建；旧 ckpt 缺少这些键时使用当前固定初始化。
         if (float(getattr(self.cfg, "stat_pred_weight", 0.0) or 0.0) > 0.0
                 or float(getattr(self.cfg, "stat_pred_img_weight", 0.0) or 0.0) > 0.0):

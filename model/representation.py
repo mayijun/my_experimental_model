@@ -298,6 +298,48 @@ class LinearSourceReader(nn.Module):
         return x
 
 
+def teacher_bank_key(t, weight, queue_rows=None, center=True, eps=1e-6):
+    """§2.2.38 P0 bank 头的样本级 key：``normalize(W t - μ)``（opt-in 读出）。
+
+    ``t`` 是冻结教师最终 pooler ``[B,D]``；``weight`` 是已训练的线性头
+    ``[d,D]``；``queue_rows`` 是历史原始教师特征 ``[M,D]``，用于估计中心
+    ``μ = mean(W queue_rows)``。返回 L2 归一化的 ``[B,d]``。
+
+    该函数只服务样本级读出/检索，不进入 JEPA 预测、掩码重建、reader 或
+    decoder；它沿用 §2.2.38 的固定 key 几何，不训练、不改变教师。队列为空时
+    不中心化；这与 P0 bank 训练时的队列中心化在同一坐标系内。
+    """
+    import torch.nn.functional as F
+    if t.ndim != 2 or weight.ndim != 2:
+        raise ValueError("teacher_bank_key 需要 t [B,D] 与 weight [d,D]")
+    if int(t.size(1)) != int(weight.size(1)):
+        raise ValueError("教师特征维度与 bank 头输入维度不一致")
+    k = t.float() @ weight.float().t()
+    if center and queue_rows is not None and int(queue_rows.numel()) > 0:
+        if int(queue_rows.size(1)) != int(weight.size(1)):
+            raise ValueError("queue_rows 维度与 bank 头输入维度不一致")
+        mu = (queue_rows.float() @ weight.float().t()).mean(dim=0, keepdim=True)
+        k = k - mu
+    return F.normalize(k, dim=-1, eps=eps)
+
+
+def hybrid_sample_z(g_i, g_t, content_i, content_t, content_weight=0.5, eps=1e-6):
+    """§2.2.30/§2.2.36 样本级 Z 接口：``[normalize(g); w*normalize(content)]``。
+
+    g 是冻结教师 pooler 经固定 JL 投影的确定性全局 token（对齐由构造保证）；
+    content 是学生内容池化。两者都只做样本级读出/检索，不进入 JEPA 预测、
+    掩码重建或 reader source，因此不构成全图泄漏。w=0 时逐位等于 g-only；
+    w=0.5 在 103 候选 holdout 上保留 g-only 的 8.7%/3.9%（hybrid 8.7%/2.9%）。
+    """
+    import torch.nn.functional as F
+    w = float(content_weight)
+    hi = torch.cat([F.normalize(g_i, dim=-1, eps=eps),
+                    w * F.normalize(content_i, dim=-1, eps=eps)], dim=-1)
+    ht = torch.cat([F.normalize(g_t, dim=-1, eps=eps),
+                    w * F.normalize(content_t, dim=-1, eps=eps)], dim=-1)
+    return hi, ht
+
+
 def _ema_params(online, target, decay):
     """对两个同构模块逐参数 EMA：target ← μ·target + (1−μ)·online。
 

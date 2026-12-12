@@ -41,9 +41,93 @@ def parameter_groups(model)->dict[str,list]:
 	for(G,rows)in C.items():
 		if G not in('all_trainable','other_trainable'):E.update(n for(n,A)in rows)
 	H=[(n,p)for(n,p)in B if n not in E];C['other_trainable']=H;return C
+def _paired_stats(records, own_key, other_key, *, bootstrap_draws=2000, seed=20261212):
+	"""Paired per-sample difference summary; positive delta means other is worse."""
+	import random
+	rows=[r for r in records if r.get(own_key) is not None and r.get(other_key) is not None]
+	if not rows:return {'n':0}
+	deltas=[float(r[other_key])-float(r[own_key]) for r in rows]
+	mean=sum(deltas)/len(deltas);ordered=sorted(deltas)
+	def quantile(q):
+		pos=q*(len(ordered)-1);lo=int(pos);hi=min(lo+1,len(ordered)-1)
+		return ordered[lo]+(ordered[hi]-ordered[lo])*(pos-lo)
+	rng=random.Random(seed)
+	if bootstrap_draws>0 and len(deltas)>1:
+		means=[]
+		for _ in range(bootstrap_draws):
+			sample=[deltas[rng.randrange(len(deltas))] for _ in deltas]
+			means.append(sum(sample)/len(sample))
+		means.sort();ci=[means[int(.025*(len(means)-1))],means[int(.975*(len(means)-1))]]
+	else:ci=None
+	own=[float(r[own_key]) for r in rows];other=[float(r[other_key]) for r in rows]
+	return {'n':len(rows),'own_mean':sum(own)/len(own),'other_mean':sum(other)/len(other),'mean_delta_other_minus_own':mean,'median_delta_other_minus_own':quantile(.5),'mean_relative_delta_vs_own':mean/max(1e-12,sum(own)/len(own)),'worse_count':sum(d>0 for d in deltas),'improved_count':sum(d<0 for d in deltas),'unchanged_count':sum(d==0 for d in deltas),'worse_fraction':sum(d>0 for d in deltas)/len(deltas),'delta_q05':quantile(.05),'delta_q95':quantile(.95),'bootstrap_mean_ci95':ci,'bootstrap_draws':bootstrap_draws if ci else 0,'boundary':'paired eval-window samples, not independent replication or population evidence'}
+
+
+def _mean_key(records,key):
+	values=[float(r[key]) for r in records if r.get(key) is not None]
+	return sum(values)/len(values) if values else None
+
+
+def _masked_pool(z,valid):
+	w=valid.to(z.dtype).unsqueeze(-1)
+	return (z*w).sum(dim=1)/w.sum(dim=1).clamp_min(1.0)
+
+
+def run_forward_only(args,blob,cfg,tok,model,device):
+	"""Read-only B=1 source swap panel for image reconstruction MSE."""
+	pad_id=tok.pad_id;manifest=json.loads(Path(args.manifest).read_text())
+	if not manifest.get(args.split):raise SystemExit(f"manifest has no {args.split} specs")
+	if args.decoder_fp32:model.image_decoder.float()
+	iterator=mixture_iterator(manifest[args.split],tok,pad_id,cfg.text_len,cfg.image_size,seed=args.seed,shuffle_buffer=0,include_source=True,augment=False)
+	for _ in range(args.skip):next(iterator)
+	dtype=next(model.image_online.parameters()).dtype;records=[]
+	for index in range(args.samples):
+		image,ids,source=next(iterator);other_image,other_ids,other_source=next(iterator)
+		if torch.as_tensor(ids).ndim!=1 or torch.as_tensor(other_ids).ndim!=1:raise RuntimeError('expected 1D text ids')
+		image=image.unsqueeze(0).to(device=device,dtype=dtype)
+		ids=torch.as_tensor(ids).unsqueeze(0).to(device)
+		other_ids=torch.as_tensor(other_ids).unsqueeze(0).to(device)
+		del other_image
+		with torch.no_grad():
+			query_mask=torch.ones(1,cfg.n_patches,dtype=torch.bool,device=device)
+			query,query_valid=model.image_online(image,mask=query_mask)
+			def encode(text_ids):
+				z,valid=model.text_online(text_ids,pad_id=pad_id)
+				return z.detach(),valid
+			own_z,own_valid=encode(ids);other_z,other_valid=encode(other_ids);repeat_z,repeat_valid=encode(ids)
+			def evaluate(source_z,source_valid,*,zero_attention=False):
+				if zero_attention:
+					with mock.patch.object(model.img_from_txt,'_attend',return_value=source_z.new_zeros(1,query.size(1),cfg.dim)):
+						reader_z=model.img_from_txt(query,source_z,q_valid=query_valid,source_valid=source_valid)
+				else:
+					reader_z=model.img_from_txt(query,source_z,q_valid=query_valid,source_valid=source_valid)
+				decoder_input=reader_z.float() if args.decoder_fp32 else reader_z
+				pred=model.image_decoder(decoder_input,valid=query_valid)
+				mse=image_reconstruction_mse(cfg,pred.float(),image.float())
+				return {'mse':mse,'reader':reader_z.float(),'pred':pred.float()}
+			own=evaluate(own_z,own_valid);other=evaluate(other_z,other_valid)
+			zero=evaluate(own_z,own_valid,zero_attention=True);repeat=evaluate(repeat_z,repeat_valid)
+			def response(base,changed):
+				diff=changed-base
+				return {'absdiff':float(diff.abs().mean()),'rel_rms':float(diff.square().mean().sqrt()/base.square().mean().sqrt().clamp_min(1e-12))}
+			ro=response(own['reader'],other['reader']);rz=response(own['reader'],zero['reader']);rr=response(own['reader'],repeat['reader'])
+			po=response(own['pred'],other['pred']);pz=response(own['pred'],zero['pred']);pr=response(own['pred'],repeat['pred'])
+			own_pool=_masked_pool(own_z.float(),own_valid);other_pool=_masked_pool(other_z.float(),other_valid)
+			source_cos=float(F.cosine_similarity(own_pool,other_pool,dim=-1).mean())
+			row={'index':index,'source':source,'other_source':other_source,'n_text_valid':int(own_valid.sum()),'other_text_valid':int(other_valid.sum()),'image_query':'all_mask','own_mse':float(own['mse']),'other_mse':float(other['mse']),'zero_attention_mse':float(zero['mse']),'repeat_mse':float(repeat['mse']),'delta_other_minus_own':float(other['mse']-own['mse']),'delta_zero_minus_own':float(zero['mse']-own['mse']),'delta_repeat_minus_own':float(repeat['mse']-own['mse']),'reader_z_absdiff_other_vs_own':ro['absdiff'],'reader_z_relrms_other_vs_own':ro['rel_rms'],'reader_z_absdiff_zero_vs_own':rz['absdiff'],'reader_z_relrms_zero_vs_own':rz['rel_rms'],'reader_z_absdiff_repeat_vs_own':rr['absdiff'],'pred_absdiff_other_vs_own':po['absdiff'],'pred_relrms_other_vs_own':po['rel_rms'],'pred_absdiff_zero_vs_own':pz['absdiff'],'pred_relrms_zero_vs_own':pz['rel_rms'],'pred_absdiff_repeat_vs_own':pr['absdiff'],'source_pooled_cos_other_own':source_cos}
+			records.append(row)
+			print(json.dumps({'index':index,'own':row['own_mse'],'other_minus_own':row['delta_other_minus_own'],'zero_minus_own':row['delta_zero_minus_own'],'reader_relrms_other':ro['rel_rms'],'pred_relrms_other':po['rel_rms']}),flush=True)
+	summary={'other_minus_own':_paired_stats(records,'own_mse','other_mse',bootstrap_draws=args.bootstrap_draws),'zero_minus_own':_paired_stats(records,'own_mse','zero_attention_mse',bootstrap_draws=args.bootstrap_draws),'repeat_minus_own':_paired_stats(records,'own_mse','repeat_mse',bootstrap_draws=args.bootstrap_draws),'mean_reader_relrms_other_vs_own':_mean_key(records,'reader_z_relrms_other_vs_own'),'mean_reader_relrms_zero_vs_own':_mean_key(records,'reader_z_relrms_zero_vs_own'),'mean_reader_absdiff_repeat_vs_own':_mean_key(records,'reader_z_absdiff_repeat_vs_own'),'mean_pred_relrms_other_vs_own':_mean_key(records,'pred_relrms_other_vs_own'),'mean_pred_relrms_zero_vs_own':_mean_key(records,'pred_relrms_zero_vs_own'),'mean_pred_absdiff_repeat_vs_own':_mean_key(records,'pred_absdiff_repeat_vs_own'),'mean_source_pooled_cos_other_own':_mean_key(records,'source_pooled_cos_other_own')}
+	payload={'schema':'c202_image_source_forward_sensitivity_v1','ckpt':args.ckpt,'step':blob.get('step'),'manifest':args.manifest,'split':args.split,'seed':args.seed,'skip':args.skip,'shuffle_buffer':0,'samples_requested':args.samples,'samples_used':len(records),'objective':'image_mse','image_query':'all_mask','image_recon_reduction':getattr(cfg,'image_recon_reduction','pixel_mean'),'rgb_normalization':getattr(cfg,'rgb_normalization','none'),'decoder_fp32':bool(args.decoder_fp32),'mse_score_fp32':True,'source_protocol':'own=paired caption; other=next sequential caption (not audited negative); zero_attention=mock img_from_txt._attend output to zeros, query residual/MLP retained; repeat=re-encode identical caption; same image query/target/decoder within each row','summary':summary,'records':records,'boundary':'source sensitivity only: own/other/zero differences show use of a general or swapped text source, not correct pairing, semantic negative validity, alignment, or training benefit. Two skip windows are different data windows, not independent replications.'}
+	Path(args.output).write_text(json.dumps(payload,indent=2),encoding='utf-8')
+	print(json.dumps({'output':args.output,'samples':len(records),'summary':summary},indent=2),flush=True)
+	return 0
+
+
 def main(argv=None)->int:
-	A=argparse.ArgumentParser(description=__doc__);A.add_argument('ckpt');A.add_argument('manifest');A.add_argument('--split',choices=['eval','train'],default='eval');A.add_argument('--samples',type=int,default=16);A.add_argument('--skip',type=int,default=0);A.add_argument('--seed',type=int,default=123);A.add_argument('--mask-seed',type=int,default=9700);A.add_argument('--all-mask-query',action='store_true');A.add_argument('--decoder-valid',action='store_true',help='pass target valid to decoder; default historical no-valid path');A.add_argument('--detach-source',type=int,default=1,help='1=no source-encoder gradient (default); 0 retains source graph');A.add_argument('--source-kind',choices=['image','text_oracle'],default='image',help='text_oracle uses clean text Z including answers; diagnostic upper bound only');A.add_argument('--objective',choices=('text_ce','image_mse'),default='text_ce',help='text CE (original C97) or image reconstruction MSE (C119)');A.add_argument('--image-query',choices=('all_mask','random_mask'),default='all_mask');A.add_argument('--image-mask-ratio',type=float,default=.5);A.add_argument('--window',type=int,default=1,help='number of valid B=1 microbatches per accumulated diagnostic window');A.add_argument('--output',required=True);args=A.parse_args(argv)
-	if not torch.cuda.is_available():raise SystemExit('this 0.3B gradient probe requires CUDA')
+	A=argparse.ArgumentParser(description=__doc__);A.add_argument('ckpt');A.add_argument('manifest');A.add_argument('--split',choices=['eval','train'],default='eval');A.add_argument('--samples',type=int,default=16);A.add_argument('--skip',type=int,default=0);A.add_argument('--seed',type=int,default=123);A.add_argument('--mask-seed',type=int,default=9700);A.add_argument('--all-mask-query',action='store_true');A.add_argument('--decoder-valid',action='store_true',help='pass target valid to decoder; default historical no-valid path');A.add_argument('--detach-source',type=int,default=1,help='1=no source-encoder gradient (default); 0 retains source graph');A.add_argument('--source-kind',choices=['image','text_oracle'],default='image',help='text_oracle uses clean text Z including answers; diagnostic upper bound only');A.add_argument('--objective',choices=('text_ce','image_mse'),default='text_ce',help='text CE (original C97) or image reconstruction MSE (C119)');A.add_argument('--image-query',choices=('all_mask','random_mask'),default='all_mask');A.add_argument('--image-mask-ratio',type=float,default=.5);A.add_argument('--window',type=int,default=1,help='number of valid B=1 microbatches per accumulated diagnostic window');A.add_argument('--forward-only',action='store_true',help='image_mse: no parameter gradients; run own/other/zero/repeat source sensitivity panel');A.add_argument('--decoder-fp32',action='store_true',help='forward-only: cast image_decoder to fp32 and score MSE in fp32');A.add_argument('--bootstrap-draws',type=int,default=2000,help='forward-only paired-mean bootstrap draws; 0 disables');A.add_argument('--output',required=True);args=A.parse_args(argv)
+	if args.forward_only and args.objective!='image_mse':raise SystemExit('--forward-only currently requires --objective image_mse')
+	if not args.forward_only and not torch.cuda.is_available():raise SystemExit('this 0.3B gradient probe requires CUDA')
 	if args.samples<1:raise SystemExit('samples must be positive')
 	if args.window<1:raise SystemExit('window must be positive')
 	if args.samples%args.window:raise SystemExit('samples must be divisible by window for complete windows')
@@ -52,6 +136,9 @@ def main(argv=None)->int:
 	Z=mixture_iterator(manifest[args.split],tok,pad_id,cfg.text_len,cfg.image_size,seed=args.seed,shuffle_buffer=0,include_source=True,augment=False)
 	for y in range(args.skip):next(Z)
 	C=parameter_groups(model);a=[p for(A,p)in C['all_trainable']];pindex={id(p):i for(i,p)in enumerate(a)};b=[];J=[];K={A:{}for A in C};c={A:{}for A in C};S={A:[]for A in C};E=[];n=next(model.image_online.parameters()).dtype
+	if args.forward_only:
+		if args.window!=1:raise SystemExit('--forward-only requires --window 1')
+		return run_forward_only(args,blob,cfg,tok,model,device)
 	for L in range(args.samples):
 		torch.manual_seed(args.mask_seed+L);torch.cuda.manual_seed_all(args.mask_seed+L);M,ids,s=next(Z);d,N,t=next(Z)
 		if torch.as_tensor(ids).ndim!=1 or torch.as_tensor(N).ndim!=1:raise RuntimeError('unexpected text sample contract; expected 1D token id lists')

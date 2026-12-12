@@ -261,6 +261,9 @@ class MJEPAConfig:
     # 参数组放大 lr（默认 10×）；这是优化配方，不改变池化语义。
     sample_pool_kind: str = "mean"
     sample_pool_lr_scale: float = 10.0
+    # 旧行为：teacher_global_token 存在时，样本对比直接使用教师 g。
+    # C197 显式置 0，使学生 pooled Z 成为 query/key 和条件记忆行；教师只做审计/门控。
+    sample_contrast_use_teacher_global: bool = True
     sample_contrast_queue_size: int = 1024
     sample_contrast_min_queue: int = 32
     sample_contrast_temperature: float = 0.07
@@ -283,6 +286,86 @@ class MJEPAConfig:
     sample_anticollapse_min_count: int = 16
     sample_window_min_count: int = 2
     sample_anticollapse_eps: float = 1e-6
+    # 条件样本记忆（默认关闭）：fresh 无条件 FIFO、hard 按跨模态相似度条件插入、
+    # stats 独立 FIFO 只做反塌缩。hard 有偏且当前只用 pooled Z 余弦，不证明语义负例；
+    # 启用前仍需数学/Lean 门禁与 B=1/g=4 短程实验。仅支持 online key source。
+    conditional_memory_enable: bool = False
+    conditional_memory_fresh_size: int = 256
+    conditional_memory_hard_size: int = 128
+    conditional_memory_stats_size: int = 256
+    conditional_memory_hard_tau: float = 0.9
+    conditional_memory_hard_max_age: int = 512
+    conditional_memory_hard_max_per_cluster: int = 32
+    conditional_memory_min_count: int = 2
+    # 反事实源 bank：存“与另一模态记忆混淆”的源行，供 source margin 选最难错误源。
+    # 只服务负样本采样，不等于已验证的语义负例；默认关闭。
+    conditional_memory_cf_size: int = 128
+    conditional_memory_cf_tau: float = 0.8
+    conditional_memory_cf_max_age: int = 512
+    conditional_memory_cf_max_per_cluster: int = 32
+    conditional_memory_cf_min_count: int = 2
+    # source margin：同一 query 下正确源应比反事实错误源高 margin。
+    # 只训练 query/positive 侧与投影头；错误源 detach。默认 0。
+    source_margin_weight: float = 0.0
+    source_margin_margin: float = 0.1
+    source_margin_mode: str = "both"  # txt_from_img | img_from_txt | both
+    # True 时若 cf bank 带教师 key，屏蔽教师相似度 >= teacher_audit_fn_tau 的负源。
+    source_margin_teacher_gate: bool = True
+    # 教师审计 bank（默认关闭）：存 teacher/student 双 key，记录师生一致度；
+    # 一致度高进 anchor，分歧或教师疑似假负例进 audit。只做审计，不直接蒸馏。
+    teacher_audit_enable: bool = False
+    teacher_audit_anchor_size: int = 128
+    teacher_audit_audit_size: int = 128
+    teacher_audit_tau_agree: float = 0.9
+    teacher_audit_tau_disagree: float = 0.5
+    teacher_audit_fn_tau: float = 0.9
+    teacher_audit_max_age: int = 512
+    teacher_audit_max_per_cluster: int = 32
+    # hard-pair token-level 路由（默认关闭）：token 级 replay 选最难源图像，复用
+    # txt_from_img reader/decoder 做反事实 CE。仅 B=1 有定义；不改变默认 CE。
+    hard_pair_token_enable: bool = False
+    hard_pair_token_weight: float = 0.0
+    hard_pair_token_margin: float = 0.1
+    hard_pair_token_capacity: int = 16
+    hard_pair_token_min_count: int = 1
+    hard_pair_token_teacher_gate: bool = True
+    # 对称 image→text token 路由（默认关闭）：bank 存源文本 token，当前图像 query
+    # 选最难文本源，复用 img_from_txt reader/image_decoder 做反事实重建 MSE。
+    # margin 以像素/位置均方计，不能沿用文本 CE 的 nats margin；仅 B=1 有定义。
+    hard_pair_text_token_enable: bool = False
+    hard_pair_text_token_weight: float = 0.0
+    hard_pair_text_token_margin: float = 0.0
+    hard_pair_text_token_capacity: int = 16
+    hard_pair_text_token_min_count: int = 1
+    hard_pair_text_token_teacher_gate: bool = True
+    # §2.2.36：教师键控样本级对比（默认关闭）。query 是干净内容池化（掩码上下文
+    # 池化在 §2.2.32 已证明信息不足），key 是冻结教师 g；key 队列存 g（dim），
+    # query 队列只用于估计中心化均值（dim）。
+    teacher_key_contrast_weight: float = 0.0
+    teacher_key_contrast_loss: str = "infonce"
+    teacher_key_contrast_shared: bool = True
+    teacher_key_contrast_kind: str = "linear"
+    teacher_key_contrast_queue: int = 256
+    teacher_key_contrast_min_queue: int = 32
+    teacher_key_contrast_temperature: float = 0.07
+    teacher_key_contrast_bias: float = -10.0
+    teacher_key_contrast_center: bool = True
+    teacher_key_contrast_energy_weight: float = 0.0
+    teacher_key_contrast_energy_gamma: float = 0.2
+    # §2.2.39：teacher-key 的 query 来源；content=内容池化经投影头，tokens=冻结
+    # token 上的可训练 attention-pool 读出（只服务样本级读出，不进 JEPA/decoder）。
+    teacher_key_query_source: str = "content"
+    # §2.2.36 4f / §2.2.38：P0 冻结教师 pooled 特征 + 可学习 projection + B=1 memory bank。
+    # 只训 projection 头，不回传 encoder；用于隔离“强特征”与“JEPA 内容特征”的差距。
+    frozen_bank_weight: float = 0.0
+    frozen_bank_loss: str = "siglip"
+    frozen_bank_bias: float = 0.0
+    frozen_bank_queue: int = 256
+    frozen_bank_min_queue: int = 32
+    frozen_bank_temperature: float = 0.07
+    frozen_bank_center: bool = True
+    frozen_bank_head_kind: str = "linear"
+    frozen_bank_shared: bool = True
     # —— 二阶反塌缩统一为谱势（math.md §2.2.10.7，2026-12-03 架构精简）——
     # 原 token 空间 var/cov、align 空间 gauss/cov、align_ema_var、token_rank 均为谱势族可等价替代项
     # （零集 {C=I} 被谱势覆盖，Lean spectralPenalty_zero_iff_gauss_cov_zero /
@@ -797,9 +880,10 @@ def validate_cross_modal_config(cfg, require_content_ids=True):
     if (sc_center or sca_w > 0.0):
         if sc_w <= 0.0:
             raise ValueError("sample_contrast_center/anti 需要 sample_contrast_weight>0")
-        if _key_source != "target":
+        if _key_source != "target" and sca_w > 0.0:
             raise ValueError(
-                "sample_contrast_center/anti 当前只支持 sample_contrast_key_source=target")
+                "sample_contrast_anti_weight 当前只支持 sample_contrast_key_source=target；"
+                "online 内容队列的反塌缩请用 sample_anticollapse_weight")
         if sca_w > 0.0:
             _ag = float(getattr(cfg, "sample_contrast_anti_gamma", 1.0))
             _ac = float(getattr(cfg, "sample_contrast_anti_cov_weight", 0.0))
@@ -857,6 +941,174 @@ def validate_cross_modal_config(cfg, require_content_ids=True):
             min_win = int(getattr(cfg, "sample_window_min_count", 2))
             if min_win < 2:
                 raise ValueError("sample_window_min_count 必须 >=2")
+    if bool(getattr(cfg, "conditional_memory_enable", False)):
+        if sc_w <= 0.0:
+            raise ValueError("conditional_memory_enable 需要 sample_contrast_weight>0")
+        if _key_source != "online":
+            raise ValueError("conditional_memory_enable 当前只支持 online key source")
+        if bool(getattr(cfg, "sample_contrast_center", False)):
+            raise ValueError("conditional_memory_enable 暂不与 sample_contrast_center 混用")
+        _fresh = int(getattr(cfg, "conditional_memory_fresh_size", 256))
+        _hard = int(getattr(cfg, "conditional_memory_hard_size", 128))
+        _stats = int(getattr(cfg, "conditional_memory_stats_size", 256))
+        if _fresh < 2 or _hard < 1 or _stats < 2:
+            raise ValueError("条件记忆 fresh/stats 容量必须 >=2，hard 容量必须 >=1")
+        _tau = float(getattr(cfg, "conditional_memory_hard_tau", 0.9))
+        if not math.isfinite(_tau) or not (0.0 <= _tau <= 1.0):
+            raise ValueError("conditional_memory_hard_tau 必须位于 [0,1]")
+        _age = int(getattr(cfg, "conditional_memory_hard_max_age", 512))
+        if _age < 1:
+            raise ValueError("conditional_memory_hard_max_age 必须 >=1")
+        _cluster = int(getattr(cfg, "conditional_memory_hard_max_per_cluster", 32))
+        if _cluster < 1:
+            raise ValueError("conditional_memory_hard_max_per_cluster 必须 >=1")
+        _min = int(getattr(cfg, "conditional_memory_min_count", 2))
+        if _min < 2:
+            raise ValueError("conditional_memory_min_count 必须 >=2")
+        if _min > _fresh + _hard:
+            raise ValueError("conditional_memory_min_count 不能超过 fresh+hard 容量")
+        _cf_size = int(getattr(cfg, "conditional_memory_cf_size", 128))
+        if _cf_size < 1:
+            raise ValueError("conditional_memory_cf_size 必须 >=1")
+        _cf_tau = float(getattr(cfg, "conditional_memory_cf_tau", 0.8))
+        if not math.isfinite(_cf_tau) or not (-1.0 <= _cf_tau <= 1.0):
+            raise ValueError("conditional_memory_cf_tau 必须位于 [-1,1]")
+        _cf_age = int(getattr(cfg, "conditional_memory_cf_max_age", 512))
+        if _cf_age < 1:
+            raise ValueError("conditional_memory_cf_max_age 必须 >=1")
+        _cf_cluster = int(getattr(cfg, "conditional_memory_cf_max_per_cluster", 32))
+        if _cf_cluster < 1:
+            raise ValueError("conditional_memory_cf_max_per_cluster 必须 >=1")
+        _cf_min = int(getattr(cfg, "conditional_memory_cf_min_count", 2))
+        if _cf_min < 1:
+            raise ValueError("conditional_memory_cf_min_count 必须 >=1")
+        if _cf_min > _cf_size:
+            raise ValueError("conditional_memory_cf_min_count 不能超过 cf_size")
+    _sm_w = float(getattr(cfg, "source_margin_weight", 0.0) or 0.0)
+    if not math.isfinite(_sm_w) or _sm_w < 0.0:
+        raise ValueError("source_margin_weight 必须为有限非负数")
+    if _sm_w > 0.0:
+        if not bool(getattr(cfg, "conditional_memory_enable", False)):
+            raise ValueError("source_margin_weight>0 需要 conditional_memory_enable=True")
+        if str(getattr(cfg, "source_margin_mode", "both")) not in (
+                "txt_from_img", "img_from_txt", "both"):
+            raise ValueError("source_margin_mode 只支持 txt_from_img|img_from_txt|both")
+        _sm_margin = float(getattr(cfg, "source_margin_margin", 0.1))
+        if not math.isfinite(_sm_margin) or _sm_margin < 0.0:
+            raise ValueError("source_margin_margin 必须为有限非负数")
+    if bool(getattr(cfg, "teacher_audit_enable", False)):
+        if not bool(getattr(cfg, "conditional_memory_enable", False)):
+            raise ValueError("teacher_audit_enable 需要 conditional_memory_enable=True")
+        if not bool(getattr(cfg, "teacher_global_token", False)):
+            raise ValueError("teacher_audit_enable 需要 teacher_global_token=True")
+        _ta_anchor = int(getattr(cfg, "teacher_audit_anchor_size", 128))
+        _ta_audit = int(getattr(cfg, "teacher_audit_audit_size", 128))
+        if _ta_anchor < 1 or _ta_audit < 1:
+            raise ValueError("teacher_audit anchor/audit 容量必须 >=1")
+        _ta_agree = float(getattr(cfg, "teacher_audit_tau_agree", 0.9))
+        _ta_disagree = float(getattr(cfg, "teacher_audit_tau_disagree", 0.5))
+        if not math.isfinite(_ta_agree) or not (0.0 <= _ta_agree <= 1.0):
+            raise ValueError("teacher_audit_tau_agree 必须位于 [0,1]")
+        if not math.isfinite(_ta_disagree) or not (0.0 <= _ta_disagree <= 1.0):
+            raise ValueError("teacher_audit_tau_disagree 必须位于 [0,1]")
+        if _ta_disagree >= _ta_agree:
+            raise ValueError("teacher_audit_tau_disagree 必须小于 tau_agree")
+        _ta_fn = float(getattr(cfg, "teacher_audit_fn_tau", 0.9))
+        if not math.isfinite(_ta_fn) or not (0.0 <= _ta_fn <= 1.0):
+            raise ValueError("teacher_audit_fn_tau 必须位于 [0,1]")
+        _ta_age = int(getattr(cfg, "teacher_audit_max_age", 512))
+        if _ta_age < 1:
+            raise ValueError("teacher_audit_max_age 必须 >=1")
+        _ta_cluster = int(getattr(cfg, "teacher_audit_max_per_cluster", 32))
+        if _ta_cluster < 1:
+            raise ValueError("teacher_audit_max_per_cluster 必须 >=1")
+    _hp_w = float(getattr(cfg, "hard_pair_token_weight", 0.0) or 0.0)
+    if not math.isfinite(_hp_w) or _hp_w < 0.0:
+        raise ValueError("hard_pair_token_weight 必须为有限非负数")
+    if _hp_w > 0.0 and not bool(getattr(cfg, "hard_pair_token_enable", False)):
+        raise ValueError("hard_pair_token_weight>0 需要 hard_pair_token_enable=True")
+    if bool(getattr(cfg, "hard_pair_token_enable", False)):
+        if not bool(getattr(cfg, "conditional_memory_enable", False)):
+            raise ValueError("hard_pair_token_enable 需要 conditional_memory_enable=True")
+        _hp_cap = int(getattr(cfg, "hard_pair_token_capacity", 16))
+        if _hp_cap < 1:
+            raise ValueError("hard_pair_token_capacity 必须 >=1")
+        _hp_min = int(getattr(cfg, "hard_pair_token_min_count", 1))
+        if _hp_min < 1 or _hp_min > _hp_cap:
+            raise ValueError("hard_pair_token_min_count 必须位于 [1,capacity]")
+        _hp_margin = float(getattr(cfg, "hard_pair_token_margin", 0.1))
+        if not math.isfinite(_hp_margin) or _hp_margin < 0.0:
+            raise ValueError("hard_pair_token_margin 必须为有限非负数")
+    _hpt_w = float(getattr(cfg, "hard_pair_text_token_weight", 0.0) or 0.0)
+    if not math.isfinite(_hpt_w) or _hpt_w < 0.0:
+        raise ValueError("hard_pair_text_token_weight 必须为有限非负数")
+    if _hpt_w > 0.0 and not bool(getattr(
+            cfg, "hard_pair_text_token_enable", False)):
+        raise ValueError(
+            "hard_pair_text_token_weight>0 需要 hard_pair_text_token_enable=True")
+    if bool(getattr(cfg, "hard_pair_text_token_enable", False)):
+        if not bool(getattr(cfg, "conditional_memory_enable", False)):
+            raise ValueError(
+                "hard_pair_text_token_enable 需要 conditional_memory_enable=True")
+        _hpt_cap = int(getattr(cfg, "hard_pair_text_token_capacity", 16))
+        if _hpt_cap < 1:
+            raise ValueError("hard_pair_text_token_capacity 必须 >=1")
+        _hpt_min = int(getattr(cfg, "hard_pair_text_token_min_count", 1))
+        if _hpt_min < 1 or _hpt_min > _hpt_cap:
+            raise ValueError("hard_pair_text_token_min_count 必须位于 [1,capacity]")
+        _hpt_margin = float(getattr(cfg, "hard_pair_text_token_margin", 0.0))
+        if not math.isfinite(_hpt_margin) or _hpt_margin < 0.0:
+            raise ValueError("hard_pair_text_token_margin 必须为有限非负数")
+    fb_w = float(getattr(cfg, "frozen_bank_weight", 0.0) or 0.0)
+    if not math.isfinite(fb_w) or fb_w < 0.0:
+        raise ValueError("frozen_bank_weight 必须为有限非负数")
+    if fb_w > 0.0:
+        if getattr(cfg, "image_frontend", None) != "siglip2" or getattr(cfg, "text_frontend", None) != "siglip2_text":
+            raise ValueError("frozen_bank_weight>0 需要 siglip2 图像/文本前端")
+        if str(getattr(cfg, "frozen_bank_loss", "siglip")) not in ("siglip", "infonce"):
+            raise ValueError("frozen_bank_loss 只支持 siglip|infonce")
+        if str(getattr(cfg, "frozen_bank_head_kind", "linear")) not in ("linear", "mlp"):
+            raise ValueError("frozen_bank_head_kind 只支持 linear|mlp")
+        _fb_q = int(getattr(cfg, "frozen_bank_queue", 256))
+        if _fb_q < 2:
+            raise ValueError("frozen_bank_queue 必须 >=2")
+        _fb_m = int(getattr(cfg, "frozen_bank_min_queue", 32))
+        if _fb_m < 2 or _fb_m > _fb_q:
+            raise ValueError("frozen_bank_min_queue 必须位于 [2,queue]")
+        _fb_t = float(getattr(cfg, "frozen_bank_temperature", 0.07))
+        if not math.isfinite(_fb_t) or _fb_t <= 0.0:
+            raise ValueError("frozen_bank_temperature 必须为正有限数")
+        if not math.isfinite(float(getattr(cfg, "frozen_bank_bias", 0.0))):
+            raise ValueError("frozen_bank_bias 必须为有限数")
+    tk_w = float(getattr(cfg, "teacher_key_contrast_weight", 0.0) or 0.0)
+    _tk_src = str(getattr(cfg, "teacher_key_query_source", "content"))
+    if _tk_src not in ("content", "tokens"):
+        raise ValueError("teacher_key_query_source 只支持 content|tokens")
+    if not math.isfinite(tk_w) or tk_w < 0.0:
+        raise ValueError("teacher_key_contrast_weight 必须为有限非负数")
+    if _tk_src == "tokens" and tk_w <= 0.0:
+        raise ValueError("teacher_key_query_source=tokens 需要 teacher_key_contrast_weight>0")
+    if tk_w > 0.0:
+        if not bool(getattr(cfg, "teacher_global_token", False)):
+            raise ValueError("teacher_key_contrast_weight>0 需要 teacher_global_token=True")
+        if str(getattr(cfg, "teacher_key_contrast_loss", "siglip")) not in ("siglip", "infonce"):
+            raise ValueError("teacher_key_contrast_loss 只支持 siglip|infonce")
+        if str(getattr(cfg, "teacher_key_contrast_kind", "linear")) not in ("linear", "mlp"):
+            raise ValueError("teacher_key_contrast_kind 只支持 linear|mlp")
+        _tk_qsize = int(getattr(cfg, "teacher_key_contrast_queue", 256))
+        if _tk_qsize < 2:
+            raise ValueError("teacher_key_contrast_queue 必须 >=2")
+        _tk_min = int(getattr(cfg, "teacher_key_contrast_min_queue", 32))
+        if _tk_min < 2 or _tk_min > _tk_qsize:
+            raise ValueError("teacher_key_contrast_min_queue 必须位于 [2,queue]")
+        _tk_temp = float(getattr(cfg, "teacher_key_contrast_temperature", 0.07))
+        if not math.isfinite(_tk_temp) or _tk_temp <= 0.0:
+            raise ValueError("teacher_key_contrast_temperature 必须为正有限数")
+        if not math.isfinite(float(getattr(cfg, "teacher_key_contrast_bias", -10.0))):
+            raise ValueError("teacher_key_contrast_bias 必须为有限数")
+        _tk_eg = float(getattr(cfg, "teacher_key_contrast_energy_gamma", 0.2))
+        if not math.isfinite(_tk_eg) or _tk_eg <= 0.0:
+            raise ValueError("teacher_key_contrast_energy_gamma 必须为正有限数")
     grad_block = float(getattr(cfg, "cross_text_decoder_grad_block", 0.0) or 0.0)
     if not math.isfinite(grad_block) or grad_block not in (0.0, 1.0):
         raise ValueError("cross_text_decoder_grad_block 仅支持 0（旧行为）或 1（完全阻断）")

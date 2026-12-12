@@ -31,7 +31,7 @@ def _split_indices(n,seed,train_frac=.6,val_frac=.2):
 	return C[:A],C[A:A+B],C[A+B:]
 def _stack(rows):return torch.stack([A.float().cpu()for A in rows],dim=0)
 def main(argv=None):
-	p=argparse.ArgumentParser(description=__doc__);p.add_argument('ckpt');p.add_argument('manifest');p.add_argument('--split',choices=['eval','train'],default='eval');p.add_argument('--samples',type=int,default=512);p.add_argument('--skip',type=int,default=0);p.add_argument('--seed',type=int,default=123);p.add_argument('--shuffle-buffer',type=int,default=0);p.add_argument('--ridge-lambdas',default='1e-3,1e-2,1e-1,1,10,100,1000,10000');p.add_argument('--sample-pooling',choices=['mean','model','teacher','global','pred'],default='mean',help='mean=token masked mean；model=ckpt 内样本级池化；teacher=冻结教师 pooler 的 token 权重；global=固定 JL 投影的教师 pooler 全局 token（§2.2.30）；pred=干净内容池化经ckpt 内 teacher_global_predictor（§2.2.32）');p.add_argument('--global-proj-seed',type=int,default=20261211,help='global 模式的固定投影种子（与训练默认一致）');p.add_argument('--output',required=True);args=p.parse_args(argv)
+	p=argparse.ArgumentParser(description=__doc__);p.add_argument('ckpt');p.add_argument('manifest');p.add_argument('--split',choices=['eval','train'],default='eval');p.add_argument('--samples',type=int,default=512);p.add_argument('--skip',type=int,default=0);p.add_argument('--seed',type=int,default=123);p.add_argument('--shuffle-buffer',type=int,default=0);p.add_argument('--ridge-lambdas',default='1e-3,1e-2,1e-1,1,10,100,1000,10000');p.add_argument('--sample-pooling',choices=['mean','model','teacher','global','pred'],default='mean',help='mean=token masked mean；model=ckpt 内样本级池化；teacher=冻结教师 pooler 的 token 权重；global=固定 JL 投影的教师 pooler 全局 token（§2.2.30）；pred=干净内容池化经ckpt 内 teacher_global_predictor（§2.2.32）');p.add_argument('--global-proj-seed',type=int,default=20261211,help='global 模式的固定投影种子（与训练默认一致）');p.add_argument('--eval-pt',default=None,help='固定导出 eval 集（dev/export_eval_set.py）；提供时忽略 manifest 流');p.add_argument('--output',required=True);args=p.parse_args(argv)
 	if not torch.cuda.is_available():raise SystemExit('该探针需要 CUDA（checkpoint 按 bf16 加载）')
 	torch.backends.cuda.matmul.allow_tf32=False;device=torch.device('cuda');model,cfg,tokenizer=load_checkpoint(args.ckpt,device);model.eval();pad_id=tokenizer.pad_id;pool_module=getattr(model,'sample_pool',None)
 	if args.sample_pooling=='model':
@@ -49,6 +49,7 @@ def main(argv=None):
 			A=getattr(output,'pooler_output',None)
 			if A is None:raise RuntimeError(f"{name} SigLIP 塔没有 pooler_output")
 			C[name]=A.detach()
+			if getattr(output,'last_hidden_state',None) is not None:C[name+'_tokens']=output.last_hidden_state.detach()
 		return A
 	def u(modality,depth):
 		def A(module,inputs,output):
@@ -64,14 +65,23 @@ def main(argv=None):
 			with torch.no_grad():E,D=module.attention(B,A,A,need_weights=True,average_attn_weights=True)
 			C['teacher_attn_image']=D[:,0,:].detach()
 		I.append(AC.register_forward_pre_hook(AD))
-	manifest=json.loads(Path(args.manifest).read_text(encoding='utf-8'))
-	if args.split not in manifest or not manifest[args.split]:raise SystemExit(f"manifest 缺少非空 split={args.split!r}")
-	v=mixture_iterator(manifest[args.split],tokenizer,pad_id,cfg.text_len,cfg.image_size,seed=args.seed,shuffle_buffer=args.shuffle_buffer,include_source=False,augment=False)
-	for T in range(args.skip):next(v)
-	rows={f"{m}:{d}":[]for m in MODALITIES for d in DEPTHS};c={f"{m}:{d}":[]for m in MODALITIES for d in DEPTHS};J={'image':[],'text':[]};U=None;w=0
+	if args.eval_pt:
+		from dev.common.eval_set import load_fixed_eval
+		images,text_ids,_caps,_meta=load_fixed_eval(args.eval_pt);n_total=int(images.size(0));v=None
+	else:
+		manifest=json.loads(Path(args.manifest).read_text(encoding='utf-8'))
+		if args.split not in manifest or not manifest[args.split]:raise SystemExit(f"manifest 缺少非空 split={args.split!r}")
+		v=mixture_iterator(manifest[args.split],tokenizer,pad_id,cfg.text_len,cfg.image_size,seed=args.seed,shuffle_buffer=args.shuffle_buffer,include_source=False,augment=False)
+		for T in range(args.skip):next(v)
+		n_total=int(args.samples)
+	rows={f"{m}:{d}":[]for m in MODALITIES for d in DEPTHS};c={f"{m}:{d}":[]for m in MODALITIES for d in DEPTHS};J={'image':[],'text':[]};TR={'image':[],'text':[]};U=None;w=0
 	with torch.no_grad(),torch.autocast('cuda',dtype=torch.bfloat16):
-		for T in range(int(args.samples)):
-			d,ids=next(v);d=d.unsqueeze(0).to(device=device,dtype=torch.float32);ids=torch.as_tensor(ids,dtype=torch.long).unsqueeze(0).to(device);K=ids!=pad_id
+		for T in range(min(int(args.samples),n_total)):
+			if v is not None:
+				d,ids=next(v)
+			else:
+				d=images[T].float()/255.0;ids=text_ids[T]
+			d=d.unsqueeze(0).to(device=device,dtype=torch.float32);ids=torch.as_tensor(ids,dtype=torch.long).unsqueeze(0).to(device);K=ids!=pad_id
 			if int(K.sum())==0:w+=1;continue
 			C.clear();AE,y=O(d);AF,K=S(ids,pad_id=pad_id)
 			if'teacher_image'not in C or'teacher_text'not in C:raise RuntimeError('未捕获到 SigLIP teacher pooler 输出；请检查前端类型')
@@ -92,6 +102,10 @@ def main(argv=None):
 				if A2 is not None:c[f"image:{depth}"].append(A2)
 				if A3 is not None:c[f"text:{depth}"].append(A3)
 			J['image'].append(C['teacher_image'].float()[0].cpu());J['text'].append(C['teacher_text'].float()[0].cpu())
+			if getattr(model,'token_readout_image',None) is not None and 'teacher_image_tokens'in C and 'teacher_text_tokens'in C:
+				with torch.no_grad():
+					TR['image'].append(model.token_readout_image(C['teacher_image_tokens'][0:1].float(),y).detach().cpu()[0])
+					TR['text'].append(model.token_readout_text(C['teacher_text_tokens'][0:1].float(),K).detach().cpu()[0])
 	for h in I:h.remove()
 	n=len(J['image'])
 	if len(J['text'])!=n or any(len(v)!=n for v in rows.values()):raise RuntimeError('样本数不一致，探针内部状态损坏')
@@ -100,6 +114,29 @@ def main(argv=None):
 	if not lambdas:raise SystemExit('--ridge-lambdas 不能为空')
 	G,Q,B=_split_indices(n,args.seed);R={k:_stack(v)for(k,v)in rows.items()};X,Y=_stack(J['image']),_stack(J['text']);A4={'image':X,'text':Y};A5={}
 	for(key,L)in c.items():A5[key]=None if not L else{'n':len(L),'entropy_mean':float(sum(L)/len(L)),'entropy_min':float(min(L)),'entropy_max':float(max(L))}
+	Rg=getattr(model,'teacher_global_proj',None);A11=None
+	if Rg is None:
+		th=int(X.size(1));ggen=torch.Generator(device='cpu').manual_seed(int(getattr(cfg,'teacher_global_token_seed',20261211)));gq,_=torch.linalg.qr(torch.randn(th,int(cfg.dim),generator=ggen,dtype=torch.float64));Rg=(gq.float().t()*(th/int(cfg.dim))**0.5).to(device)
+	if Rg is not None:
+		dim=int(cfg.dim)
+		with torch.no_grad():
+			Gi=F.layer_norm(_stack(J['image']).to(device)@Rg.float().t(),(dim,)).cpu();Gt=F.layer_norm(_stack(J['text']).to(device)@Rg.float().t(),(dim,)).cpu()
+			Ci=_stack(rows['image:final']);Ct=_stack(rows['text:final'])
+			Hw={}
+			for w in (0.0,0.5,1.0):
+				Hi=torch.cat([F.normalize(Gi,dim=-1),w*F.normalize(Ci,dim=-1)],dim=1);Ht=torch.cat([F.normalize(Gt,dim=-1),w*F.normalize(Ct,dim=-1)],dim=1)
+				Hw[str(w)]={'all':_retrieval(Hi,Ht),'train':_retrieval(Hi[G],Ht[G]),'holdout':_retrieval(Hi[B],Ht[B])}
+			A11={'g_only':{'all':_retrieval(Gi,Gt),'holdout':_retrieval(Gi[B],Gt[B])},'weights':Hw,'boundary':'hybrid=[normalize(g); w*normalize(内容池化)]；g 来自冻结教师 pooler 经固定 JL，内容来自 ckpt 的 masked mean。只读检索，不训练；内容项不进入 JEPA/decoder。'}
+	head3=getattr(model,'frozen_bank_head',None);A12=None
+	if head3 is not None:
+		Z3=next(head3.parameters()).dtype
+		with torch.no_grad():
+			Qi=head3.project(X.to(device).to(Z3),'image').float();Qt=head3.project(Y.to(device).to(Z3),'text').float()
+			qi=model.frozen_bank_queue_image.snapshot().to(device);qt=model.frozen_bank_queue_text.snapshot().to(device)
+			if qi.numel():Qi=Qi-head3.project(qi.to(Z3),'image').float().mean(0,keepdim=True)
+			if qt.numel():Qt=Qt-head3.project(qt.to(Z3),'text').float().mean(0,keepdim=True)
+			Qi=F.normalize(Qi,dim=-1);Qt=F.normalize(Qt,dim=-1);Qi=Qi.cpu();Qt=Qt.cpu()
+		A12={'kind':head3.kind,'shared':bool(head3.shared),'all':_retrieval(Qi,Qt),'train':_retrieval(Qi[G],Qt[G]),'holdout':_retrieval(Qi[B],Qt[B]),'boundary':'P0 冻结教师 pooled 特征经 ckpt 内 frozen_bank_head 投影；只训头、不回传 encoder；只读检索。'}
 	head=getattr(model,'sample_contrast',None);A6=None
 	if head is not None:
 		Z=next(head.parameters()).dtype;D=_stack(rows['image:final']).to(device);E=_stack(rows['text:final']).to(device);A7=bool(getattr(cfg,'sample_contrast_center',False));i=0
@@ -113,12 +150,40 @@ def main(argv=None):
 				if j is not None:D=D-j;E=E-A8
 			D=D.cpu();E=E.cpu()
 		H=torch.sort(B).values;A6={'kind':head.kind,'shared':bool(head.shared),'proj_dim':int(D.size(1)),'center':A7,'queue_rows':int(i),'all':_retrieval(D,E),'train':_retrieval(D[G],E[G]),'holdout':_retrieval(D[B],E[B]),'holdout_windows':[_window_retrieval(D[H],E[H],size)for size in(2,4,8,16)],'boundary':'检索直接在 ckpt 内的 sample_contrast 投影头输出上计算，不经过任何探针拟合。它检验学到的对齐是否泛化到未见配对；头空间命中不等于冻结 teacher 空间对齐或语义 grounding。'}
+	head2=getattr(model,'teacher_key_head',None);A10=None
+	if head2 is not None and getattr(model,'teacher_global_proj',None) is not None:
+		Z2=next(head2.parameters()).dtype;Rg=getattr(model,'teacher_global_proj').float();dim=int(cfg.dim)
+		with torch.no_grad():
+			D2=head2.project(_stack(rows['image:final']).to(device).to(Z2),'image').float();E2=head2.project(_stack(rows['text:final']).to(device).to(Z2),'text').float()
+			GI=F.layer_norm(_stack(J['image']).to(device)@Rg.t(),(dim,));GT=F.layer_norm(_stack(J['text']).to(device)@Rg.t(),(dim,))
+			if bool(getattr(cfg,'teacher_key_contrast_center',True)):
+				qi=getattr(model,'teacher_key_q_queue_image',None);qt=getattr(model,'teacher_key_q_queue_text',None);ki=getattr(model,'teacher_key_queue_image',None);kt=getattr(model,'teacher_key_queue_text',None)
+				if qi is not None and int(qi.size.item())>=2:D2=D2-qi.snapshot().to(device).float().mean(0,keepdim=True)
+				if qt is not None and int(qt.size.item())>=2:E2=E2-qt.snapshot().to(device).float().mean(0,keepdim=True)
+				if ki is not None and int(ki.size.item())>=2:GI=GI-ki.snapshot().to(device).float().mean(0,keepdim=True)
+				if kt is not None and int(kt.size.item())>=2:GT=GT-kt.snapshot().to(device).float().mean(0,keepdim=True)
+			D2=F.normalize(D2,dim=-1);E2=F.normalize(E2,dim=-1);GI=F.normalize(GI,dim=-1);GT=F.normalize(GT,dim=-1);D2=D2.cpu();E2=E2.cpu();GI=GI.cpu();GT=GT.cpu()
+		A10={'kind':head2.kind,'shared':bool(head2.shared),'center':bool(getattr(cfg,'teacher_key_contrast_center',True)),'all':{'i2t':_retrieval(D2,GT),'t2i':_retrieval(E2,GI)},'holdout':{'i2t':_retrieval(D2[B],GT[B]),'t2i':_retrieval(E2[B],GI[B])},'boundary':'教师 key 空间检索：query 由内容池化经 ckpt 内 teacher_key_head 投影，key 是冻结教师 g=LN(R t_pooler)；不经过探针拟合。头空间命中不等于内容 Z 线性可解码或语义 grounding。'}
+	A13=None
+	if TR['image'] and getattr(model,'teacher_global_proj',None) is not None:
+		with torch.no_grad():
+			Rg=getattr(model,'teacher_global_proj').float();dim=int(cfg.dim)
+			D3=_stack(TR['image']).to(device).float();E3=_stack(TR['text']).to(device).float()
+			GI=F.layer_norm(_stack(J['image']).to(device)@Rg.t(),(dim,));GT=F.layer_norm(_stack(J['text']).to(device)@Rg.t(),(dim,))
+			if bool(getattr(cfg,'teacher_key_contrast_center',True)):
+				qi=getattr(model,'teacher_key_q_queue_image',None);qt=getattr(model,'teacher_key_q_queue_text',None);ki=getattr(model,'teacher_key_queue_image',None);kt=getattr(model,'teacher_key_queue_text',None)
+				if qi is not None and int(qi.size.item())>=2:D3=D3-qi.snapshot().to(device).float().mean(0,keepdim=True)
+				if qt is not None and int(qt.size.item())>=2:E3=E3-qt.snapshot().to(device).float().mean(0,keepdim=True)
+				if ki is not None and int(ki.size.item())>=2:GI=GI-ki.snapshot().to(device).float().mean(0,keepdim=True)
+				if kt is not None and int(kt.size.item())>=2:GT=GT-kt.snapshot().to(device).float().mean(0,keepdim=True)
+			D3=F.normalize(D3,dim=-1);E3=F.normalize(E3,dim=-1);GI=F.normalize(GI,dim=-1);GT=F.normalize(GT,dim=-1);D3=D3.cpu();E3=E3.cpu();GI=GI.cpu();GT=GT.cpu()
+		A13={'kind':'token_readout','center':bool(getattr(cfg,'teacher_key_contrast_center',True)),'all':{'i2t':_retrieval(D3,GT),'t2i':_retrieval(E3,GI)},'holdout':{'i2t':_retrieval(D3[B],GT[B]),'t2i':_retrieval(E3[B],GI[B])},'boundary':'token readout 空间检索：query 由冻结教师 token 经 ckpt 内 TokenIdentityReadout 读出，key 是冻结教师 g=LN(R t_pooler)；不经过探针拟合。读出读取的是教师 token，不是共享 core 输出；不证明 encoder 核心对齐。'}
 	a=getattr(model,'native_pool_image',None);k=getattr(model,'native_pool_text',None);A9=None
 	if a is not None and k is not None:
 		AA=next(a.parameters()).dtype
 		with torch.no_grad():b=a(_stack(rows['image:final']).to(device).to(AA)).float().cpu();l=k(_stack(rows['text:final']).to(device).to(AA)).float().cpu()
 		AB=torch.sort(B).values;A9={'shared':a is k,'out_dim':int(b.size(1)),'all':_retrieval(b,l),'holdout':_retrieval(b[B],l[B]),'holdout_windows':[_window_retrieval(b[AB],l[AB],size)for size in(2,4,8,16)],'boundary':'适配器空间检索：不经过任何探针拟合，但适配器本身由同模态教师余弦训练。共享适配器时跨模态余弦继承教师；分开适配器不能。'}
-	report={'kind':'teacher_ridge_probe','ckpt':str(args.ckpt),'manifest':str(args.manifest),'split':args.split,'seed':int(args.seed),'skip':int(args.skip),'requested_samples':int(args.samples),'valid_samples':int(n),'skipped_empty_text':int(w),'split_sizes':{'train':int(G.numel()),'val':int(Q.numel()),'holdout':int(B.numel())},'depths':list(DEPTHS),'sample_pooling':args.sample_pooling,'pool_entropy':A5,'sample_contrast_head':A6,'sample_adapter':A9,'teacher':{'source':'frozen SigLIP towers inside the checkpoint frontends','image_model':getattr(cfg,'siglip2_model',None),'text_model':getattr(cfg,'siglip2_text_model',None),'image_dim':int(X.size(1)),'text_dim':int(Y.size(1))},'modalities':{},'jepa_direct_cross':{},'teacher_native_cross':{},'teacher_cross_windows':[],'jepa_direct_cross_windows':{},'boundary':'Linearly decodable teacher identity on a finite held-out split. Ridge is fit on pooled clean JEPA Z and evaluated on frozen SigLIP pooler features. Same-modality R2 can reflect low-level appearance; cross-target and direct-cross retrieval are the alignment-relevant numbers. Not a semantic label, causal attribution, or token-grounding proof; no weights are modified.'}
+	report={'kind':'teacher_ridge_probe','ckpt':str(args.ckpt),'manifest':str(args.manifest),'split':args.split,'seed':int(args.seed),'skip':int(args.skip),'requested_samples':int(args.samples),'valid_samples':int(n),'skipped_empty_text':int(w),'split_sizes':{'train':int(G.numel()),'val':int(Q.numel()),'holdout':int(B.numel())},'depths':list(DEPTHS),'sample_pooling':args.sample_pooling,'pool_entropy':A5,'sample_contrast_head':A6,'teacher_key_head':A10,'token_readout':A13,'sample_adapter':A9,'hybrid':A11,'frozen_bank':A12,'teacher':{'source':'frozen SigLIP towers inside the checkpoint frontends','image_model':getattr(cfg,'siglip2_model',None),'text_model':getattr(cfg,'siglip2_text_model',None),'image_dim':int(X.size(1)),'text_dim':int(Y.size(1))},'modalities':{},'jepa_direct_cross':{},'teacher_native_cross':{},'teacher_cross_windows':[],'jepa_direct_cross_windows':{},'boundary':'Linearly decodable teacher identity on a finite held-out split. Ridge is fit on pooled clean JEPA Z and evaluated on frozen SigLIP pooler features. Same-modality R2 can reflect low-level appearance; cross-target and direct-cross retrieval are the alignment-relevant numbers. Not a semantic label, causal attribution, or token-grounding proof; no weights are modified.'}
 	def A(x,idx):return x[idx]
 	for modality in MODALITIES:
 		other='text'if modality=='image'else'image';report['modalities'][modality]={}

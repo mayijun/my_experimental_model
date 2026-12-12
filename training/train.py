@@ -833,6 +833,8 @@ def train(model, batch_fn, pad_id, mask_id, device, steps, lr, optim="adamw", ra
         if polar_stats and full_diagnostics:
             stats.update({f"text_head_polar_{k}": v for k, v in polar_stats.items()})
         raw.commit_sample_queue()
+        raw.commit_teacher_key_queue()
+        raw.commit_frozen_bank_queue()
         raw.commit_teacher_memory()
         raw.commit_sequence_mean_memory(step)
         if writer is not None and getattr(raw, "sequence_mean_memory", None) is not None \
@@ -1656,6 +1658,8 @@ def main():
                         help="mean=token masked mean；attn=样本级 attention pool（§2.2.28）")
     parser.add_argument("--sample-pool-lr-scale", type=float, default=None,
                         help="attn query 独立参数组的 lr 倍率；默认 10")
+    parser.add_argument("--sample-contrast-use-teacher-global", type=int,
+                        choices=[0, 1], default=None)
     parser.add_argument("--sample-contrast-key-source",
                         choices=["online", "target"], default=None,
                         help="target=EMA target pooled Z 作为队列 key（P1-EMA）")
@@ -1681,6 +1685,88 @@ def main():
     parser.add_argument("--sample-anticollapse-min-count", type=int, default=None)
     parser.add_argument("--sample-window-min-count", type=int, default=None)
     parser.add_argument("--sample-anticollapse-eps", type=float, default=None)
+    parser.add_argument("--teacher-key-contrast-weight", type=float, default=None,
+                        help="§2.2.36 冻结教师 g 作队列 key 的样本级 SigLIP/InfoNCE；默认 0")
+    parser.add_argument("--teacher-key-contrast-loss", choices=["siglip", "infonce"],
+                        default=None, help="默认 siglip；infonce 为 softmax 备选")
+    parser.add_argument("--teacher-key-contrast-shared", type=int, choices=[0, 1],
+                        default=None, help="1=image/text 共用同一投影头（默认 1）")
+    parser.add_argument("--teacher-key-contrast-kind", choices=["linear", "mlp"],
+                        default=None, help="默认 linear（无 bias 单线性）")
+    parser.add_argument("--teacher-key-contrast-queue", type=int, default=None)
+    parser.add_argument("--teacher-key-contrast-min-queue", type=int, default=None)
+    parser.add_argument("--teacher-key-contrast-temperature", type=float, default=None)
+    parser.add_argument("--teacher-key-contrast-bias", type=float, default=None)
+    parser.add_argument("--teacher-key-contrast-center", type=int, choices=[0, 1],
+                        default=None, help="1=用教师/query 队列均值去共模（默认 1）")
+    parser.add_argument("--teacher-key-contrast-energy-weight", type=float, default=None,
+                        help="query 中心化残差的总能量下限权重；默认 0")
+    parser.add_argument("--teacher-key-contrast-energy-gamma", type=float, default=None)
+    parser.add_argument("--teacher-key-query-source", choices=["content", "tokens"],
+                        default=None, help="§2.2.39 query 来源；默认 content")
+    parser.add_argument("--frozen-bank-weight", type=float, default=None,
+                        help="§2.2.36 4f / §2.2.38 P0 冻结教师 pooled 特征 + 可学习 projection + B=1 bank；默认 0")
+    parser.add_argument("--frozen-bank-loss", choices=["siglip", "infonce"], default=None)
+    parser.add_argument("--frozen-bank-bias", type=float, default=None)
+    parser.add_argument("--frozen-bank-queue", type=int, default=None)
+    parser.add_argument("--frozen-bank-min-queue", type=int, default=None)
+    parser.add_argument("--frozen-bank-temperature", type=float, default=None)
+    parser.add_argument("--frozen-bank-center", type=int, choices=[0, 1], default=None)
+    parser.add_argument("--frozen-bank-head-kind", choices=["linear", "mlp"], default=None)
+    parser.add_argument("--frozen-bank-shared", type=int, choices=[0, 1], default=None)
+    parser.add_argument("--teacher-global-proj-ckpt", type=str, default=None,
+                        help="§2.2.38：从已有 ckpt 的冻结线性 key 头复制 teacher_global_proj；"
+                             "需要 --teacher-global-token 1，且不能与 --resume 同用")
+    # §2.2.37 条件样本记忆 / source margin / teacher audit / hard-pair token replay。
+    parser.add_argument("--conditional-memory-enable", type=int, choices=[0, 1],
+                        default=None)
+    parser.add_argument("--conditional-memory-fresh-size", type=int, default=None)
+    parser.add_argument("--conditional-memory-hard-size", type=int, default=None)
+    parser.add_argument("--conditional-memory-stats-size", type=int, default=None)
+    parser.add_argument("--conditional-memory-hard-tau", type=float, default=None)
+    parser.add_argument("--conditional-memory-hard-max-age", type=int, default=None)
+    parser.add_argument("--conditional-memory-hard-max-per-cluster", type=int,
+                        default=None)
+    parser.add_argument("--conditional-memory-min-count", type=int, default=None)
+    parser.add_argument("--conditional-memory-cf-size", type=int, default=None)
+    parser.add_argument("--conditional-memory-cf-tau", type=float, default=None)
+    parser.add_argument("--conditional-memory-cf-max-age", type=int, default=None)
+    parser.add_argument("--conditional-memory-cf-max-per-cluster", type=int,
+                        default=None)
+    parser.add_argument("--conditional-memory-cf-min-count", type=int, default=None)
+    parser.add_argument("--source-margin-weight", type=float, default=None)
+    parser.add_argument("--source-margin-margin", type=float, default=None)
+    parser.add_argument("--source-margin-mode",
+                        choices=["txt_from_img", "img_from_txt", "both"], default=None)
+    parser.add_argument("--source-margin-teacher-gate", type=int, choices=[0, 1],
+                        default=None)
+    parser.add_argument("--teacher-audit-enable", type=int, choices=[0, 1],
+                        default=None)
+    parser.add_argument("--teacher-audit-anchor-size", type=int, default=None)
+    parser.add_argument("--teacher-audit-audit-size", type=int, default=None)
+    parser.add_argument("--teacher-audit-tau-agree", type=float, default=None)
+    parser.add_argument("--teacher-audit-tau-disagree", type=float, default=None)
+    parser.add_argument("--teacher-audit-fn-tau", type=float, default=None)
+    parser.add_argument("--teacher-audit-max-age", type=int, default=None)
+    parser.add_argument("--teacher-audit-max-per-cluster", type=int, default=None)
+    parser.add_argument("--hard-pair-token-enable", type=int, choices=[0, 1],
+                        default=None)
+    parser.add_argument("--hard-pair-token-weight", type=float, default=None)
+    parser.add_argument("--hard-pair-token-margin", type=float, default=None)
+    parser.add_argument("--hard-pair-token-capacity", type=int, default=None)
+    parser.add_argument("--hard-pair-token-min-count", type=int, default=None)
+    parser.add_argument("--hard-pair-token-teacher-gate", type=int, choices=[0, 1],
+                        default=None)
+    parser.add_argument("--hard-pair-text-token-enable", type=int,
+                        choices=[0, 1], default=None,
+                        help="对称 image→text token 路由（默认关闭，仅 B=1）")
+    parser.add_argument("--hard-pair-text-token-weight", type=float, default=None)
+    parser.add_argument("--hard-pair-text-token-margin", type=float, default=None,
+                        help="图像重建 MSE 单位的 margin，不能沿用文本 CE 的 nats margin")
+    parser.add_argument("--hard-pair-text-token-capacity", type=int, default=None)
+    parser.add_argument("--hard-pair-text-token-min-count", type=int, default=None)
+    parser.add_argument("--hard-pair-text-token-teacher-gate", type=int,
+                        choices=[0, 1], default=None)
     parser.add_argument("--paired-hsic-min-pairs", type=int, default=None,
                         help="HSIC 最少配对序列数，默认 3")
     parser.add_argument("--spectral-smallbatch-mode", choices=["full", "rank_adaptive"],
@@ -2025,6 +2111,9 @@ def main():
         sample_contrast_head_kind=args.sample_contrast_head_kind,
         sample_pool_kind=args.sample_pool_kind,
         sample_pool_lr_scale=args.sample_pool_lr_scale,
+        sample_contrast_use_teacher_global=(
+            None if args.sample_contrast_use_teacher_global is None
+            else bool(args.sample_contrast_use_teacher_global)),
         sample_contrast_key_source=args.sample_contrast_key_source,
         sample_contrast_queue_size=args.sample_contrast_queue_size,
         sample_contrast_min_queue=args.sample_contrast_min_queue,
@@ -2044,6 +2133,83 @@ def main():
         sample_anticollapse_min_count=args.sample_anticollapse_min_count,
         sample_window_min_count=args.sample_window_min_count,
         sample_anticollapse_eps=args.sample_anticollapse_eps,
+        teacher_key_contrast_weight=args.teacher_key_contrast_weight,
+        teacher_key_contrast_loss=args.teacher_key_contrast_loss,
+        teacher_key_contrast_shared=(None if args.teacher_key_contrast_shared is None
+                                     else bool(args.teacher_key_contrast_shared)),
+        teacher_key_contrast_kind=args.teacher_key_contrast_kind,
+        teacher_key_contrast_queue=args.teacher_key_contrast_queue,
+        teacher_key_contrast_min_queue=args.teacher_key_contrast_min_queue,
+        teacher_key_contrast_temperature=args.teacher_key_contrast_temperature,
+        teacher_key_contrast_bias=args.teacher_key_contrast_bias,
+        teacher_key_contrast_center=(None if args.teacher_key_contrast_center is None
+                                     else bool(args.teacher_key_contrast_center)),
+        teacher_key_contrast_energy_weight=args.teacher_key_contrast_energy_weight,
+        teacher_key_contrast_energy_gamma=args.teacher_key_contrast_energy_gamma,
+        teacher_key_query_source=args.teacher_key_query_source,
+        frozen_bank_weight=args.frozen_bank_weight,
+        frozen_bank_loss=args.frozen_bank_loss,
+        frozen_bank_bias=args.frozen_bank_bias,
+        frozen_bank_queue=args.frozen_bank_queue,
+        frozen_bank_min_queue=args.frozen_bank_min_queue,
+        frozen_bank_temperature=args.frozen_bank_temperature,
+        frozen_bank_center=(None if args.frozen_bank_center is None
+                            else bool(args.frozen_bank_center)),
+        frozen_bank_head_kind=args.frozen_bank_head_kind,
+        frozen_bank_shared=(None if args.frozen_bank_shared is None
+                            else bool(args.frozen_bank_shared)),
+        conditional_memory_enable=(
+            None if args.conditional_memory_enable is None
+            else bool(args.conditional_memory_enable)),
+        conditional_memory_fresh_size=args.conditional_memory_fresh_size,
+        conditional_memory_hard_size=args.conditional_memory_hard_size,
+        conditional_memory_stats_size=args.conditional_memory_stats_size,
+        conditional_memory_hard_tau=args.conditional_memory_hard_tau,
+        conditional_memory_hard_max_age=args.conditional_memory_hard_max_age,
+        conditional_memory_hard_max_per_cluster=(
+            args.conditional_memory_hard_max_per_cluster),
+        conditional_memory_min_count=args.conditional_memory_min_count,
+        conditional_memory_cf_size=args.conditional_memory_cf_size,
+        conditional_memory_cf_tau=args.conditional_memory_cf_tau,
+        conditional_memory_cf_max_age=args.conditional_memory_cf_max_age,
+        conditional_memory_cf_max_per_cluster=args.conditional_memory_cf_max_per_cluster,
+        conditional_memory_cf_min_count=args.conditional_memory_cf_min_count,
+        source_margin_weight=args.source_margin_weight,
+        source_margin_margin=args.source_margin_margin,
+        source_margin_mode=args.source_margin_mode,
+        source_margin_teacher_gate=(
+            None if args.source_margin_teacher_gate is None
+            else bool(args.source_margin_teacher_gate)),
+        teacher_audit_enable=(
+            None if args.teacher_audit_enable is None
+            else bool(args.teacher_audit_enable)),
+        teacher_audit_anchor_size=args.teacher_audit_anchor_size,
+        teacher_audit_audit_size=args.teacher_audit_audit_size,
+        teacher_audit_tau_agree=args.teacher_audit_tau_agree,
+        teacher_audit_tau_disagree=args.teacher_audit_tau_disagree,
+        teacher_audit_fn_tau=args.teacher_audit_fn_tau,
+        teacher_audit_max_age=args.teacher_audit_max_age,
+        teacher_audit_max_per_cluster=args.teacher_audit_max_per_cluster,
+        hard_pair_token_enable=(
+            None if args.hard_pair_token_enable is None
+            else bool(args.hard_pair_token_enable)),
+        hard_pair_token_weight=args.hard_pair_token_weight,
+        hard_pair_token_margin=args.hard_pair_token_margin,
+        hard_pair_token_capacity=args.hard_pair_token_capacity,
+        hard_pair_token_min_count=args.hard_pair_token_min_count,
+        hard_pair_token_teacher_gate=(
+            None if args.hard_pair_token_teacher_gate is None
+            else bool(args.hard_pair_token_teacher_gate)),
+        hard_pair_text_token_enable=(
+            None if args.hard_pair_text_token_enable is None
+            else bool(args.hard_pair_text_token_enable)),
+        hard_pair_text_token_weight=args.hard_pair_text_token_weight,
+        hard_pair_text_token_margin=args.hard_pair_text_token_margin,
+        hard_pair_text_token_capacity=args.hard_pair_text_token_capacity,
+        hard_pair_text_token_min_count=args.hard_pair_text_token_min_count,
+        hard_pair_text_token_teacher_gate=(
+            None if args.hard_pair_text_token_teacher_gate is None
+            else bool(args.hard_pair_text_token_teacher_gate)),
         spectral_smallbatch_mode=args.spectral_smallbatch_mode,
         gram_anchor_weight=args.gram_anchor_weight,
         token_anchor_weight=args.token_anchor_weight,
@@ -2452,6 +2618,28 @@ def main():
         raw.restore_missing_targets_from_online(init_blob["model"])
         if rank == 0:
             print(f"init-from: 仅加载模型权重 {args.init_from}；optimizer/step/memory 重新开始")
+    if args.teacher_global_proj_ckpt:
+        if resume_blob is not None:
+            raise ValueError("--teacher-global-proj-ckpt 不能与 --resume 同用；"
+                             "恢复实验必须沿用 checkpoint 内固定 R")
+        if not bool(getattr(cfg, "teacher_global_token", False)):
+            raise ValueError("--teacher-global-proj-ckpt 需要 --teacher-global-token 1")
+        _proj_blob = torch.load(
+            args.teacher_global_proj_ckpt, map_location="cpu", weights_only=False)
+        from model.sample_contrast import extract_linear_proj_weight
+        _w = extract_linear_proj_weight(_proj_blob["model"], shared=True)
+        _R = getattr(raw, "teacher_global_proj", None)
+        if _R is None:
+            raise RuntimeError("模型缺少 teacher_global_proj buffer")
+        if tuple(_w.shape) != tuple(_R.shape):
+            raise ValueError(
+                f"frozen-bank 线性头 {tuple(_w.shape)} 与 teacher_global_proj "
+                f"{tuple(_R.shape)} 形状不一致")
+        with torch.no_grad():
+            _R.copy_(_w.to(device=_R.device, dtype=_R.dtype))
+        if rank == 0:
+            print(f"teacher-global-proj: 从 {args.teacher_global_proj_ckpt} 复制冻结线性 key 映射 "
+                  f"{tuple(_R.shape)}（不训练）")
     elif resume_blob is None and cfg.text_embedding_init == "llada_pca":
         if cfg.text_frontend == "siglip2_text":
             raise ValueError("text_embedding_init=llada_pca 与 siglip2_text 不兼容")
