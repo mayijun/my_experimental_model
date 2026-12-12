@@ -74,6 +74,9 @@ class InstanceSubspaceTests(unittest.TestCase):
         mi1, mt1 = query_margins(s1)
         idx = torch.randint(0, 8, (30, 8), generator=torch.Generator().manual_seed(2))
         d = boot_delta({"i2t": mi0, "t2i": mt0}, {"i2t": mi1, "t2i": mt1}, idx)
+        expected = 0.5 * (
+            float((mi1 - mi0).mean()) + float((mt1 - mt0).mean()))
+        self.assertAlmostEqual(d["combined"]["mean_delta"], expected, places=6)
         self.assertGreater(d["combined"]["mean_delta"], 0)
         self.assertEqual(len(d["combined"]["ci95"]), 2)
 

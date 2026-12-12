@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import unittest
@@ -8,9 +9,11 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dev.common.information_probe import (
+    LinearRidgeProbe,
     evaluate_predictions,
     kernel_report,
     masked_token_summaries,
+    standardize_apply,
 )
 from dev.probe_caption_concepts import (
     average_precision,
@@ -23,6 +26,7 @@ from dev.probe_token_information import (
     AttentionProbe,
     _flatten_tokens,
     load_archive,
+    shuffle_valid_token_positions,
     save_archive,
 )
 
@@ -55,6 +59,17 @@ class TokenInformationProbeTests(unittest.TestCase):
         flat = _flatten_tokens(x, valid, "flatten")
         self.assertEqual(flat.shape, (2, 12))
         self.assertTrue(torch.allclose(flat[0, 6:], torch.zeros(6)))
+
+    def test_position_shuffle_preserves_token_bag_and_padding(self):
+        x = torch.arange(2 * 4 * 3, dtype=torch.float32).reshape(2, 4, 3)
+        valid = torch.tensor([[1, 1, 0, 0], [1, 1, 1, 1]], dtype=torch.bool)
+        y = shuffle_valid_token_positions(x, valid, seed=5)
+        self.assertTrue(torch.equal(y[0, 2:], x[0, 2:]))
+        self.assertFalse(torch.equal(y[1], x[1]))
+        for row in range(2):
+            old = x[row, valid[row]].reshape(-1).sort().values
+            new = y[row, valid[row]].reshape(-1).sort().values
+            self.assertTrue(torch.equal(old, new))
 
     def test_npz_archive_roundtrip_without_pickle(self):
         arrays = {
@@ -159,6 +174,81 @@ class TokenInformationProbeTests(unittest.TestCase):
             pred, target, docs, [0, 1], exclude_top=1,
             word_counts=counts, vocab=vocab)
         self.assertIn("top1_nonself_share", semantic)
+
+    def test_linear_ridge_dual_matches_primal_for_wide_features(self):
+        gen = torch.Generator().manual_seed(7)
+        x = torch.randn(10, 18, generator=gen, dtype=torch.float64)
+        y = torch.randn(10, 3, generator=gen, dtype=torch.float64)
+        xv = torch.randn(4, 18, generator=gen, dtype=torch.float64)
+        yv = torch.randn(4, 3, generator=gen, dtype=torch.float64)
+        lam = 0.7
+
+        dual = LinearRidgeProbe(x, y, device="cpu")
+        dual_best, _ = dual.fit_select(xv, yv, lambdas=[lam])
+        self.assertTrue(dual_best["dual"])
+        pred_dual = (dual.predict(xv, dual_best)
+                      * dual.y_stats["std"] + dual.y_stats["mean"])
+
+        # Independent primal solve in the same standardized coordinates.
+        xs = standardize_apply(x, dual.x_stats)
+        ys = standardize_apply(y, dual.y_stats)
+        xvs = standardize_apply(xv, dual.x_stats)
+        coef = torch.linalg.solve(
+            xs.t() @ xs + lam * torch.eye(xs.size(1), dtype=xs.dtype),
+            xs.t() @ ys)
+        pred_primal = (xvs @ coef) * dual.y_stats["std"] + dual.y_stats["mean"]
+        self.assertTrue(torch.allclose(pred_dual.double(), pred_primal, atol=1e-8, rtol=1e-7))
+
+    def test_linear_kernel_report_json_has_no_coefficient_tensor(self):
+        import json
+        xtr = torch.randn(16, 2)
+        ytr = torch.randn(16, 3)
+        xva = torch.randn(6, 2)
+        yva = torch.randn(6, 3)
+        xte = torch.randn(6, 2)
+        yte = torch.randn(6, 3)
+        perm = torch.randperm(16)
+        report = kernel_report(
+            xtr, ytr, xva, yva, xte, yte,
+            lambdas=[1.0], gamma_factors=[1.0],
+            null_targets=[(ytr[perm], yva)], learning_sizes="8",
+            probe_kind="linear")
+        self.assertFalse(report["selected"]["dual"])
+        self.assertNotIn("coef", report["selected"])
+        self.assertNotIn("coef", report["null"][0]["selected"])
+        json.dumps(report)  # must not leak tensors into audit JSON
+
+    def test_reader_donor_score_uses_same_predictions_and_paired_targets(self):
+        from dev.probe_reader_source_information import _paired_score_delta
+
+        pred = torch.tensor([[2.0, 0.0], [0.0, 2.0]])
+        own = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+        donor = torch.tensor([[0.0, 1.0], [1.0, 0.0]])
+        result = _paired_score_delta(pred, own, donor, torch.zeros(2))
+        self.assertEqual(result["own_better_count"], 2)
+        self.assertEqual(result["donor_better_count"], 0)
+        self.assertAlmostEqual(result["mean_donor_minus_own_score"], -2.0)
+        self.assertEqual(result["scores"]["donor_minus_own"], [-2.0, -2.0])
+        self.assertEqual(len(result["scores"]["donor_minus_own"]), 2)
+
+    def test_rbf_constant_features_have_finite_report(self):
+        xtr = torch.ones(12, 4)
+        xva = torch.ones(5, 4)
+        xte = torch.ones(5, 4)
+        gen = torch.Generator().manual_seed(11)
+        ytr = torch.randn(12, 3, generator=gen)
+        yva = torch.randn(5, 3, generator=gen)
+        yte = torch.randn(5, 3, generator=gen)
+        report = kernel_report(
+            xtr, ytr, xva, yva, xte, yte,
+            lambdas=[1.0], gamma_factors=[1.0], null_targets=[],
+            learning_sizes=(), probe_kind="rbf")
+        self.assertEqual(report["distance_scale"], 1.0)
+        self.assertTrue(torch.isfinite(torch.tensor(
+            report["holdout"]["r2_split_centered"])))
+        self.assertGreaterEqual(
+            report["holdout"]["train_mean_centered"]["mean_top1"], 0.0)
+        json.dumps(report)  # includes no NaN/Infinity requiring non-standard JSON
 
     def test_evaluation_center_changes_centered_scores(self):
         # With identity-like predictions, a large shared center can flip the

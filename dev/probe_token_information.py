@@ -101,14 +101,24 @@ def extract_features(args):
     images, text_ids, _captions, _meta = load_fixed_eval(args.eval_pt)
     n_total = min(int(args.samples), int(images.size(0)))
     max_len = int(args.max_tokens)
-    arrays = {
-        "image_tokens": torch.empty(n_total, max_len, int(cfg.dim), dtype=torch.float32),
-        "image_valid": torch.zeros(n_total, max_len, dtype=torch.bool),
-        "text_tokens": torch.empty(n_total, max_len, int(cfg.dim), dtype=torch.float32),
-        "text_valid": torch.zeros(n_total, max_len, dtype=torch.bool),
-    }
+    levels = [x.strip() for x in str(args.feature_levels or "final").split(",") if x.strip()]
+    unknown = sorted(set(levels) - {"head", "final"})
+    if unknown:
+        raise SystemExit(f"unsupported feature levels: {unknown}; available=head,final")
+    arrays = {}
+    for modality in ("image", "text"):
+        for level in levels:
+            key = f"{modality}_tokens" if level == "final" else f"{modality}_{level}_tokens"
+            arrays[key] = torch.empty(n_total, max_len, int(cfg.dim), dtype=torch.float32)
+        arrays[f"{modality}_valid"] = torch.zeros(n_total, max_len, dtype=torch.bool)
     teacher_rows = {"teacher_image": [], "teacher_text": []}
     captured = {}
+
+    def encoder_head_hook(name):
+        def fn(_module, _inputs, output):
+            value = output[0] if isinstance(output, (tuple, list)) else output
+            captured[f"{name}_head"] = value.detach()
+        return fn
 
     def hook(name):
         def fn(_module, _inputs, output):
@@ -121,6 +131,11 @@ def extract_features(args):
         model.image_online.patch_embed.vision.register_forward_hook(hook("teacher_image")),
         model.text_online.patch_embed.text.register_forward_hook(hook("teacher_text")),
     ]
+    if "head" in levels:
+        handles.extend([
+            model.image_online.head.register_forward_hook(encoder_head_hook("image")),
+            model.text_online.head.register_forward_hook(encoder_head_hook("text")),
+        ])
     kept = 0
     try:
         with torch.no_grad():
@@ -142,6 +157,10 @@ def extract_features(args):
                     length = min(int(z.size(0)), max_len)
                     arrays[f"{modality}_tokens"][kept, :length] = z[:length]
                     arrays[f"{modality}_valid"][kept, :length] = valid[:length].bool()
+                    if "head" in levels:
+                        h = captured[f"{modality}_head"][0].float().cpu()
+                        hlen = min(int(h.size(0)), max_len)
+                        arrays[f"{modality}_head_tokens"][kept, :hlen] = h[:hlen]
                 teacher_rows["teacher_image"].append(captured["teacher_image"])
                 teacher_rows["teacher_text"].append(captured["teacher_text"])
                 kept += 1
@@ -158,11 +177,15 @@ def extract_features(args):
     metadata = {
         "format": "token_information_rows_v1",
         "ckpt": str(args.ckpt),
+        "ckpt_sha256": _sha256(args.ckpt),
+        "probe_source_sha256": _sha256(__file__),
         "eval_pt": str(args.eval_pt),
+        "eval_pt_sha256": _sha256(args.eval_pt),
         "n": kept,
         "step": args.step,
         "max_tokens": max_len,
-        "source": "clean online final-Z token sequences + frozen SigLIP pooler; no augmentation",
+        "feature_levels": levels,
+        "source": "clean online final-Z and optional pre-core head token sequences + frozen SigLIP pooler; no augmentation",
         "note": "token rows are zero-padded; valid masks distinguish real positions",
     }
     archive = {"metadata": metadata, "arrays": arrays}
@@ -193,6 +216,20 @@ def _run_rbf(x_train, y_train, x_val, y_val, x_test, y_test, args, *, seed):
         learning_sizes=args.learning_sizes,
         probe_kind="linear" if getattr(args, "probe_kind", "rbf") == "linear" else "rbf",
     )
+
+
+def shuffle_valid_token_positions(tokens, valid, seed=20261212):
+    """Per-row shuffle among valid positions, preserving padding and token bag."""
+    x = tokens.clone()
+    mask = valid.to(torch.bool)
+    for row in range(int(x.size(0))):
+        idx = mask[row].nonzero(as_tuple=False).flatten()
+        if idx.numel() < 2:
+            continue
+        gen = torch.Generator(device="cpu").manual_seed(int(seed) + row)
+        perm = torch.randperm(idx.numel(), generator=gen)
+        x[row, idx] = tokens[row, idx[perm]]
+    return x
 
 
 def _flatten_tokens(tokens, valid, kind):
@@ -365,9 +402,19 @@ def main(argv=None):
     p.add_argument("--ckpt", default=None)
     p.add_argument("--eval-pt", default=None)
     p.add_argument("--save-rows", default=None)
-    p.add_argument("--output", required=True)
+    p.add_argument("--extract-only", action="store_true",
+                   help="extract/load rows and stop before fitting probe parameters")
+    p.add_argument("--output", default=None,
+                   help="report JSON; required unless --extract-only")
     p.add_argument("--samples", type=int, default=512)
     p.add_argument("--max-tokens", type=int, default=256)
+    p.add_argument("--feature-levels", default="final",
+                   help="final and/or head (shared-core input), comma-separated")
+    p.add_argument("--source-modalities", default="image,text",
+                   help="comma-separated subset for focused replication/control runs")
+    p.add_argument("--shuffle-token-positions", type=int, default=0,
+                   help="1: independently shuffle valid token positions per row before fitting")
+    p.add_argument("--shuffle-seed", type=int, default=20261212)
     p.add_argument("--step", type=int, default=None)
     p.add_argument("--seed", type=int, default=123, help="split seed")
     p.add_argument("--null-seed", type=int, default=20261212)
@@ -385,6 +432,8 @@ def main(argv=None):
     p.add_argument("--attention-batch", type=int, default=32)
     p.add_argument("--run-attention", type=int, default=1)
     args = p.parse_args(argv)
+    if not args.extract_only and not args.output:
+        p.error("--output is required unless --extract-only is set")
 
     rows_path = Path(args.rows)
     if not rows_path.exists():
@@ -393,6 +442,9 @@ def main(argv=None):
         archive = extract_features(args)
     else:
         archive = load_archive(rows_path)
+    if args.extract_only:
+        print(f"[extract-only] rows ready: {rows_path}", flush=True)
+        return
     a = archive["arrays"]
     meta = archive["metadata"]
     n = int(a["teacher_image"].size(0))
@@ -432,51 +484,77 @@ def main(argv=None):
     }
 
     if args.run_rbf:
-        for source, tokens, valid in (
-            ("image", a["image_tokens"], a["image_valid"]),
-            ("text", a["text_tokens"], a["text_valid"]),
-        ):
-            summaries = masked_token_summaries(
-                tokens, valid, kinds=("mean", "std", "max"))
-            if "meanstd" in args.rbf_kinds:
-                summaries["meanstd"] = torch.cat([summaries["mean"], summaries["std"]], dim=1)
-            if "flatten" in args.rbf_kinds:
-                summaries["flatten"] = _flatten_tokens(tokens, valid, "flatten")
-            if "length" in args.rbf_kinds:
-                # Nuisance-only control: valid length and log length, no content.
-                length = valid.sum(dim=1, keepdim=True).float()
-                summaries["length"] = torch.cat([length, length.log1p()], dim=1)
-            only = ({x.strip() for x in args.only_kinds.split(",") if x.strip()}
-                    if args.only_kinds else None)
-            for kind in [x.strip() for x in args.rbf_kinds.split(",") if x.strip()]:
-                if only is not None and kind not in only:
-                    continue
-                if kind not in summaries:
-                    raise SystemExit(f"unknown rbf kind {kind}; available={sorted(summaries)}")
-                x = summaries[kind]
-                for direction, target in (
-                    ("self", ti if source == "image" else tt),
-                    ("cross", tt if source == "image" else ti),
-                ):
-                    name = f"{source}_{direction}_{kind}"
-                    args.probe_kind = "linear" if kind == "length" else "rbf"
-                    print(f"[rbf] {name} d={x.size(1)} kind={args.probe_kind}", flush=True)
-                    try:
-                        report["rbf"][name] = _run_rbf(
-                            x[train], target[train], x[val], target[val],
-                            x[test], target[test], args,
-                            seed=args.null_seed + len(report["rbf"]),
-                        )
-                        h = report["rbf"][name]["holdout"]["train_mean_centered"]
-                        print(f"[rbf] {name}: holdout top1={h['mean_top1']:.4f} "
-                              f"mrr={h['mean_mrr']:.4f}", flush=True)
-                    except Exception as exc:
-                        report["rbf_errors"][name] = {
-                            "type": type(exc).__name__, "message": str(exc)[:1000]}
-                        print(f"[rbf-error] {name}: {type(exc).__name__}: {exc}", flush=True)
-                    _write_report(report, out)
+        levels = [x.strip() for x in str(args.feature_levels or "final").split(",") if x.strip()]
+        if not levels:
+            levels = ["final"]
+        source_modalities = [x.strip() for x in str(
+            getattr(args, "source_modalities", "image,text")).split(",") if x.strip()]
+        unknown_sources = sorted(set(source_modalities) - {"image", "text"})
+        if unknown_sources:
+            raise SystemExit(f"unknown source modalities: {unknown_sources}")
+        report["protocol"]["shuffle_token_positions"] = bool(
+            getattr(args, "shuffle_token_positions", 0))
+        report["protocol"]["shuffle_seed"] = args.shuffle_seed
+        for level in levels:
+            for source in source_modalities:
+                token_key = (f"{source}_tokens" if level == "final"
+                             else f"{source}_{level}_tokens")
+                if token_key not in a:
+                    raise SystemExit(
+                        f"feature level {level!r} missing in archive: {token_key}; "
+                        "re-extract with --feature-levels or use --feature-levels final")
+                tokens, valid = a[token_key], a[f"{source}_valid"]
+                if getattr(args, "shuffle_token_positions", 0):
+                    tokens = shuffle_valid_token_positions(
+                        tokens, valid, seed=args.shuffle_seed)
+                summaries = masked_token_summaries(
+                    tokens, valid, kinds=("mean", "std", "max"))
+                if "meanstd" in args.rbf_kinds:
+                    summaries["meanstd"] = torch.cat([summaries["mean"], summaries["std"]], dim=1)
+                if "flatten" in args.rbf_kinds:
+                    summaries["flatten"] = _flatten_tokens(tokens, valid, "flatten")
+                if "length" in args.rbf_kinds:
+                    # Nuisance-only control: valid length and log length, no content.
+                    length = valid.sum(dim=1, keepdim=True).float()
+                    summaries["length"] = torch.cat([length, length.log1p()], dim=1)
+                only = ({x.strip() for x in args.only_kinds.split(",") if x.strip()}
+                        if args.only_kinds else None)
+                for kind in [x.strip() for x in args.rbf_kinds.split(",") if x.strip()]:
+                    if only is not None and kind not in only:
+                        continue
+                    if kind not in summaries:
+                        raise SystemExit(f"unknown rbf kind {kind}; available={sorted(summaries)}")
+                    x = summaries[kind]
+                    for direction, target in (
+                        ("self", ti if source == "image" else tt),
+                        ("cross", tt if source == "image" else ti),
+                    ):
+                        # Flatten is a high-dimensional position-preserving linear
+                        # ridge, not an RBF summary.  Length is also linear.
+                        probe_kind = "linear" if kind in ("length", "flatten") else "rbf"
+                        level_prefix = "" if level == "final" else f"{level}_"
+                        name = f"{source}_{level_prefix}{direction}_{kind}"
+                        args.probe_kind = probe_kind
+                        print(f"[rbf] {name} d={x.size(1)} kind={probe_kind}", flush=True)
+                        try:
+                            report["rbf"][name] = _run_rbf(
+                                x[train], target[train], x[val], target[val],
+                                x[test], target[test], args,
+                                seed=args.null_seed + len(report["rbf"]),
+                            )
+                            h = report["rbf"][name]["holdout"]["train_mean_centered"]
+                            print(f"[rbf] {name}: holdout top1={h['mean_top1']:.4f} "
+                                  f"mrr={h['mean_mrr']:.4f}", flush=True)
+                        except Exception as exc:
+                            report["rbf_errors"][name] = {
+                                "type": type(exc).__name__, "message": str(exc)[:1000]}
+                            print(f"[rbf-error] {name}: {type(exc).__name__}: {exc}", flush=True)
+                        _write_report(report, out)
 
     if args.run_attention:
+        if "image_tokens" not in a or "text_tokens" not in a:
+            raise SystemExit("attention 目前要求缓存包含 final tokens；"
+                             "head-only 请使用 --run-attention 0")
         report["attention"] = _attention_report(
             a["image_tokens"], a["image_valid"].bool(),
             a["text_tokens"], a["text_valid"].bool(), ti, tt,

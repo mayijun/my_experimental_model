@@ -3411,14 +3411,32 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         pool_i = masked_token_mean(img_tokens, valid_i)
         pool_t = masked_token_mean(txt_tokens, valid_t)
         paired_active = valid_i.any(dim=1) & valid_t.any(dim=1)
+        # C229: when the existing no-mask native text teacher is captured, use
+        # that stronger fixed target for CPD too.  Default runs without this
+        # key keep the historical valid-mask teacher and identical behavior.
+        cpd_text_teacher = teachers.get("text_last_nomask", teachers["text"])
+        cpd_text_mean = getattr(model, "np_teacher_mean_text", None)
+        if (getattr(model, "_cpd_text_pending", None) is not None
+                and "text_last_nomask" in teachers):
+            if bool(model.cpd_text_nomask_mean_initialized.item()):
+                cpd_text_mean = model.cpd_text_nomask_teacher_mean
+            else:
+                # Match CPD-C's first-step zero-mean behavior.
+                cpd_text_mean = torch.zeros_like(
+                    model.cpd_text_nomask_teacher_mean)
+            active_count = int(paired_active.sum().item())
+            if model.training and active_count > 0:
+                model._cpd_text_pending.append((
+                    cpd_text_teacher.detach().float()[paired_active].sum(dim=0),
+                    torch.tensor(float(active_count), device=paired_active.device)))
         cross_pool_distill, cpd_info = model.cross_pool_distill(
             pool_i.float(), pool_t.float(),
-            teachers["image"], teachers["text"], paired_active,
+            teachers["image"], cpd_text_teacher, paired_active,
             eps=float(getattr(cfg, "cross_pool_distill_eps", 1e-6)),
             student_mean_i=getattr(model, "np_z_mean_image", None),
             student_mean_t=getattr(model, "np_z_mean_text", None),
             teacher_mean_i=getattr(model, "np_teacher_mean_image", None),
-            teacher_mean_t=getattr(model, "np_teacher_mean_text", None))
+            teacher_mean_t=cpd_text_mean)
     # —— 教师 Gram 锚定跨模态对齐（TGA，math/active.md §2.2.19；默认关闭）——
     # 只读当前 optimizer step 的 paired pooled Z 与冻结 SigLIP2 teacher pooler；
     # 教师 stop-gradient，历史学生行 detach，当前块保留梯度。G=1 精确旁路。

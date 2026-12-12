@@ -666,6 +666,7 @@ class MultimodalJEPA(nn.Module):
                         f"np_mean_initialized_{mod}", torch.zeros((), dtype=torch.bool))
         # 逐样本跨模态教师蒸馏（§2.2.20）；两个线性适配器只用于损失侧。
         self.cross_pool_distill = None
+        self._cpd_text_pending = None
         _cpd_w = float(getattr(cfg, "cross_pool_distill_weight", 0.0) or 0.0)
         if _cpd_w > 0.0:
             from model.encoder import SigLIP2Frontend, SigLIPTextFrontend
@@ -686,6 +687,14 @@ class MultimodalJEPA(nn.Module):
             from model.cross_pool_distill import CrossPoolDistill
             self.cross_pool_distill = CrossPoolDistill(
                 cfg.dim, image_teacher_dim, text_teacher_dim)
+            if bool(getattr(cfg, "native_pool_text_last_nomask", False)):
+                # C229: CPD's centered text target must not subtract the mean
+                # of a different (valid-mask) teacher coordinate.
+                self.register_buffer(
+                    "cpd_text_nomask_teacher_mean", torch.zeros(text_teacher_dim))
+                self.register_buffer(
+                    "cpd_text_nomask_mean_initialized", torch.zeros((), dtype=torch.bool))
+                self._cpd_text_pending = []
         # 冻结教师记忆检索蒸馏（§2.2.21）；记忆是 persistent buffer。
         self.teacher_memory_distill = None
         _tmd_w = float(getattr(cfg, "teacher_memory_distill_weight", 0.0) or 0.0)
@@ -791,6 +800,8 @@ class MultimodalJEPA(nn.Module):
         self._native_pool_teachers = None
         if self._native_pool_pending is not None:
             self._native_pool_pending = {}
+        if self._cpd_text_pending is not None:
+            self._cpd_text_pending = []
 
     def retract_text_head_polar(self) -> dict:
         """C196：把在线文本 head 的 W 替换为极分解 UVᵀ。
@@ -979,6 +990,30 @@ class MultimodalJEPA(nn.Module):
                     buffer.copy_(value)
             initialized.fill_(True)
         self._native_pool_pending = {}
+        self.commit_cpd_text_nomask_mean()
+
+    def commit_cpd_text_nomask_mean(self):
+        """Commit the separate no-mask CPD text-teacher EMA once per step."""
+        if not self._cpd_text_pending:
+            return
+        import torch.distributed as dist
+        pending = torch.stack([row[0] for row in self._cpd_text_pending]).sum(dim=0)
+        count = torch.stack([row[1] for row in self._cpd_text_pending]).sum()
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(pending)
+            dist.all_reduce(count)
+        if float(count.item()) > 0:
+            value = (pending / count).to(
+                device=self.cpd_text_nomask_teacher_mean.device,
+                dtype=torch.float32)
+            alpha = float(getattr(self.cfg, "native_pool_residual_alpha", 0.1))
+            if bool(self.cpd_text_nomask_mean_initialized.item()):
+                self.cpd_text_nomask_teacher_mean.mul_(1.0 - alpha).add_(
+                    value, alpha=alpha)
+            else:
+                self.cpd_text_nomask_teacher_mean.copy_(value)
+            self.cpd_text_nomask_mean_initialized.fill_(True)
+        self._cpd_text_pending = []
 
     def forward(self, img, txt, pad_id=None, mask_id=None, step=None, total_steps=None,
                 mode="pretrain", drift=None, mbar_delta=None, diagnostics=True,
@@ -1346,6 +1381,10 @@ class MultimodalJEPA(nn.Module):
             # C43 运行均值从零初始化；旧 ckpt 没有这些 buffer 时允许缺失。
             allowed_missing += ("np_z_mean_", "np_proj_mean_",
                                 "np_teacher_mean_", "np_mean_initialized_")
+        if (getattr(self, "cpd_text_nomask_teacher_mean", None) is not None):
+            # C229: old checkpoints predate this separate teacher statistic.
+            allowed_missing += ("cpd_text_nomask_teacher_mean",
+                                "cpd_text_nomask_mean_initialized")
         missing = [k for k in result.missing_keys if not k.startswith(allowed_missing)]
         unexpected = list(result.unexpected_keys)
         if missing or unexpected:

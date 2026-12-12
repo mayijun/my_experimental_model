@@ -171,7 +171,8 @@
 | 文件 | 内容 |
 |------|------|
 | `LeanMath/Reasoning/CaptionBagObjective.lean` | [ACTIVE §2.2.41](../math/active.md#sec-2.2.41)：caption 多标签 BCE 的有限标量非负性、softplus 恒等式、`σ(x)-y` 导数与符号、空列表零/非负、共享头两模态导数相加。不证词袋语义、实例检索、矩阵/池化 autograd、泛化、收敛或反塌缩；C209 百步 A/B 未通过：BCE 下降但外部概念 MAP 无泛化提升、实例/多 caption 无改善，不转默认；旧稿“大幅损伤”系跨 checkpoint 特征拼接伪影，已撤回 |
-| `LeanMath/Reasoning/CaptionBagCalibration.lean` | [DEV §2.2.43](../math/dev.md#sec-2.2.43)：低预算概念袋的 M1 软标签 `y∈[0,1]` 非负/导数、M6 正权重不改变 `σ(x)=y` 零梯度集、M2 边际 logit 的常数读出驻点（袋目标非反塌缩）、M4 缺词坐标严格正梯度与非空列表和。不证低秩表达力、共享 core 梯度安全、数据覆盖偏差大小、收敛、泛化或语义；尚未接入生产代码 |
+| `LeanMath/Reasoning/CaptionBagCalibration.lean` | [DEV §2.2.43](../math/dev.md#sec-2.2.43)：低预算概念袋 M1 软标签非负/导数、M6 正权重不改变零梯度集、M2 边际 logit 常数读出驻点（非反塌缩）、M4 缺词严格正梯度、M3 逐权重坐标的外积项与两模态/有限样本求和、M5 零接口 fderiv/常量接口的内容零导数及非 detach 非零见证。不证完整矩阵/低秩/编码器链式法则、梯度冲突、数据偏差大小、收敛、泛化或语义；不验证 PyTorch detach 是否接对，尚未接入生产代码 |
+| `LeanMath/Reasoning/ValidatorPairing.lean` | [DEV §2.2.44](../math/dev.md#sec-2.2.44)：外部验证器/伪配对的有限代数边界——V1 常数嵌入使正例距离损失为 0 且损失非负（正例不排除塌缩）、V2 非空负例 hinge 在常数嵌入上为 `|N|·max 0 m`、`m>0` 时严格为正（负例排除塌缩）、V3 正例零集对任意映射复合封闭（正例不固定 Z 坐标）。不证优化收敛、验证器噪声泛化、hinge 可行解存在性、谱项与负例组合或训练收益；配套 eval-only 审计未通过伪标签精度/覆盖门槛，未接入生产代码 |
 | `LeanMath/Reasoning/Affine.lean` | §3.7.3 PSCO 仿射幺半群：复合律 (31) 的**表示同态**、结合律 + 单位元、线性递推闭式（式 1129 的升幂形式） |
 | `LeanMath/Reasoning/Contractive.lean` | §3.7.1 收缩算子：复合仍是收缩（Banach 根基）、Neumann 级数代数身份 `(1-a)Σaⁱ = 1-aᵏ` |
 | `LeanMath/Reasoning/FixedPoint.lean` | （纯 Lean，无 mathlib）§3.7「结论状态 = 变换链不动点」：轨迹稳定 ⟹ 不动点、读模式退化为恒等、pred 迭代收敛到 0 |

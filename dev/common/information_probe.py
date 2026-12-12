@@ -136,44 +136,78 @@ def _selection_score(pred, y):
 
 
 class LinearRidgeProbe:
-    """Small-dimensional ridge control in the original teacher coordinates."""
+    """Linear ridge in teacher coordinates, with a primal/dual solve.
+
+    For ``d > n`` the primal ``d x d`` system is replaced by the equivalent
+    ``n x n`` dual system.  This is essential for flattened token sequences:
+    image features can have ~65k dimensions while only 307 rows are available.
+    The two forms use the same standardized X/Y and ridge penalty.
+    """
 
     def __init__(self, x_train, y_train, *, device=None):
-        self.device = torch.device(device or "cpu")
+        self.device = torch.device(
+            device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.x_stats = standardize_fit(x_train)
         self.y_stats = standardize_fit(y_train)
-        self.x = standardize_apply(x_train, self.x_stats).double()
-        self.y = standardize_apply(y_train, self.y_stats).double()
+        self.x = standardize_apply(x_train, self.x_stats).double().to(self.device)
+        self.y = standardize_apply(y_train, self.y_stats).double().to(self.device)
+        self.n = int(self.x.size(0))
+        self.d = int(self.x.size(1))
 
     def fit_select(self, x_val, y_val, *, lambdas, **_kwargs):
-        xv = standardize_apply(x_val, self.x_stats)
-        yv = standardize_apply(y_val, self.y_stats)
-        xtx = self.x.t() @ self.x
-        xty = self.x.t() @ self.y
+        xv = standardize_apply(x_val, self.x_stats).to(self.device)
+        yv = standardize_apply(y_val, self.y_stats).to(self.device)
+        dual = self.d > self.n
+        if dual:
+            gram = self.x @ self.x.t()
+            gram = 0.5 * (gram + gram.t())
+            eigvals, eigvecs = torch.linalg.eigh(gram)
+            uy = eigvecs.t() @ self.y
+            kv = xv @ self.x.t()
+        else:
+            xtx = self.x.t() @ self.x
+            xty = self.x.t() @ self.y
         best = None
         rows = []
         for lam in lambdas:
-            coef = torch.linalg.solve(
-                xtx + float(lam) * torch.eye(xtx.size(0), dtype=xtx.dtype), xty)
-            pred = xv @ coef
+            if dual:
+                alpha = eigvecs @ (uy / (eigvals.clamp_min(0) + float(lam)).unsqueeze(1))
+                pred = kv @ alpha
+                model = {"alpha": alpha, "dual": True}
+            else:
+                coef = torch.linalg.solve(
+                    xtx + float(lam) * torch.eye(
+                        xtx.size(0), dtype=xtx.dtype, device=self.device), xty)
+                pred = xv @ coef
+                model = {"coef": coef, "dual": False}
             score = _selection_score(pred, yv)
-            row = {"lambda": float(lam), "val_centered_r2": score[0]}
+            row = {"lambda": float(lam), "val_centered_r2": score[0],
+                   "solve": "dual_n" if dual else "primal_d"}
             rows.append(row)
             if best is None or score > best["score"]:
-                best = {"score": score, "lambda": float(lam), "coef": coef}
+                best = {"score": score, "lambda": float(lam), **model}
         return best, rows
 
     def predict(self, x, model):
-        return standardize_apply(x, self.x_stats) @ model["coef"]
+        x_s = standardize_apply(x, self.x_stats).to(self.device)
+        if model.get("dual"):
+            pred = (x_s @ self.x.t()) @ model["alpha"]
+        else:
+            pred = x_s @ model["coef"]
+        return pred.cpu()
 
     def evaluate(self, x, y, model, *, include_records=False, center=None):
         pred_std = self.predict(x, model)
+        y_std = standardize_apply(y, self.y_stats)
         pred_raw = pred_std * self.y_stats["std"] + self.y_stats["mean"]
-        return evaluate_predictions(
+        metrics = evaluate_predictions(
             pred_raw, y,
             center=self.y_stats["mean"] if center is None else center,
             include_records=include_records,
         )
+        metrics["r2_model_standardized"] = r2_score(pred_std, y_std)
+        metrics["pred_std_mean_norm"] = float(pred_std.mean(dim=0).norm())
+        return metrics
 
 
 class RBFKernelProbe:
@@ -188,7 +222,13 @@ class RBFKernelProbe:
         self.n = int(self.x.size(0))
         dist = _pairwise_sq(self.x, self.x)
         positive = dist[dist > 0]
-        self.distance_scale = float(positive.median().clamp_min(1e-12))
+        if positive.numel() == 0:
+            # Constant or duplicate-only features have no positive pairwise
+            # distance.  A finite scale keeps gamma well-defined; the kernel
+            # is then selected by ridge rather than becoming NaN.
+            self.distance_scale = 1.0
+        else:
+            self.distance_scale = float(positive.median().clamp_min(1e-12))
         self.y_mean = self.y_stats["mean"].to(self.device)
         self.y_std = self.y_stats["std"].to(self.device)
 
@@ -330,7 +370,8 @@ def kernel_report(
             x_test, y_test, null_best, center=original_center)
         null_rows.append({
             "seed": int(seed),
-            "selected": {k: v for k, v in null_best.items() if k != "alpha"},
+            "selected": {k: v for k, v in null_best.items()
+                         if k not in ("alpha", "coef", "score")},
             "train_mean_top1": null_train["train_mean_centered"]["mean_top1"],
             "train_mean_mrr": null_train["train_mean_centered"]["mean_mrr"],
             "train_r2": null_train["r2_model_standardized"],
@@ -352,7 +393,8 @@ def kernel_report(
                                  center=original_center)
         learning_curve.append({
             "n_train": size,
-            "selected": {k: v for k, v in sub_best.items() if k != "alpha"},
+            "selected": {k: v for k, v in sub_best.items()
+                         if k not in ("alpha", "coef", "score")},
             "train_mean_top1": sub_train["train_mean_centered"]["mean_top1"],
             "holdout_mean_top1": sub_test["train_mean_centered"]["mean_top1"],
             "holdout_mean_mrr": sub_test["train_mean_centered"]["mean_mrr"],
@@ -363,7 +405,8 @@ def kernel_report(
         "kind": "linear_ridge" if probe_kind == "linear" else "rbf_kernel_ridge",
         "n_train": n_train,
         "distance_scale": getattr(probe, "distance_scale", None),
-        "selected": {k: v for k, v in best.items() if k not in ("alpha", "score")},
+        "selected": {k: v for k, v in best.items()
+                     if k not in ("alpha", "coef", "score")},
         "validation_grid": grid,
         "train": train_metrics,
         "val": val_metrics,

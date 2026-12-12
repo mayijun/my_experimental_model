@@ -1,6 +1,35 @@
 import unittest; import torch
 from dev.probe_source_gradient_identity import _paired_stats, accumulate_vectors, averaged_vectors, difference_retention, direction_metrics, flatten_group_gradients, pair_metrics, parameter_groups
+from dev.probe_crossmodal_source import apply_query_mask, donor_target_cells, fixed_eval_row
 class SourceGradientVectorTests(unittest.TestCase):
+    def test_crossmodal_query_masks_keep_special_and_pad_layout(self):
+        ids = torch.tensor([[10, 20, 30, 0]])
+        content = torch.tensor([[False, True, True, False]])
+        targets = torch.tensor([[False, True, False, False]])
+        content_masked = apply_query_mask(ids, content, 0, 99, 'content', targets)
+        self.assertEqual(content_masked.tolist(), [[10, 99, 99, 0]])
+        all_valid = apply_query_mask(ids, content, 0, 99, 'all_valid', targets)
+        self.assertEqual(all_valid.tolist(), [[99, 99, 99, 0]])
+        unchanged = apply_query_mask(ids, content, 0, 99, 'none')
+        self.assertEqual(unchanged.tolist(), ids.tolist())
+        with self.assertRaises(ValueError):
+            apply_query_mask(ids, content, 0, 99, 'bad')
+
+    def test_fixed_eval_rows_advance_one_per_requested_sample(self):
+        self.assertEqual([fixed_eval_row(0, i) for i in range(3)], [0, 1, 2])
+        self.assertEqual([fixed_eval_row(32, i) for i in range(3)], [32, 33, 34])
+
+
+    def test_donor_cells_require_same_position_content_token(self):
+        own = torch.tensor([[10, 20, 30, 40]])
+        donor = torch.tensor([[11, 21, 0, 41]])
+        donor_content = torch.tensor([[True, True, False, False]])
+        targets = torch.tensor([[False, True, True, True]])
+        pos, tokens, valid = donor_target_cells(own, donor, donor_content, targets)
+        self.assertEqual(pos.tolist(), [[0, 1, 2, 3]])
+        self.assertEqual(valid.tolist(), [[False, True, False, False]])
+        self.assertEqual(tokens.tolist(), [[-1, 21, -1, -1]])
+
     def test_none_gradients_become_aligned_zero_coordinates(self):
         first = torch.nn.Parameter(torch.tensor([1.0, 2.0])); second = torch.nn.Parameter(torch.tensor([3.0])); rows = [('first', first), ('second', second)]
         pindex = {id(first): 0, id(second): 1}; grads = {'own': (torch.tensor([4.0, 5.0]), None), 'other': (None, torch.tensor([6.0])), 'zero': (None, None)}

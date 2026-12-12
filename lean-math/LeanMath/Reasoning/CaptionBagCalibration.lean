@@ -150,4 +150,152 @@ theorem sigmoid_list_sum_pos_of_nonempty : ∀ xs : List ℝ, xs ≠ [] →
       simp only [List.sum_cons] at hrest
       linarith
 
+/-! ### M3: shared-head weight-coordinate gradient
+
+For one output coordinate and pooled vector `p`, varying weight entry `w j`
+changes the logit by `δ * p j`.  Hence the loss derivative is
+`(σ(u) - y) * p j`: the `(v,j)` entry of the outer product
+`(σ(u) - y) pᵀ`.  Two modalities (and, more generally, a finite sample set)
+add these contributions through the shared weight.
+
+These statements are scalar/coordinate-wise.  They do not prove anything
+about matrix-valued autograd implementations, encoder Jacobians, gradient
+conflict, Adam updates, or convergence. -/
+
+/-- Logit `u = ∑_j w_j p_j + b` for one output coordinate. -/
+noncomputable def weightLogit {ι : Type*} [Fintype ι]
+    (p : ι → ℝ) (b : ℝ) (w : ι → ℝ) : ℝ :=
+  (∑ j, w j * p j) + b
+
+theorem weightLogit_update {ι : Type*} [Fintype ι] [DecidableEq ι]
+    (p : ι → ℝ) (b : ℝ) (w : ι → ℝ) (j : ι) (z : ℝ) :
+    weightLogit p b (Function.update w j z) =
+      z * p j + ((∑ k ∈ Finset.univ.erase j, w k * p k) + b) := by
+  unfold weightLogit
+  have hmem : j ∈ (Finset.univ : Finset ι) := Finset.mem_univ j
+  rw [← Finset.add_sum_erase Finset.univ
+    (fun k => Function.update w j z k * p k) hmem]
+  simp only [Function.update_self]
+  have herase : ∑ k ∈ Finset.univ.erase j, Function.update w j z k * p k =
+      ∑ k ∈ Finset.univ.erase j, w k * p k := by
+    apply Finset.sum_congr rfl
+    intro k hk
+    have hkj : k ≠ j := (Finset.mem_erase.mp hk).1
+    rw [Function.update_of_ne hkj]
+  rw [herase]
+  ring
+
+theorem hasDerivAt_weightLogit_update {ι : Type*} [Fintype ι] [DecidableEq ι]
+    (p : ι → ℝ) (b : ℝ) (w : ι → ℝ) (j : ι) :
+    HasDerivAt (fun z => weightLogit p b (Function.update w j z)) (p j) (w j) := by
+  have hfun : (fun z => weightLogit p b (Function.update w j z)) =
+      fun z => z * p j + ((∑ k ∈ Finset.univ.erase j, w k * p k) + b) := by
+    funext z
+    exact weightLogit_update p b w j z
+  rw [hfun]
+  have hmul := (hasDerivAt_id (w j)).mul_const (p j)
+  have hadd := hmul.add_const ((∑ k ∈ Finset.univ.erase j, w k * p k) + b)
+  simpa using hadd
+
+set_option maxHeartbeats 800000 in
+/-- M3 single-sample weight-coordinate derivative. -/
+theorem hasDerivAt_bce_weight_coord {ι : Type*} [Fintype ι] [DecidableEq ι]
+    (p : ι → ℝ) (b : ℝ) (w : ι → ℝ) (j : ι) (y : ℝ) :
+    HasDerivAt (fun z => softBce y (weightLogit p b (Function.update w j z)))
+      ((Real.sigmoid (weightLogit p b w) - y) * p j) (w j) := by
+  have hinner := hasDerivAt_weightLogit_update p b w j
+  have houter := hasDerivAt_softBce y
+    (weightLogit p b (Function.update w j (w j)))
+  have hcomp := houter.comp (w j) hinner
+  have hupd : Function.update w j (w j) = w := Function.update_eq_self j w
+  convert hcomp using 1
+  · funext z
+    rfl
+  · rw [hupd]
+
+/-- M3 two modalities sharing one head: the two outer-product entries add. -/
+theorem shared_head_two_modalities_weight_coord_deriv
+    {ι : Type*} [Fintype ι] [DecidableEq ι]
+    (pI pT : ι → ℝ) (b : ℝ) (w : ι → ℝ) (j : ι) (yI yT : ℝ) :
+    HasDerivAt
+      (fun z => softBce yI (weightLogit pI b (Function.update w j z)) +
+                softBce yT (weightLogit pT b (Function.update w j z)))
+      ((Real.sigmoid (weightLogit pI b w) - yI) * pI j +
+       (Real.sigmoid (weightLogit pT b w) - yT) * pT j) (w j) :=
+  (hasDerivAt_bce_weight_coord pI b w j yI).add
+    (hasDerivAt_bce_weight_coord pT b w j yT)
+
+/-- M3 finite-sample form: derivative of a Finset sum is the sum of the
+outer-product entries over samples. -/
+theorem shared_head_batch_weight_coord_deriv
+    {ι β : Type*} [Fintype ι] [DecidableEq ι]
+    (s : Finset β) (p : β → ι → ℝ) (b : ℝ) (w : ι → ℝ)
+    (j : ι) (y : β → ℝ) :
+    HasDerivAt
+      (fun z => ∑ k ∈ s, softBce (y k) (weightLogit (p k) b (Function.update w j z)))
+      (∑ k ∈ s, (Real.sigmoid (weightLogit (p k) b w) - y k) * p k j) (w j) := by
+  have hsum := HasDerivAt.sum
+    (u := s)
+    (A := fun k z => softBce (y k) (weightLogit (p k) b (Function.update w j z)))
+    (A' := fun k => (Real.sigmoid (weightLogit (p k) b w) - y k) * p k j)
+    (x := w j) (fun k _hk => hasDerivAt_bce_weight_coord (p k) b w j (y k))
+  convert hsum using 1
+  funext z
+  simp
+
+/-! ### M5: stop-gradient / frozen-trunk content derivative
+
+`I` is the sample-level interface readout as a function of the content
+variable `z`.  If `I` has zero Fréchet derivative at `z0` (the autograd
+boundary created by `detach` or a frozen constant input), the bag loss has
+zero content derivative by the chain rule.  This does NOT say the head-weight
+gradient is zero: M3 applies with `p` equal to the detached pooled value.
+
+The formal statement assumes the zero-Jacobian premise; it does not verify
+that PyTorch `detach`, `no_grad`, or parameter freezing is implemented
+correctly in the training loop.  In particular, freezing only the trunk
+parameters does NOT by itself imply zero derivative with respect to a content
+activation `z` that still carries autograd history; the bag branch must use
+`detach`/`no_grad` or an independent frozen feature copy. -/
+
+theorem content_grad_zero_of_interface_fderiv_zero
+    {E F : Type*} [NormedAddCommGroup E] [NormedSpace ℝ E]
+    [NormedAddCommGroup F] [NormedSpace ℝ F]
+    (I : E → F) (z0 : E) (L : F → ℝ) (L' : F →L[ℝ] ℝ)
+    (hI : HasFDerivAt I (0 : E →L[ℝ] F) z0)
+    (hL : HasFDerivAt L L' (I z0)) :
+    HasFDerivAt (fun z => L (I z)) (0 : E →L[ℝ] ℝ) z0 := by
+  have hcomp := hL.comp z0 hI
+  have hzero : (L'.comp (0 : E →L[ℝ] F)) = 0 := by
+    ext v
+    simp
+  rw [hzero] at hcomp
+  exact hcomp
+
+/-- M5 global independence form: if `I z = i0` for every content `z`, no
+differentiability assumption on `L` is needed because the composition is the
+constant function `L i0`. -/
+theorem stopgrad_content_zero
+    {E F : Type*} [NormedAddCommGroup E] [NormedSpace ℝ E]
+    [NormedAddCommGroup F] [NormedSpace ℝ F]
+    (I : E → F) (i0 : F) (hI : ∀ z, I z = i0) (L : F → ℝ) (z0 : E) :
+    HasFDerivAt (fun z => L (I z)) (0 : E →L[ℝ] ℝ) z0 := by
+  have heq : (fun z => L (I z)) = fun _ : E => L i0 := by
+    funext z
+    rw [hI z]
+  rw [heq]
+  exact hasFDerivAt_const (L i0) z0
+
+theorem sigmoid_zero_eq_half : Real.sigmoid 0 = 1 / 2 := by
+  norm_num [Real.sigmoid]
+
+/-- Without the stop-gradient premise, content derivative can be nonzero.
+Scalar identity pooling and absent label at `z = 0` give `σ(0) = 1/2`. -/
+theorem non_detached_content_deriv_witness :
+    ∃ (f : ℝ → ℝ) (d : ℝ), HasDerivAt f d 0 ∧ d ≠ 0 := by
+  refine ⟨fun z => softBce 0 z, Real.sigmoid 0, ?_, ?_⟩
+  · simpa using hasDerivAt_softBce 0 0
+  · rw [sigmoid_zero_eq_half]
+    norm_num
+
 end JEPA.CaptionBagObjective

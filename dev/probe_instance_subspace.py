@@ -158,6 +158,13 @@ def boot_delta(base, variant, indices):
     return out
 
 
+def margins_from_records(records):
+    return {
+        "i2t": torch.tensor(records["i2t_margin"], dtype=torch.float64),
+        "t2i": torch.tensor(records["t2i_margin"], dtype=torch.float64),
+    }
+
+
 def _null_summary(values, observed, higher_is_better=True):
     v = torch.tensor(values, dtype=torch.float64)
     obs = float(observed)
@@ -386,6 +393,10 @@ def main(argv=None):
     ridge = {}
     for w, idx in windows.items():
         ridge[w] = fit_cross_modal_ridge(image, text, tr, va, fit, idx, lambdas)
+        ridge_test_margins = margins_from_records(ridge[w]["test"]["records"])
+        for baseline in ("raw", "center"):
+            ridge[w]["test"][f"delta_vs_{baseline}"] = boot_delta(
+                margins[w][baseline], ridge_test_margins, boot_indices[w])
 
     checks = {}
     for w in windows:

@@ -166,6 +166,61 @@ class NativePoolMeanLifecycleTests(unittest.TestCase):
             self.assertEqual(missing_trainable, []); self.assertEqual(result.unexpected_keys, [])
         self.assertTrue(torch.equal(restored.native_pool_text.weight, model.native_pool_text.weight.cpu()))
         self.assertTrue(torch.equal(restored.np_teacher_mean_text, model.np_teacher_mean_text.cpu()))
+    def test_c229_cpd_nomask_uses_separate_teacher_mean_and_restores(self):
+        from training.train import save_checkpoint
+        model = self._model(
+            native_pool_text_last_nomask=True,
+            cross_pool_distill_weight=0.1)
+        model.train()
+        model.np_teacher_mean_text.fill_(99.0)
+        batch = (torch.randn(1, 3, 32, 32),
+                 torch.tensor([[2, 7, 8, 3]]))
+        model._reset_ac_buffer()
+        loss, _, _ = model(*batch, pad_id=0, mask_id=4, step=1)
+        self.assertTrue(torch.isfinite(loss))
+        self.assertEqual(len(model._cpd_text_pending), 1)
+        self.assertFalse(bool(model.cpd_text_nomask_mean_initialized.item()))
+        teacher = model._native_pool_teachers['text_last_nomask'][0].detach()
+        model.commit_native_pool_means()
+        self.assertTrue(bool(model.cpd_text_nomask_mean_initialized.item()))
+        torch.testing.assert_close(
+            model.cpd_text_nomask_teacher_mean, teacher.cpu())
+        self.assertFalse(torch.allclose(
+            model.cpd_text_nomask_teacher_mean, model.np_teacher_mean_text))
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'c229.pt'
+            save_checkpoint(path, model, model.cfg, 32,
+                            save_dtype='bf16', step=1)
+            blob = torch.load(path, map_location='cpu', weights_only=False)
+            self.assertEqual(
+                blob['model']['cpd_text_nomask_teacher_mean'].dtype,
+                torch.float32)
+            restored = self._model(
+                native_pool_text_last_nomask=True,
+                cross_pool_distill_weight=0.1)
+            result = restored.load_state_dict_for_restore(blob['model'])
+            self.assertEqual(result.unexpected_keys, [])
+            torch.testing.assert_close(
+                restored.cpd_text_nomask_teacher_mean,
+                model.cpd_text_nomask_teacher_mean.cpu())
+
+    def test_c229_g4_pending_uses_row_counts_and_commits_once(self):
+        model = self._model(
+            native_pool_text_last_nomask=True,
+            cross_pool_distill_weight=0.1)
+        model.train()
+        batch = (torch.randn(1, 3, 32, 32),
+                 torch.tensor([[2, 7, 8, 3]]))
+        model._reset_ac_buffer()
+        for _ in range(4):
+            loss, _, _ = model(*batch, pad_id=0, mask_id=4, step=1)
+            loss.backward()
+        self.assertEqual(len(model._cpd_text_pending), 4)
+        self.assertFalse(bool(model.cpd_text_nomask_mean_initialized.item()))
+        model.commit_native_pool_means()
+        self.assertEqual(model._cpd_text_pending, [])
+        self.assertTrue(bool(model.cpd_text_nomask_mean_initialized.item()))
+
     def test_g4_pending_commits_once_and_second_step_uses_history(self):
         model = self._model(); model.train(); batch = (torch.randn(1, 3, 32, 32), torch.tensor([[2, 7, 8, 3]])); model._reset_ac_buffer()
         for _ in range(4):

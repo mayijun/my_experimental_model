@@ -1275,7 +1275,8 @@ def save_checkpoint(path, model, cfg, vocab_size, tokenizer_meta=None, save_dtyp
         # 逐张量转到 CPU 再降精度，避免在 GPU 上额外驻留一份权重。
         native_mean_state = {
             k: (v.float() if v.is_floating_point() else v)
-            for k, v in state.items() if k.startswith("np_")}
+            for k, v in state.items()
+            if k.startswith("np_") or k.startswith("cpd_text_nomask_")}
         state = _cast_floating(
             {k: v for k, v in state.items() if k not in native_mean_state},
             torch.bfloat16)

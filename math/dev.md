@@ -6183,7 +6183,7 @@ B=1/g=1 下，每个样本可独立生成槽位、计算覆盖和读取，不依
 **Lean 证据边界。** `UniversalZCore.lean` 新增 `joint_weight_le_within_modality_weight`、`gatedModalityMessage_abs_le`、`tanhGate_zero`、`tanhGate_hasDerivAt_zero`、`tanhGate_deriv_zero`、`zero_gate_residual_eq`、`zero_gate_residual_hasDerivAt/deriv_nonzero`、`slot_message_convex` 和 `active_slot_count_le_cap`，已通过单文件编译。它们不证明门控网络会学到有用路由、上游损失梯度非零、离散选择可微、覆盖率阈值最优、槽位无语义坍缩、重构无损或跨模态对齐/泛化。
 
 <a id="sec-2.2.43"></a>
-#### 2.2.43 低预算概念袋校准的有限代数边界（C216 候选；DEV，尚未实现/训练）
+#### 2.2.43 低预算概念袋校准的有限代数边界（实验编号待 reservation；DEV，尚未实现/训练）
 
 > **状态（2026-12-12）：仅数学推导与 Lean 核心命题通过；没有生产代码、配置字段或实验。** 本节服务于“小概念集 + 低秩头 + 频率权重 + 极小 ramp 权重”的低预算候选。它**不**证明该配方会带来语义收益，也不允许据此直接修改训练默认值。C209 的正确结论是“没有可测泛化收益”，不是“已证明跨测试集退化”；旧稿中 0.155/0.094 等恶化数字已由 §2.2.41 第 7 条撤回，不得作为本节动机。
 
@@ -6223,11 +6223,85 @@ w(\sigma(x)-y)=0\iff \sigma(x)=y .
 
 含义与边界：小概念集把“该样本未出现的概念”标为 0 时，这些坐标会持续把 logit 向负方向推；词表越小、缺词比例越高，负坐标数量相对越多。这是**覆盖/先验偏移的代数来源**，不是对具体数据集偏移量的估计，也不证明它必然导致 C209 的任何训练轨迹。实现上若用最小 document-frequency 过滤或 IDF 权重，仍须报告每个概念的正/负样本数；过滤只改变词表与样本分布，不能把合法负标签变成“未知”。若标签语义是“未标注”而不是“确认不存在”，则不能直接当 \(y=0\)，需要 mask/未知标签协议（本节约束不覆盖该扩展）。
 
-**7. 小 batch、梯度与代价边界。** 上述命题全部是逐坐标/有限列表恒等式，\(B=1,g=1\) 仍成立；不需要负样本、队列或跨 batch 统计。梯度累积与多模态求和只改变线性组合的系数，不改变零梯度条件的适用前提。低秩参数化 \(W=UV^\top\) 时，本节结论适用于**头输出 logit**；对 \(U,V\) 与 pooled Z 的参数梯度还需矩阵链式法则与编码器 Jacobian，本节**未形式化**“共享 core 不会被损害”“梯度不冲突”或“低秩不丢失可学方向”。频率统计若来自 train-only document frequency，必须随 checkpoint/数据版本记录；它不是跨 step EMA，不需要 M̄ 恢复，但更换词表或 df 统计等于改变目标分布，不能静默加载旧头。
+**7. 命题 M3（共享头权重坐标梯度与两模态/样本求和）。** 固定一个输出概念 \(v\)，令 pooled 向量为 \(p\in\mathbb R^d\)、偏置为 \(b\)、权重为 \(w\in\mathbb R^d\)，logit 为 \(u=\sum_j w_jp_j+b\)。对任意坐标 \(j\)，把 \(w_j\) 单独视为变量，有
 
-**8. GPU 与三档代价（仅估算，未实现）。** \(d=256\)、\(|V_c|=1024\) 时密集头约 0.263M 参数；秩 \(r=16\) 的两因子约 \(r(d+|V_c|)\approx20.5\)k。每 microbatch 的 logits/BCE 激活为 \(B|V_c|\)，显著小于 C209 的约 256k 全词表；可复用 `F.linear` 与 fused `binary_cross_entropy_with_logits`，并在 autocast 下强制 fp32。CPU tiny/small 用小词表验证目标过滤、空行、加权与梯度即可；0.3B–7B 的实际吞吐/显存仍需实测，不把参数量估算当成加速结论。
+\[
+\frac{\partial \ell(y,u)}{\partial w_j}=(\sigma(u)-y)p_j .
+\]
 
-**9. 验证计划与停止条件。** 若进入实现，先补 CPU 回归：软标签端点、\(w=0\) 精确零、\(w>0\) 零梯度等价、全缺词行不被误跳过（行是否有效由内容集合决定，不由目标正负决定）、B=1/g=4 更新与保存恢复。远程只允许一次预注册、单 control + 单候选的 100 步 B=1/g=4 短跑；决策用 val，独立 test 只最终读一次，并沿用本地多模态读出方案 §10 的健康刹车线。若 val 概念/健康指标越线、test 无达到门槛的增益，或实现需要扩大 batch/扫描权重才能继续，即停止该低预算线。**在 Lean 已通过的现在，仍不自动授权生产代码**：还需确认实验编号、预注册门槛与当前 worktree 无冲突改动。
+图像、文本与有限样本集共享同一个 \(w_j\) 时，导数分别相加：
+
+\[
+\frac{\partial L}{\partial w_j}
+=\sum_{k\in B_I}(\sigma(u_k^I)-y_k)p_{k,j}^I
++\sum_{k\in B_T}(\sigma(u_k^T)-y_k)p_{k,j}^T
+\]
+
+（具体均值分母只缩放该和）。对应 Lean：`weightLogit`、`weightLogit_update`、`hasDerivAt_weightLogit_update`、`hasDerivAt_bce_weight_coord`、`shared_head_two_modalities_weight_coord_deriv`、`shared_head_batch_weight_coord_deriv`。证明采用 `Function.update` 逐坐标扰动，因此是外积 \((\sigma(u)-y)p^\top\) 的第 \(j\) 个权重分量，不是完整矩阵微积分形式化。
+
+**边界：** M3 只给出**权重坐标**的一阶导分解；它不证明两模态梯度方向冲突、不证明共享头更新有益，也不给出 \(\partial L/\partial p\)。后者对坐标 \(j\) 为 \((\sigma(u)-y)w_j\)，还会经过 pool 与编码器 Jacobian；低秩 \(W=UV^\top\) 时对 \(U,V\) 的梯度是另一层链式法则，本节未形式化。共享权重“相加”不等于优化目标一致，更不等于收敛。
+
+**8. 命题 M5（接口停止梯度 ⟹ 内容变量零梯度；但“冻结参数”本身不够）。** 设接口读出为 \(I(z)\)，袋损失为 \(L(I(z))\)，\(z\) 是内容激活（pooled 或 token）。若在当前点 \(z_0\) 有 \(D I(z_0)=0\)，且 \(L\) 在 \(I(z_0)\) 可微，则链式法则给出
+
+\[
+D(L\circ I)(z_0)=L'(I(z_0))\circ 0=0 .
+\]
+
+若 \(I(z)=i_0\) 对所有 \(z\) 成立，则不需要 \(L\) 可微，复合函数本身就是常数。对应 Lean：`content_grad_zero_of_interface_fderiv_zero`（局部零 Fréchet 导数）与 `stopgrad_content_zero`（全局常量接口）。另有 `non_detached_content_deriv_witness`：不切断依赖时，恒等读出与 \(z=0,y=0\) 的导数为 \(\sigma(0)=1/2\ne0\)，说明零内容梯度确实来自停止梯度前提，而不是 BCE 对 z 天然无梯度。
+
+**关键实现边界：** “冻结 trunk 参数”只表示 \(\partial\theta_{\rm trunk}=0\)，**不表示** \(\partial z\) 为零；只要 \(z\) 仍带 autograd 历史，损失仍会计算到内容激活并继续向编码器参数回传（即使这些参数 `requires_grad=False`，对上游输入/其他可训练模块的路径仍可能存在）。因此档 B 必须在袋分支显式 `detach` 内容 pooled 特征，或在 `no_grad` 下计算/使用独立冻结特征；并应通过“袋损失对内容张量的 grad 为 None/0”和“control 与候选的 content Z 逐位相同”两项回归验证。M5 的定理以前提 \(DI=0\) 为条件，**不验证** PyTorch `detach`/`no_grad`/特征缓存是否接对，也不证明优化器不会更新共享参数之外的状态（如 M̄ observe、EMA）。
+
+**9. 小 batch、梯度与代价边界。** 上述命题全部是逐坐标/有限列表恒等式，\(B=1,g=1\) 仍成立；不需要负样本、队列或跨 batch 统计。梯度累积与多模态求和只改变线性组合的系数，不改变零梯度条件的适用前提。低秩参数化 \(W=UV^\top\) 时，M1/M6 的结论适用于**头输出 logit**，M3 适用于**直接权重坐标**；对 \(U,V\) 与 pooled Z 的参数梯度还需矩阵链式法则与编码器 Jacobian，本节**未形式化**“共享 core 不会被损害”“梯度不冲突”或“低秩不丢失可学方向”。频率统计若来自 train-only document frequency，必须随 checkpoint/数据版本记录；它不是跨 step EMA，不需要 M̄ 恢复，但更换词表或 df 统计等于改变目标分布，不能静默加载旧头。
+
+**10. GPU 与三档代价（仅估算，未实现）。** \(d=256\)、\(|V_c|=1024\) 时密集头约 0.263M 参数；秩 \(r=16\) 的两因子约 \(r(d+|V_c|)\approx20.5\)k。每 microbatch 的 logits/BCE 激活为 \(B|V_c|\)，显著小于 C209 的约 256k 全词表；可复用 `F.linear` 与 fused `binary_cross_entropy_with_logits`，并在 autocast 下强制 fp32。CPU tiny/small 用小词表验证目标过滤、空行、加权与梯度即可；0.3B–7B 的实际吞吐/显存仍需实测，不把参数量估算当成加速结论。
+
+**11. 验证计划与停止条件。** 若进入实现，先补 CPU 回归：软标签端点、\(w=0\) 精确零、\(w>0\) 零梯度等价、全缺词行不被误跳过（行是否有效由内容集合决定，不由目标正负决定）、**袋分支 detach 后内容张量无梯度而头权重梯度非零**、B=1/g=4 更新与保存恢复。远程只允许一次预注册、单 control + 单候选的 100 步 B=1/g=4 短跑；决策用 val，独立 test 只最终读一次，并沿用本地多模态读出方案 §10 的健康刹车线。若 val 概念/健康指标越线、test 无达到门槛的增益，或实现需要扩大 batch/扫描权重才能继续，即停止该低预算线。**在 Lean 已通过的现在，仍不自动授权生产代码**：还需确认实验编号、预注册门槛与当前 worktree 无冲突改动。
+
+<a id="math-L2702b"></a>
+<a id="sec-2.2.44"></a>
+#### 2.2.44 外部验证器与伪配对闭环：正例/负例/绝对锚的有限代数边界（DEV）
+
+> **状态（2026-12-12）：数学边界与两条有限 Lean 命题通过；配套 eval-only 审计见 [验证器混淆矩阵报告](../experiments/2026-12-12_validator-confusion/README.md)。没有生产代码、配置字段或训练实验。** 本节回答一个具体问题：能否用“生成/教师/检索产生的配对”作为正例，让模型自动找到 $Z$ 中的对应关系。结论是：**正例只降类内自由度，不排除塌缩；负例才排除塌缩；坐标只能由绝对锚固定。** 三者不可互相替代。
+
+**1. 对象。** 设样本集 $\mathcal S$，嵌入 $e:\mathcal S\to\mathcal Z=\mathbb R^d$，正例关系 $P\subseteq\mathcal S\times\mathcal S$，负例 $N\subseteq\mathcal S\times\mathcal S$，间隔 $m>0$。定义
+
+$$
+\mathcal L_{\text{pos}}(e)=\sum_{(i,j)\in P}\lVert e_i-e_j\rVert,\qquad
+\mathcal L_{\text{neg}}(e)=\sum_{(i,j)\in N}\max\bigl(0,\;m-\lVert e_i-e_j\rVert\bigr). \tag{VP-1}
+$$
+
+自产配对闭环（生成物重编码、教师 top-1 伪标签、同图多 caption）都落在 $\mathcal L_{\text{pos}}$ 这一族；随机/难负例、真实不匹配对落在 $\mathcal L_{\text{neg}}$。
+
+**2. 命题 V1（正例零集包含塌缩）。** 对任意常数 $c\in\mathcal Z$，取 $e_i\equiv c$，则 $\mathcal L_{\text{pos}}(e)=0$；且 $\mathcal L_{\text{pos}}\ge0$。因此**只含正例的目标不能排除常数嵌入**，也不能区分“真实对应”与“全部样本塌缩到一点”。对应 Lean：`positive_only_const_zero`、`positive_only_nonneg`。
+
+**3. 命题 V2（负例排除塌缩）。** 若 $N\neq\varnothing$ 且 $m>0$，常数嵌入给出 $\mathcal L_{\text{neg}}(e)=|N|\,m>0$。因此非空负例集使塌缩点**不是**负例 hinge 的最小点；但要得到 $\mathcal L_{\text{neg}}=0$，还需存在把全部负例对推到 $\lVert e_i-e_j\rVert\ge m$ 的非塌缩嵌入——这要求 $d$ 与样本数允许，B=1 小 batch 下仍须单独核验。对应 Lean：`negative_hinge_const_pos`。
+
+**4. 命题 V3（正例的规范自由度）。** 若 $e$ 满足全部正例对距离为 0，则对任意 $\pi:\mathcal Z\to\mathcal Z$，$e'=\pi\circ e$ 也满足；$\mathcal L_{\text{pos}}$ 的值不变（每项仍为 0）。因此正例约束把 $|\mathcal S|$ 个点压到 $K$ 个等价类代表点，但**不固定这些点在 $\mathcal Z$ 中的位置**；要定坐标必须有绝对锚（教师输出、真实观测或显式坐标监督）。对应 Lean：`positive_zero_set_equivariant`（逐项恒等，不涉及度量）。
+
+**5. 三类信号的职责（不可替代）。**
+
+| 信号 | 固定什么 | 单独能否排除塌缩 | 单独能否定坐标 | 当前可用性 |
+|---|---|---|---|---|
+| 正例 $\mathcal L_{\text{pos}}$ | 类内等价，$|\mathcal S|\to K$ | 否（V1） | 否（V3） | 同图多 caption、生成+验证 |
+| 负例 $\mathcal L_{\text{neg}}$ | 类间分离与间隔 | 是（V2） | 否 | 随机负例弱；难负例见 §2.2.37 |
+| 绝对锚 | 代表点坐标 | 是（构造性） | 是 | teacher bank；但有噪声 |
+
+**6. eval-only 证据（不训练）。** 在 C207 的 Flickr val 1014 图 × 5 caption 上，真值取同 `image_row` 分组；主窗口为后 502 张新图，候选 5070 条：
+
+| 验证器 | i2t top1 | t2i top1 | 双向一致 precision | prec≥0.9 覆盖 | 多正例上界 |
+|---|---:|---:|---:|---:|---:|
+| SigLIP2 native | 7.17% | 1.44% | 29.0% | 0.60% | 7.77% |
+| 去 fit 均值 | **11.55%** | 4.04% | 21.4% | 0.20% | **14.74%** |
+| p0h bank | 6.37% | 3.00% | 8.8% | 0% | 9.56% |
+| 学生 content Z | 0% | 0.08% | 0% | 0% | 0.20% |
+
+三点结论：(a) 最好的验证器要求 90% 伪标签精度时只能覆盖 0.2% 的 query；(b) 双向一致性只有约 1.8 倍弱筛选，bank 的高 margin 段 precision 反为 0，与 C212 一致；(c) 把同图 caption 取均值模拟“文本侧完全不变”，teacher 只从 11.55% 升到 14.74%（+3.2pp），学生从 0% 升到 0.2%——**同图多 caption 正例不足以建立跨模态对应**。
+
+**7. 生成的位置。** 设生成器 $D\circ\Phi$、编码器 $E$。若用生成物构造正例，则约束为 $V\bigl(x,D(\Phi(E(x),\xi))\bigr)=1$。它对 $E$ 是间接的：$D\circ\Phi$ 能保留 $z$ 语义时约束自动满足；不能时梯度主要训练 $D\circ\Phi$。因此**生成在带验证器的闭环里只应作提议分布**（扩大候选池、挖掘难例），不能作评价器；评价器必须与 $\theta$ 在参数、输入端和坐标系三方面独立。自产闭环等价于 $T=E\circ D\circ\Phi$ 的不动点方程，其零集含常数解，与 V1 同构。
+
+**8. 边界与未形式化部分。** V1–V3 是有限集合上的代数恒等式，对任意 $d$、任意 $B$、$g=1$ 成立；**未形式化**：验证器噪声下的泛化界、hinge 可行解的存在性条件、$\bar M$/谱项与负例的组合、低秩头表达力，以及“验证器不可用”对更强教师/跨域/人工验证器是否成立。第 6 条只覆盖 SigLIP2、p0h bank、Flickr30k val 与单一 checkpoint，不得外推为“所有外部验证器无效”。本节也**不**否定：教师作负例挖掘、软排序蒸馏、真实配对、时序或机器人硬反馈。
+
+**9. 验证计划与停止条件。** 任何后续验证器方案先过三项检查：验证器与 student 的参数/输入/坐标独立；正例目标必须配独立反塌缩或非空负例；必须同时报告伪标签 precision、coverage 与 held-out 真实配对 top1，不能只报训练损失。若验证器在目标精度下 coverage 低于 5%，或负例/锚无法提供可迁移的 held-out 提升，即停止该线，不再扫阈值或权重。时序与硬反馈形态另立条目，不借用本节结论。
 
 <a id="math-L2703"></a>
 <a id="sec-2.3"></a>

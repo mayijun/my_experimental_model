@@ -150,6 +150,7 @@ import LeanMath.Encoder.UniversalZCore
 -- 阶段二·对齐与推理 / 算子谱系
 import LeanMath.Reasoning.CaptionBagObjective
 import LeanMath.Reasoning.CaptionBagCalibration
+import LeanMath.Reasoning.ValidatorPairing
 import LeanMath.Reasoning.Affine
 import LeanMath.Reasoning.Contractive
 import LeanMath.Reasoning.FixedPoint
