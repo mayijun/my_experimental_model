@@ -874,6 +874,7 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--paired-hsic-sigma", getattr(args, "paired_hsic_sigma", None)),
         ("--paired-hsic-min-pairs", getattr(args, "paired_hsic_min_pairs", None)),
         ("--paired-contrast-weight", getattr(args, "paired_contrast_weight", None)),
+        ("--caption-bow-weight", getattr(args, "caption_bow_weight", None)),
         ("--paired-contrast-temperature", getattr(args, "paired_contrast_temperature", None)),
         ("--paired-contrast-warmup-steps", getattr(args, "paired_contrast_warmup_steps", None)),
         ("--teacher-cross-gram-weight", getattr(args, "teacher_cross_gram_weight", None)),
@@ -893,6 +894,9 @@ def run_train(args, manifest_path, ckpt, logdir):
         ("--sample-contrast-head-kind", getattr(args, "sample_contrast_head_kind", None)),
         ("--sample-pool-kind", getattr(args, "sample_pool_kind", None)),
         ("--sample-pool-lr-scale", getattr(args, "sample_pool_lr_scale", None)),
+        ("--sample-pool-num-queries", getattr(args, "sample_pool_num_queries", None)),
+        ("--sample-pool-heads", getattr(args, "sample_pool_heads", None)),
+        ("--sample-pool-cond-rank", getattr(args, "sample_pool_cond_rank", None)),
         ("--sample-contrast-key-source", getattr(args, "sample_contrast_key_source", None)),
         ("--sample-contrast-queue-size", getattr(args, "sample_contrast_queue_size", None)),
         ("--sample-contrast-min-queue", getattr(args, "sample_contrast_min_queue", None)),
@@ -1220,6 +1224,7 @@ def parse_args():
     p.add_argument("--paired-hsic-sigma", type=float, default=None)
     p.add_argument("--paired-hsic-min-pairs", type=int, default=None)
     p.add_argument("--paired-contrast-weight", type=float, default=None)
+    p.add_argument("--caption-bow-weight", type=float, default=None)
     p.add_argument("--paired-contrast-temperature", type=float, default=None)
     p.add_argument("--paired-contrast-warmup-steps", type=int, default=None)
     p.add_argument("--teacher-cross-gram-weight", type=float, default=None)
@@ -1237,8 +1242,11 @@ def parse_args():
     p.add_argument("--sample-contrast-proj-dim", type=int, default=None)
     p.add_argument("--sample-contrast-shared", type=int, choices=[0, 1], default=None)
     p.add_argument("--sample-contrast-head-kind", choices=["mlp", "linear"], default=None)
-    p.add_argument("--sample-pool-kind", choices=["mean", "attn"], default=None)
+    p.add_argument("--sample-pool-kind", choices=["mean", "attn", "crossattn"], default=None)
     p.add_argument("--sample-pool-lr-scale", type=float, default=None)
+    p.add_argument("--sample-pool-num-queries", type=int, default=None)
+    p.add_argument("--sample-pool-heads", type=int, default=None)
+    p.add_argument("--sample-pool-cond-rank", type=int, default=None)
     p.add_argument("--sample-contrast-key-source", choices=["online", "target"],
                    default=None)
     p.add_argument("--sample-contrast-queue-size", type=int, default=None)

@@ -220,6 +220,10 @@ class MJEPAConfig:
     paired_contrast_weight: float = 0.0
     paired_contrast_temperature: float = 0.07
     paired_contrast_warmup_steps: int = 100
+    # §2.2.41 C209：共享 pooled Z -> caption 内容 token 多热 BCE 辅助头。
+    # 默认 0；只有 >0 时创建 [vocab,dim] 线性头。不使用队列/负样本，不接 decoder。
+    caption_bow_weight: float = 0.0
+    caption_bow_vocab_size: int = 0
     # 教师 Gram 锚定跨模态对齐（math/active.md §2.2.19；默认关闭）。
     # 当前 optimizer window 的学生 pooled Z 跨模态 Gram 回归冻结 SigLIP2
     # teacher Gram；教师 stop-gradient，G=1 旁路，G=4 只有 12 个非对角项。
@@ -240,11 +244,13 @@ class MJEPAConfig:
     teacher_memory_min_size: int = 8
     teacher_memory_min_energy: float = 1e-4
     teacher_memory_eps: float = 1e-6
-    # —— 样本级对比头 + B=1 FIFO 队列（math/active.md §2.2.18；默认关闭）——
+    # —— 样本级对比头 + B=1 FIFO 队列（math/active.md §2.2.18）——
+    # 新建配置默认启用学生内容 pooled Z 的 InfoNCE；旧 ckpt 缺少权重字段时由
+    # config_from_checkpoint 迁移为 0，避免恢复实验时意外改变损失。
     # 队列保存每条配对样本的 masked pooled Z；对比 key 为 detach 的当前全局
-    # batch + 历史队列。B=1 默认用 InfoNCE（正梯度 O(1)）；SigLIP 仅作可选对照。
+    # batch + 历史队列。B=1 用 InfoNCE（正梯度 O(1)）；SigLIP 仅作可选对照。
     # 反塌缩在样本级无偏方差/相关上计算；N>=d+1 前只是部分压力，不称成功。
-    sample_contrast_weight: float = 0.0
+    sample_contrast_weight: float = 1.0
     sample_contrast_loss: str = "infonce"  # infonce | siglip；B=1 大队列默认 infonce
     # key 来源：online=当前 online pooled Z（P1 原行为）；target=EMA target pooled Z
     # （P1-EMA §2.2.22）。切换来源不得在旧队列上 resume；首版 target 不与 anti 混用。
@@ -255,15 +261,19 @@ class MJEPAConfig:
     # §2.2.27：投影头类型。linear=无 bias 单线性，限制对比特征只能来自 Z 的
     # 线性几何；mlp=旧两层 GELU MLP。
     sample_contrast_head_kind: str = "mlp"
-    # §2.2.28：样本级池化读出。mean=旧 masked token mean；attn=共享 query 的
-    # masked softmax 池化，只用于样本级对比/探针，不接 decoder/reader。
-    # attn 的 query 梯度在近似均匀 softmax 下比 head 小 2–3 个量级，使用独立
-    # 参数组放大 lr（默认 10×）；这是优化配方，不改变池化语义。
-    sample_pool_kind: str = "mean"
+    # §2.2.28 / §2.2.40：样本级池化读出。mean=旧 masked token mean；
+    # attn=共享 query 的单 query attention；crossattn=样本条件 latent query
+    # 多头 cross-attention（C205；用户明确选择的工程默认，非对齐有效性结论）。
+    # 只用于样本级对比/教师蒸馏/探针，不接 decoder/reader/JEPA 主路径。
+    # 旧 ckpt cfg 缺少此字段时由 config_from_checkpoint 迁移为 mean。
+    sample_pool_kind: str = "crossattn"
     sample_pool_lr_scale: float = 10.0
-    # 旧行为：teacher_global_token 存在时，样本对比直接使用教师 g。
-    # C197 显式置 0，使学生 pooled Z 成为 query/key 和条件记忆行；教师只做审计/门控。
-    sample_contrast_use_teacher_global: bool = True
+    sample_pool_num_queries: int = 4
+    sample_pool_heads: int = 4
+    sample_pool_cond_rank: int = 32
+    # False（新建默认）：学生 pooled Z 成为 query/key 和条件记忆行；教师只做
+    # 审计/门控。旧 ckpt 缺少此字段时迁移为 True，保留历史教师 g 对比路由。
+    sample_contrast_use_teacher_global: bool = False
     sample_contrast_queue_size: int = 1024
     sample_contrast_min_queue: int = 32
     sample_contrast_temperature: float = 0.07
@@ -907,11 +917,19 @@ def validate_cross_modal_config(cfg, require_content_ids=True):
             raise ValueError("sample_contrast_loss 只支持 infonce|siglip")
         if str(getattr(cfg, "sample_contrast_head_kind", "mlp")) not in ("mlp", "linear"):
             raise ValueError("sample_contrast_head_kind 只支持 mlp|linear")
-        if str(getattr(cfg, "sample_pool_kind", "mean")) not in ("mean", "attn"):
-            raise ValueError("sample_pool_kind 只支持 mean|attn")
+        _pool_kind = str(getattr(cfg, "sample_pool_kind", "crossattn"))
+        if _pool_kind not in ("mean", "attn", "crossattn"):
+            raise ValueError("sample_pool_kind 只支持 mean|attn|crossattn")
         _pool_scale = float(getattr(cfg, "sample_pool_lr_scale", 10.0))
         if not math.isfinite(_pool_scale) or _pool_scale <= 0.0:
             raise ValueError("sample_pool_lr_scale 必须为正有限数")
+        _nq = int(getattr(cfg, "sample_pool_num_queries", 4))
+        _nh = int(getattr(cfg, "sample_pool_heads", 4))
+        _rank = int(getattr(cfg, "sample_pool_cond_rank", 32))
+        if _nq < 1 or _nh < 1 or _rank < 1:
+            raise ValueError("sample_pool_num_queries/heads/cond_rank 必须为正整数")
+        if _pool_kind == "crossattn" and int(cfg.dim) % _nh:
+            raise ValueError("crossattn 的 sample_pool_heads 必须整除 dim")
         temp = float(getattr(cfg, "sample_contrast_temperature", 0.07))
         if not math.isfinite(temp) or temp <= 0.0:
             raise ValueError("sample_contrast_temperature 必须为正有限数")
@@ -1123,6 +1141,16 @@ def validate_cross_modal_config(cfg, require_content_ids=True):
         raise ValueError("cross_ms_weight 必须为有限非负数")
     if int(getattr(cfg, "cross_ms_max_sources", 3)) < 1:
         raise ValueError("cross_ms_max_sources 必须 >=1")
+    bow_w = float(getattr(cfg, "caption_bow_weight", 0.0) or 0.0)
+    if not math.isfinite(bow_w) or bow_w < 0.0:
+        raise ValueError("caption_bow_weight 必须为有限非负数")
+    _bow_vocab = int(getattr(cfg, "caption_bow_vocab_size", 0))
+    if _bow_vocab < 0 or (_bow_vocab > 0 and _bow_vocab < 2):
+        raise ValueError("caption_bow_vocab_size 必须为 0（加载 tokenizer 前占位）或 >=2")
+    if bow_w > 0.0 and require_content_ids and _bow_vocab < 2:
+        raise ValueError("caption_bow_weight>0 在模型/训练校验时需要 caption_bow_vocab_size>=2")
+    # vocab=0 只允许出现在 tokenizer 加载前的 build_config 占位期；训练入口在
+    # 模型创建前写入实际词表并再次 validate，MultimodalJEPA 也会拒绝 0。
     if getattr(cfg, "cross_text_content_only_ce", False):
         if not getattr(cfg, "cross_text_dense_ce", False):
             raise ValueError("cross_text_content_only_ce=True 要求 cross_text_dense_ce=True")
@@ -1164,6 +1192,17 @@ def config_from_checkpoint(raw_cfg):
     """
     known = set(MJEPAConfig.__dataclass_fields__)
     values = dict(raw_cfg or {})
+    if "sample_pool_kind" not in values:
+        # 2026-12-12 起新建配置默认 crossattn；旧 ckpt 没有该字段时其实际
+        # 历史路径是 masked mean，必须保留，不能加载时随机启用新模块。
+        values["sample_pool_kind"] = "mean"
+    if "sample_contrast_weight" not in values:
+        # 2026-12-12 前该字段默认 0。旧 ckpt 缺省意味着未启用，而不是采用
+        # 新建配置的 InfoNCE=1；显式保存的 0/1 均原样保留。
+        values["sample_contrast_weight"] = 0.0
+    if "sample_contrast_use_teacher_global" not in values:
+        # 历史行为：teacher_global_token 存在时优先用教师 g 做样本对比。
+        values["sample_contrast_use_teacher_global"] = True
     if values.get("escape_loss_weight") in (None, 0.0, 0):
         old_var = values.get("align_var_weight")
         if old_var not in (None, 0.0, 0):

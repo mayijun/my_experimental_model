@@ -101,6 +101,7 @@
 
 | 文件 | 内容 |
 |------|------|
+| `LeanMath/Encoder/ConditionalCrossAttentionPool.lean` | [ACTIVE §2.2.40](../math/active.md#sec-2.2.40)：任意样本条件 query 下 masked softmax 权重非负/和为 1，多 query 等权平均系数非负且总和为 1，空掩码底层 pooled 为零；复用 `MaskedAttentionPool`。只覆盖有限加权代数，凸组合针对 V 投影值；不证条件分支梯度、学习、检索/对齐、收敛或 GPU 收益。C205 经验阴性，默认化是用户明确工程 override |
 | `LeanMath/Encoder/AssociativeMemory.lean` | §2.9 CARO 替代结构（门控结合扫描态）的代数核心：更新是仿射（复用 `PSCO.Aff` 幺半群 ⇒ 并行扫描）、内容可寻址读出恒等式、残差⇔被历史重建、不动点/误差/收敛、反塌缩 |
 | `LeanMath/Encoder/LoopedEncoder.lean` | §2.10 Looped Encoder 替代结构：把 $E$ 主干→$Z$ 的前馈链折叠为权重共享循环；形式化表达力包含（回环=同深度前馈的权重绑定对角）、参数计数、仿射误差恒等式、反输入塌缩、梯度衰减界 |
 | `LeanMath/Encoder/RhoCompress.lean` | §2.6 token 层 ρ 残差压缩与自适应码率控制：ρ 的几何（非负/零⇔重建/正交能量分解）、keep 与码率 R 关于 z/ρ 的单调性、率失真约束 min{D:R≤R*} 的拉格朗日 KKT 充分性、对偶超梯度方向、投影更新 λ←max(0,λ+η(R−R*)) 的不动点 ⟹ 互补松弛 |
@@ -169,6 +170,7 @@
 
 | 文件 | 内容 |
 |------|------|
+| `LeanMath/Reasoning/CaptionBagObjective.lean` | [ACTIVE §2.2.41](../math/active.md#sec-2.2.41)：caption 多标签 BCE 的有限标量非负性、softplus 恒等式、`σ(x)-y` 导数与符号、空列表零/非负、共享头两模态导数相加。不证词袋语义、实例检索、矩阵/池化 autograd、泛化、收敛或反塌缩；C209 训练收益待验证 |
 | `LeanMath/Reasoning/Affine.lean` | §3.7.3 PSCO 仿射幺半群：复合律 (31) 的**表示同态**、结合律 + 单位元、线性递推闭式（式 1129 的升幂形式） |
 | `LeanMath/Reasoning/Contractive.lean` | §3.7.1 收缩算子：复合仍是收缩（Banach 根基）、Neumann 级数代数身份 `(1-a)Σaⁱ = 1-aᵏ` |
 | `LeanMath/Reasoning/FixedPoint.lean` | （纯 Lean，无 mathlib）§3.7「结论状态 = 变换链不动点」：轨迹稳定 ⟹ 不动点、读模式退化为恒等、pred 迭代收敛到 0 |

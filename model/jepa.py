@@ -14,7 +14,7 @@ from .representation import (
     LinearSourceReader,
     RelationFieldReader,
 )
-from .sample_pool import SampleAttentionPool
+from .sample_pool import build_sample_pool
 from .operator import PsiLayer
 from .flow import VelocityField, conditional_flow_loss, flow_loss
 from .cumulative_memory import CumulativeMemoryBank
@@ -306,10 +306,7 @@ class MultimodalJEPA(nn.Module):
                     shared=bool(getattr(cfg, "sample_contrast_shared", False)),
                     kind=str(getattr(cfg, "sample_contrast_head_kind", "mlp")))
             self.sample_pool = (
-                SampleAttentionPool(cfg.dim)
-                if _sc_w > 0.0
-                and str(getattr(cfg, "sample_pool_kind", "mean")) == "attn"
-                else None)
+                build_sample_pool(cfg, cfg.dim) if _sc_w > 0.0 else None)
             _qsize = int(getattr(cfg, "sample_contrast_queue_size", 1024))
             self.sample_queue_image = SampleQueue(_qsize, cfg.dim)
             self.sample_queue_text = SampleQueue(_qsize, cfg.dim)
@@ -420,15 +417,30 @@ class MultimodalJEPA(nn.Module):
             self.frozen_bank_queue_image = SampleQueue(_fb_q, _fb_h)
             self.frozen_bank_queue_text = SampleQueue(_fb_q, _fb_h)
         self._frozen_bank_pending = {"image": [], "text": []}
+        # §2.2.41 C209：共享 caption 内容 token 袋头；只在显式启用时创建。
+        self.caption_bow_head = None
+        _bow_w = float(getattr(cfg, "caption_bow_weight", 0.0) or 0.0)
+        if _bow_w > 0.0:
+            _bow_vocab = int(getattr(cfg, "caption_bow_vocab_size", 0))
+            if _bow_vocab < 2:
+                raise ValueError("caption_bow_weight>0 需要正的 caption_bow_vocab_size")
+            # Preserve the RNG stream of the base model when enabling this
+            # auxiliary head; control/BoW then share downstream initialization.
+            with torch.random.fork_rng():
+                self.caption_bow_head = nn.Linear(cfg.dim, _bow_vocab, bias=True)
         # §2.2.28 item 6：样本级读出也可能只由 C42/C43 稠密教师蒸馏驱动（无对比），
         # 所以 attention pool 的存在条件不能只绑 sample_contrast。
         if self.sample_pool is None:
             _np_w = float(getattr(cfg, "native_pool_distill_weight", 0.0) or 0.0)
             _np_rw = float(getattr(cfg, "native_pool_residual_weight", 0.0) or 0.0)
             _tk_pool_w = float(getattr(cfg, "teacher_key_contrast_weight", 0.0) or 0.0)
-            if ((_np_w > 0.0 or _np_rw > 0.0 or _tk_pool_w > 0.0)
-                    and str(getattr(cfg, "sample_pool_kind", "mean")) == "attn"):
-                self.sample_pool = SampleAttentionPool(cfg.dim)
+            _sw_w = float(getattr(cfg, "sample_window_weight", 0.0) or 0.0)
+            _sm_w = float(getattr(cfg, "source_margin_weight", 0.0) or 0.0)
+            _hp_w = float(getattr(cfg, "hard_pair_token_weight", 0.0) or 0.0)
+            _hpt_w = float(getattr(cfg, "hard_pair_text_token_weight", 0.0) or 0.0)
+            if (_np_w > 0.0 or _np_rw > 0.0 or _tk_pool_w > 0.0
+                    or _sw_w > 0.0 or _sm_w > 0.0 or _hp_w > 0.0 or _hpt_w > 0.0):
+                self.sample_pool = build_sample_pool(cfg, cfg.dim)
         self._sample_pending = {"image": [], "text": []}
         self._sample_step_rows = {"image": [], "text": []}
         self._teacher_memory_pending = []
@@ -1101,6 +1113,7 @@ class MultimodalJEPA(nn.Module):
         _drop_prefixes = []
         _sample_head_mismatch = False
         _sample_pool_missing = False
+        _sample_pool_mismatch = False
         if getattr(self, "native_pool_image", None) is None:
             # NP 蒸馏关闭时（例如 P0 阶梯臂），旧 ckpt 的适配器键不属于当前模型。
             _drop_prefixes.extend(("native_pool_image.", "native_pool_text."))
@@ -1147,10 +1160,41 @@ class MultimodalJEPA(nn.Module):
                 k for k in normalized if k.startswith("frozen_bank_head.")}
             if _ckpt_fb_keys and not (_ckpt_fb_keys & _cur_fb_keys):
                 _drop_prefixes.append("frozen_bank_head.")
+        if getattr(self, "caption_bow_head", None) is None:
+            _drop_prefixes.append("caption_bow_head.")
+        else:
+            _cur_bow = prefixed_module_keys(self.caption_bow_head, "caption_bow_head.")
+            _bow_shapes = {
+                k: tuple(v.shape) for k, v in self.caption_bow_head.state_dict().items()}
+            _bow_mismatch = any(
+                k.startswith("caption_bow_head.") and (
+                    k not in _cur_bow
+                    or k[len("caption_bow_head."):] not in _bow_shapes
+                    or tuple(v.shape) != _bow_shapes[k[len("caption_bow_head."):]])
+                for k, v in normalized.items())
+            if _bow_mismatch:
+                _drop_prefixes.append("caption_bow_head.")
         if getattr(self, "sample_pool", None) is None:
             _drop_prefixes.append("sample_pool.")
-        elif not any(k.startswith("sample_pool.") for k in normalized):
-            _sample_pool_missing = True
+        else:
+            _cur_pool = prefixed_module_keys(self.sample_pool, "sample_pool.")
+            _ckpt_pool = {k: v for k, v in normalized.items()
+                          if k.startswith("sample_pool.")}
+            if not _ckpt_pool:
+                _sample_pool_missing = True
+            else:
+                _cur_shapes = {
+                    k: tuple(v.shape) for k, v in self.sample_pool.state_dict().items()}
+                _shape_mismatch = any(
+                    k not in _cur_pool
+                    or k[len("sample_pool."):] not in _cur_shapes
+                    or tuple(v.shape) != _cur_shapes[k[len("sample_pool."):]]
+                    for k, v in _ckpt_pool.items())
+                if _shape_mismatch:
+                    # mean/attn/crossattn 以及 query 数、rank、heads 变化时，
+                    # 整块从当前初始化重建，避免只加载恰好同名的部分参数。
+                    _drop_prefixes.append("sample_pool.")
+                    _sample_pool_mismatch = True
         if getattr(self, "cross_pool_distill", None) is None:
             _drop_prefixes.append("cross_pool_distill.")
         if getattr(self, "teacher_memory_distill", None) is None:
@@ -1232,6 +1276,8 @@ class MultimodalJEPA(nn.Module):
         if getattr(self, "frozen_bank_head", None) is not None:
             allowed_missing += ("frozen_bank_head.",
                                 "frozen_bank_queue_image.", "frozen_bank_queue_text.")
+        if getattr(self, "caption_bow_head", None) is not None:
+            allowed_missing += ("caption_bow_head.",)
         # C79 新模块只在权重>0时创建；旧 ckpt 缺少这些键时使用当前固定初始化。
         if (float(getattr(self.cfg, "stat_pred_weight", 0.0) or 0.0) > 0.0
                 or float(getattr(self.cfg, "stat_pred_img_weight", 0.0) or 0.0) > 0.0):
@@ -1278,7 +1324,7 @@ class MultimodalJEPA(nn.Module):
             allowed_missing += ("txt_from_img.",)
         if _sample_head_mismatch:
             allowed_missing += ("sample_contrast.",)
-        if _sample_pool_missing:
+        if _sample_pool_missing or _sample_pool_mismatch:
             allowed_missing += ("sample_pool.",)
         if (float(getattr(self.cfg, "teacher_token_anchor_weight", 0.0) or 0.0)
                 > 0.0 and self.teacher_token_proj is not None):

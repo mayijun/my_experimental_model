@@ -16,6 +16,7 @@ from model.flow import (
     score_anchor_loss,
 )
 from model.encoder import content_position_ids, masked_token_mean
+from model.caption_bow import caption_bag_targets, caption_bow_loss
 from model.sample_contrast import (
     queue_vicreg,
     sample_level_losses,
@@ -2807,7 +2808,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                 raise RuntimeError("teacher_key_query_source=tokens 但未捕获教师 token")
             _tk_pool_i = _tk_read_i(native_teachers["image_tokens"], valid_i)
             _tk_pool_t = _tk_read_t(native_teachers["text_tokens"], valid_t)
-        elif str(getattr(cfg, "sample_pool_kind", "mean")) == "attn":
+        elif getattr(model, "sample_pool", None) is not None:
+            # attn/crossattn 都必须经过统一读出，不能按类型名逐个列举。
             _tk_pool_i = sample_pooled(model, img_tokens, valid_i)
             _tk_pool_t = sample_pooled(model, txt_tokens, valid_t)
         else:
@@ -3504,6 +3506,30 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
     paired_contrast = torch.zeros((), device=device)
     pc_info = {"g": 0, "current_g": 0, "valid": False,
                "own_cos": None, "other_cos": None}
+    caption_bow = torch.zeros((), device=device)
+    caption_bow_i = torch.zeros((), device=device)
+    caption_bow_t = torch.zeros((), device=device)
+    bow_info = {"image_rows": 0, "text_rows": 0,
+                "image_skipped": 0, "text_skipped": 0}
+    _bow_w = float(getattr(cfg, "caption_bow_weight", 0.0) or 0.0)
+    if _bow_w > 0.0:
+        _bow_head = getattr(model, "caption_bow_head", None)
+        if _bow_head is None:
+            raise RuntimeError("caption_bow_weight>0 但模型未创建 caption_bow_head")
+        _bow_target, _bow_text_rows = caption_bag_targets(
+            txt, valid_t,
+            vocab_size=int(getattr(cfg, "caption_bow_vocab_size", 0)),
+            pad_id=int(pad_id), mask_id=int(mask_id),
+            special_ids=getattr(cfg, "text_special_token_ids", ()) or ())
+        _bow_image_rows = valid_i.any(dim=1)
+        _bow_pool_i = sample_pooled(model, img_tokens, valid_i)
+        _bow_pool_t = sample_pooled(model, txt_tokens, valid_t)
+        caption_bow, caption_bow_i, caption_bow_t, bow_info = caption_bow_loss(
+            _bow_head, _bow_pool_i, _bow_pool_t, _bow_target,
+            _bow_image_rows, _bow_text_rows)
+        if full_diagnostics:
+            for _key, _value in bow_info.items():
+                stats[f"caption_bow_{_key}"] = int(_value.detach().cpu())
     if (_np_w > 0.0 or _np_rw > 0.0 or _nt_w > 0.0
             or _tta_w > 0.0 or _tgt_w > 0.0 or _tgp_w > 0.0) and full_diagnostics:
         if _np_w > 0.0 or _np_rw > 0.0:
@@ -3651,9 +3677,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         if _sc_w > 0.0 and getattr(model, "sample_contrast", None) is None:
             raise ValueError("sample_contrast_weight>0 需要 sample_contrast 头")
         _use_teacher_global = bool(getattr(
-            cfg, "sample_contrast_use_teacher_global", True))
+            cfg, "sample_contrast_use_teacher_global", False))
         if _tgt_w > 0.0 and global_i is not None and _use_teacher_global:
-            # §2.2.30：旧配方可直接使用确定性教师全局 token；C197 关闭此路径，
+            # §2.2.30：显式 opt-in 时可直接使用确定性教师全局 token；默认关闭，
             # 让学生 Z 接收 InfoNCE/source-margin 梯度并作为条件记忆行。
             pool_i, pool_t = global_i, global_t
         else:
@@ -4587,6 +4613,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_pos_energy": token_pos_energy,
         "paired_hsic": _hsic_w * paired_hsic,
         "paired_contrast": _pc_w * _pc_ramp * paired_contrast,
+        "caption_bow": _bow_w * caption_bow,
         "sample_contrast": _sc_w * sample_contrast,
         "source_margin": _sm_w * source_margin,
         "sample_contrast_anti": _sca_w * sample_contrast_anti,
@@ -4711,6 +4738,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         + base["teacher_cross_gram"]
         + base["paired_hsic"]  # rank-local 配对统计，不乘 DDP world size
         + base["paired_contrast"]  # 同为 rank-local 窗口配对，不跨 rank 归并
+        + base["caption_bow"]      # C209：B=1 有定义的多标签 BCE，不跨 rank 归并
         + base["sample_contrast"]  # 样本级对比；DDP 只平均 local query 梯度
         + base["source_margin"]    # 反事实源 margin；错误源 detach，rank-local
         + base["sample_contrast_anti"]  # P2：target 队列投影后的 VICReg，rank-local
@@ -4771,6 +4799,9 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
         "token_pos_energy": token_pos_energy_raw,
         "paired_hsic": paired_hsic,  # -HSIC；paired_hsic_value 是原始正值
         "paired_contrast": paired_contrast,
+        "caption_bow": caption_bow,
+        "caption_bow_img": caption_bow_i.detach(),
+        "caption_bow_txt": caption_bow_t.detach(),
         "sample_contrast": sample_contrast,
         "source_margin": source_margin,
         "sample_contrast_anti": sample_contrast_anti,
@@ -5320,6 +5351,7 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
             "token_within_pr": 1.0, "token_pos_pr": 1.0,
             "token_within_energy": 1.0, "token_pos_energy": 1.0,
             "paired_hsic": 1.0, "paired_contrast": 1.0,
+            "caption_bow": 1.0,
             "sample_contrast": 1.0, "source_margin": 1.0,
             "sample_contrast_anti": 1.0, "sample_anti": 1.0,
             "sample_window_anti": 1.0,
@@ -5382,6 +5414,8 @@ def forward_losses(model, img, txt, pad_id, mask_id, step=None, total_steps=None
                         break
             if getattr(model, "sample_pool", None) is not None:
                 probe_params.append(("sample_pool.query", model.sample_pool.query))
+                if hasattr(model.sample_pool, "q_down"):
+                    probe_params.append(("sample_pool.q_down", model.sample_pool.q_down.weight))
             weighted_losses = {
                 "jepa": base["jepa"], "recon": base["recon"], "cross": base["cross"],
                 "token_spectral": world * base["token_spectral"],

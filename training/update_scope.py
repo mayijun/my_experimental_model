@@ -95,8 +95,8 @@ def modality_param_ids(raw, scope: str) -> set[int] | None:
     # P1 样本级对比头：按投影头所属模态归类；队列 buffer 不是参数。
     sample_head = getattr(raw, "sample_contrast", None)
     if sample_head is not None:
-        text_ids |= _module_param_ids(sample_head.text_proj)
-        image_ids |= _module_param_ids(sample_head.image_proj)
+        text_ids |= _module_param_ids(getattr(sample_head, "text_proj", None))
+        image_ids |= _module_param_ids(getattr(sample_head, "image_proj", None))
     predictors = getattr(raw, "stat_predictors", None)
     if predictors is not None:
         if "text" in predictors:
@@ -109,8 +109,14 @@ def modality_param_ids(raw, scope: str) -> set[int] | None:
 def shared_param_ids(raw) -> set[int]:
     """Parameters that remain joint-only in single-modality phases."""
     ids = set()
-    for name in ("shared_online", "predictor", "psi_layer", "velocity"):
+    for name in ("shared_online", "predictor", "psi_layer", "velocity",
+                 "sample_pool"):
         ids |= _module_param_ids(getattr(raw, name, None))
+    sample_head = getattr(raw, "sample_contrast", None)
+    if sample_head is not None:
+        # shared_proj 被两个模态共同调用，不能归给任一单侧；独立 image/text
+        # 投影头已在 modality_param_ids 中分别归类。
+        ids |= _module_param_ids(getattr(sample_head, "shared_proj", None))
     return ids
 
 

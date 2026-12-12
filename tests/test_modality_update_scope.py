@@ -57,6 +57,22 @@ class ParameterMaskTests(unittest.TestCase):
         self.raw.new_aux = _Core(11.0); self.params += list(self.raw.new_aux.parameters())
         with self.assertRaisesRegex(ValueError, '未分配'):
             validate_param_partition(self.raw, self.params)
+    def test_sample_pool_and_shared_contrast_head_are_joint(self):
+        from training.update_scope import shared_param_ids
+        self.raw.sample_pool = _Core(12.0)
+        self.raw.sample_contrast = types.SimpleNamespace(
+            shared_proj=_Core(13.0), text_proj=_Core(14.0), image_proj=_Core(15.0))
+        self.params += list(self.raw.sample_pool.parameters())
+        self.params += list(self.raw.sample_contrast.shared_proj.parameters())
+        self.params += list(self.raw.sample_contrast.text_proj.parameters())
+        self.params += list(self.raw.sample_contrast.image_proj.parameters())
+        text = modality_param_ids(self.raw, 'text'); image = modality_param_ids(self.raw, 'image')
+        shared = shared_param_ids(self.raw)
+        self.assertIn(id(self.raw.sample_contrast.text_proj.p), text)
+        self.assertIn(id(self.raw.sample_contrast.image_proj.p), image)
+        for p in (self.raw.sample_pool.p, self.raw.sample_contrast.shared_proj.p):
+            self.assertIn(id(p), shared); self.assertNotIn(id(p), text); self.assertNotIn(id(p), image)
+        validate_param_partition(self.raw, self.params)
     def test_moduledict_stat_predictors_follow_modality(self):
         from torch import nn as torch_nn; self.raw.stat_predictors = torch_nn.ModuleDict({'text': _Core(12.0), 'image': _Core(13.0)})
         self.params += list(self.raw.stat_predictors.parameters()); text = modality_param_ids(self.raw, 'text'); image = modality_param_ids(self.raw, 'image')

@@ -1631,6 +1631,8 @@ def main():
                         help="当前 step paired masked-mean 对称对比损失；G<2 为 0（默认 0）")
     parser.add_argument("--paired-contrast-temperature", type=float, default=None)
     parser.add_argument("--paired-contrast-warmup-steps", type=int, default=None)
+    parser.add_argument("--caption-bow-weight", type=float, default=None,
+                        help="§2.2.41 共享 pooled Z 内容 token 袋 BCE；默认 0")
     parser.add_argument("--teacher-cross-gram-weight", type=float, default=None,
                         help="教师 Gram 锚定跨模态对齐；G=1 旁路（默认 0）")
     parser.add_argument("--teacher-cross-gram-min-pairs", type=int, default=None)
@@ -1654,10 +1656,13 @@ def main():
     parser.add_argument("--sample-contrast-head-kind", choices=["mlp", "linear"],
                         default=None,
                         help="linear=无 bias 单线性投影（§2.2.27）；默认 mlp")
-    parser.add_argument("--sample-pool-kind", choices=["mean", "attn"], default=None,
-                        help="mean=token masked mean；attn=样本级 attention pool（§2.2.28）")
+    parser.add_argument("--sample-pool-kind", choices=["mean", "attn", "crossattn"], default=None,
+                        help="mean=masked mean；attn=单 query；crossattn=样本条件 latent cross-attention（新建默认）")
     parser.add_argument("--sample-pool-lr-scale", type=float, default=None,
-                        help="attn query 独立参数组的 lr 倍率；默认 10")
+                        help="样本读出参数独立组的 lr 倍率；默认 10")
+    parser.add_argument("--sample-pool-num-queries", type=int, default=None)
+    parser.add_argument("--sample-pool-heads", type=int, default=None)
+    parser.add_argument("--sample-pool-cond-rank", type=int, default=None)
     parser.add_argument("--sample-contrast-use-teacher-global", type=int,
                         choices=[0, 1], default=None)
     parser.add_argument("--sample-contrast-key-source",
@@ -2093,6 +2098,7 @@ def main():
         paired_contrast_weight=args.paired_contrast_weight,
         paired_contrast_temperature=args.paired_contrast_temperature,
         paired_contrast_warmup_steps=args.paired_contrast_warmup_steps,
+        caption_bow_weight=args.caption_bow_weight,
         teacher_cross_gram_weight=args.teacher_cross_gram_weight,
         teacher_cross_gram_min_pairs=args.teacher_cross_gram_min_pairs,
         teacher_cross_gram_eps=args.teacher_cross_gram_eps,
@@ -2111,6 +2117,9 @@ def main():
         sample_contrast_head_kind=args.sample_contrast_head_kind,
         sample_pool_kind=args.sample_pool_kind,
         sample_pool_lr_scale=args.sample_pool_lr_scale,
+        sample_pool_num_queries=args.sample_pool_num_queries,
+        sample_pool_heads=args.sample_pool_heads,
+        sample_pool_cond_rank=args.sample_pool_cond_rank,
         sample_contrast_use_teacher_global=(
             None if args.sample_contrast_use_teacher_global is None
             else bool(args.sample_contrast_use_teacher_global)),
@@ -2592,18 +2601,24 @@ def main():
             tokenizer_meta = {"type": "char", "itos": getattr(tokenizer, "itos", None)}
         batch_fn = synthetic_batch_fn(images, caption_ids, args.batch_size, device)
 
-    if getattr(cfg, "cross_text_content_only_ce", False):
+    if (getattr(cfg, "cross_text_content_only_ce", False)
+            or float(getattr(cfg, "caption_bow_weight", 0.0) or 0.0) > 0.0):
         # 特殊 ID 由实际 tokenizer 提供，避免在通用损失中硬编码 SigLIP 词表。
         # pad/mask 也显式排除；checkpoint cfg 保存同一集合，供恢复和只读探针复核。
         hf_tok = getattr(tokenizer, "tok", None)
         special_ids = set(getattr(hf_tok, "all_special_ids", []) or [])
         special_ids.update({int(pad_id), int(mask_id)})
         cfg.text_special_token_ids = tuple(sorted(special_ids))
-        validate_cross_modal_config(cfg)
+    if float(getattr(cfg, "caption_bow_weight", 0.0) or 0.0) > 0.0:
+        cfg.caption_bow_vocab_size = int(vocab_size)
+    validate_cross_modal_config(cfg)
     validate_tokenizer_frontend(cfg, tokenizer)
 
     if resume_blob is not None:
         vocab_size = resume_blob["vocab_size"]  # 词表大小以 checkpoint 为准
+        if float(getattr(cfg, "caption_bow_weight", 0.0) or 0.0) > 0.0:
+            cfg.caption_bow_vocab_size = int(vocab_size)
+    validate_cross_modal_config(cfg)
     model = MultimodalJEPA(cfg, vocab_size).to(device)
     raw = _unwrap(model)
     if cfg.text_frontend == "siglip2_text":
