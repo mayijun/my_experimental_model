@@ -449,6 +449,10 @@ C94–C106 后，所测数据配对、同图多 caption、文本 CE 相对尺度
 
 - 2026-12-12 C225 图像 source→真实文本 decoder 连接（eval-only，p0h_s400，固定 eval 0–127，content-masked query）：other−own CE 平均 **+0.000177 nats**，paired 95% CI **[−0.000669,+0.000989]**，正确目标 logit 差 −0.000523（CI 跨0）；zero−own CE +0.01594，但 CI [−0.00199,+0.03516] 跨0。other 使 reader/logits 有小幅变化（平均绝对量 .0395/.0128），并非完全无响应；在29个 C224 holdout 交集行上，reader donor-shift 与 CE 变化近似零相关，但仅为探索性小样本。**因此 C224 的弱 pooled donor 可读性没有表现为稳定的原正确目标 CE/logit 改善；不能据此声称 decoder 跟随或忽略 donor，因为尚未给 donor 目标计分。** 不扫 query 尺度/权重、不改 reader 或记忆、不启动训练；下一步若继续应联合评价 own/donor 目标或审计训练目标的 source-specific 奖励。详见 [C225 报告](experiments/2026-12-12_c225-decoder-source-information-link/README.md)。
 
+- 2026-12-12 C229 p0h 强 no-mask 教师 × CPD 双臂 100 步（B=1/g=4、seed42、init-from p0h，优化器/M̄/课程重置）：两臂均开 no-mask NP，CPD 臂仅 `cross_pool_distill_weight=0.1`。CPD 诊断损失 1.006→0.935–0.937，但独立 Z ridge 与 base 无差异：image final→text holdout top1 均 **24.3%**、pre-Z 均 **25.2%**，text→image 仍约 5.8–6.3%，reader own≈10.7%；full512 direct pooled i2t/t2i 均 **0/0.39%**，模态内 self 仍 100%。**CPD 未把 C228 的可读性转成共享 Z 增益，不转默认、不扫权、不延长；只有适配器损失下降不能称对齐。** 不否定其他初始化/严格 resume/更长训练，但停止继续换 pooled 教师读出或扫 CPD 权重。详见 [C229 报告](experiments/2026-12-12_c229-p0h-cpd-nomask100/README.md)。
+
+- 2026-12-12 C230 双预测同一教师空间（eval-only，p0h 两窗口 + C229 双臂）：分别拟合 image/text Z→同一 no-mask 教师，再比较两侧 holdout 预测。各自 self map 与 C228 一致（image final/pre-Z→文本约22/25%，text final/pre-Z约20/21%），但 image final↔text final 双预测 top1 在第一/第二窗口仅 **3.4%/3.5%**，pre-Z 为 **4.9%/2.5%**；预测平均余弦约 .08–.18，direct-Z 同 holdout 约1–4%。base/CPD 基本不变。**因此“只差一个共同线性坐标系/旋转”不足以解释弱 direct 检索；两侧预测误差与样本方向不一致。** 不排除少数 CCA 方向、非线性或 token 级对应；不据此新增损失/改记忆。详见 [C230 报告](experiments/2026-12-12_c230-dual-teacher-prediction-geometry/README.md)。
+
 ## 10. 后续范围
 
 以下方向不属于第一阶段承诺：
