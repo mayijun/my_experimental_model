@@ -1518,7 +1518,7 @@ z_{i\ell}^{(k+1)}
 <a id="sec-2.2.18"></a>
 #### 2.2.18 样本级对比头与 B=1 队列反塌缩（P1 落地推导；新建配置默认启用 InfoNCE）
 
-> **状态（2026-12-12）：新建配置按用户决定默认 `sample_contrast_weight=1.0`、`sample_contrast_loss="infonce"`、`sample_contrast_use_teacher_global=False`、FIFO 1024/min32；`sample_anticollapse_weight=0`、`sample_window_weight=0`，条件记忆仍关闭。** 旧 ckpt 缺少权重/路由字段时分别迁移为 `0.0`/`True`，保持历史行为；显式保存值不被覆盖。此前 300 步对照未证明内容 Z 对齐或反塌缩收益，因此这次默认化是待 C208 验证的训练配置选择，不是有效性结论。本节不证明语义对齐、检索泛化或收敛。
+> **状态（2026-12-12）：新建配置按用户决定默认 `sample_contrast_weight=1.0`、`sample_contrast_loss="infonce"`、`sample_contrast_use_teacher_global=False`、FIFO 1024/min32；`sample_anticollapse_weight=0`、`sample_window_weight=0`，条件记忆仍关闭。** 旧 ckpt 缺少权重/路由字段时分别迁移为 `0.0`/`True`，保持历史行为；显式保存值不被覆盖。此前 300 步对照未证明内容 Z 对齐或反塌缩收益；**C208 的 100 步/B=1/g=4 验证确认损失与 FIFO 正常激活（退出 0、队列 400/1024、无 dead），但双窗口 pooled 直接检索、all-mask CE 与 source 均无稳定改善，final cross R² 仅小幅增加且 holdout 命中未增加，故不扩步、不扫参，默认化仍不是有效性结论。** 本节不证明语义对齐、检索泛化或收敛。
 
 **1. 问题：token 行不是样本。** 当前 `token_spectral_weight` 的 gauss/escape/higher 作用在有效 token 行上。严格 \(B=1,g=4\) 时文本一个窗口约 47 行，而 \(d=256\)；完整 \(\Sigma=I\) 要求 \(n\ge d+1\)（`FiniteSampleGeometry.lean::isotropic_requires_dim_add_one`），不可达。gauss 因此停在 \(1-r/d\) 的地板，escape 对所有维同时推，rank-adaptive 只是 \(d/r\) 重标定。这不是权重问题，是统计单位问题。
 
@@ -2613,9 +2613,9 @@ q_k=W_Q(q_k^{(0)}+\Delta q_k).
 **5. 配置、恢复与代价。** `sample_pool_kind=crossattn`，`sample_pool_num_queries=4`、`sample_pool_heads=4`、`sample_pool_cond_rank=32`；`attn`/`mean` 仍可显式选择。`config_from_checkpoint` 对缺少 `sample_pool_kind` 的旧 cfg 迁移为 `mean`，保持历史实际路径；类型或 query 数/rank/heads 导致键/形状不匹配时整块丢弃并从当前初始化重建。参数独立进入 `sample_pool` 优化器组，沿用 `sample_pool_lr_scale`（默认 10）。逐样本成本为 \(O(Nd^2+N K d)\) 的 QKV 投影与 \(O(NKd)\) 注意力，显存随 \(B N K h\) 注意力分数增长；不使用 batch 负样本或跨 step 状态。按当前 preset 的 \(d\) 计算，新增参数约为 tiny 0.023M（d=64）、small 0.071M（128）、0.3b 0.240M（256）、1b 0.874M（512）、3b 1.900M（768）、7b 3.320M（1024）；B=1、N=256、K=h=4 时单份注意力分数仅 4096 个元素，实际训练还需保存 softmax/上下文与 QKV 激活，不能把该数字当作总显存。CPU tiny/small 与 GPU 中大型共用同一实现，走成熟 `einsum + softmax + Linear` 路径；尚未做远程 GPU 吞吐基准，不宣称已验证加速或显存最优。
 
 <a id="sec-2.2.41"></a>
-#### 2.2.41 共享 caption 内容 token 袋辅助预测（C209；默认 0，尚未训练验证）
+#### 2.2.41 共享 caption 内容 token 袋辅助预测（C209；默认 0，100 步未通过）
 
-> **状态（2026-12-12）：实现前推导与有限 Lean 核心已通过；生产代码/训练实验尚未完成。** 本节的词表是当前 tokenizer 的离散 id 集合，不是在共同连续 \(Z\) 内引入码本、量化或语义瓶颈。它只增加样本级辅助读出，不改变 JEPA、reader、decoder、Flow 或 M̄ 的输入。
+> **状态（2026-12-12）：有限 Lean 核心、CPU B=1/g=4/恢复测试和远程两臂 100 步已完成；`w=1.0` 配方未通过外部泛化验收，不转默认、不扫权/延长。** 本节的词表是当前 tokenizer 的离散 id 集合，不是在共同连续 \(Z\) 内引入码本、量化或语义瓶颈。它只增加样本级辅助读出，不改变 JEPA、reader、decoder、Flow 或 M̄ 的输入。
 
 **1. 目标与增量。** C207 的独立 Flickr test 显示，冻结图像 final pooled Z 经外部 ridge 对 caption 内容词袋有高于频率先验和目标置换 null 的可泛化预测力，但直接 Z 的实例检索仍接近随机。本机制检验能否通过一个**共享输出的多标签词义预测任务**把该可预测子空间直接训练进 pooled Z。它不是多正例 InfoNCE，不把其他 caption 当负例，也不要求两条序列的 token 一一对应。
 
@@ -2660,6 +2660,10 @@ L_{\rm BoW}=\frac1{|B_I|}\sum_{b\in B_I}L_b^I+
 **5. 严格边界与验收。** 词袋丢失词序、句法、实体关系、否定、组合与区域对应；高频词即可降低 BCE。干净文本侧的自预测不等于跨模态对齐，图像侧预测也只证明该 caption 的词元集合可从图像 pooled Z 解码。图像 pooled Z 不能恢复已被前端/core 丢弃的信息；共享头只能塑造保留下来的方向，不能凭空恢复信息。不得把 BCE 下降、训练 caption 拟合或高频词 top1 当作实例身份、人工语义或 grounding 证据。
 
 C209 的预注册验收以独立 Flickr test 的外部概念 MAP、频率先验/置换 null、去高频词后的非自身 caption 重叠为主，并同时报告 exact-pair 与多 caption 画廊、self/cross 几何、token 能量/PR/dead 和 B=1 稳定性。只有外部泛化与健康边界同时改善才考虑保留为 DEV 工具；是否转默认另需独立 seed/数据域与长一些预算的证据。
+
+**6. C209 百步 A/B 结果（无泛化收益，停止当前配方）。** 从 p0h_s400 初始化，0.3B、B=1/g=4、seed42、100 步，均为 `sample_pool_kind=mean`。先行 \(w=1\) 臂与 control 同码，BCE 从 1.450 降至 0.238（img/txt≈0.125/0.113）；预注册 \(w=0.05\) 臂使用空目标双侧跳过修复后的代码，BCE 降至约 0.480。每臂从自身 checkpoint 重新导出 val512+test512，并用同一英文内容词协议在 val 的 409 行拟合后测独立 test512：control/w1/w0.05 的图像 final MAP 为 **0.21567/0.21766/0.21615**，文本为 **0.30814/0.30938/0.30878**；相对 control 的图像增量仅 +0.00199/+0.00048，去 top50 词重叠为 27.34%/25.20%/26.56%，均未达到 +0.02 MAP 与 +5 pp 的预注册提升门。实例检索仍随机；w1 跨模态平均余弦升至约 0.93 而 own−other 仅约 0.0005，self 教师 \(R^2\) 基本不变，序列 PR 上升但 token std/残差能量下降且 dead=0。**裁决：当前全 token-id 词袋 + 共享线性头 + pooled mean + 100 步配方不转默认、不扫权、不延长。**
+
+**7. 证据更正与边界。** 旧稿曾引用 control 0.210→w1 0.155、文本 0.263→0.094 和去高频词大幅下降；复核发现对应 `val1024_test512.npz` 的前 1024 行并非 C209 两臂特征，而是 C206/C200 初始化特征，故这些数字及“独立 test 显著恶化”的表述全部撤回。它们只保留为 INVALID 审计文件，不进入裁决。当前结论是**没有可测泛化收益**，不是“已证明跨测试集一致退化”。该否定不覆盖其他人工概念/短语目标、词频校准、区域对应、接口-only 训练或其他初始化/权重；这些都需要新假设与独立门禁。
 
 <a id="math-L3710"></a>
 <a id="sec-3.1"></a>

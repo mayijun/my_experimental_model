@@ -868,3 +868,18 @@ $$\mathbb{E}[\mathrm{keep}_{m,t}] \ge \epsilon_m > 0,\qquad m=1,\dots,K. \tag{57
 | 是否触发模态饥饿 | 训练中每模态 $\mathbb{E}[\mathrm{keep}_{m,t}]$ 曲线 | 任意模态跌破 $\epsilon_m$ 即回退 $P_0$ |
 
 **落地顺序**：先 $P_1$（跨模态门控 + 私有 $M$）验证 $q$ 与增益，再评估 $P_2$（共享 $M$）——$P_2$ 的循环依赖（§8.5）未解前不要一步到位。三档伸缩：tiny/small 冒烟用 $P_0$ 验证正确性基线，中型 0.3B–7B 接真实多模态数据时评估 $P_1$ 的 $q$ 与计算收益。
+
+<a id="sec-2.2.42"></a>
+## C212 教师可辨识性分层不能解释当前 source-CE 近零（2026-12-12，否定停止）
+
+> **状态：纯只读诊断；没有提出新的可训练损失或结构，因此无新增 Lean 命题、默认变更或 checkpoint schema。该训练化假设在确认段未复现，停止按教师 margin 选源/加权。保留此节是为了避免重复同一尝试，不表示所有区域对应或人工审核硬负例路线被否定。**
+
+对固定文本 query、mask、目标集合和 decoder，记正确图像 source 与数据流下一图像 source 的逐 query 平均 NLL 为 \(L_o,L_a\)，令 \(\Delta_o=L_a-L_o\)（换算 bits 时除以 \(\ln2\)）。教师分层变量为原始 SigLIP pooler 的配对 margin
+\[
+m_i=\cos(t_I^i,t_T^i)-\frac1{N-1}\sum_{j\ne i}\cos(t_I^i,t_T^j).
+\]
+它只描述教师在该候选集中的可辨识性，**不是 \(I(T;I)\)、严格条件互信息或人工审核的语义负例标签**。zero-attention 反事实只关闭 `txt_from_img._attend` 输出，保留 query 残差、norm、MLP 与可见文本，也不是完整无源模型。
+
+C208 发现段中，使用全部 1024 行的 \(q_{75}=0.03131459\) 时，高 \(m\) 组在 skip0/32 的 \(\Delta_o\) 为 +0.00269/+0.00240 bits/query，区间不跨 0；但两窗口有 240 个重叠 own 行，不是独立复现，且改用发现行自身 \(q_{75}=0.02805732\) 后降为 +0.00098/+0.00063 且区间跨 0。C197 control/memory/gate/token 同域四臂未形成稳定同向结果。
+
+预注册确认使用固定 eval 全局行 600–999 的偶数 own 行与紧随其后的 other，共 200 条；两阈值下，p0h_s400 高组 \(\Delta_o\) 分别约 −0.00050/−0.00057，C66-LIF 约 −0.00196/−0.00185 bits/query，高−低点估计均为负。C66 高组两个区间均低于 0。故不能声称“低条件信息样本掩盖了学生正确源优势”，也不能把高 zero-attention 敏感性改造成样本加权或门控目标。该结论只覆盖当前 checkpoint、Flickr eval、all-mask query、非特殊奇数内容目标和 no-valid decoder；不证明互信息为零、图像完全无用或区域/短语对应、审核硬负例、其他 decoder 协议均无效。固定 uint8 eval 与历史流式图像变换不是逐位同输入，zero 效应不得跨协议直接比较。完整顺序映射、阈值敏感性和区间见 [C212 报告](../experiments/2026-12-12_c212-source-teacher-strata/README.md)。

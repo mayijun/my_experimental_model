@@ -6182,6 +6182,53 @@ B=1/g=1 下，每个样本可独立生成槽位、计算覆盖和读取，不依
 
 **Lean 证据边界。** `UniversalZCore.lean` 新增 `joint_weight_le_within_modality_weight`、`gatedModalityMessage_abs_le`、`tanhGate_zero`、`tanhGate_hasDerivAt_zero`、`tanhGate_deriv_zero`、`zero_gate_residual_eq`、`zero_gate_residual_hasDerivAt/deriv_nonzero`、`slot_message_convex` 和 `active_slot_count_le_cap`，已通过单文件编译。它们不证明门控网络会学到有用路由、上游损失梯度非零、离散选择可微、覆盖率阈值最优、槽位无语义坍缩、重构无损或跨模态对齐/泛化。
 
+<a id="sec-2.2.43"></a>
+#### 2.2.43 低预算概念袋校准的有限代数边界（C216 候选；DEV，尚未实现/训练）
+
+> **状态（2026-12-12）：仅数学推导与 Lean 核心命题通过；没有生产代码、配置字段或实验。** 本节服务于“小概念集 + 低秩头 + 频率权重 + 极小 ramp 权重”的低预算候选。它**不**证明该配方会带来语义收益，也不允许据此直接修改训练默认值。C209 的正确结论是“没有可测泛化收益”，不是“已证明跨测试集退化”；旧稿中 0.155/0.094 等恶化数字已由 §2.2.41 第 7 条撤回，不得作为本节动机。
+
+**1. 问题与非目标。** C209 的全 token-id 袋目标在 100 步内把训练 BCE 降低，但独立 test 概念 MAP 相对 control 仅 +0.0020（w=1）/+0.0005（w=0.05），未达预注册提升门。一个尚未检验的假设是：全词表、等权、密集高容量头使早期梯度被高频/缺词坐标主导，换成小概念集、正的坐标权重 \(w_v\) 与低秩头可能改善早期优化。本节只形式化三件与该假设直接相关的标量事实：**软标签损失、加权不改变零梯度集、缺词持续给正梯度**；另外记录袋目标的**边际驻点**，防止把它误当反塌缩机制。它不处理低秩矩阵的表达力、池化、共享 core 的 Jacobian、数据词表构造或泛化。
+
+**2. 定义。** 对概念 \(v\) 与样本 \(b\)，目标 \(y_{bv}\in[0,1]\)（硬多热或经批准的软标签），logit \(x_{bv}\in\mathbb R\)，坐标权重 \(w_v\ge0\)。令
+
+\[
+\operatorname{softplus}(x)=\log(1+e^x),\qquad
+\sigma(x)=\frac1{1+e^{-x}},\qquad
+\ell(y,x)=\operatorname{softplus}(x)-yx .
+\]
+
+总损失是有限样本/概念上的非负加权和；具体分母（按概念、按有效行或两者）由实现固定，**分母只改变整体尺度，不改变下面逐坐标的零梯度条件**。空内容行仍按 §2.2.41 跳过，不得伪造全零目标。
+
+**3. 命题 M1（软标签非负与导数）。** 若 \(0\le y\le1\)，则 \(\ell(y,x)\ge0\)，且 \(\partial_x\ell(y,x)=\sigma(x)-y\)。非负性由凸组合恒等式
+
+\[
+\ell(y,x)=y\bigl(\operatorname{softplus}(x)-x\bigr)+(1-y)\operatorname{softplus}(x)
+\]
+
+与两项均非负得到；\(\operatorname{softplus}(x)-x=\log(1+e^{-x})\ge0\)。对应 Lean：`softBce_nonneg`、`hasDerivAt_softBce`、`softBce_zero_label`、`softBce_one_label`。这是逐坐标结论，不保证有限精度 fp32 求和不出现微小负值，也不保证 \(y\notin[0,1]\) 时仍非负。
+
+**4. 命题 M6（正权重不改变最优条件）。** 若 \(w>0\)，则
+
+\[
+w(\sigma(x)-y)=0\iff \sigma(x)=y .
+\]
+
+因此频率/IDF 权重只改变**梯度尺度、收敛速度和有限步内的相对注意力**，不改变逐坐标驻点，也不把“高频主导的最优解”变成另一个最优解。若希望改变最优目标，必须改变标签 \(y\)、采样分布、归一化分母、约束或函数类，而不能只乘正权重。对应 Lean：`weighted_derivative_zero_iff`、`weighted_bce_derivative_zero_iff`、`hasDerivAt_weighted_softBce`、`weighted_softBce_nonneg`（后者允许 \(w=0\)）。
+
+**5. 命题 M2（边际驻点；袋目标不是反塌缩）。** 对 \(0<p<1\)，定义 \(\operatorname{logit}(p)=\log(p/(1-p))\)，则 \(\sigma(\operatorname{logit}(p))=p\)。若所有样本的 pooled 读出相同、头权重为 0、偏置取 \(b_v=\operatorname{logit}(\bar y_v)\)，则第 \(v\) 个坐标对 logit 的导数为 \(\sigma(b_v)-\bar y_v=0\)。对应 Lean：`sigmoid_logit`、`marginal_logit_stationary`、`constant_readout_stationary`。
+
+边界：这是**存在一个常数/边际驻点**，不是“训练必收敛到它”，也不是“任意常数 pooled Z 都是驻点”（偏置必须匹配边际率；\(p=0\) 或 \(1\) 时有限 logit 不存在）。它足以否定“袋目标本身排除常数读出/可充当反塌缩项”的说法；反塌缩仍须依靠 JEPA、谱/能量/escape 等独立机制与逐模态健康证据。
+
+**6. 命题 M4（缺词不是零梯度）。** 对 \(y=0\)，任意有限 \(x\) 都有 \(\partial_x\ell(0,x)=\sigma(x)>0\)；若 \(w>0\)，加权导数也严格为正；非空有限坐标列表的 sigmoid 和严格为正。对应 Lean：`absent_label_deriv_pos`、`weighted_absent_label_deriv_pos`、`sigmoid_list_sum_pos_of_nonempty`（以及 `sigmoid_list_sum_nonneg`）。
+
+含义与边界：小概念集把“该样本未出现的概念”标为 0 时，这些坐标会持续把 logit 向负方向推；词表越小、缺词比例越高，负坐标数量相对越多。这是**覆盖/先验偏移的代数来源**，不是对具体数据集偏移量的估计，也不证明它必然导致 C209 的任何训练轨迹。实现上若用最小 document-frequency 过滤或 IDF 权重，仍须报告每个概念的正/负样本数；过滤只改变词表与样本分布，不能把合法负标签变成“未知”。若标签语义是“未标注”而不是“确认不存在”，则不能直接当 \(y=0\)，需要 mask/未知标签协议（本节约束不覆盖该扩展）。
+
+**7. 小 batch、梯度与代价边界。** 上述命题全部是逐坐标/有限列表恒等式，\(B=1,g=1\) 仍成立；不需要负样本、队列或跨 batch 统计。梯度累积与多模态求和只改变线性组合的系数，不改变零梯度条件的适用前提。低秩参数化 \(W=UV^\top\) 时，本节结论适用于**头输出 logit**；对 \(U,V\) 与 pooled Z 的参数梯度还需矩阵链式法则与编码器 Jacobian，本节**未形式化**“共享 core 不会被损害”“梯度不冲突”或“低秩不丢失可学方向”。频率统计若来自 train-only document frequency，必须随 checkpoint/数据版本记录；它不是跨 step EMA，不需要 M̄ 恢复，但更换词表或 df 统计等于改变目标分布，不能静默加载旧头。
+
+**8. GPU 与三档代价（仅估算，未实现）。** \(d=256\)、\(|V_c|=1024\) 时密集头约 0.263M 参数；秩 \(r=16\) 的两因子约 \(r(d+|V_c|)\approx20.5\)k。每 microbatch 的 logits/BCE 激活为 \(B|V_c|\)，显著小于 C209 的约 256k 全词表；可复用 `F.linear` 与 fused `binary_cross_entropy_with_logits`，并在 autocast 下强制 fp32。CPU tiny/small 用小词表验证目标过滤、空行、加权与梯度即可；0.3B–7B 的实际吞吐/显存仍需实测，不把参数量估算当成加速结论。
+
+**9. 验证计划与停止条件。** 若进入实现，先补 CPU 回归：软标签端点、\(w=0\) 精确零、\(w>0\) 零梯度等价、全缺词行不被误跳过（行是否有效由内容集合决定，不由目标正负决定）、B=1/g=4 更新与保存恢复。远程只允许一次预注册、单 control + 单候选的 100 步 B=1/g=4 短跑；决策用 val，独立 test 只最终读一次，并沿用本地多模态读出方案 §10 的健康刹车线。若 val 概念/健康指标越线、test 无达到门槛的增益，或实现需要扩大 batch/扫描权重才能继续，即停止该低预算线。**在 Lean 已通过的现在，仍不自动授权生产代码**：还需确认实验编号、预注册门槛与当前 worktree 无冲突改动。
+
 <a id="math-L2703"></a>
 <a id="sec-2.3"></a>
 ### 2.3 纤维几何与数据处理不等式（验证有损性）

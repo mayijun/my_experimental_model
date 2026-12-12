@@ -135,7 +135,38 @@ source .env.autodl
 - 流式数据集的 shuffle buffer 和精确数据游标不能由 RNG checkpoint 完整恢复；数据台账用于消费记录与去重溯源，不等于精确续训游标。
 - W3b/W4 新结构会明确拒绝旧 `encoder.*`、独立 `image_predictor/text_predictor` 和 pooled 模块键；不承诺旧 checkpoint、optimizer moments、课程进度或旧输出逐字兼容。需要旧 run 时请使用对应旧代码。
 
-## 7. 文档与验证入口
+## 7. 教师 bank 样本检索接口（`jepa.teacher_bank/v1`）
+
+这是独立于 JEPA/decoder 的 **`I_sample` 只读检索接口**：冻结 SigLIP 教师最终 `pooler_output` → 线性投影 → 减去导出时固定的模态中心 → L2 归一化。它不证明学生内容 Z 已对齐，也不向 reader/decoder/Flow 提供条件。
+
+从完整训练 checkpoint 导出小型制品（不需要 optimizer/EMA/M̄；默认只支持无 bias 的 `frozen_bank_head_kind=linear`，MLP 会明确报错）：
+
+```bash
+uv run python -m evaluation.teacher_bank export runs/mjepa.pt \
+  runs/mjepa_teacher_bank_v1.pt
+uv run python -m evaluation.teacher_bank verify \
+  runs/mjepa_teacher_bank_v1.pt
+```
+
+导出的 `.pt` 只含 `image_weight [d,D_I]`、`text_weight [d,D_T]`、`image_center [d]`、`text_center [d]` 和 schema/元数据；同名 `.json` 记录教师模型、预处理、来源 step/SHA 和制品 SHA。中心是 `mean(W queue_rows)`，**不保存 FIFO 行，也不在推理时更新**。大型源 ckpt 的 SHA 计算可用 `--no-source-sha256` 跳过，但正式归档建议保留。
+
+在已有原始教师特征的离线检索/服务代码中：
+
+```python
+import torch
+from evaluation.teacher_bank import TeacherBank
+
+bank = TeacherBank.load("runs/mjepa_teacher_bank_v1.pt")
+image_key = bank.encode(image_pooler, "image")  # [B,d]，已去中心并归一化
+text_key = bank.encode(text_pooler, "text")
+similarity = image_key @ text_key.t()
+```
+
+`encode` 在 fp32 中计算并校验维度/有限值；调用方仍须按元数据加载正确的教师模型、图像尺寸和 tokenizer。空文本、pad、多 caption、候选数和 exact-pair/同图任一 caption 指标必须由调用方按评测协议处理。
+
+若还需要 `hybrid_bank=[bank; 0.5*normalize(content)]`，继续使用 `evaluation.sample_interface.build_hybrid_bank`；它是可选融合视图，不是 v1 独立制品的一部分。hybrid 会额外依赖学生内容编码器，不能把其检索成绩全部归因于学生对齐。
+
+## 8. 文档与验证入口
 
 - [Architecture.md](../Architecture.md)：架构现状、设计断言、记忆 / 反塌缩、课程与路线图；
 - [现行数学契约](../math/current-contract.md)：当前公式、默认开关、小 batch 与证明边界；

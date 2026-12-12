@@ -170,7 +170,8 @@
 
 | 文件 | 内容 |
 |------|------|
-| `LeanMath/Reasoning/CaptionBagObjective.lean` | [ACTIVE §2.2.41](../math/active.md#sec-2.2.41)：caption 多标签 BCE 的有限标量非负性、softplus 恒等式、`σ(x)-y` 导数与符号、空列表零/非负、共享头两模态导数相加。不证词袋语义、实例检索、矩阵/池化 autograd、泛化、收敛或反塌缩；C209 训练收益待验证 |
+| `LeanMath/Reasoning/CaptionBagObjective.lean` | [ACTIVE §2.2.41](../math/active.md#sec-2.2.41)：caption 多标签 BCE 的有限标量非负性、softplus 恒等式、`σ(x)-y` 导数与符号、空列表零/非负、共享头两模态导数相加。不证词袋语义、实例检索、矩阵/池化 autograd、泛化、收敛或反塌缩；C209 百步 A/B 未通过：BCE 下降但外部概念 MAP 无泛化提升、实例/多 caption 无改善，不转默认；旧稿“大幅损伤”系跨 checkpoint 特征拼接伪影，已撤回 |
+| `LeanMath/Reasoning/CaptionBagCalibration.lean` | [DEV §2.2.43](../math/dev.md#sec-2.2.43)：低预算概念袋的 M1 软标签 `y∈[0,1]` 非负/导数、M6 正权重不改变 `σ(x)=y` 零梯度集、M2 边际 logit 的常数读出驻点（袋目标非反塌缩）、M4 缺词坐标严格正梯度与非空列表和。不证低秩表达力、共享 core 梯度安全、数据覆盖偏差大小、收敛、泛化或语义；尚未接入生产代码 |
 | `LeanMath/Reasoning/Affine.lean` | §3.7.3 PSCO 仿射幺半群：复合律 (31) 的**表示同态**、结合律 + 单位元、线性递推闭式（式 1129 的升幂形式） |
 | `LeanMath/Reasoning/Contractive.lean` | §3.7.1 收缩算子：复合仍是收缩（Banach 根基）、Neumann 级数代数身份 `(1-a)Σaⁱ = 1-aᵏ` |
 | `LeanMath/Reasoning/FixedPoint.lean` | （纯 Lean，无 mathlib）§3.7「结论状态 = 变换链不动点」：轨迹稳定 ⟹ 不动点、读模式退化为恒等、pred 迭代收敛到 0 |

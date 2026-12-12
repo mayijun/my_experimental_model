@@ -27,6 +27,7 @@ READOUT_NAMES = (
     "content_final",
     "content_head",
     "content_frontend",
+    "teacher_raw",
     "teacher_jl",
     "teacher_bank",
     "hybrid_bank",
@@ -220,6 +221,8 @@ def collect_sample_features(
     dim = int(getattr(cfg, "dim", features.image["content_final"].size(1)))
     seed = int(getattr(cfg, "teacher_global_token_seed", 20261211))
     if teacher.image is not None and teacher.text is not None:
+        features.image["teacher_raw"] = teacher.image.float().cpu()
+        features.text["teacher_raw"] = teacher.text.float().cpu()
         gi, gt = build_teacher_jl(model, teacher.image, teacher.text, dim=dim, seed=seed)
         features.image["teacher_jl"], features.text["teacher_jl"] = gi.cpu(), gt.cpu()
         bank = build_teacher_bank(model, teacher.image, teacher.text)

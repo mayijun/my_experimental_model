@@ -75,9 +75,18 @@ def main(argv=None):
     model.eval()
     head = getattr(model, "caption_bow_head", None)
     if head is None:
-        raise SystemExit("checkpoint 没有 caption_bow_head")
+        report = {
+            "kind": "caption_bow_head_external", "ckpt": str(args.ckpt),
+            "available": False,
+            "reason": "caption_bow_weight=0 / no caption_bow_head in this checkpoint",
+        }
+        out = Path(args.output)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        print(json.dumps(report, ensure_ascii=False))
+        return
     pad_id = int(tokenizer.pad_id)
-    mask_id = int(getattr(tokenizer, "mask_id", cfg.text_mask_id))
+    mask_id = int(getattr(tokenizer, "mask_id", 4))
     images, text_ids, captions, _ = load_fixed_eval(args.eval_pt)
     n = min(int(args.samples), images.size(0))
     all_targets, pred_i, pred_t = [], [], []
